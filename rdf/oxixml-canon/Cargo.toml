@@ -1,0 +1,38 @@
+[package]
+name = "oxixml-canon"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "RDF Dataset Canonicalization (RDFC-1.0 / URDNA2015)."
+keywords = ["rdf", "canonicalization", "rdfc", "urdna2015", "nquads"]
+categories = ["data-structures", "algorithms"]
+readme = "README.md"
+
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
+[features]
+default = []
+# RDF 1.2 (RDF-star): canonicalize datasets containing embedded triple terms.
+# The dev-dependency is forwarded too so that the test harness sees the same term model.
+rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12"]
+
+[dependencies]
+oxixml-support = { workspace = true }
+oxixml-model = { workspace = true }
+
+[dev-dependencies]
+oxixml-turtle = { path = "../oxixml-turtle" }
+# Regression guard for the Cargo feature-unification hazard: enabling `oxixml-model/rdf-12` here
+# (without enabling this crate's own `rdf-12`) reproduces the exact build configuration in which
+# `Term::Triple` exists while the local `#[cfg(feature = "rdf-12")]` match arms are compiled out.
+# `cargo test -p oxixml-canon` therefore fails to compile if the fallback arms are ever removed.
+oxixml-model = { path = "../oxixml-model", features = ["rdf-12"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,33 @@
+# Rust build artifacts
+**/target/
+**/*.rs.bk
+target
+/Cargo.lock
+
+# claude
+.claude/
+**/CLAUDE.md
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Claude
+.claude/
+
+# Python
+__pycache__/
+*.py[cod]
+
+# Debug
+*.log
+
+# Rustc ICE dumps
+rustc-ice-*.txt
