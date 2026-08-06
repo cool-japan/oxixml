@@ -34,9 +34,12 @@ use crate::error::{DsigError, DsigResult};
 
 /// An RSA public key: the modulus `n` and the public exponent `e`.
 ///
-/// Constructing one validates that `n` is odd and at least 512 bits and that
-/// `e` is odd and at least 3 — the cheap structural checks that keep a
-/// degenerate "key" (`n = 1`, `e = 1`) from making every signature verify.
+/// Constructing one validates that `n` is odd, at least 512 bits and at most
+/// [`MAXIMUM_RSA_MODULUS_BITS`], and that `e` is odd, at least 3 and at most
+/// [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`] — the cheap structural checks that keep
+/// a degenerate "key" (`n = 1`, `e = 1`) from making every signature verify,
+/// and that keep an oversized one from turning [`modpow`](BigUint::modpow)
+/// into a denial of service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsaPublicKey {
     modulus: Vec<u8>,
@@ -52,25 +55,72 @@ pub struct RsaPublicKey {
 /// check [`RsaPublicKey::modulus_bits`] themselves.
 pub const MINIMUM_RSA_MODULUS_BITS: usize = 512;
 
+/// The largest modulus this crate will accept, in bits.
+///
+/// `<ds:RSAKeyValue>` carries the modulus as attacker-supplied base64 text with
+/// no length limit of its own, and [`BigUint::modpow`]'s cost grows with the
+/// square of the modulus width it is asked to work with — so a verifier that
+/// accepted an arbitrarily large modulus could be made to spend minutes of CPU
+/// on a single signature from a document a few hundred kilobytes long. This
+/// mirrors [`BigUint::MAX_BITS`], the ceiling [`BigUint::modpow`] and
+/// [`BigUint::div_rem`] already enforce internally, so that an oversized key is
+/// refused here — with a message that says why — rather than surfacing as an
+/// opaque failure deep inside the arithmetic.
+///
+/// The public exponent has its own, much narrower ceiling — see
+/// [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`] for why the modulus bound alone is not
+/// enough to close this off.
+pub const MAXIMUM_RSA_MODULUS_BITS: usize = BigUint::MAX_BITS;
+
+/// The largest public exponent this crate will accept, in bits.
+///
+/// [FIPS 186-5 Appendix A.1.1](https://doi.org/10.6028/NIST.FIPS.186-5) requires
+/// every RSA public exponent it certifies to satisfy `65537 ≤ e < 2^256`; no
+/// interoperable key uses one wider than a handful of bits (`65537` itself is
+/// 17 bits). The bound is deliberately far tighter than
+/// [`MAXIMUM_RSA_MODULUS_BITS`] because [`BigUint::modpow`]'s cost is *linear
+/// in the exponent's bit length* regardless of the modulus: a modulus and
+/// exponent that both merely sat at the modulus ceiling would still cost on
+/// the order of a minute of CPU per verification, which is not a fix for the
+/// denial of service this exists to prevent. Capping the exponent here keeps
+/// an oversized one rejected in microseconds while still leaving orders of
+/// magnitude of headroom over anything a real key ever uses.
+pub const MAXIMUM_RSA_PUBLIC_EXPONENT_BITS: usize = 256;
+
 impl RsaPublicKey {
     /// Builds a key from big-endian `modulus` and `exponent` octets, exactly as
     /// `<ds:Modulus>` and `<ds:Exponent>` carry them after base64 decoding.
     ///
     /// # Errors
     ///
-    /// [`DsigError::Key`] if the modulus is even, shorter than
-    /// [`MINIMUM_RSA_MODULUS_BITS`], or if the exponent is even or less than 3.
+    /// [`DsigError::Key`] if the modulus is even, outside
+    /// [`MINIMUM_RSA_MODULUS_BITS`]..=[`MAXIMUM_RSA_MODULUS_BITS`], or if the
+    /// exponent is even, less than 3, or wider than
+    /// [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`].
     pub fn from_components(modulus: &[u8], exponent: &[u8]) -> DsigResult<Self> {
         let n = BigUint::from_be_bytes(modulus);
         let e = BigUint::from_be_bytes(exponent);
-        let bits = bit_length(&n);
+        let bits = n.bit_len();
         if bits < MINIMUM_RSA_MODULUS_BITS {
             return Err(DsigError::Key(format!(
                 "RSA modulus is {bits} bits, below the {MINIMUM_RSA_MODULUS_BITS}-bit floor"
             )));
         }
+        if bits > MAXIMUM_RSA_MODULUS_BITS {
+            return Err(DsigError::Key(format!(
+                "RSA modulus is {bits} bits, above the {MAXIMUM_RSA_MODULUS_BITS}-bit ceiling \
+                 this crate accepts"
+            )));
+        }
         if !is_odd(modulus) {
             return Err(DsigError::Key("RSA modulus is even".to_owned()));
+        }
+        let exponent_bits = e.bit_len();
+        if exponent_bits > MAXIMUM_RSA_PUBLIC_EXPONENT_BITS {
+            return Err(DsigError::Key(format!(
+                "RSA public exponent is {exponent_bits} bits, above the \
+                 {MAXIMUM_RSA_PUBLIC_EXPONENT_BITS}-bit ceiling this crate accepts"
+            )));
         }
         if !is_odd(exponent) || e < BigUint::from_u64(3) {
             return Err(DsigError::Key(
@@ -111,10 +161,15 @@ impl RsaPublicKey {
     /// Extracts the `subjectPublicKey` of a DER X.509 certificate — the payload
     /// of a `<ds:X509Certificate>`.
     ///
-    /// **Nothing about the certificate is validated.** Its signature is not
-    /// checked, its validity dates are ignored, no chain is built. The
-    /// certificate is a container; deciding whether to trust the key inside it
-    /// is the [`KeySelector`](crate::KeySelector)'s job.
+    /// **Nothing about the certificate is validated *here*.** Its signature is
+    /// not checked, its validity dates are ignored, no chain is built: the
+    /// certificate is a container, and deciding whether to trust the key inside
+    /// it is the [`KeySelector`](crate::KeySelector)'s job. To have
+    /// that decision made properly, parse the certificate with
+    /// [`Certificate`](crate::Certificate) and validate a certification path
+    /// through it with [`PathValidator`](crate::PathValidator) — which is what
+    /// [`TrustedCertificates`](crate::TrustedCertificates) does when it is given
+    /// one.
     ///
     /// # Errors
     ///
@@ -141,7 +196,7 @@ impl RsaPublicKey {
     /// The size of the modulus in bits.
     #[must_use]
     pub fn modulus_bits(&self) -> usize {
-        bit_length(&self.n)
+        self.n.bit_len()
     }
 
     pub(crate) const fn n(&self) -> &BigUint {
@@ -243,17 +298,6 @@ impl std::fmt::Debug for RsaPrivateKey {
     }
 }
 
-/// The bit length of a big-endian magnitude.
-fn bit_length(value: &BigUint) -> usize {
-    let bytes = value.to_be_bytes();
-    match bytes.split_first() {
-        None => 0,
-        Some((top, rest)) => {
-            rest.len() * 8 + (8 - usize::try_from(top.leading_zeros()).unwrap_or(8))
-        }
-    }
-}
-
 /// Whether a big-endian magnitude is odd.
 fn is_odd(bytes: &[u8]) -> bool {
     bytes.last().is_some_and(|byte| byte % 2 == 1)
@@ -323,5 +367,95 @@ mod tests {
         // The private exponent's most significant limb must not be anywhere in it.
         assert!(!rendered.contains("2503"), "{rendered}");
         Ok(())
+    }
+
+    /// A `<ds:RSAKeyValue>` is attacker-supplied text with no length limit of its
+    /// own, and `BigUint::modpow`'s cost grows with the square of the operand
+    /// width. An oversized modulus must be refused here, in microseconds, rather
+    /// than reaching `modpow` and costing seconds to minutes of CPU per
+    /// verification — see [`MAXIMUM_RSA_MODULUS_BITS`].
+    #[test]
+    fn an_oversized_modulus_is_refused_before_any_arithmetic_runs() {
+        // One bit past the ceiling: (MAXIMUM_RSA_MODULUS_BITS + 1) bits, odd, and
+        // otherwise shaped like a legitimate modulus.
+        let mut modulus = vec![0x01u8; MAXIMUM_RSA_MODULUS_BITS / 8 + 1];
+        if let Some(last) = modulus.last_mut() {
+            *last |= 1;
+        }
+        let error = RsaPublicKey::from_components(&modulus, &[0x01, 0x00, 0x01])
+            .expect_err("a modulus this wide must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("above"), "{message}");
+        assert!(
+            message.contains(&MAXIMUM_RSA_MODULUS_BITS.to_string()),
+            "{message}"
+        );
+    }
+
+    /// The exponent bound is the load-bearing one: it is cheaper for an attacker
+    /// to grow (a small modulus keeps the `SignatureValue` small) and
+    /// `modpow`'s cost is linear in the exponent's bit length regardless of the
+    /// modulus, so a modulus-only ceiling would leave this fully open.
+    #[test]
+    fn an_oversized_exponent_is_refused_before_any_arithmetic_runs() {
+        let modulus = testkey::bytes(testkey::MODULUS_BASE64);
+        let mut exponent = vec![0x01u8; MAXIMUM_RSA_PUBLIC_EXPONENT_BITS / 8 + 1];
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        let error = RsaPublicKey::from_components(&modulus, &exponent)
+            .expect_err("an exponent this wide must be rejected");
+        let message = error.to_string();
+        assert!(message.contains("exponent"), "{message}");
+        assert!(message.contains("above"), "{message}");
+    }
+
+    /// An exponent between [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`] and
+    /// [`MAXIMUM_RSA_MODULUS_BITS`] used to be accepted when the two shared one
+    /// ceiling — and `modpow`'s cost is linear in the exponent's bit length
+    /// regardless of the modulus, so a modulus and exponent both that wide cost
+    /// on the order of a minute of CPU per verification. It must be refused now.
+    #[test]
+    fn an_exponent_within_the_old_shared_ceiling_is_still_refused() {
+        let modulus = testkey::bytes(testkey::MODULUS_BASE64);
+        let mut exponent = vec![0x01u8; MAXIMUM_RSA_MODULUS_BITS / 8];
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        assert!(exponent.len() * 8 > MAXIMUM_RSA_PUBLIC_EXPONENT_BITS);
+        let error = RsaPublicKey::from_components(&modulus, &exponent)
+            .expect_err("an exponent this wide must still be rejected");
+        assert!(error.to_string().contains("exponent"), "{error}");
+    }
+
+    #[test]
+    fn a_modulus_exactly_at_the_ceiling_is_still_accepted() {
+        // MAXIMUM_RSA_MODULUS_BITS bits exactly: the top bit set, everything else
+        // zero except the low bit, which keeps it odd.
+        let mut modulus = vec![0u8; MAXIMUM_RSA_MODULUS_BITS / 8];
+        if let Some(first) = modulus.first_mut() {
+            *first = 0x80;
+        }
+        if let Some(last) = modulus.last_mut() {
+            *last |= 1;
+        }
+        let key =
+            RsaPublicKey::from_components(&modulus, &[0x01, 0x00, 0x01]).expect("at the ceiling");
+        assert_eq!(key.modulus_bits(), MAXIMUM_RSA_MODULUS_BITS);
+    }
+
+    #[test]
+    fn an_exponent_exactly_at_its_own_ceiling_is_still_accepted() {
+        let modulus = testkey::bytes(testkey::MODULUS_BASE64);
+        // MAXIMUM_RSA_PUBLIC_EXPONENT_BITS bits exactly, odd.
+        let mut exponent = vec![0u8; MAXIMUM_RSA_PUBLIC_EXPONENT_BITS / 8];
+        if let Some(first) = exponent.first_mut() {
+            *first = 0x80;
+        }
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        let key = RsaPublicKey::from_components(&modulus, &exponent).expect("at the ceiling");
+        assert_eq!(key.exponent().len() * 8, MAXIMUM_RSA_PUBLIC_EXPONENT_BITS);
     }
 }

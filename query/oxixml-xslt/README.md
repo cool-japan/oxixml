@@ -22,7 +22,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xslt = "0.1.0"
+oxixml-xslt = "0.1.1"
 ```
 
 ## Example

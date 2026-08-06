@@ -5,6 +5,7 @@
 //! delegates to.
 
 use core::fmt;
+use std::collections::HashSet;
 
 /// The repetition operator that may follow a content particle
 /// (`cp ::= (Name | choice | seq) ('?' | '*' | '+')?`, XML 1.0 §3.2.1 `[48]`).
@@ -129,6 +130,25 @@ impl ContentParticle {
             }
         }
     }
+
+    /// The number of leaf ([`Name`](Self::Name)) particles anywhere inside this content
+    /// particle — one per child-element occurrence, counting repeated names once per
+    /// occurrence in the declaration (not once per distinct name).
+    ///
+    /// This is exactly the number of *positions* the Glushkov automaton of
+    /// [`crate::automaton`] allocates for the model, which is what
+    /// [`MAX_CONTENT_MODEL_POSITIONS`](crate::MAX_CONTENT_MODEL_POSITIONS) bounds — computing
+    /// it costs only a single linear pass, letting the caller reject an oversized model before
+    /// paying for automaton construction at all.
+    #[must_use]
+    pub fn leaf_count(&self) -> usize {
+        match self {
+            Self::Name { .. } => 1,
+            Self::Choice { particles, .. } | Self::Sequence { particles, .. } => {
+                particles.iter().map(Self::leaf_count).sum()
+            }
+        }
+    }
 }
 
 impl fmt::Display for ContentParticle {
@@ -234,12 +254,14 @@ impl MixedContent {
     /// VC: No Duplicate Types (XML 1.0 §3.2.2).
     #[must_use]
     pub fn first_duplicate(&self) -> Option<&str> {
-        for (index, name) in self.names.iter().enumerate() {
-            if self.names[..index].contains(name) {
-                return Some(name);
-            }
-        }
-        None
+        // A `HashSet` built in one pass keeps this linear in the number of child types; the
+        // nested scan it replaces was quadratic, which mattered for a mixed-content model
+        // naming many thousands of alternatives.
+        let mut seen: HashSet<&str> = HashSet::with_capacity(self.names.len());
+        self.names
+            .iter()
+            .find(|name| !seen.insert(name.as_str()))
+            .map(String::as_str)
     }
 }
 
@@ -339,6 +361,27 @@ mod tests {
         assert_eq!(mixed.first_duplicate(), Some("a"));
         assert_eq!(mixed.to_string(), "(#PCDATA|a|b|a)*");
         assert!(MixedContent::pcdata_only().is_pcdata_only());
+    }
+
+    #[test]
+    fn a_huge_mixed_content_model_with_no_duplicates_checks_quickly_not_quadratically() {
+        // `first_duplicate` used to scan every prior name for each name in the list — quadratic
+        // in the number of alternatives, the same defect class as the attribute-declaration
+        // checks in `model::attribute`. A `HashSet` built in one pass keeps it linear; 200 000
+        // alternatives (`(#PCDATA|a0|a1|...|a199999)*`, far beyond anything a real DTD declares)
+        // would take on the order of half a minute the old way and a small fraction of a second
+        // this way, so a generous bound cleanly tells the two apart without being sensitive to
+        // machine speed.
+        let names: Vec<String> = (0..200_000).map(|i| format!("a{i}")).collect();
+        let mixed = MixedContent::new(names);
+        let started = std::time::Instant::now();
+        let duplicate = mixed.first_duplicate();
+        let elapsed = started.elapsed();
+        assert_eq!(duplicate, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "first_duplicate took {elapsed:?} for 200 000 distinct names"
+        );
     }
 
     #[test]

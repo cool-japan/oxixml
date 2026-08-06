@@ -1,6 +1,7 @@
 //! Atomic values: the [`AtomicType`] hierarchy, the [`AtomicValue`] carrier, the lexical
 //! mapping, and the comparison relations XPath and XQuery are defined in terms of.
 
+mod bignum;
 mod binary;
 mod compare;
 mod lexical;
@@ -8,6 +9,8 @@ mod parse;
 mod qname_value;
 mod types;
 mod value;
+
+pub use bignum::{BigDecimal, BigInteger};
 
 pub use compare::{
     CODEPOINT_COLLATION, HTML_ASCII_CASE_INSENSITIVE_COLLATION, atomic_equal,

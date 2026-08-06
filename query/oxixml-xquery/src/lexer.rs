@@ -688,6 +688,11 @@ pub(crate) fn resolve_reference(body: &str, offset: usize) -> XQueryResult<Strin
         .ok_or_else(invalid)
 }
 
+/// The four characters of XML 1.0's `S` production, which is what "white space" means throughout
+/// the XQuery grammar. Narrower than Rust's Unicode `White_Space`, so text that begins with a
+/// no-break space begins with content.
+pub(crate) const XML_SPACE: [char; 4] = [' ', '\t', '\r', '\n'];
+
 /// Whether `code` is a legal XML 1.0 character.
 #[must_use]
 pub(crate) const fn is_xml_char(code: u32) -> bool {

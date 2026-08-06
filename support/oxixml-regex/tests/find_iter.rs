@@ -197,6 +197,23 @@ fn budget_exceeded_surfaces_as_an_error_item() -> R {
 }
 
 #[test]
+fn find_iter_does_not_manufacture_a_budget_error_from_ordinary_long_iteration() -> R {
+    // Each match of a back-reference pattern spends a little of the step budget, even when it
+    // succeeds cleanly. `find_iter` must give each match its own fresh budget rather than
+    // draining one shared total across the whole iteration -- otherwise a long document with
+    // very many small, legitimate matches would eventually report `BudgetExceeded` on input
+    // that never comes close to catastrophic back-tracking. 200_000 matches is comfortably more
+    // than `backtrack::DEFAULT_BUDGET` (1_000_000) could account for if it were charged once
+    // across the whole iterator instead of once per match.
+    let re = Regex::xpath("(a)\\1", "")?;
+    let input = "aa ".repeat(200_000);
+    let results: Vec<_> = re.find_iter(&input).collect();
+    assert_eq!(results.len(), 200_000);
+    assert!(results.iter().all(Result::is_ok));
+    Ok(())
+}
+
+#[test]
 fn back_reference_group_positions() -> R {
     let re = Regex::xpath("(a|b)\\1", "")?;
     let m = re.find("xxbbyy")?.expect("should match");

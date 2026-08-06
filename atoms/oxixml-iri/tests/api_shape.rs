@@ -156,6 +156,15 @@ fn parse_unchecked_still_computes_correct_component_offsets() {
 }
 
 #[test]
+#[should_panic(expected = "an Iri is always absolute and therefore always has a scheme")]
+fn parse_unchecked_on_a_scheme_less_string_panics_on_scheme() {
+    // `parse_unchecked` documents that every `Iri` is assumed absolute, so feeding it a
+    // scheme-less string succeeds at the call site but panics later, the first time
+    // absoluteness is relied on -- here, calling `scheme()`.
+    let _ = Iri::parse_unchecked("no-colon-here").scheme();
+}
+
+#[test]
 fn clone_and_copy_are_available_for_borrowed_storage() -> Result<(), Box<dyn std::error::Error>> {
     let a: Iri<&str> = Iri::parse("http://example.com/a")?;
     let b = a; // `Copy`, not a move.

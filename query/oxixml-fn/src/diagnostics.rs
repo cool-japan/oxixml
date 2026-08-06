@@ -37,9 +37,19 @@ pub fn error(
     description: Option<&str>,
     error_object: Option<Sequence>,
 ) -> FnError {
+    // The prefix the caller spelt the name with is carried over: `$err:code` is an `xs:QName`,
+    // and `fn:prefix-from-QName($err:code)` has to report the prefix `fn:error` was given
+    // (QT3 `try-catch-fn-error-8`). It takes no part in the name's identity, so the `catch`
+    // clause still matches on `(namespace, local)` alone.
     let expanded = name.map_or_else(
         || FnErrorCode::Foer0000.expanded_name(),
-        |name| ExpandedName::new(name.namespace(), name.local_name()),
+        |name| {
+            let expanded = ExpandedName::new(name.namespace(), name.local_name());
+            match name.prefix() {
+                Some(prefix) => expanded.with_prefix(prefix),
+                None => expanded,
+            }
+        },
     );
     let error = FnError::with_name(expanded, description.unwrap_or_default());
     match error_object {
@@ -115,6 +125,23 @@ mod tests {
         assert_eq!(raised.name().namespace(), Some("urn:example"));
         assert_eq!(raised.name().local_name(), "broken");
         assert_eq!(raised.description(), "it broke");
+    }
+
+    /// The prefix the caller spelt the error name with survives, so that a `catch` clause's
+    /// `fn:prefix-from-QName($err:code)` can report it (QT3 `try-catch-fn-error-8`). It is not
+    /// part of the name's identity, so matching is unaffected.
+    #[test]
+    fn a_supplied_name_keeps_its_prefix() {
+        let name = QNameValue::new(Some("example"), Some("http://www.example.com/"), "EXER3141");
+        let raised = error(Some(&name), Some("Description"), None);
+        assert_eq!(raised.name().prefix(), Some("example"));
+        assert_eq!(raised.name().namespace(), Some("http://www.example.com/"));
+        assert_eq!(raised.name().local_name(), "EXER3141");
+        assert_eq!(
+            raised.name(),
+            &ExpandedName::new(Some("http://www.example.com/"), "EXER3141"),
+            "the prefix takes no part in equality, so `catch` still matches"
+        );
     }
 
     #[test]

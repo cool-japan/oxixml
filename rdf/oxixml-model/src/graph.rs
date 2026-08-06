@@ -27,7 +27,10 @@
 //! time.
 
 use crate::dataset::*;
-pub use crate::dataset::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
+pub use crate::dataset::{
+    CanonicalizationAlgorithm, CanonicalizationError, CanonicalizationHashAlgorithm,
+    DEFAULT_CANONICALIZATION_WORK_BUDGET,
+};
 use crate::*;
 use std::fmt;
 
@@ -224,9 +227,49 @@ impl Graph {
     /// be suitable for diffs.</div>
     ///
     /// <div class="warning">This implementation's worst-case complexity is exponential with
-    /// respect to the number of blank nodes in the input graph.</div>
+    /// respect to the number of blank nodes in the input graph: an adversarially crafted graph
+    /// can make this method run for a very long time. Prefer
+    /// [`try_canonicalize`](Self::try_canonicalize), which runs under a bounded work budget and
+    /// reports [`CanonicalizationError::WorkBudgetExceeded`] instead, when the input is not
+    /// trusted.</div>
     pub fn canonicalize(&mut self, algorithm: CanonicalizationAlgorithm) {
         self.dataset.canonicalize(algorithm)
+    }
+
+    /// Canonicalizes the graph by renaming blank nodes, like [`canonicalize`](Self::canonicalize),
+    /// but rejects the input instead of running unboundedly if doing so would exceed the
+    /// [`DEFAULT_CANONICALIZATION_WORK_BUDGET`].
+    ///
+    /// Prefer this over [`canonicalize`](Self::canonicalize) when the input graph is not
+    /// trusted. See [`try_canonicalize_with_budget`](Self::try_canonicalize_with_budget) to use a
+    /// different budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if the work budget is exhausted
+    /// before a canonical form could be produced. The graph is left unmodified in that case.
+    pub fn try_canonicalize(
+        &mut self,
+        algorithm: CanonicalizationAlgorithm,
+    ) -> Result<(), CanonicalizationError> {
+        self.dataset.try_canonicalize(algorithm)
+    }
+
+    /// Like [`try_canonicalize`](Self::try_canonicalize), with an explicit work budget (in
+    /// abstract work units) instead of [`DEFAULT_CANONICALIZATION_WORK_BUDGET`]. Pass `u64::MAX`
+    /// for an effectively unlimited budget (as [`canonicalize`](Self::canonicalize) does).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if `work_budget` is exhausted before
+    /// a canonical form could be produced. The graph is left unmodified in that case.
+    pub fn try_canonicalize_with_budget(
+        &mut self,
+        algorithm: CanonicalizationAlgorithm,
+        work_budget: u64,
+    ) -> Result<(), CanonicalizationError> {
+        self.dataset
+            .try_canonicalize_with_budget(algorithm, work_budget)
     }
 }
 

@@ -818,3 +818,130 @@ fn repeated_set_attribute_ns_does_not_grow_the_arena() -> Result<(), Box<dyn std
     );
     Ok(())
 }
+
+#[test]
+fn a_fragment_may_not_carry_a_second_document_element() -> Result<(), DomError> {
+    let (mut doc, _root) = document_with_root()?;
+    let document = doc.root();
+    let fragment = doc.create_document_fragment();
+    let a = doc.create_element("a")?;
+    doc.append_child(fragment, a)?;
+
+    // One element still fits only because the document already has one.
+    let error = doc
+        .append_child(document, fragment)
+        .expect_err("a second document element must be rejected");
+    assert!(
+        matches!(
+            error,
+            DomError::HierarchyRequest(HierarchyRequest::MultipleDocumentElements)
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fragment_holding_two_elements_is_rejected_at_the_document_node() -> Result<(), DomError> {
+    let mut doc = Document::new();
+    let document = doc.root();
+    let fragment = doc.create_document_fragment();
+    let a = doc.create_element("a")?;
+    let b = doc.create_element("b")?;
+    doc.append_child(fragment, a)?;
+    doc.append_child(fragment, b)?;
+
+    let error = doc
+        .append_child(document, fragment)
+        .expect_err("a fragment with two document elements must be rejected");
+    assert!(
+        matches!(
+            error,
+            DomError::HierarchyRequest(HierarchyRequest::MultipleDocumentElements)
+        ),
+        "{error}"
+    );
+    assert_eq!(
+        doc.children(document).count(),
+        0,
+        "a rejected insertion must leave the tree untouched"
+    );
+
+    // The same fragment is fine anywhere an element may repeat.
+    let root = doc.create_element("root")?;
+    doc.append_child(document, root)?;
+    doc.append_child(root, fragment)?;
+    assert_eq!(doc.to_xml(), "<root><a/><b/></root>");
+    Ok(())
+}
+
+#[test]
+fn replace_child_rejects_a_multi_element_fragment_too() -> Result<(), DomError> {
+    let (mut doc, root) = document_with_root()?;
+    let document = doc.root();
+    let fragment = doc.create_document_fragment();
+    let a = doc.create_element("a")?;
+    let b = doc.create_element("b")?;
+    doc.append_child(fragment, a)?;
+    doc.append_child(fragment, b)?;
+
+    let error = doc
+        .replace_child(document, fragment, root)
+        .expect_err("replacing the document element with two elements must be rejected");
+    assert!(
+        matches!(
+            error,
+            DomError::HierarchyRequest(HierarchyRequest::MultipleDocumentElements)
+        ),
+        "{error}"
+    );
+    assert_eq!(doc.children(document).collect::<Vec<_>>(), [root]);
+    Ok(())
+}
+
+#[test]
+fn a_fragment_cannot_hold_a_document_type_declaration() -> Result<(), DomError> {
+    // DOM Level 3 Core's content model does not list DocumentType among a
+    // fragment's children, so the prolog-ordering constraints of the document
+    // node can never be reached through one.
+    let mut doc = Document::new();
+    let fragment = doc.create_document_fragment();
+    let doctype = doc.create_document_type("html", None, None)?;
+    let error = doc
+        .append_child(fragment, doctype)
+        .expect_err("a fragment must not accept a document type declaration");
+    assert!(
+        matches!(
+            error,
+            DomError::HierarchyRequest(HierarchyRequest::KindNotAllowed {
+                parent: NodeKind::DocumentFragment,
+                child: NodeKind::DocumentType,
+            })
+        ),
+        "{error}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_fragment_in_prolog_order_is_accepted_at_the_document_node() -> Result<(), DomError> {
+    let mut doc = Document::new();
+    let document = doc.root();
+    let doctype = doc.create_document_type("html", None, None)?;
+    doc.append_child(document, doctype)?;
+
+    let fragment = doc.create_document_fragment();
+    let comment = doc.create_comment("prolog")?;
+    let element = doc.create_element("html")?;
+    doc.append_child(fragment, comment)?;
+    doc.append_child(fragment, element)?;
+
+    doc.append_child(document, fragment)?;
+    assert_eq!(
+        doc.children(document)
+            .filter_map(|node| doc.kind(node))
+            .collect::<Vec<_>>(),
+        [NodeKind::DocumentType, NodeKind::Comment, NodeKind::Element]
+    );
+    Ok(())
+}

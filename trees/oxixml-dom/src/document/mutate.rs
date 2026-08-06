@@ -8,6 +8,7 @@
 
 use crate::document::Document;
 use crate::error::{DomError, DomResult, HierarchyRequest, NotFound};
+use crate::names::{check_cdata, check_chars, check_comment, check_pi_data};
 use crate::node::{NodeContent, NodeId, NodeKind};
 
 impl Document {
@@ -351,14 +352,14 @@ impl Document {
         let copy = match content {
             NodeContent::Element(mut data) => {
                 data.attributes.clear();
-                self.push(NodeContent::Element(data))
+                self.allocate(NodeContent::Element(data))
             }
             NodeContent::Attr(mut data) => {
                 data.owner = None;
-                self.push(NodeContent::Attr(data))
+                self.allocate(NodeContent::Attr(data))
             }
-            other => self.push(other),
-        };
+            other => self.allocate(other),
+        }?;
         let attributes: Vec<NodeId> = self.attributes(id).collect();
         for attribute in attributes {
             let cloned = self.clone_shallow(attribute)?;
@@ -373,28 +374,47 @@ impl Document {
             .ok_or(DomError::NotFound(NotFound::Node(id)))?
             .content
             .clone();
+        self.check_imported_content(&content)?;
         let copy = match content {
             NodeContent::Element(mut data) => {
                 data.attributes.clear();
-                self.push(NodeContent::Element(data))
+                self.allocate(NodeContent::Element(data))
             }
             NodeContent::Attr(mut data) => {
                 data.owner = None;
-                self.push(NodeContent::Attr(data))
+                self.allocate(NodeContent::Attr(data))
             }
             NodeContent::Document => {
                 return Err(DomError::NotSupported {
                     detail: "a document node cannot be imported",
                 });
             }
-            other => self.push(other),
-        };
+            other => self.allocate(other),
+        }?;
         let attributes: Vec<NodeId> = source.attributes(id).collect();
         for attribute in attributes {
             let imported = self.import_shallow(source, attribute)?;
             self.attach_attribute(copy, imported);
         }
         Ok(copy)
+    }
+
+    /// Holds imported character data to *this* document's `Char` production.
+    ///
+    /// The source document may be of a different XML version — a text node of an
+    /// XML 1.1 document may hold a `RestrictedChar` that an XML 1.0 document
+    /// could never write back out — so importing runs the same checks the node
+    /// factories do, rather than copying the content unexamined.
+    fn check_imported_content(&self, content: &NodeContent) -> DomResult<()> {
+        let version = self.char_version();
+        match content {
+            NodeContent::Text(text) => check_chars(text, version),
+            NodeContent::Attr(data) => check_chars(&data.value, version),
+            NodeContent::CdataSection(text) => check_cdata(text, version),
+            NodeContent::Comment(text) => check_comment(text, version),
+            NodeContent::ProcessingInstruction(data) => check_pi_data(&data.data, version),
+            _ => Ok(()),
+        }
     }
 
     /// Validates an insertion. `ignored` names a node that the caller is about to
@@ -444,18 +464,45 @@ impl Document {
         }
 
         if child_kind == NodeKind::DocumentFragment {
-            for grandchild in self.children(child) {
-                self.check_child_kind(
-                    parent,
-                    parent_kind,
-                    self.node(grandchild)?.kind(),
-                    reference,
-                    ignored,
-                )?;
-            }
-            return Ok(());
+            return self.check_fragment(parent, parent_kind, child, reference, ignored);
         }
         self.check_child_kind(parent, parent_kind, child_kind, reference, ignored)
+    }
+
+    /// Validates the insertion of a document fragment, whose children are moved
+    /// into `parent` as a group.
+    ///
+    /// [`Self::check_child_kind`] only ever sees the tree as it stands *before*
+    /// the insertion, so checking each child of the fragment against it in
+    /// isolation would let a fragment holding two elements past the document
+    /// node's "at most one document element" constraint: neither element sees
+    /// the other. What the fragment itself contributes is therefore counted
+    /// across the loop. Only elements have to be counted this way — a document
+    /// type declaration is not among the children [`Self::can_contain`] allows
+    /// inside a fragment in the first place.
+    fn check_fragment(
+        &self,
+        parent: NodeId,
+        parent_kind: NodeKind,
+        fragment: NodeId,
+        reference: Option<NodeId>,
+        ignored: Option<NodeId>,
+    ) -> DomResult<()> {
+        let mut seen_element = false;
+        for grandchild in self.children(fragment) {
+            let child_kind = self.node(grandchild)?.kind();
+            self.check_child_kind(parent, parent_kind, child_kind, reference, ignored)?;
+            if parent_kind != NodeKind::Document || child_kind != NodeKind::Element {
+                continue;
+            }
+            if seen_element {
+                return Err(DomError::HierarchyRequest(
+                    HierarchyRequest::MultipleDocumentElements,
+                ));
+            }
+            seen_element = true;
+        }
+        Ok(())
     }
 
     fn check_child_kind(

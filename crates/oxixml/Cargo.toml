@@ -28,6 +28,7 @@ oxixml-dom = { workspace = true, optional = true }
 oxixml-sax = { workspace = true, optional = true }
 oxixml-infoset = { workspace = true, optional = true }
 oxixml-html = { workspace = true, optional = true }
+oxixml-svg = { workspace = true, optional = true }
 oxixml-dtd = { workspace = true, optional = true }
 oxixml-schema = { workspace = true, optional = true }
 oxixml-relaxng = { workspace = true, optional = true }
@@ -101,6 +102,8 @@ sax = ["dep:oxixml-sax", "xml"]
 infoset = ["dep:oxixml-infoset", "xml"]
 ## An HTML5 tokenizer and tree constructor producing an ordinary `dom` document.
 html = ["dep:oxixml-html", "dom"]
+## A typed SVG document model, microsyntax toolkit, geometry engine, builder, and linter, built on `dom`.
+svg = ["dep:oxixml-svg", "dom"]
 ## DTD parsing, content-model compilation, and instance validation.
 dtd = ["dep:oxixml-dtd", "xml"]
 ## W3C XML Schema (XSD) 1.0/1.1 assembly and validation.
@@ -239,6 +242,7 @@ full = [
     "sax",
     "infoset",
     "html",
+    "svg",
     "dtd",
     "schema",
     "relaxng",

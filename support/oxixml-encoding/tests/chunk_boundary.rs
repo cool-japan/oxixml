@@ -153,6 +153,34 @@ fn iso_2022_jp_chunk_boundary_torture() {
     assert_round_trips_at_every_chunk_size(fixture, Encoding::Iso2022Jp);
 }
 
+#[test]
+fn gbk_chunk_boundary_torture() {
+    // Restricted to GBK's 2-byte repertoire (no supplementary-plane characters).
+    let fixture = "Hello, \u{4E2D}\u{6587}! \u{4F60}\u{597D}\u{4E16}\u{754C} \u{20AC} 123";
+    assert_round_trips_at_every_chunk_size(fixture, Encoding::Gbk);
+}
+
+#[test]
+fn gb18030_chunk_boundary_torture() {
+    // Mixes ASCII, 2-byte, and 4-byte (including a supplementary-plane) code points -- gb18030
+    // is total, so nothing here needs to be repertoire-restricted.
+    let fixture =
+        "Hello, \u{4E2D}\u{6587}! \u{4F60}\u{597D}\u{4E16}\u{754C} \u{20AC} \u{20000} 123";
+    assert_round_trips_at_every_chunk_size(fixture, Encoding::Gb18030);
+}
+
+#[test]
+fn big5_chunk_boundary_torture() {
+    let fixture = "Hello, \u{4E2D}\u{6587}! \u{4F60}\u{597D}\u{4E16}\u{754C} 123";
+    assert_round_trips_at_every_chunk_size(fixture, Encoding::Big5);
+}
+
+#[test]
+fn euc_kr_chunk_boundary_torture() {
+    let fixture = "Hello, \u{D55C}\u{AD6D}\u{C5B4} \u{C548}\u{B155}\u{D558}\u{C138}\u{C694} 123";
+    assert_round_trips_at_every_chunk_size(fixture, Encoding::EucKr);
+}
+
 /// Decode `bytes` through `encoding` in `chunk_size`-byte pieces until an error occurs, and
 /// return that error together with the number of bytes that had already been fully consumed by
 /// *prior, successful* calls — i.e. the offset, within the whole `bytes` buffer, of the start of

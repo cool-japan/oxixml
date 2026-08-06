@@ -917,6 +917,7 @@ fn duration_parts(input: &str) -> Result<(DurationParts, &str), ParseDurationErr
                 }
                 Some('S') if (AFTER_T..AFTER_SECOND).contains(&state) => {
                     require_component_digits(number_str)?;
+                    require_digits_around_decimal_point(number_str)?;
                     day_time = Some(
                         day_time
                             .unwrap_or_default()
@@ -973,6 +974,36 @@ fn require_component_digits(number_str: &str) -> Result<(), ParseDurationError> 
     if number_str.is_empty() || number_str == "." {
         return Err(ParseDurationError::msg(
             "A digit sequence is expected before the component letter",
+        ));
+    }
+    Ok(())
+}
+
+/// Rejects a seconds component whose numeral begins or ends with the decimal
+/// point — `PT.5S`, `PT30.S` — which [`Decimal::from_str`] itself accepts,
+/// since `.5` and `30.` are both legal `xs:decimal` lexical forms.
+///
+/// The `xs:duration` lexical space is narrower than `xs:decimal`'s here. XSD
+/// 1.1 Part 2 §3.3.6.2 states the seconds fraction twice, and the two
+/// statements disagree: the `duSecondFrag` BNF permits an omitted integer or
+/// fraction part, while the regular expression given for the same production in
+/// the same section requires a digit on both sides. The XML Schema Test Suite
+/// resolves it against the BNF — `saxonData/Simple/simple086` declares
+/// `PT12H30M12.5S` valid and both `PT12H30M12.S` ("trailing '.' not allowed")
+/// and `PT12H30M.5S` ("leading '.' not allowed") invalid, noting "the BNF is
+/// believed to be in error" — and QT3 agrees independently, in four separate
+/// cases that all expect `FORG0001`: `prod/CastExpr` `CastAs688`
+/// (`xs:duration('PT.5S')`), `CastAs689` (`xs:dayTimeDuration('PT10M.5S')`),
+/// `CastAs690` (`xs:duration('PT30.S')`), and `CastAs691`
+/// (`xs:dayTimeDuration('PT10M30.S')`). XSD 1.0's grammar, which has no such
+/// ambiguity, requires the digits too.
+///
+/// Only the seconds component can carry a fraction at all; every other
+/// component rejects a `.` outright.
+fn require_digits_around_decimal_point(number_str: &str) -> Result<(), ParseDurationError> {
+    if number_str.starts_with('.') || number_str.ends_with('.') {
+        return Err(ParseDurationError::msg(
+            "The seconds component must have a digit on both sides of the decimal point",
         ));
     }
     Ok(())
@@ -1189,6 +1220,47 @@ mod tests {
         assert_eq!(Duration::from_str("-PT0H")?.to_string(), "PT0S");
         assert_eq!(YearMonthDuration::from_str("P0Y")?.to_string(), "P0M");
         assert_eq!(DayTimeDuration::from_str("PT0H")?.to_string(), "PT0S");
+        Ok(())
+    }
+
+    /// The seconds component needs a digit on each side of its decimal point,
+    /// even though `xs:decimal` itself accepts `12.` and `.5`.
+    ///
+    /// XSTS `saxonData/Simple/simple086` states the rule against `xs:duration`
+    /// directly: `simple086.v01.xml` (`PT12H30M12.5S`) is valid,
+    /// `simple086.n01.xml` (`PT12H30M12.S`, "trailing '.' not allowed") and
+    /// `simple086.n02.xml` (`PT12H30M.5S`, "leading '.' not allowed") are not.
+    /// QT3 `prod/CastExpr` `CastAs688`-`CastAs691` repeat it for both
+    /// `xs:duration` and `xs:dayTimeDuration`, all four expecting `FORG0001`.
+    #[test]
+    fn seconds_fraction_needs_digits_on_both_sides() -> Result<(), ParseDurationError> {
+        // simple086.v01.
+        assert_eq!(
+            Duration::from_str("PT12H30M12.5S")?.to_string(),
+            "PT12H30M12.5S"
+        );
+
+        for lexical in [
+            // simple086.n01, and QT3 CastAs690 (`PT30.S`) / CastAs691.
+            "PT12H30M12.S",
+            "PT30.S",
+            "PT10M30.S",
+            // simple086.n02, and QT3 CastAs688 (`PT.5S`) / CastAs689.
+            "PT12H30M.5S",
+            "PT.5S",
+            "PT10M.5S",
+            // A lone dot was already rejected, as the missing digit sequence
+            // it is; it must stay a lexical error rather than an overflow.
+            "PT.S",
+        ] {
+            let error = Duration::from_str(lexical)
+                .expect_err("the seconds fraction must have digits on both sides");
+            assert!(
+                !error.is_overflow(),
+                "{lexical}: a lexical error, not an overflow"
+            );
+            assert!(DayTimeDuration::from_str(lexical).is_err(), "{lexical}");
+        }
         Ok(())
     }
 

@@ -747,4 +747,42 @@ mod tests {
             );
         }
     }
+
+    /// Regression test: truncated input used to be rejected with the same uninformative
+    /// "Unexpected end" message regardless of what the parser was in the middle of. Each of
+    /// these must still be rejected -- correctness on invalid input is unchanged -- but now with
+    /// a message naming what was actually expected, not the generic one.
+    #[test]
+    fn truncated_input_names_what_was_expected() {
+        let cases = [
+            (
+                "<http://example.com/s>",
+                "expected a predicate after the subject",
+            ),
+            (
+                "<http://example.com/s> <http://example.com/p>",
+                "expected an object after the predicate",
+            ),
+            (
+                r#"<http://example.com/s> <http://example.com/p> "value"^^"#,
+                "expected a literal datatype IRI after '^^'",
+            ),
+        ];
+        for (input, expected_substring) in cases {
+            let errors: Vec<_> = NQuadsParser::new()
+                .for_slice(input)
+                .filter_map(Result::err)
+                .collect();
+            assert_eq!(errors.len(), 1, "{input:?} -> {errors:?}");
+            let message = errors[0].to_string();
+            assert!(
+                message.contains(expected_substring),
+                "{input:?} -> {message:?}, expected it to contain {expected_substring:?}"
+            );
+            assert!(
+                !message.contains("Unexpected end"),
+                "{input:?} -> {message:?} still uses the generic message"
+            );
+        }
+    }
 }

@@ -4,6 +4,7 @@
 //! `AttType` `[54]` and `DefaultDecl` `[60]` sub-productions.
 
 use core::fmt;
+use std::collections::HashSet;
 
 /// The declared type of an attribute (XML 1.0 §3.3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -78,12 +79,14 @@ impl AttributeType {
     #[must_use]
     pub fn first_duplicate_token(&self) -> Option<&str> {
         let tokens = self.tokens()?;
-        for (index, token) in tokens.iter().enumerate() {
-            if tokens[..index].contains(token) {
-                return Some(token);
-            }
-        }
-        None
+        // A `HashSet` built in one pass keeps this linear in the token count; the nested scan
+        // it replaces was quadratic, which mattered once enumeration/notation lists ran into
+        // the thousands of tokens.
+        let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
+        tokens
+            .iter()
+            .find(|token| !seen.insert(token.as_str()))
+            .map(String::as_str)
     }
 }
 
@@ -259,6 +262,12 @@ impl fmt::Display for AttributeDecl {
 pub struct AttributeList {
     element: String,
     attributes: Vec<AttributeDecl>,
+    /// The name of every attribute already declared for this element, kept in step with
+    /// `attributes` by [`insert`](Self::insert) — the list's only mutator — so that a
+    /// duplicate name is rejected in O(1) instead of scanning every prior declaration. An
+    /// element type with many `<!ATTLIST>` declarations would otherwise make DTD parsing
+    /// quadratic in the number of attributes declared for it.
+    names: HashSet<String>,
 }
 
 impl AttributeList {
@@ -268,6 +277,7 @@ impl AttributeList {
         Self {
             element: element.into(),
             attributes: Vec::new(),
+            names: HashSet::new(),
         }
     }
 
@@ -282,11 +292,7 @@ impl AttributeList {
     ///
     /// Returns `true` when the declaration was kept.
     pub fn insert(&mut self, declaration: AttributeDecl) -> bool {
-        if self
-            .attributes
-            .iter()
-            .any(|existing| existing.name() == declaration.name())
-        {
+        if !self.names.insert(declaration.name().to_owned()) {
             return false;
         }
         self.attributes.push(declaration);
@@ -369,6 +375,47 @@ impl fmt::Display for AttributeList {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_huge_enumeration_with_no_duplicate_checks_quickly_not_quadratically() {
+        // The nested linear scan `first_duplicate_token` used to do was quadratic in the
+        // token count; a `HashSet` built in one pass keeps it linear. 200 000 tokens (an
+        // enumeration attribute type no real DTD comes close to) would take on the order of
+        // half a minute the old way and a small fraction of a second this way, so a generous
+        // bound cleanly tells the two apart without being sensitive to machine speed.
+        let tokens: Vec<String> = (0..200_000).map(|i| format!("v{i}")).collect();
+        let att_type = AttributeType::Enumeration(tokens);
+        let started = std::time::Instant::now();
+        let duplicate = att_type.first_duplicate_token();
+        let elapsed = started.elapsed();
+        assert_eq!(duplicate, None);
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "first_duplicate_token took {elapsed:?} for 200 000 distinct tokens"
+        );
+    }
+
+    #[test]
+    fn many_attribute_declarations_on_one_element_are_inserted_quickly_not_quadratically() {
+        // `AttributeList::insert`'s duplicate check had the same quadratic shape as
+        // `first_duplicate_token`, scanning every already-inserted attribute on each call.
+        let mut list = AttributeList::new("a");
+        let started = std::time::Instant::now();
+        for i in 0..200_000 {
+            list.insert(AttributeDecl::new(
+                format!("a{i}"),
+                AttributeType::Cdata,
+                DefaultDecl::Implied,
+                false,
+            ));
+        }
+        let elapsed = started.elapsed();
+        assert_eq!(list.len(), 200_000);
+        assert!(
+            elapsed < std::time::Duration::from_secs(15),
+            "inserting 200 000 distinct attributes took {elapsed:?}"
+        );
+    }
 
     #[test]
     fn first_definition_of_an_attribute_wins() {

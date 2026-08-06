@@ -1,5 +1,6 @@
 //! [`Tree`] — an in-memory XDM tree and the [`XdmStore`](crate::XdmStore) it is backed by.
 
+use super::dtd::{Notation, UnparsedEntity};
 use super::store::TreeStore;
 use crate::node::{NodeId, NodeKind, NodeRef, XdmNode};
 use std::sync::Arc;
@@ -48,18 +49,81 @@ impl Tree {
     }
 
     /// The tree's single element child — the *document element* — if it has one.
+    ///
+    /// A tree built by [`TreeBuilder::new_element_rooted`](crate::TreeBuilder::new_element_rooted)
+    /// *is* its element, so that is what this returns for one.
     #[must_use]
     pub fn document_element(&self) -> Option<NodeRef> {
-        self.root()
-            .children()
+        let root = self.root();
+        if root.node_kind() == NodeKind::Element {
+            return Some(root);
+        }
+        root.children()
             .into_iter()
             .find(|child| child.node_kind() == NodeKind::Element)
     }
 
     /// The absolute URI the document was retrieved from, if one was supplied.
+    ///
+    /// An [element-rooted](crate::TreeBuilder::new_element_rooted) tree never has one: a
+    /// `document-uri` belongs to a document node, and such a tree has none.
     #[must_use]
     pub fn document_uri(&self) -> Option<&str> {
         self.store.document_uri_str()
+    }
+
+    /// The unparsed (`NDATA`) general entity `name`, if the document's DTD declared one.
+    ///
+    /// Unlike [`XdmNode::unparsed_entity`](crate::XdmNode::unparsed_entity), which answers for
+    /// one *node* and is therefore `None` anywhere but the document node, this is a property of
+    /// the whole tree and answers wherever the declaration exists.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::Tree;
+    ///
+    /// let tree = Tree::parse_str(
+    ///     r#"<!DOCTYPE r [<!NOTATION jpg SYSTEM "image/jpeg">
+    ///                     <!ENTITY photo SYSTEM "p.jpg" NDATA jpg>]><r/>"#,
+    /// )?;
+    /// assert_eq!(tree.unparsed_entity_names(), ["photo"]);
+    /// assert_eq!(
+    ///     tree.unparsed_entity("photo").map(|entity| entity.notation.clone()),
+    ///     Some("jpg".to_owned())
+    /// );
+    /// assert!(tree.unparsed_entity("absent").is_none());
+    /// # Ok::<(), oxixml_infoset::XdmError>(())
+    /// ```
+    #[must_use]
+    pub fn unparsed_entity(&self, name: &str) -> Option<&UnparsedEntity> {
+        self.store.unparsed_entity_map().get(name)
+    }
+
+    /// The names of every unparsed entity the document declares, in ascending order.
+    #[must_use]
+    pub fn unparsed_entity_names(&self) -> Vec<&str> {
+        self.store
+            .unparsed_entity_map()
+            .keys()
+            .map(String::as_str)
+            .collect()
+    }
+
+    /// The notation `name`, if the document's DTD declared one.
+    #[must_use]
+    pub fn notation(&self, name: &str) -> Option<&Notation> {
+        self.store.notation_map().get(name)
+    }
+
+    /// The names of every notation the document declares, in ascending order.
+    #[must_use]
+    pub fn notation_names(&self) -> Vec<&str> {
+        self.store
+            .notation_map()
+            .keys()
+            .map(String::as_str)
+            .collect()
     }
 
     /// The number of nodes in the tree, counting attribute and namespace nodes.
@@ -68,7 +132,7 @@ impl Tree {
         self.store.len()
     }
 
-    /// Always `false`: a tree always contains at least its document node.
+    /// Always `false`: a tree always contains at least its root node.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         false

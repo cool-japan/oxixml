@@ -150,10 +150,29 @@
 //!
 //! # Recursion and the stack
 //!
-//! A recursive declared function consumes host stack, and a query that recurses more than a few
-//! hundred deep needs a thread with a correspondingly large stack. Rather than let a runaway
-//! recursion abort the process, the evaluator raises `XPDY0130` once function calls nest more
-//! than 500 deep.
+//! A recursive declared function consumes native stack, and running a thread out of it aborts
+//! the process — an outcome neither the caller nor a `try`/`catch` can intercept. Two ceilings
+//! stop that from happening, and both report `XPDY0130`.
+//!
+//! The first is a nesting depth counted in *calls* — the unit the query is written in — which is
+//! the limit [XQuery 3.1 §2.3.4](https://www.w3.org/TR/xquery-31/#id-dynamic-error-list) lets a
+//! processor impose. It is [`DEFAULT_MAX_CALL_DEPTH`] on a thread whose stack the caller did not
+//! declare, and rises with a larger declared one, because a caller that runs a query on a
+//! 256 MiB thread has said it expects deep recursion.
+//!
+//! The second is the native stack itself, which is usually the one that bites: a call costs
+//! several kilobytes of stack in an optimized build and tens of kilobytes in a build without
+//! optimization, so a thread with Rust's default 2 MiB stack carries far fewer than
+//! [`DEFAULT_MAX_CALL_DEPTH`] of them. The evaluator therefore measures the stack it has
+//! consumed and stops while there is still room, against the figure
+//! [`DynamicQueryContext::with_stack_size`] supplies — [`DEFAULT_STACK_SIZE`] when the caller
+//! says nothing. A query meant to recurse deeply is executed on a thread spawned with a larger
+//! stack, and that stack is declared here.
+//!
+//! Both budgets are [`oxixml_xpath`]'s, so a call routed through the XPath engine and one the
+//! query evaluator makes itself cost one level between them rather than one each. `XPDY0130` may
+//! also arrive from that crate for a reason of its own — a function item recursing inside an
+//! expression — so the code alone does not say which limit was met; the message does.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -169,6 +188,7 @@ mod module;
 mod nodes;
 mod parser;
 mod prolog;
+mod serialization;
 
 pub use api::{CompiledQuery, XQuery};
 pub use context::{
@@ -176,6 +196,7 @@ pub use context::{
     EmptyOrder, LOCAL_NAMESPACE, OUTPUT_NAMESPACE, OrderingMode, StaticQueryContext,
 };
 pub use error::{XQueryError, XQueryErrorCode, XQueryResult};
+pub use eval::{DEFAULT_MAX_CALL_DEPTH, DEFAULT_STACK_SIZE};
 pub use module::{InMemoryModules, ModuleResolver};
 
 /// Re-export of [`oxixml_fn::FN_NAMESPACE`], the namespace of the `fn:` functions.

@@ -38,6 +38,9 @@ impl Tokenizer<'_> {
                 self.state = State::ProcessingInstructionTarget;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_PROCESSING_INSTRUCTION);
                 self.emit_eof();
             }
@@ -75,6 +78,9 @@ impl Tokenizer<'_> {
                     self.temp_buffer.push(ch);
                 }
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_PROCESSING_INSTRUCTION);
                     self.emit_eof();
                     return;
@@ -95,6 +101,9 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some(ch) if is_html_whitespace(ch) => {}
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -122,6 +131,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.processing_instruction.data.push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_PROCESSING_INSTRUCTION);
                     self.emit_eof();
                     return;
@@ -138,6 +150,9 @@ impl Tokenizer<'_> {
                 self.emit_processing_instruction();
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_PROCESSING_INSTRUCTION);
                 self.emit_eof();
             }

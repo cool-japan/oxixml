@@ -59,6 +59,33 @@ pub trait ContentHandler {
     /// Called when a new namespace prefix binding comes into scope, before the
     /// [`start_element`](Self::start_element) call for the element that declares
     /// it. `prefix` is `None` for a default-namespace declaration (`xmlns="..."`).
+    ///
+    /// # A declaration whose value uses a declared entity
+    ///
+    /// `uri` here is the declaration's value after the attribute-value
+    /// normalization of [XML 1.0 §3.3.3](https://www.w3.org/TR/xml/#AVNormalize),
+    /// which *includes* the general entities the document's own internal subset
+    /// declares — this reader holds that subset, so it can resolve them. The
+    /// `uri` that reaches [`start_element`](Self::start_element) and
+    /// [`Attributes`] comes from the underlying reader's namespace resolution
+    /// instead, which resolves only the five entities the specification
+    /// predefines, deliberately: namespace identity must not depend on which
+    /// entity tables a build has compiled in.
+    ///
+    /// The two therefore disagree for a declaration that names a document-declared
+    /// entity. Given
+    ///
+    /// ```text
+    /// <!DOCTYPE r [<!ENTITY u "urn:x">]><r xmlns:p="&u;"><p:c/></r>
+    /// ```
+    ///
+    /// this method reports `urn:x` while `start_element` reports the namespace of
+    /// `p:c` as `&u;`. The value reported here is the one §3.3.3 asks for; a
+    /// handler that needs the namespace name of an element whose prefix was bound
+    /// that way should take it from the binding rather than from `start_element`.
+    /// Reconciling the two needs the namespace resolver of `oxixml-xml` to accept
+    /// an entity resolver, which would change a public API that mirrors its
+    /// upstream, so it is recorded here rather than papered over.
     fn start_prefix_mapping(&mut self, _prefix: Option<&str>, _uri: &str) -> Result<(), SaxError> {
         Ok(())
     }
@@ -118,11 +145,17 @@ pub trait ContentHandler {
         Ok(())
     }
 
-    /// Called in place of expanding a general entity reference (`&name;`) that
-    /// this reader chooses not to expand — that is, every named entity except the
-    /// five predefined ones (`amp`, `lt`, `gt`, `apos`, `quot`), which are
-    /// resolved and reported through [`characters`](Self::characters) instead.
-    /// Character references (`&#…;`) are always resolved.
+    /// Called in place of expanding a general entity reference (`&name;`) whose
+    /// replacement text this reader does not have: one that is undeclared, one
+    /// declared as external (whose replacement text is never retrieved), or one
+    /// whose replacement text is markup rather than character data.
+    ///
+    /// Character references (`&#…;`), the five predefined entities (`amp`, `lt`,
+    /// `gt`, `apos`, `quot`) and every general entity declared in the document's
+    /// own internal subset are expanded instead, and reported through
+    /// [`characters`](Self::characters) — the latter bracketed by
+    /// [`LexicalHandler::start_entity`](crate::LexicalHandler::start_entity) and
+    /// [`end_entity`](crate::LexicalHandler::end_entity).
     fn skipped_entity(&mut self, _name: &str) -> Result<(), SaxError> {
         Ok(())
     }

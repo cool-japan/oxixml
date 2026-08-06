@@ -2,39 +2,58 @@
 //!
 //! Every `<test-case>` whose dependencies name only an XPath (`XP…`) specification version and a
 //! feature this engine implements is compiled and evaluated; the outcome is checked with
-//! [`crate::assertions::check`]. The compile target is not always XPath 3.1: a case whose (or
-//! whose test-set's) `<dependency type="spec">` pins an *exact* version — `"XP20"`, never
-//! `"XP20+"` — is compiled at that version instead, so a construct 3.1 accepts but 2.0/3.0 reject
-//! (or vice versa) is judged the way the catalogue actually wrote the case. See
-//! `most_restrictive_version`.
+//! [`crate::assertions::check_with_serialization`]. The compile target is not always XPath 3.1:
+//! a case whose (or whose test-set's) `<dependency type="spec">` pins an *exact* version —
+//! `"XP20"`, never `"XP20+"` — is compiled at that version instead, so a construct 3.1 accepts
+//! but 2.0/3.0 reject (or vice versa) is judged the way the catalogue actually wrote the case.
+//! See `most_restrictive_version`.
 
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
 
+use oxixml_fn::xmlio::SerializationParameters;
 use oxixml_fn::{CollectingTrace, FnContext};
 use oxixml_infoset::{NodeRef, Tree, XdmNode};
 use oxixml_xpath::{StaticContext, XPath, XPathError, XPathVersion, XpathValue};
 
-use super::budget::{CaseRunner, progress, timeout_message};
+use super::budget::{CaseOutcome, CaseRunner, progress, timeout_message};
 use super::{
-    Environment, dependencies_supported, parse_file, qt3_root, read_environment,
-    resolve_environment, shared_environments, unavailable_reason,
+    Environment, apply_default_base_uri, dependencies_supported, parameter_name, parse_file,
+    qt3_root, read_environment, resolve_environment, shared_environments, unavailable_reason,
 };
-use crate::assertions::{ErrorInfo, Verdict, check};
+use crate::assertions::{ErrorInfo, Verdict, check_with_serialization};
 use crate::report::SuiteReport;
 use crate::xdm_util::{attribute, children_named, element_children, find_child};
 
 /// The features of the suite this engine implements.
-const SUPPORTED_FEATURES: &[&str] = &["higherOrderFunctions", "namespace-axis"];
+const SUPPORTED_FEATURES: &[&str] = &[
+    "higherOrderFunctions",
+    // A document parsed by `oxixml_infoset::Tree` carries the infoset properties its DTD
+    // declares: an `<!ATTLIST>` of type `ID`, `IDREF` or `IDREFS` reaches the XDM attribute
+    // node's `is-id`/`is-idrefs` properties, which is exactly what `fn:id` and `fn:idref` read.
+    // The 31 cases of `fn/id.xml` and `fn/idref.xml` that gate on this all run against
+    // fixtures with an *internal* subset (`fn/id/iddtd.xml`, `app/FunctxFn/functx_book.xml`).
+    "infoset-dtd",
+    "namespace-axis",
+    // `fn:format-dateTime`'s `$place` argument accepts an Olson timezone name, which this
+    // workspace resolves — offset and daylight-saving rules alike — from its own zone data.
+    "olson-timezone",
+    // `fn:serialize` and the `serialization-matches` assertion are decided against
+    // `oxixml_fn::xmlio`, which implements the xml, xhtml, html, text, json and adaptive output
+    // methods of Serialization 3.1. The six `ser/method-*` test sets gate on this feature at
+    // test-set or case level, so leaving it undeclared hid every one of them.
+    "serialization",
+];
 
 /// Runs the whole catalogue against the XPath engine.
 #[must_use]
 pub fn run() -> SuiteReport {
+    let name = super::suite_name("qt3-xpath");
     let Some(root) = qt3_root() else {
-        return SuiteReport::unavailable("qt3-xpath", unavailable_reason());
+        return SuiteReport::unavailable(name, unavailable_reason());
     };
-    let mut report = SuiteReport::new("qt3-xpath");
+    let mut report = SuiteReport::new(name);
     let Some(catalog) = parse_file(&root.join("catalog.xml")) else {
         report.record_skip("catalog.xml did not parse");
         return report;
@@ -43,11 +62,15 @@ pub fn run() -> SuiteReport {
         return report;
     };
     let shared = shared_environments(&catalog_root, &root);
+    let requested = super::requested_test_sets();
     let mut runner = CaseRunner::new();
     for entry in children_named(&catalog_root, "test-set") {
         let Some(file) = attribute(&entry, "file") else {
             continue;
         };
+        if !super::test_set_selected(&requested, &file) {
+            continue;
+        }
         run_test_set(&root.join(&file), &shared, &mut report, &mut runner);
     }
     report
@@ -57,7 +80,7 @@ fn run_test_set(
     path: &Path,
     shared: &BTreeMap<String, Environment>,
     report: &mut SuiteReport,
-    runner: &mut CaseRunner,
+    runner: &mut CaseRunner<CaseOutcome>,
 ) {
     let Some(tree) = parse_file(path) else {
         report.record_skip(format!("{}: did not parse", path.display()));
@@ -101,7 +124,7 @@ fn run_test_set(
             continue;
         }
 
-        let environment = match find_child(&case, "environment") {
+        let mut environment = match find_child(&case, "environment") {
             Some(node) => match attribute(&node, "ref") {
                 Some(reference) => match environments.get(&reference) {
                     Some(environment) => environment.clone(),
@@ -114,6 +137,7 @@ fn run_test_set(
             },
             None => Environment::default(),
         };
+        apply_default_base_uri(&mut environment, path);
 
         let Some(result) = find_child(&case, "result") else {
             report.record_skip("no <result>");
@@ -129,12 +153,21 @@ fn run_test_set(
         // thread under a wall-clock budget; nothing but the verdict crosses back.
         let directory = directory.to_path_buf();
         let body = expression.clone();
+        // An XPath expression has no prolog, so there is no output declaration to honour and a
+        // `serialization-matches` is decided against the serializer's defaults — the same
+        // "serialization options specified within the query (if any)" rule the XQuery driver
+        // applies, with nothing on the "if any" side.
+        let serialization = SerializationParameters::default();
         let job = Box::new(move || {
             evaluate_case(&body, &environment, &directory, version)
-                .map(|outcome| check(&assertion, &outcome))
+                .map(|outcome| check_with_serialization(&assertion, &outcome, Some(&serialization)))
         });
+        // Read before the run; see `CaseRunner::still_running`.
+        let contention = runner.still_running();
+        let abandoned = runner.abandoned();
         let Some(verdict) = runner.run(job) else {
-            report.record_fail(&id, timeout_message(runner.budget(), &expression));
+            let message = timeout_message(runner.budget(), contention, abandoned, &expression);
+            report.record_fail(&id, message);
             continue;
         };
         match verdict {
@@ -217,8 +250,11 @@ fn build_context(environment: &Environment, directory: &Path) -> Option<Prepared
     if let Some(base) = &environment.base_uri {
         statik = statik.with_base_uri(base.clone());
     }
+    if let Some(collation) = &environment.default_collation {
+        statik = statik.with_default_collation(collation.clone());
+    }
     for (name, _) in &environment.parameters {
-        statik = statik.with_variable(name.clone());
+        statik = statik.with_variable_name(parameter_name(name, &environment.namespaces));
     }
     for (name, _) in &resolved.source_variables {
         statik = statik.with_variable(name.clone());
@@ -252,6 +288,10 @@ fn evaluate_case(
         Err(error) => return Some(Err(normalize_error(&error))),
     };
     // `fn:trace` writes to standard error by default, and the suite calls it hundreds of times.
+    // A `<collation default="true">` environment is stated once, on the static context
+    // (`build_context`); `DynamicContext::with_fn_context` carries it into a supplied function
+    // context that still has the codepoint default, so `fn:compare($a, $b)` uses it here without
+    // the environment being restated.
     let mut fn_context = FnContext::new().with_trace_sink(Arc::new(CollectingTrace::new()));
     for (name, format) in &environment.decimal_formats {
         fn_context = match name {
@@ -266,18 +306,27 @@ fn evaluate_case(
     if let Some(item) = context_item {
         context = context.with_context_item(item);
     }
+    // An explicit `<context-item select="…">` supersedes a `<source role=".">`: it is the general
+    // form, able to name an atomic value or an array where a source can only be a document.
+    if let Some(select) = &environment.context_item_select {
+        match evaluate_selector(select, version, &statik) {
+            Ok(value) => {
+                if let [item] = value.iter().as_slice() {
+                    context = context.with_context_item(item.clone());
+                }
+            }
+            Err(error) => return Some(Err(error)),
+        }
+    }
     for (name, node) in &source_variables {
         context = context.with_variable(name.clone(), node.clone());
     }
     for (name, select) in &parameters {
-        let bound = match XPath::compile(select, version, statik.clone()).and_then(|compiled| {
-            let inner = compiled.context();
-            compiled.evaluate_value_in(&inner)
-        }) {
+        let bound = match evaluate_selector(select, version, &statik) {
             Ok(value) => value,
-            Err(error) => return Some(Err(normalize_error(&error))),
+            Err(error) => return Some(Err(error)),
         };
-        context = context.with_variable(name.clone(), bound);
+        context = context.with_variable_name(parameter_name(name, &environment.namespaces), bound);
     }
     let outcome = compiled
         .evaluate_value_in(&context)
@@ -286,8 +335,28 @@ fn evaluate_case(
     Some(outcome)
 }
 
+/// Evaluates one `<param select="…">` or `<context-item select="…">` expression: plain XPath in
+/// the case's own namespaces, with no focus and no variables of its own (the catalogue's selectors
+/// are literals and simple constructor calls, never references to the case's other bindings).
+fn evaluate_selector(
+    select: &str,
+    version: XPathVersion,
+    statik: &StaticContext,
+) -> Result<XpathValue, ErrorInfo> {
+    XPath::compile(select, version, statik.clone())
+        .and_then(|compiled| {
+            let inner = compiled.context();
+            compiled.evaluate_value_in(&inner)
+        })
+        .map_err(|error| normalize_error(&error))
+}
+
 fn normalize_error(error: &XPathError) -> ErrorInfo {
-    ErrorInfo::bare(error.name().local_name().to_owned(), error.to_string())
+    ErrorInfo::qualified(
+        error.name().namespace(),
+        error.name().local_name(),
+        error.to_string(),
+    )
 }
 
 #[cfg(test)]
@@ -323,6 +392,27 @@ mod tests {
         assert!(outcome.is_err());
     }
 
+    /// `fn:error` takes an arbitrary `xs:QName`, and the catalogue writes the expected code as
+    /// an `EQName`, so a raised code's namespace has to survive normalization — a bare local
+    /// name would neither match the case that wants it nor be distinguishable from a standard
+    /// code that happened to spell the same.
+    #[test]
+    fn a_user_error_keeps_the_namespace_it_was_raised_in() {
+        let environment = Environment::default();
+        let error = evaluate(
+            r#"fn:error(fn:QName("http://www.example.com/", "example:EXER3141"))"#,
+            &environment,
+        )
+        .expect("no environment reproduction is needed")
+        .expect_err("fn:error always raises");
+        assert_eq!(error.code, "Q{http://www.example.com/}EXER3141");
+
+        let standard = evaluate("1 idiv 0", &environment)
+            .expect("no environment reproduction is needed")
+            .expect_err("division by zero");
+        assert_eq!(standard.code, "FOAR0001");
+    }
+
     #[test]
     fn a_schema_environment_is_not_reproduced() {
         let environment = Environment {
@@ -330,6 +420,67 @@ mod tests {
             ..Environment::default()
         };
         assert!(evaluate("1", &environment).is_none());
+    }
+
+    /// Thirty-one cases of `fn/id.xml` and `fn/idref.xml` gate on the catalogue's `infoset-dtd`
+    /// feature, which asks whether an `<!ATTLIST>`-declared `ID`/`IDREF`/`IDREFS` attribute
+    /// reaches the XDM attribute node's `is-id`/`is-idrefs` properties — the properties
+    /// `fn:id` and `fn:idref` read. Declaring a feature the engine does not have would turn
+    /// thirty-one honest skips into thirty-one failures, so this pins the declaration to the
+    /// *behaviour* and not to the constant: it reproduces the shape of `fn/id/iddtd.xml` and
+    /// asks it what `fn-id-dtd-5` and `fn-idref-dtd-5` ask.
+    #[test]
+    fn a_dtd_declared_id_is_found_by_fn_id() {
+        let case = Tree::parse_str(
+            r#"<test-case><dependency type="feature" value="infoset-dtd"/></test-case>"#,
+        )
+        .expect("well-formed fixture");
+        let case = case.document_element().expect("a document element");
+        assert!(dependencies_supported(&case, "XP", SUPPORTED_FEATURES));
+
+        let directory = std::env::temp_dir().join(format!(
+            "oxixml-qt3-xpath-infoset-dtd-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        std::fs::write(
+            directory.join("ids.xml"),
+            concat!(
+                "<!DOCTYPE IDS [\n",
+                "<!ELEMENT IDS (elementwithid-1, elementwithidrefattr-1)>\n",
+                "<!ELEMENT elementwithid-1 EMPTY>\n",
+                "<!ELEMENT elementwithidrefattr-1 EMPTY>\n",
+                "<!ATTLIST elementwithid-1 anId ID #REQUIRED>\n",
+                "<!ATTLIST elementwithidrefattr-1 anIdRef IDREF #REQUIRED>\n",
+                "]>\n",
+                "<IDS><elementwithid-1 anId=\"id1\"/>",
+                "<elementwithidrefattr-1 anIdRef=\"id1\"/></IDS>",
+            ),
+        )
+        .expect("fixture file");
+        let environment = Environment {
+            sources: vec![crate::qt3::Source {
+                role: ".".to_owned(),
+                file: "ids.xml".to_owned(),
+                uri: None,
+            }],
+            ..Environment::default()
+        };
+
+        for (expression, expected) in [
+            (r#"fn:id("id1", /IDS[1])/string(@anId)"#, "id1"),
+            (
+                r#"fn:idref("id1", /IDS[1])/name(..)"#,
+                "elementwithidrefattr-1",
+            ),
+        ] {
+            let value = evaluate_case(expression, &environment, &directory, XPathVersion::XPath31)
+                .expect("the environment reproduces")
+                .expect("no compile/eval error");
+            assert_eq!(value.to_string(), expected, "{expression}");
+        }
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]

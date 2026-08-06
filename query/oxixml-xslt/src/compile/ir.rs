@@ -9,8 +9,8 @@ use crate::compile::env::{Avt, XsltVersion};
 use crate::output::OutputProperties;
 use crate::pattern::Pattern;
 use crate::typing::RequiredType;
-use oxixml_infoset::ExpandedName;
-use oxixml_xpath::CompiledXPath;
+use oxixml_infoset::{ExpandedName, SourcePosition};
+use oxixml_xpath::{CompiledXPath, SequenceType};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -59,6 +59,31 @@ impl CatchTest {
     }
 }
 
+/// The `xsl:result-document` attributes that only settle when the instruction runs.
+///
+/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-result-document) makes `format` and
+/// every serialization parameter on the instruction an *attribute value template*, so a value
+/// carrying an embedded expression is not there to be judged while the stylesheet is read. Only
+/// those attributes are held here — a constant is folded into the instruction's
+/// [`OutputProperties`] at compile time, and the whole record is absent when every attribute is
+/// constant, which is the ordinary case.
+#[derive(Debug)]
+pub(crate) struct DeferredOutput {
+    /// `format`, naming an output definition to start from.
+    pub(crate) format: Option<Avt>,
+    /// The serialization parameters, each paired with the attribute's local name.
+    pub(crate) parameters: Vec<(String, Avt)>,
+    /// The code point map the instruction's own `use-character-maps` builds, which supplements
+    /// whatever the output definition already names.
+    pub(crate) character_map: std::collections::BTreeMap<char, String>,
+    /// The namespace bindings in scope where the instruction is written, which is what a
+    /// `QName` in `cdata-section-elements` or in `format` is expanded against.
+    pub(crate) namespaces: Arc<Vec<(String, String)>>,
+    /// The XSLT version in force there, which decides how wide a boolean parameter's lexical
+    /// space is.
+    pub(crate) version: XsltVersion,
+}
+
 /// One `xsl:with-param`.
 #[derive(Debug)]
 pub(crate) struct WithParam {
@@ -67,6 +92,8 @@ pub(crate) struct WithParam {
     pub(crate) content: Vec<Instruction>,
     pub(crate) tunnel: bool,
     pub(crate) as_type: Option<Arc<RequiredType>>,
+    /// The static base URI of the binding element — see [`VariableDecl::base_uri`].
+    pub(crate) base_uri: Option<Arc<str>>,
 }
 
 /// One `xsl:param` on a template, function or `xsl:iterate`.
@@ -78,6 +105,8 @@ pub(crate) struct ParamDecl {
     pub(crate) required: bool,
     pub(crate) tunnel: bool,
     pub(crate) as_type: Option<Arc<RequiredType>>,
+    /// The static base URI of the binding element — see [`VariableDecl::base_uri`].
+    pub(crate) base_uri: Option<Arc<str>>,
 }
 
 impl ParamDecl {
@@ -108,12 +137,22 @@ pub(crate) struct SortKey {
     pub(crate) select: Option<CompiledXPath>,
     pub(crate) content: Vec<Instruction>,
     pub(crate) order: Avt,
-    pub(crate) data_type: Avt,
+    /// `data-type`, kept as an `Option` so that the runtime can tell an explicit `text` from the
+    /// attribute being absent. The two differ from XSLT 2.0 on: `data-type="text"` forces the
+    /// key to be compared as a string, where an absent `data-type` compares the atomized key with
+    /// the `lt` operator of its own type. XSLT 1.0's schema defaults the attribute to `text`, so
+    /// a 1.0 module is compiled as though it had written it.
+    pub(crate) data_type: Option<Avt>,
     /// `case-order`, kept as an `Option` so that the runtime can tell an explicit
     /// `upper-first` from the attribute being absent.
     pub(crate) case_order: Option<Avt>,
     pub(crate) language: Option<Avt>,
     pub(crate) collation: Option<Avt>,
+    /// The default collation in force where the `xsl:sort` was written, which XSLT 3.0 §13.1
+    /// falls back on once neither `collation` nor `lang` has named one. It is a static property
+    /// (§5.4.4), so the nearest `[xsl:]default-collation` ancestor settles it here rather than
+    /// the stylesheet-wide one the runtime carries.
+    pub(crate) default_collation: Option<String>,
     pub(crate) stable: bool,
 }
 
@@ -167,6 +206,10 @@ pub(crate) struct LiteralElement {
     pub(crate) namespaces: Vec<(Option<String>, String)>,
     pub(crate) attributes: Vec<(ExpandedName, Option<String>, Avt)>,
     pub(crate) use_attribute_sets: Vec<ExpandedName>,
+    /// `xsl:inherit-namespaces`: whether the elements built inside the content see this
+    /// element's namespaces — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+    /// The default is `yes`.
+    pub(crate) inherit_namespaces: bool,
     pub(crate) content: Vec<Instruction>,
 }
 
@@ -177,6 +220,9 @@ pub(crate) struct VariableDecl {
     pub(crate) select: Option<CompiledXPath>,
     pub(crate) content: Vec<Instruction>,
     pub(crate) as_type: Option<Arc<RequiredType>>,
+    /// The static base URI of the binding element, which is the base URI of the temporary tree
+    /// its sequence constructor builds — [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees).
+    pub(crate) base_uri: Option<Arc<str>>,
 }
 
 /// One executable instruction.
@@ -223,6 +269,8 @@ pub(crate) enum Instruction {
         content: Vec<Instruction>,
         use_attribute_sets: Vec<ExpandedName>,
         copy_namespaces: bool,
+        /// `inherit-namespaces` — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+        inherit_namespaces: bool,
     },
     /// `xsl:apply-templates`.
     ApplyTemplates {
@@ -274,6 +322,8 @@ pub(crate) enum Instruction {
         /// The namespace bindings in scope on the instruction, for resolving the computed name.
         prefixes: Arc<Vec<(String, String)>>,
         use_attribute_sets: Vec<ExpandedName>,
+        /// `inherit-namespaces` — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+        inherit_namespaces: bool,
         content: Vec<Instruction>,
     },
     /// `xsl:attribute`.
@@ -332,6 +382,7 @@ pub(crate) enum Instruction {
     ResultDocument {
         href: Option<Avt>,
         output: Arc<OutputProperties>,
+        deferred: Option<Box<DeferredOutput>>,
         content: Vec<Instruction>,
     },
     /// `xsl:iterate`.
@@ -392,12 +443,32 @@ pub(crate) enum Instruction {
     /// nothing (`initial-template-080`), while one that is evaluated fails (`error-0160a`,
     /// `initial-template-081`, `version-031`).
     BackwardsCompatible { name: String },
+    /// An instruction whose place in the stylesheet text is remembered, so that a failure
+    /// raised while it runs can say where it was written.
+    ///
+    /// [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch) gives an `xsl:catch` body
+    /// `$err:line-number` and `$err:column-number`, and only an instruction that carries its
+    /// own provenance can answer them. Wrapping the few instructions that raise from their own
+    /// evaluation — rather than giving every variant a field — keeps the provenance out of the
+    /// instructions that never need it, and the wrapper is built only when the stylesheet was
+    /// parsed with [`oxixml_infoset::ParseOptions::record_source_positions`].
+    Positioned {
+        position: SourcePosition,
+        inner: Box<Instruction>,
+    },
     /// `xsl:fallback`, which runs only when its parent instruction is unknown.
     Fallback,
     /// An instruction this processor does not implement: its `xsl:fallback` children run, and
-    /// it is an error when there are none.
+    /// it is an error when the element has no `xsl:fallback` child at all.
+    ///
+    /// The two conditions are not the same one. [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#fallback)
+    /// instantiates "the `xsl:fallback` children of the instruction", which an `<xsl:fallback/>`
+    /// with no content satisfies by instantiating nothing — the stylesheet has said what to do
+    /// instead, and the answer is "nothing" (`extension-functions-0106`).
     Unknown {
         name: ExpandedName,
+        /// Whether the element carries at least one `xsl:fallback` child.
+        has_fallback: bool,
         fallback: Vec<Instruction>,
     },
 }
@@ -443,6 +514,24 @@ pub(crate) struct Template {
     pub(crate) content: Arc<Vec<Instruction>>,
 }
 
+/// What the compiler publishes about one `xsl:function` before any expression is compiled.
+///
+/// A call must compile wherever it is written, so the name and arity are needed early; a
+/// *reference* to the function — `local:f#2` — additionally has to be judged against the types
+/// the declaration gives, because [XPath 3.1 §3.6.1](https://www.w3.org/TR/xpath-31/#id-sequencetype-syntax)
+/// makes `instance of function(…) as …` compare parameter and result types and not only arity
+/// (`higher-order-functions-032` … `-034`). The declared types travel here so that
+/// [`oxixml_xpath::StaticContext::with_host_signatures`] can answer for them.
+#[derive(Debug, Clone)]
+pub(crate) struct FunctionSignature {
+    pub(crate) name: ExpandedName,
+    pub(crate) arity: usize,
+    /// The declared parameter and result types, when this processor understands every one of
+    /// them; `None` leaves the reference judged by arity alone, which is what an unrecognized
+    /// type name (forwards-compatible processing) has to fall back on.
+    pub(crate) declared: Option<(Vec<SequenceType>, SequenceType)>,
+}
+
 /// A compiled `xsl:function`.
 #[derive(Debug)]
 pub(crate) struct UserFunction {
@@ -451,6 +540,35 @@ pub(crate) struct UserFunction {
     pub(crate) params: Vec<ParamDecl>,
     pub(crate) content: Vec<Instruction>,
     pub(crate) import_precedence: usize,
+    /// `cache="yes"`: [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching)
+    /// invites the processor to memoize the function's results. It is only a hint, so the engine
+    /// honours it just for calls it can prove observe nothing but their arguments — a call whose
+    /// arguments are all atomic values, memoized within a single transformation so that every
+    /// context-dependent value the body might read is stable while the cache is alive.
+    pub(crate) cache: bool,
+}
+
+impl UserFunction {
+    /// The declared parameter and result types, in the shape a static context publishes them.
+    ///
+    /// `None` when any one of them is a sequence type this processor does not recognize; an
+    /// absent `as` is `item()*` on both sides ([XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions)).
+    pub(crate) fn declared_signature(&self) -> Option<(Vec<SequenceType>, SequenceType)> {
+        let mut parameters = Vec::with_capacity(self.params.len());
+        for parameter in &self.params {
+            parameters.push(declared_or_any(parameter.as_type.as_deref())?);
+        }
+        Some((parameters, declared_or_any(self.as_type.as_deref())?))
+    }
+}
+
+/// The sequence type an optional `as` attribute denotes: the parsed type, `item()*` when the
+/// attribute is absent, and `None` when it named something unrecognized.
+fn declared_or_any(declared: Option<&RequiredType>) -> Option<SequenceType> {
+    match declared {
+        None => Some(RequiredType::any_sequence()),
+        Some(required) => required.sequence_type().cloned(),
+    }
 }
 
 /// A compiled `xsl:key`.
@@ -487,6 +605,8 @@ pub(crate) struct GlobalVariable {
     pub(crate) required: bool,
     pub(crate) as_type: Option<Arc<RequiredType>>,
     pub(crate) import_precedence: usize,
+    /// The static base URI of the declaration — see [`VariableDecl::base_uri`].
+    pub(crate) base_uri: Option<Arc<str>>,
 }
 
 impl GlobalVariable {
@@ -533,6 +653,25 @@ pub(crate) enum SpaceTest {
 pub(crate) struct ModeDeclaration {
     /// `on-no-match="deep-skip"` and friends.
     pub(crate) on_no_match: NoMatchPolicy,
+    /// `on-multiple-match="fail"`: an ambiguous match is `XTDE0540` rather than the default
+    /// recovery, which keeps the last of the tied rules.
+    pub(crate) on_multiple_match_fails: bool,
+    /// `typed="yes"`: the nodes processed in this mode are expected to carry a type annotation,
+    /// so processing an untyped element or attribute is `XTTE3100`.
+    ///
+    /// `typed="no"` states the converse expectation, which this processor cannot violate: it
+    /// never annotates a node with anything but `xs:untyped`, so the flag is only recorded when
+    /// the declaration asks for typed nodes.
+    pub(crate) typed: bool,
+    /// `visibility="private"`, which shuts the mode out of the entry points: an invocation that
+    /// names it as the initial mode is `XTDE0045`
+    /// ([XSLT 3.0 §6.6.1](https://www.w3.org/TR/xslt-30/#declaring-modes)).
+    ///
+    /// Only a declaration that *states* `private` sets this. A mode nothing declares, and one
+    /// whose `xsl:mode` leaves the attribute out, stays reachable — that is what the whole
+    /// `initial-mode` half of the W3C suite relies on, and shutting them out would make an
+    /// entry point of a mode a stylesheet plainly means to offer unreachable.
+    pub(crate) private: bool,
 }
 
 /// What the built-in template rule does when nothing matches.
@@ -603,9 +742,21 @@ pub(crate) struct StylesheetIr {
     pub(crate) namespace_aliases: Vec<(String, String, usize)>,
     pub(crate) strips_any_space: bool,
     pub(crate) default_collation: Option<String>,
+    /// The `xsl:global-context-item` declaration, which constrains the item the global
+    /// variables and parameters are evaluated with.
+    pub(crate) global_context_item: Option<Arc<ContextItemDecl>>,
     /// Every namespace prefix any module of the stylesheet declares, which the availability
     /// functions need to tell an unbound prefix from a bound one at run time.
     pub(crate) declared_prefixes: std::collections::HashSet<String>,
+    /// For each stylesheet level, indexed by its import precedence, the lowest import precedence
+    /// in its own import subtree.
+    ///
+    /// Modules are numbered in post-order — a module is given its precedence only once every
+    /// module it imports has one — so a module's import subtree is the contiguous band
+    /// `[import_subtree_floors[p], p]`. That band, and not "every lower precedence", is what
+    /// [XSLT 3.0 §6.8](https://www.w3.org/TR/xslt-30/#apply-imports) makes `xsl:apply-imports`
+    /// search.
+    pub(crate) import_subtree_floors: Vec<usize>,
 }
 
 /// The key a mode is looked up under.
@@ -618,6 +769,19 @@ pub(crate) enum ModeKey {
 }
 
 impl StylesheetIr {
+    /// The lowest import precedence in the import subtree of the stylesheet level numbered
+    /// `precedence`.
+    ///
+    /// A stylesheet the compiler never recorded a floor for — which only an IR assembled by hand
+    /// can be — behaves as though its subtree started at the very bottom, which is the reading
+    /// `xsl:apply-imports` had before the import tree was recorded.
+    pub(crate) fn import_subtree_floor(&self, precedence: usize) -> usize {
+        self.import_subtree_floors
+            .get(precedence)
+            .copied()
+            .unwrap_or(0)
+    }
+
     /// The mode a reference selects, given the mode currently in force.
     pub(crate) fn resolve_mode(&self, reference: &ModeRef, current: &ModeKey) -> ModeKey {
         match reference {

@@ -70,14 +70,17 @@
 
 use oxixml_dom::{Document, NodeId, NodeKind};
 
-use crate::algorithm::{BlockEncryption, KeyTransport, KeyWrap};
+use crate::algorithm::{BlockEncryption, KeyAgreement, KeyTransport, KeyWrap};
 use crate::cipher;
+use crate::crypto::ecdh::EcPublicKey;
+use crate::crypto::kdf::ConcatKdfParams;
 use crate::crypto::rsa::{OaepParams, RsaPublicKey};
 use crate::error::{EncError, Result};
 use crate::fragment;
 use crate::key::{KeyContext, KeyResolver, SymmetricKey};
 use crate::model::{
-    ContentType, EncryptedData, EncryptedKey, EncryptionMethod, EncryptionProperties, KeyInfo,
+    AgreementMethod, ContentType, EcKeyValue, EncryptedData, EncryptedKey, EncryptionMethod,
+    EncryptionProperties, KeyDerivationMethod, KeyInfo, KeyInfoItem,
 };
 use crate::random::RandomSource;
 
@@ -426,6 +429,52 @@ pub fn transport_key_for_key_info(
     Ok(key)
 }
 
+/// Builds an `xenc:EncryptedKey` that carries `content_key` wrapped under a key-encryption key
+/// agreed with `recipient` via `ECDH-ES` — the key-agreement method XMLEnc 1.1 §5.6.4 requires
+/// and the only one this crate exposes an encryption-direction helper for; `dh` and `dh-es` are
+/// implemented for decryption (see [`crate::key::KeyStore::open_encrypted_key`]) but not, yet,
+/// for building a fresh `AgreementMethod`.
+///
+/// A fresh ephemeral originator key pair is generated on `recipient`'s curve — see
+/// [`crate::agreement::ecdh_es_wrap_key`] — the key-encryption key is derived with the ConcatKDF
+/// from `params`, and `content_key` is wrapped under it with `wrap`. The result's `KeyInfo` is an
+/// `AgreementMethod` carrying the originator's ephemeral public key in its `OriginatorKeyInfo`
+/// and `params` in its `KeyDerivationMethod`; `recipient_key_name`, when given, becomes a
+/// `ds:KeyName` in the `RecipientKeyInfo` so that the [`KeyStore`](crate::key::KeyStore) that
+/// opens it can find the matching registered private key.
+///
+/// # Errors
+///
+/// The errors of [`crate::agreement::ecdh_es_wrap_key`].
+pub fn ecdh_es_wrap_key_for_key_info(
+    wrap: KeyWrap,
+    recipient: &EcPublicKey,
+    params: &ConcatKdfParams,
+    content_key: &SymmetricKey,
+    recipient_key_name: Option<&str>,
+    rng: &mut dyn RandomSource,
+) -> Result<EncryptedKey> {
+    let agreed = crate::agreement::ecdh_es_wrap_key(recipient, wrap, params, content_key, rng)?;
+
+    let mut agreement = AgreementMethod::new(KeyAgreement::EcdhEs.uri());
+    agreement.key_derivation_method = Some(KeyDerivationMethod::concat_kdf(params));
+    agreement.originator_key_info = Some(KeyInfo {
+        id: None,
+        items: vec![KeyInfoItem::EcKeyValue(EcKeyValue::from_public_key(
+            &agreed.originator_public_key,
+        )?)],
+    });
+    agreement.recipient_key_info = recipient_key_name.map(KeyInfo::with_key_name);
+
+    let mut key = EncryptedKey::new(agreed.wrapped_key);
+    key.common.encryption_method = Some(EncryptionMethod::key_wrap(wrap));
+    key.common.key_info = Some(KeyInfo {
+        id: None,
+        items: vec![KeyInfoItem::AgreementMethod(Box::new(agreement))],
+    });
+    Ok(key)
+}
+
 /// Rejects a node that is not an element.
 fn require_element(doc: &Document, node: NodeId) -> Result<()> {
     match doc.kind(node) {
@@ -741,6 +790,43 @@ mod tests {
 
         // The recipient knows only the key-encryption key.
         let store = KeyStore::new().with_named_key_encryption_key("kek-2026", kek);
+        decrypt(&mut doc, encrypted, &store)?;
+        assert_eq!(doc.to_xml(), "<a><b>payload</b></a>");
+        Ok(())
+    }
+
+    /// The encryption-direction mirror of `a_wrapped_key_travels_with_the_document`: the key
+    /// travels agreed under `ECDH-ES` instead of wrapped under a shared secret, and the recipient
+    /// only ever holds its own EC private key.
+    #[test]
+    fn an_agreed_key_travels_with_the_document() -> Result<()> {
+        use crate::crypto::digest::Digest;
+        use crate::crypto::ecdh::EcPrivateKey;
+        use oxixml_support::ec::CurveId;
+
+        let mut rng = PseudoRandom::new(0xec5);
+        let recipient_private = EcPrivateKey::generate(CurveId::P256, &mut rng)?;
+        let cek = SymmetricKey::generate(32, &mut rng)?;
+        let params = ConcatKdfParams::new(Digest::Sha256)
+            .with_algorithm_id(KeyWrap::Aes256.uri().as_bytes().to_vec());
+
+        let carried = ecdh_es_wrap_key_for_key_info(
+            KeyWrap::Aes256,
+            &recipient_private.public_key(),
+            &params,
+            &cek,
+            Some("bob"),
+            &mut rng,
+        )?;
+
+        let mut doc = document("<a><b>payload</b></a>")?;
+        let root = doc.document_element().expect("a root");
+        let target = doc.children(root).next().expect("a child");
+        let options = EncryptOptions::new().with_key_info(KeyInfo::with_encrypted_key(carried));
+        let encrypted = encrypt_element(&mut doc, target, &cek, &options, &mut rng)?;
+
+        // The recipient knows only its own EC private key.
+        let store = KeyStore::new().with_named_key_encryption_key("bob", recipient_private);
         decrypt(&mut doc, encrypted, &store)?;
         assert_eq!(doc.to_xml(), "<a><b>payload</b></a>");
         Ok(())

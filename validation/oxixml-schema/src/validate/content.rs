@@ -4,8 +4,8 @@ use oxixml_dom::{NodeId, NodeKind};
 
 use crate::automaton::{AllModel, ContentModel, Fsm, LeafTerm};
 use crate::components::{
-    Derivation, ElementId, MaxOccurs, NamespaceConstraint, OpenContent, ProcessContents, TypeId,
-    Wildcard,
+    Derivation, DerivationSet, ElementId, MaxOccurs, NamespaceConstraint, OpenContent,
+    ProcessContents, TypeId, Wildcard,
 };
 use crate::schema::Schema;
 
@@ -273,6 +273,7 @@ impl<'a> Validator<'a> {
                 .substitutable_by
                 .iter()
                 .copied()
+                .filter(|member| self.schema.is_actual_substitution_member(*member))
                 .find(|member| matches(*member))
             {
                 return Some(member);
@@ -406,16 +407,40 @@ impl<'a> Validator<'a> {
         {
             return Some(head);
         }
-        declaration.substitutable_by.iter().copied().find(|member| {
-            let member = self.schema.element_declaration(*member);
-            member.name.namespace() == name.0.as_deref() && member.name.local_name() == name.1
-        })
+        declaration
+            .substitutable_by
+            .iter()
+            .copied()
+            .filter(|member| self.schema.is_actual_substitution_member(*member))
+            .find(|member| {
+                let member = self.schema.element_declaration(*member);
+                member.name.namespace() == name.0.as_deref() && member.name.local_name() == name.1
+            })
     }
 
+    /// *Substitution Group OK (Transitive)* (§3.3.6): whether `member` may
+    /// stand in for `head`.
+    ///
+    /// Clause 3 measures the derivation of the member's type from the head's
+    /// against more than the head declaration's own `block`: it takes "the
+    /// union of the blocking constraint, `C`'s {prohibited substitutions} (if
+    /// `C` is typed by a complex type definition), and the {prohibited
+    /// substitutions} … of any intermediate {type definition}s in the
+    /// derivation". So a head whose *type* carries `block="restriction"`
+    /// blocks a member derived by restriction even when the head element
+    /// itself blocks nothing
+    /// (`sunData/ElemDecl/disallowedSubst/disallowedSubst00503m3` … `m5`).
     fn check_substitution(&mut self, head: ElementId, member: ElementId, path: &str) {
         let head_declaration = self.schema.element_declaration(head);
         let member_declaration = self.schema.element_declaration(member);
-        let blocked = head_declaration.block;
+        let blocked = head_declaration.block.union_with(type_prohibitions(
+            self.schema
+                .type_definition(head_declaration.type_id)
+                .block
+                .union_with(
+                    self.prohibited_between(member_declaration.type_id, head_declaration.type_id),
+                ),
+        ));
         if blocked.substitution {
             self.error(
                 "cvc-complex-type.2.4.a",
@@ -441,6 +466,50 @@ impl<'a> Validator<'a> {
                 ),
             );
         }
+    }
+
+    /// The union of the {prohibited substitutions} of every type strictly
+    /// between `from` and `to` on the chain of {base type definition}s — the
+    /// "intermediate type definitions" of §3.3.6 clause 3.
+    ///
+    /// The endpoints are excluded: the derived type's own `block` says nothing
+    /// about how it was reached, and the head type's is added by the caller.
+    /// An empty set is the answer whenever `from` does not derive from `to`.
+    fn prohibited_between(&self, from: TypeId, to: TypeId) -> DerivationSet {
+        let mut prohibited = DerivationSet::empty();
+        let mut current = from;
+        for _ in 0..self.schema.types.len() {
+            if current == to {
+                return prohibited;
+            }
+            let Some(next) = self.schema.type_definition(current).base else {
+                return DerivationSet::empty();
+            };
+            if next == current || next == to {
+                return prohibited;
+            }
+            current = next;
+            prohibited = prohibited.union_with(self.schema.type_definition(current).block);
+        }
+        DerivationSet::empty()
+    }
+}
+
+/// The {prohibited substitutions} a *type definition* contributes, which
+/// §3.4.1 confines to a subset of `{extension, restriction}`.
+///
+/// `block="#all"` is parsed into the whole [`DerivationSet`], `substitution`
+/// included, because one parser serves `block`, `final` and `blockDefault`
+/// alike. Only an *element declaration*'s `{disallowed substitutions}` may
+/// really carry `substitution`, so a type's contribution to the blocking
+/// constraint of §3.3.6 clause 3 is narrowed here — otherwise a head typed by
+/// a `block="#all"` complex type would refuse every member of its
+/// substitution group outright.
+fn type_prohibitions(block: DerivationSet) -> DerivationSet {
+    DerivationSet {
+        extension: block.extension,
+        restriction: block.restriction,
+        ..DerivationSet::empty()
     }
 }
 
@@ -577,10 +646,20 @@ fn term_matches(
             {
                 return true;
             }
-            declaration.substitutable_by.iter().any(|member| {
-                let member = schema.element_declaration(*member);
-                member.name.namespace() == name.0.as_deref() && member.name.local_name() == name.1
-            })
+            // Only the ·actual· substitution group can match: under XSD 1.0 an
+            // `abstract` member is not part of it, so a particle referring to
+            // the head does not match that name at all and some other particle
+            // of the model may (`wgData/sg/upa.xsd`, where a local `e1`
+            // competes with an abstract global one).
+            declaration
+                .substitutable_by
+                .iter()
+                .filter(|member| schema.is_actual_substitution_member(**member))
+                .any(|member| {
+                    let member = schema.element_declaration(*member);
+                    let namespace_matches = member.name.namespace() == name.0.as_deref();
+                    namespace_matches && member.name.local_name() == name.1
+                })
         }
         LeafTerm::Wildcard(wildcard) => wildcard_matches(schema, wildcard, name, siblings),
     }
@@ -607,6 +686,7 @@ fn is_defined_sibling(
             || declaration
                 .substitutable_by
                 .iter()
+                .filter(|member| schema.is_actual_substitution_member(**member))
                 .any(|member| matches_name(schema.element_declaration(*member)))
     })
 }
@@ -812,6 +892,16 @@ fn choose(fsm: &Fsm, positions: impl Iterator<Item = usize>) -> Option<usize> {
 
 /// Matches an `xs:all` group: order does not matter, so each child takes the
 /// first item that can still accept it.
+///
+/// Open content is handled here exactly as [`match_fsm`] handles it for an
+/// ordered model. `mode="interleave"` lets a wildcard match take an item at any
+/// point; `mode="suffix"` (§3.4.2.4) does not — "the content is valid if it
+/// consists of a sequence which is valid with respect to the content model,
+/// **followed by** a sequence of items matched by the wildcard" — so the model
+/// must already be satisfied before the first wildcard match, and once it has
+/// been taken nothing but further wildcard matches may follow
+/// (`saxonData/Open/open009`, whose `n1` instance writes a content-model
+/// element after two wildcard matches).
 fn match_all(
     schema: &Schema,
     model: &AllModel,
@@ -829,7 +919,17 @@ fn match_all(
     let siblings = siblings.as_slice();
     let mut counts = vec![0_u32; model.items.len()];
     let mut attribution = Vec::with_capacity(names.len());
+    let mut in_suffix = false;
     for (index, name) in names.iter().enumerate() {
+        if in_suffix {
+            match open.filter(|open| open.admits(schema, name, siblings)) {
+                Some(open) => {
+                    attribution.push(Attribution::Wild(open.process_contents));
+                    continue;
+                }
+                None => return Err(MatchFailure::Unexpected(index)),
+            }
+        }
         let mut chosen: Option<usize> = None;
         for (position, item) in model.items.iter().enumerate() {
             if !item.max_occurs.allows(counts[position] + 1) {
@@ -853,6 +953,20 @@ fn match_all(
             let Some(open) = open.filter(|open| open.admits(schema, name, siblings)) else {
                 return Err(MatchFailure::Unexpected(index));
             };
+            if !open.interleave {
+                // `mode="suffix"`: the model must already be satisfied before
+                // the wildcard may take over, and it keeps the rest.
+                let satisfied = model
+                    .items
+                    .iter()
+                    .enumerate()
+                    .all(|(position, item)| counts[position] >= item.min_occurs)
+                    || (counts.iter().all(|count| *count == 0) && model.emptiable);
+                if !satisfied {
+                    return Err(MatchFailure::Unexpected(index));
+                }
+                in_suffix = true;
+            }
             attribution.push(Attribution::Wild(open.process_contents));
             continue;
         };

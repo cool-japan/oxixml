@@ -88,11 +88,12 @@ impl Shorthand {
 // `oxixml_unicode::gc` -- i.e. to the crate's single, current Unicode 17
 // snapshot (`oxixml_unicode::UNICODE_VERSION`), with no per-escape
 // historical overrides. See the doc comment on `impl PropName` for why that
-// is a deliberate choice, not a gap: round-3 conformance uplift audited
-// every XSTS `msData/regex` instance test whose value touches a code point
-// outside the XSD-1.0-era Unicode snapshot (Ethiopic digits U+1369/U+1371,
-// and Mathematical Alphanumeric Symbols / other post-2001 SMP allocations)
-// and found the *test metadata*, not this mapping, to be the outlier.
+// is a deliberate choice, not a gap: every XSTS `msData/regex` instance
+// test whose value touches a code point outside the XSD-1.0-era Unicode
+// snapshot (Ethiopic digits U+1369/U+1371, and Mathematical Alphanumeric
+// Symbols / other post-2001 SMP allocations) has been checked directly
+// against `Regex::xsd`, and the *test metadata*, not this mapping, is the
+// outlier; see `tests/w3c_regex_w3c.rs` for the full sweep.
 
 fn is_digit(c: char) -> bool {
     gc::general_category(c) == GeneralCategory::DecimalNumber
@@ -127,55 +128,67 @@ pub(crate) enum PropName {
     UnknownBlock,
 }
 
-// Round-3 conformance uplift: `\p{Ll}*`/`\p{M}*` category-membership audit
-// against the XSTS `msData/regex` instance tests (`reJ13`/`reJ21` and
-// siblings). This mapping is intentionally *unchanged* -- verified
-// mechanically (`Regex::xsd(...).is_match(...)` against every code point in
-// every affected test's value, cross-checked against
-// `oxixml_unicode::gc::general_category`) rather than assumed, per the
-// working instructions, and the conclusion is that the crate is already
-// correct:
+// Category-membership audit against every `Regex_w3c` instance test in the
+// XSTS `msData/regex` cluster (2590 test groups; see
+// `tests/w3c_regex_w3c.rs` for the full data-driven sweep this crate is
+// graded against). This mapping is intentionally *unchanged* for the 18
+// disputed cases below -- confirmed mechanically
+// (`Regex::xsd(...).is_match(...)` against every code point of every
+// affected test's value, cross-checked against
+// `oxixml_unicode::gc::general_category`, the archived Unicode 3.1.0 and
+// 4.0.0 `UnicodeData.txt` snapshots, and the archived text of the W3C bug
+// cited below) rather than assumed, and the conclusion is that the crate is
+// already correct:
 //
-// * `\p{Ll}*` against XSTS reJ13's value (U+0061, U+1D7C9) and `\p{M}*`
-//   against reJ21's value (nine SMP/BMP combining marks) both fully match
-//   here, because every one of those code points really does carry that
-//   Unicode `General_Category` in Unicode 17
-//   ([`oxixml_unicode::UNICODE_VERSION`]) -- e.g. U+1D7C9 is `Ll`
-//   ("MATHEMATICAL SANS-SERIF BOLD SMALL ..."), confirmed directly against
-//   `oxixml_unicode`'s generated category table, not just this crate's own
-//   logic.
-// * msMeta's `<instanceTest>` `<expected validity="invalid"/>` for those
-//   two tests (and 20 siblings: `reJ11/19/23/25/29/31/33/35/61/69/75/77`,
-//   `reL98/99`, `reM98`, `reN99`, `reS21/42`, `reT63/84`) *contradicts* the
-//   original test author's own comment in `reJ13.xsd`/`reJ21.xsd`
+// * 16 cases -- `reJ11` (`\p{Lu}*`), `reJ13` (`\p{Ll}*`), `reJ19`
+//   (`\p{Lo}*`), `reJ21` (`\p{M}*`), `reJ23` (`\p{Mn}*`), `reJ25`
+//   (`\p{Mc}*`), `reJ29` (`\p{N}*`), `reJ31` (`\p{Nd}*`), `reJ33`
+//   (`\p{Nl}*`), `reJ35` (`\p{No}*`), `reJ61` (`\p{S}*`), `reJ69`
+//   (`\p{So}*`), `reJ75` (`\p{Cf}*`), `reJ77` (`(\p{Co})*`), `reS21` and
+//   `reS42` (`\d`) -- test a code point outside the Basic Multilingual
+//   Plane (for example `reJ13`'s U+1D7C9, "MATHEMATICAL SANS-SERIF BOLD
+//   ITALIC PI SYMBOL") against exactly the category the pattern names, and
+//   the code point really does carry that category in Unicode 17
+//   ([`oxixml_unicode::UNICODE_VERSION`]). msMeta's `<instanceTest>`
+//   `<expected validity="invalid"/>` for all 16 *contradicts* the original
+//   test author's own comment in the corresponding `.xsd` file
 //   (`type='valid'`) and is marked `status="queried"` in msMeta, not
 //   `"accepted"`, with `bugzilla="...show_bug.cgi?id=4113"`. That bug
 //   (filed by Michael Kay -- Saxon's author and the editor of the QT3
-//   `fn-matches.re` catalogue this crate is separately graded against)
-//   states plainly that the "invalid" correction is itself the mistake,
-//   and that the underlying cause is Unicode code points -- overwhelmingly
-//   in the Supplementary Multilingual Plane -- that were unassigned when
-//   the XSTS regex suite was authored (circa 2001-2004) and have since
-//   been allocated a real category. The bug sat open, unresolved, from
-//   December 2006 until the old W3C Bugzilla was archived in 2019: msMeta's
-//   "invalid" is the disputed value, never a settled correction.
+//   `fn-matches.re` catalogue this crate is separately graded against, and
+//   readable via the Wayback Machine now that the old W3C Bugzilla itself
+//   is gone) identifies the common thread across exactly this set of cases
+//   as "Unicode character classes assigned to characters outside the BMP" --
+//   *not* an assignment-timing problem: every one of these code points
+//   already carried its present-day category in Unicode 3.1.0 (March
+//   2001), before or concurrent with the suite's own "circa 2001-2004"
+//   authoring window, per that archived `UnicodeData-3.1.0.txt` snapshot.
+//   The bug sat open, unresolved, from December 2006 until the old W3C
+//   Bugzilla was archived in 2019: msMeta's "invalid" is the disputed value,
+//   never a settled correction, most plausibly reflecting a non-BMP
+//   handling limitation of whatever reference implementation the suite was
+//   checked against at the time (outside what this crate can verify), not
+//   a live ambiguity in the category assignment itself.
+// * 2 cases -- `reT63` and `reT84` (both `\D`, "not `\p{Nd}`") -- test
+//   U+1D7CD and U+1D800 respectively. Both remain genuinely unassigned
+//   (`Cn`) in Unicode 17, exactly as in the Unicode 3.1.0/4.0.0 snapshots
+//   (there is a real, permanent two-code-point gap between the `Ll` run
+//   ending at U+1D7CB and the `Nd` run starting at U+1D7CE in
+//   `oxixml_unicode`'s category table); an unassigned code point is by
+//   definition not `Nd`, so `\D` correctly matches both under every
+//   Unicode version checked. msMeta's "invalid" here has no textual basis
+//   this crate could find in any of those snapshots.
 // * XSD's own text only ever commits an implementation to "an
 //   implementation-defined, but fixed, version of ... Unicode"; it does not
 //   pin one. Every actively-maintained processor (Xerces, Saxon itself,
-//   .NET) validates `\p{...}` against its *current* bundled Unicode data,
-//   not a 2001-2004 snapshot, and would agree with this crate rather than
-//   with the disputed metadata. Hard-coding the ~20-year-old snapshot these
-//   specific tests happened to assume would (a) require fabricating a
-//   second, shadow category table with no real spec basis, (b) actively
-//   misclassify real, currently-assigned characters for every other user of
-//   this crate, and (c) still be visibly wrong the next time Unicode
-//   allocates another code point these tests probe, since XSTS itself was
-//   never updated after 2007. See `tests/xsd_corner_cases.rs`
-//   (`category_escapes_use_current_unicode_not_stale_xsts_metadata`) for
-//   the executable regression test that locks this policy in, including
-//   the paired reJ14/reJ22 negative control (`\P{Ll}`/`\P{M}` on `U+01C5`,
-//   an unrelated `Lt` character, which is *not* disputed and which this
-//   crate has always rejected correctly).
+//   .NET) validates `\p{...}` against its *current* bundled Unicode data
+//   and would agree with this crate rather than with the disputed
+//   metadata. See `tests/w3c_regex_w3c.rs` for the executable regression
+//   test that locks this policy in across the whole cluster, including the
+//   paired reJ14/reJ22 negative control (`\P{Ll}`/`\P{M}` on `U+01C5`, an
+//   unrelated `Lt` character, which is *not* disputed and which this crate
+//   has always rejected correctly) and `tests/xsd_corner_cases.rs`'s
+//   `category_escapes_use_current_unicode_not_stale_xsts_metadata`.
 impl PropName {
     /// Returns `true` if `c` has the named property (before any `\P` negation).
     fn contains(&self, c: char) -> bool {
@@ -189,21 +202,33 @@ impl PropName {
 }
 
 /// Legacy XSD/Unicode-3.1 block-escape names whose underlying Unicode block
-/// has since been renamed. `\p{IsGreek}`, `\p{IsPrivateUse}`, and
-/// `\p{IsCombiningMarksforSymbols}` are the exact spellings that XSD 1.0
-/// Appendix F / XSD 1.1 Appendix G.4.2.3's block-name table is built from
-/// (based on Unicode 3.1's `Blocks.txt`); Unicode has since renamed the
-/// corresponding blocks to "Greek and Coptic", "Private Use Area", and
-/// "Combining Diacritical Marks for Symbols". This drift is a known,
-/// W3C-acknowledged spec/Unicode-version mismatch ("some of the names of
-/// code blocks ... have changed in different versions of Unicode, for
-/// example Greek is now 'Greek and Coptic' ... This change has not been
-/// reflected in the list of allowed block names" — `www-xml-schema-comments`
-/// bug 5486), so a conformant processor keeps accepting the legacy spelling.
-/// Exercised by the XML Schema Test Suite: `msData/regex/reN8`
-/// (`\p{IsGreek}`), `reL78`/`reL98`/`reL99`/`reM78`/`reM98`/`reM99`/`reN98`/
-/// `reN99` (`\p{IsPrivateUse}`), and `reL43`/`reM43`/`reN43`
-/// (`\p{IsCombiningMarksforSymbols}`).
+/// has since been renamed. `\p{IsGreek}`, `\p{IsPrivateUse}`,
+/// `\p{IsCombiningMarksforSymbols}`, and `\p{IsCyrillicSupplementary}` are
+/// exact spellings that XSD 1.0 Appendix F / XSD 1.1 Appendix G.4.2.3's
+/// block-name table is built from (based on Unicode 3.1's `Blocks.txt`, with
+/// the fourth added in Unicode 3.2/4.0.0); Unicode has since renamed the
+/// corresponding blocks to "Greek and Coptic", "Private Use Area",
+/// "Combining Diacritical Marks for Symbols", and "Cyrillic Supplement"
+/// (renamed in 4.0.1) respectively — confirmed against the W3C's own
+/// [block-name changelog][blocknames], which lists exactly these four
+/// name-changing rows (as opposed to the range-only adjustments elsewhere in
+/// that table, which do not need an alias here since the *name* did not
+/// move). This drift is a known, W3C-acknowledged spec/Unicode-version
+/// mismatch ("some of the names of code blocks ... have changed in
+/// different versions of Unicode, for example Greek is now 'Greek and
+/// Coptic' ... This change has not been reflected in the list of allowed
+/// block names" — `www-xml-schema-comments` bug 5486), so a conformant
+/// processor keeps accepting the legacy spelling. Exercised by the XML
+/// Schema Test Suite: `msData/regex/reN8` (`\p{IsGreek}`),
+/// `reL78`/`reL98`/`reL99`/`reM78`/`reM98`/`reM99`/`reN98`/`reN99`
+/// (`\p{IsPrivateUse}`), and `reL43`/`reM43`/`reN43`
+/// (`\p{IsCombiningMarksforSymbols}`); `\p{IsCyrillicSupplementary}` is not
+/// exercised by that suite but is the same class of drift, so it is handled
+/// the same way rather than silently falling through to
+/// [`PropName::UnknownBlock`] (which would make it match every character
+/// instead of just the Cyrillic Supplement block).
+///
+/// [blocknames]: https://www.w3.org/TR/xsd-unicode-blocknames/
 const LEGACY_BLOCK_ALIASES: &[(&str, &str)] = &[
     ("Greek", "Greek and Coptic"),
     ("PrivateUse", "Private Use Area"),
@@ -211,6 +236,7 @@ const LEGACY_BLOCK_ALIASES: &[(&str, &str)] = &[
         "CombiningMarksforSymbols",
         "Combining Diacritical Marks for Symbols",
     ),
+    ("CyrillicSupplementary", "Cyrillic Supplement"),
 ];
 
 /// The permanent Unicode blocks that lie entirely inside the UTF-16 surrogate
@@ -501,6 +527,10 @@ mod tests {
         assert_eq!(
             resolve_block_name("CombiningMarksforSymbols"),
             Some("Combining Diacritical Marks for Symbols".to_owned())
+        );
+        assert_eq!(
+            resolve_block_name("CyrillicSupplementary"),
+            Some("Cyrillic Supplement".to_owned())
         );
         // Loosely (case/hyphen/space/underscore) matched too.
         assert_eq!(

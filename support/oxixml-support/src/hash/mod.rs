@@ -47,6 +47,33 @@ pub use sha1::Sha1;
 pub use sha256::{Sha224, Sha256};
 pub use sha512::{Sha384, Sha512};
 
+/// The buffer passed to [`Digest::digest_into`] or [`Hmac::finalize_into`] was shorter than the
+/// algorithm's fixed output size.
+///
+/// Every call site inside this crate sizes its buffer correctly and never observes this error;
+/// it exists so a caller that builds an output buffer from untrusted or parsed data (for
+/// example a digest length read from a document) gets a checkable [`Result`] instead of a
+/// panic when that data turns out to be wrong.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LengthError {
+    /// The number of bytes the algorithm actually produces.
+    pub expected: usize,
+    /// The number of bytes the caller's buffer actually had.
+    pub actual: usize,
+}
+
+impl std::fmt::Display for LengthError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "output buffer too small: need {} bytes, got {}",
+            self.expected, self.actual
+        )
+    }
+}
+
+impl std::error::Error for LengthError {}
+
 /// A fixed-output streaming hash algorithm, used to make [`Hmac`] generic over the concrete
 /// digests in this module.
 ///
@@ -66,8 +93,11 @@ pub trait Digest: Clone + Default {
 
     /// Finish hashing and write exactly [`OUTPUT_SIZE`](Digest::OUTPUT_SIZE) bytes into `out`.
     ///
-    /// `out` must be at least [`OUTPUT_SIZE`](Digest::OUTPUT_SIZE) bytes long.
-    fn digest_into(self, out: &mut [u8]);
+    /// # Errors
+    ///
+    /// Returns [`LengthError`] if `out` is shorter than [`OUTPUT_SIZE`](Digest::OUTPUT_SIZE),
+    /// leaving `out` unmodified, rather than panicking.
+    fn digest_into(self, out: &mut [u8]) -> Result<(), LengthError>;
 }
 
 /// Compute the SHA-1 digest of `data` in one call.
@@ -120,7 +150,8 @@ pub fn hmac_sha1(key: &[u8], message: &[u8]) -> [u8; 20] {
     let mut mac = Hmac::<Sha1>::new(key);
     mac.update(message);
     let mut out = [0u8; 20];
-    mac.finalize_into(&mut out);
+    mac.finalize_into(&mut out)
+        .expect("out is exactly Sha1::OUTPUT_SIZE bytes long");
     out
 }
 
@@ -130,7 +161,8 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut mac = Hmac::<Sha256>::new(key);
     mac.update(message);
     let mut out = [0u8; 32];
-    mac.finalize_into(&mut out);
+    mac.finalize_into(&mut out)
+        .expect("out is exactly Sha256::OUTPUT_SIZE bytes long");
     out
 }
 
@@ -140,7 +172,8 @@ pub fn hmac_sha384(key: &[u8], message: &[u8]) -> [u8; 48] {
     let mut mac = Hmac::<Sha384>::new(key);
     mac.update(message);
     let mut out = [0u8; 48];
-    mac.finalize_into(&mut out);
+    mac.finalize_into(&mut out)
+        .expect("out is exactly Sha384::OUTPUT_SIZE bytes long");
     out
 }
 
@@ -150,6 +183,7 @@ pub fn hmac_sha512(key: &[u8], message: &[u8]) -> [u8; 64] {
     let mut mac = Hmac::<Sha512>::new(key);
     mac.update(message);
     let mut out = [0u8; 64];
-    mac.finalize_into(&mut out);
+    mac.finalize_into(&mut out)
+        .expect("out is exactly Sha512::OUTPUT_SIZE bytes long");
     out
 }

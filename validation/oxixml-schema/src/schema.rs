@@ -61,7 +61,14 @@ impl Schema {
     ///
     /// # Panics
     ///
-    /// Never: identifiers are only ever handed out by this schema.
+    /// Panics when `id` did not come from **this** schema value. Every
+    /// component identifier — [`TypeId`], [`ElementId`], … — indexes the arena
+    /// of the [`Schema`] that handed it out and carries no record of which one
+    /// that was, so an identifier kept across a recompilation, or taken from
+    /// one schema and used against another, is meaningless here: it panics when
+    /// the other arena is shorter and silently names an unrelated component
+    /// when it is not. Identifiers are only meaningful for the lifetime of the
+    /// [`Schema`] they were obtained from; nothing checks it for you.
     #[must_use]
     pub fn type_definition(&self, id: TypeId) -> &TypeDefinition {
         &self.types[id.index()]
@@ -80,24 +87,44 @@ impl Schema {
     }
 
     /// The element declaration behind an identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` did not come from this schema value; see
+    /// [`type_definition`](Self::type_definition).
     #[must_use]
     pub fn element_declaration(&self, id: ElementId) -> &ElementDeclaration {
         &self.elements[id.index()]
     }
 
     /// The attribute declaration behind an identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` did not come from this schema value; see
+    /// [`type_definition`](Self::type_definition).
     #[must_use]
     pub fn attribute_declaration(&self, id: AttributeId) -> &AttributeDeclaration {
         &self.attributes[id.index()]
     }
 
     /// The notation declaration behind an identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` did not come from this schema value; see
+    /// [`type_definition`](Self::type_definition).
     #[must_use]
     pub fn notation_declaration(&self, id: NotationId) -> &NotationDeclaration {
         &self.notations[id.index()]
     }
 
     /// The identity constraint behind an identifier.
+    ///
+    /// # Panics
+    ///
+    /// Panics when `id` did not come from this schema value; see
+    /// [`type_definition`](Self::type_definition).
     #[must_use]
     pub fn identity_constraint(&self, id: IdcId) -> &IdentityConstraintDefinition {
         &self.identity_constraints[id.index()]
@@ -244,6 +271,13 @@ impl Schema {
     }
 
     /// Whether `candidate` is `head`, or is in `head`'s substitution group.
+    ///
+    /// This is the *whole* `{substitution group}` of §3.3.6.3 — the transitive
+    /// closure of `substitutionGroup` — not the ·actual· substitution group
+    /// that decides what a particle referring to `head` may match. Under XML
+    /// Schema 1.0 the two differ: an `abstract` member is in the first and not
+    /// the second, since no element information item is ever locally valid
+    /// against it.
     #[must_use]
     pub fn is_substitutable(&self, candidate: ElementId, head: ElementId) -> bool {
         candidate == head
@@ -251,6 +285,25 @@ impl Schema {
                 .element_declaration(head)
                 .substitutable_by
                 .contains(&candidate)
+    }
+
+    /// Whether a member of a substitution group belongs to the *actual*
+    /// substitution group of its head — the set that decides what a particle
+    /// referring to the head can match, and what can compete with it.
+    ///
+    /// XML Schema **1.0** leaves an `abstract` declaration out: no element
+    /// information item is ever locally valid against one, so a particle
+    /// referring to the head can never match it. XML Schema 1.1 deliberately
+    /// puts it back — appendix G.1.9, "Abstract elements may now appear in
+    /// substitution groups", adopted to resolve [W3C bug 4337][bug] — so that
+    /// the Unique Particle Attribution and Element Declarations Consistent
+    /// constraints take abstract members into account. The change is about
+    /// those constraints only: an abstract declaration still cannot be
+    /// instantiated under either version.
+    ///
+    /// [bug]: https://www.w3.org/Bugs/Public/show_bug.cgi?id=4337
+    pub(crate) fn is_actual_substitution_member(&self, member: ElementId) -> bool {
+        self.version.is_1_1() || !self.element_declaration(member).abstract_
     }
 
     /// The primitive ancestor of a simple type, when it is atomic.

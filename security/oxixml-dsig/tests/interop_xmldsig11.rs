@@ -13,12 +13,14 @@
 //!
 //! # What is covered
 //!
-//! | family | documents | expectation |
-//! |---|---|---|
-//! | RSASSA-PKCS1-v1_5, SHA-224/256/384/512 | 10 | core valid |
-//! | HMAC-SHA-1/224/256/384/512 | 6 | core valid, except the deliberately truncated one |
-//! | ECDSA over P-256/384/521 | 28 | rejected as unsupported, by design |
-//! | `<dsig11:X509Digest>` keying | 1 | rejected: resolving it needs a certificate store |
+//! | family | expectation |
+//! |---|---|
+//! | RSASSA-PKCS1-v1_5, SHA-224/256/384/512 | core valid |
+//! | HMAC-SHA-1/224/256/384/512 | core valid, except the deliberately truncated one |
+//! | ECDSA over P-256 and P-384, keyed by `<dsig11:ECKeyValue>` or `<dsig11:DEREncodedKeyValue>` | core valid |
+//! | ECDSA over P-521 | no key: the curve is a documented gap |
+//! | ECDSA keyed by the withdrawn RFC 4050 `<ECDSAKeyValue>` | no key: the form is a documented gap |
+//! | `<dsig11:X509Digest>` keying | no key: resolving it needs a certificate store |
 //!
 //! Every document that verifies is then *tampered with* in two independent
 //! ways and re-checked, so a passing run also proves the verifier says no when
@@ -43,23 +45,27 @@ enum Expectation {
     /// The signature is well formed but must be *deemed invalid*, because its
     /// `HMACOutputLength` is below the floor of XML Signature §4.4.2.
     TruncatedHmac,
-    /// The algorithm is a documented gap and must be reported as unsupported.
-    Unsupported,
-    /// The keying material cannot be resolved without a certificate store.
+    /// The signature is well formed and its algorithm is implemented, but its
+    /// keying material is a documented gap: an unsupported curve, a `KeyInfo`
+    /// form this crate does not read, or a certificate reference that needs a
+    /// store. Every one of those must fail closed, with no key at all rather
+    /// than a key the verifier might mishandle.
     NoKey,
 }
 
+/// Classifies a document by its file name, which encodes the curve, the digest
+/// and the `KeyInfo` form the suite used.
 fn expectation(name: &str) -> Expectation {
     if name.contains("truncated40") {
+        // The one document whose HMACOutputLength is below the mandatory floor.
         Expectation::TruncatedHmac
-    } else if name.contains("x509digest") {
-        Expectation::NoKey
-    } else if name.contains("-ec")
-        || name.contains("p256")
-        || name.contains("p384")
+    } else if name.contains("x509digest")
+        // The withdrawn RFC 4050 `<ECDSAKeyValue>`, with decimal coordinates.
+        || name.contains("_4050")
+        // P-521, which XML Signature 1.1 does not require.
         || name.contains("p521")
     {
-        Expectation::Unsupported
+        Expectation::NoKey
     } else {
         Expectation::Valid
     }
@@ -92,7 +98,6 @@ fn every_interop_document_behaves_as_expected() {
 
     let mut valid = 0_usize;
     let mut truncated = 0_usize;
-    let mut unsupported = 0_usize;
     let mut no_key = 0_usize;
     let mut failures: Vec<String> = Vec::new();
 
@@ -138,9 +143,6 @@ fn every_interop_document_behaves_as_expected() {
                     ));
                 }
             }
-            (Expectation::Unsupported, Err(DsigError::UnsupportedAlgorithm(_))) => {
-                unsupported += 1;
-            }
             (Expectation::NoKey, Err(DsigError::NoKey(_))) => no_key += 1,
             (expected, actual) => {
                 failures.push(format!("{name}: expected {expected:?}, got {actual:?}"));
@@ -151,14 +153,14 @@ fn every_interop_document_behaves_as_expected() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     eprintln!(
         "xmldsig11 interop: {} documents — {valid} core valid, {truncated} rejected for a short \
-         HMAC truncation, {unsupported} unsupported (ECDSA), {no_key} unresolvable keying \
-         (X509Digest)",
+         HMAC truncation, {no_key} with keying material this crate documents as a gap",
         files.len()
     );
-    assert_eq!(valid, 15, "RSA and HMAC documents that must verify");
+    // HMAC and RSA, plus ECDSA on P-256 and P-384 through both KeyInfo forms.
+    assert_eq!(valid, 26, "documents that must verify");
     assert_eq!(truncated, 1);
-    assert_eq!(no_key, 1);
-    assert!(unsupported >= 28, "the ECDSA documents");
+    // P-521, the RFC 4050 key form, and the X509Digest reference.
+    assert_eq!(no_key, 18, "documents whose keying material is a gap");
 }
 
 #[test]
@@ -220,7 +222,8 @@ fn tampering_with_the_signed_object_breaks_every_valid_document() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     eprintln!("xmldsig11 interop: {checked} documents correctly reject a tampered payload");
-    assert!(checked >= 15);
+    // Every document the suite expects to verify, ECDSA included.
+    assert_eq!(checked, 26);
 }
 
 #[test]
@@ -282,7 +285,8 @@ fn tampering_with_the_signature_value_breaks_every_valid_document() {
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
     eprintln!("xmldsig11 interop: {checked} documents correctly reject a forged SignatureValue");
-    assert!(checked >= 15);
+    // Every document the suite expects to verify, ECDSA included.
+    assert_eq!(checked, 26);
 }
 
 #[test]

@@ -254,6 +254,63 @@ fn extends_cycles_are_rejected() {
 }
 
 #[test]
+fn a_long_non_repeating_extends_chain_is_rejected_not_a_stack_overflow() {
+    // `r0` extends `r1` extends `r2` … each one a *different*, never-before-seen id, so the
+    // cycle detector — which only catches a rule extending itself, directly or through
+    // intermediaries — has nothing to reject here; only a separate depth guard does. Without
+    // one, this recurses the native call stack without bound.
+    let count = 300;
+    let mut rules = String::from(r#"<rule context="a" id="r0"><extends rule="r1"/></rule>"#);
+    for i in 1..count {
+        if i + 1 < count {
+            rules.push_str(&format!(
+                r#"<rule abstract="true" id="r{i}"><extends rule="r{}"/></rule>"#,
+                i + 1
+            ));
+        } else {
+            rules.push_str(&format!(
+                r#"<rule abstract="true" id="r{i}"><assert test="true()">ok</assert></rule>"#
+            ));
+        }
+    }
+    let schema = format!(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron"><pattern>{rules}</pattern></schema>"#
+    );
+    let error = Schematron::compile(&schema, None).expect_err("a chain this deep must be rejected");
+    assert!(
+        matches!(error, SchematronError::ExtendsDepth { limit: 256 }),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_extends_chain_within_the_depth_cap_still_compiles() -> TestResult {
+    // The guard must track how deeply `extends` nests, not how many rules a schema declares in
+    // total, and must not reject a chain that lands exactly on the cap.
+    let count = 256;
+    let mut rules = String::from(r#"<rule context="a" id="r0"><extends rule="r1"/></rule>"#);
+    for i in 1..count {
+        if i + 1 < count {
+            rules.push_str(&format!(
+                r#"<rule abstract="true" id="r{i}"><extends rule="r{}"/></rule>"#,
+                i + 1
+            ));
+        } else {
+            rules.push_str(&format!(
+                r#"<rule abstract="true" id="r{i}"><assert test="true()" id="deepest">ok</assert></rule>"#
+            ));
+        }
+    }
+    let schema = format!(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron"><pattern>{rules}</pattern></schema>"#
+    );
+    let compiled = Schematron::compile(&schema, None)?;
+    let report = compiled.validate("<a/>")?;
+    assert!(report.is_valid());
+    Ok(())
+}
+
+#[test]
 fn diagnostics_are_attached_to_a_firing_check() -> TestResult {
     let schema = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
         <pattern>

@@ -71,12 +71,12 @@
 use oxixml_dom::{Document, NodeId};
 
 use crate::algorithm::{DigestAlgorithm, MANIFEST_TYPE, SignatureAlgorithm, SignatureFamily};
-use crate::crypto::{digest, pkcs1};
+use crate::crypto::{digest, dsa, ecdsa, pkcs1, pss};
 use crate::deref::{UriResolver, dereference};
 use crate::error::{DsigError, DsigResult};
 use crate::idref::{DEFAULT_ID_ATTRIBUTES, IdIndex};
 use crate::key::{KeyContext, KeyInfo, KeyInfoItem, KeySelector, VerificationKey};
-use crate::model::{Manifest, Reference, Signature};
+use crate::model::{Manifest, PssParameters, Reference, Signature, SignatureMethod};
 use crate::transform::{TransformContext, apply, to_c14n_node_set};
 
 /// The outcome of core validation.
@@ -412,8 +412,7 @@ impl<'a> Verifier<'a> {
         }
 
         let (signature_valid, signature_error) = self.check_signature_value(
-            algorithm,
-            method.hmac_output_length(),
+            method,
             &key,
             &canonical_signed_info,
             signature.signature_value(),
@@ -503,16 +502,16 @@ impl<'a> Verifier<'a> {
     /// Checks the `SignatureValue` against the canonical `SignedInfo`.
     fn check_signature_value(
         &self,
-        algorithm: SignatureAlgorithm,
-        hmac_output_length: Option<usize>,
+        method: &SignatureMethod,
         key: &VerificationKey,
         signed_info: &[u8],
         signature_value: &[u8],
     ) -> (bool, Option<String>) {
+        let algorithm = method.algorithm();
         match (algorithm.family(), key) {
             (SignatureFamily::Hmac, VerificationKey::Hmac(secret)) => {
                 let mut mac = digest::hmac(algorithm.digest(), secret, signed_info);
-                if let Some(bits) = hmac_output_length {
+                if let Some(bits) = method.hmac_output_length() {
                     let floor = algorithm.minimum_hmac_output_length().unwrap_or(80);
                     if bits < floor && !self.allow_short_hmac_output_length {
                         return (
@@ -547,6 +546,66 @@ impl<'a> Verifier<'a> {
                 ),
                 None,
             ),
+            (SignatureFamily::RsaPss, VerificationKey::Rsa(public)) => {
+                let parameters = method.effective_pss_parameters();
+                if parameters.trailer_field() != PssParameters::DEFAULT_TRAILER_FIELD {
+                    return (
+                        false,
+                        Some(format!(
+                            "the RSASSA-PSS TrailerField is {}, and RFC 8017 defines only 1",
+                            parameters.trailer_field()
+                        )),
+                    );
+                }
+                (
+                    pss::verify(
+                        public.n(),
+                        public.e(),
+                        parameters,
+                        signed_info,
+                        signature_value,
+                    ),
+                    None,
+                )
+            }
+            (SignatureFamily::Ecdsa, VerificationKey::Ec(public)) => (
+                ecdsa::verify(
+                    public.parameters(),
+                    public.point(),
+                    algorithm.digest(),
+                    signed_info,
+                    signature_value,
+                ),
+                None,
+            ),
+            (SignatureFamily::Dsa, VerificationKey::Dsa(public)) => {
+                let Some(half_width) = algorithm.dsa_signature_half_width() else {
+                    return (
+                        false,
+                        Some(format!("{algorithm} fixes no DSA signature width")),
+                    );
+                };
+                if !public.fits_signature_width(half_width) {
+                    return (
+                        false,
+                        Some(format!(
+                            "the key's {}-bit subgroup order does not fit the {half_width}-octet \
+                             halves {algorithm} fixes",
+                            public.subgroup_bits()
+                        )),
+                    );
+                }
+                (
+                    dsa::verify(
+                        public.parameters(),
+                        algorithm.digest(),
+                        signed_info,
+                        signature_value,
+                        half_width,
+                    ),
+                    None,
+                )
+            }
             _ => (
                 false,
                 Some(format!("no key of the right kind for {algorithm}")),

@@ -7,8 +7,9 @@
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::numeric::round::round_f64_half_up;
 use oxixml_infoset::{Item, Sequence};
-use oxixml_unicode::case::{simple_lowercase, simple_uppercase};
+use oxixml_unicode::case::{full_lowercase, full_uppercase};
 use oxixml_unicode::norm::{is_nfc, nfc, nfd, nfkc, nfkd};
+use oxixml_unicode::xml::XmlVersion;
 
 /// [`fn:codepoints-to-string`](https://www.w3.org/TR/xpath-functions-31/#func-codepoints-to-string).
 ///
@@ -27,12 +28,42 @@ use oxixml_unicode::norm::{is_nfc, nfc, nfd, nfkc, nfkd};
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn codepoints_to_string(codepoints: &[i64]) -> FnResult<String> {
+    codepoints_to_string_in(codepoints, XmlVersion::V10)
+}
+
+/// [`codepoints_to_string`] against the `Char` production of a given version of XML.
+///
+/// [XDM 3.1 §2](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as
+/// an instance of the `Char` production of whichever version of XML the implementation supports,
+/// so which code points this admits is a property of the processor rather than of the call:
+/// `8` is `FOCH0001` under XML 1.0 and a backspace under XML 1.1, and `0` is `FOCH0001` under
+/// both. A host tells the library which version it implements with
+/// [`FnContext::with_xml_version`](crate::FnContext::with_xml_version), which is what the
+/// registered `fn:codepoints-to-string` reads.
+///
+/// # Errors
+///
+/// [`FnErrorCode::Foch0001`] when a code point is not a valid XML character under `version`.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_fn::strings::codepoints_to_string_in;
+/// use oxixml_unicode::xml::XmlVersion;
+///
+/// assert!(codepoints_to_string_in(&[8], XmlVersion::V10).is_err());
+/// assert_eq!(codepoints_to_string_in(&[8], XmlVersion::V11)?, "\u{8}");
+/// // NUL is no character in either version.
+/// assert!(codepoints_to_string_in(&[0], XmlVersion::V11).is_err());
+/// # Ok::<(), oxixml_fn::FnError>(())
+/// ```
+pub fn codepoints_to_string_in(codepoints: &[i64], version: XmlVersion) -> FnResult<String> {
     let mut out = String::with_capacity(codepoints.len());
     for codepoint in codepoints.iter().copied() {
         let character = u32::try_from(codepoint)
             .ok()
             .and_then(char::from_u32)
-            .filter(|character| oxixml_unicode::xml::is_char_v10(*character))
+            .filter(|character| oxixml_unicode::xml::is_char(*character, version))
             .ok_or_else(|| {
                 FnError::new(
                     FnErrorCode::Foch0001,
@@ -288,9 +319,11 @@ pub fn normalize_unicode(value: &str, form: NormalizationForm) -> String {
 
 /// [`fn:upper-case`](https://www.w3.org/TR/xpath-functions-31/#func-upper-case).
 ///
-/// The mapping applied is the Unicode *simple* uppercase mapping, which is one character in and
-/// one character out. The full mappings of `SpecialCasing.txt` — which would turn `ß` into `SS`
-/// — are not applied.
+/// The specification defines the result as the Unicode default (language-agnostic, Root locale)
+/// *full* uppercase mapping: the unconditional multi-character mappings of `SpecialCasing.txt`
+/// apply, so `ß` becomes `SS` and the `ﬁ` ligature expands to `FI`. Because it is the
+/// language-agnostic mapping, no locale tailoring (Turkish dotted/dotless `I`, and so on) is
+/// applied.
 ///
 /// # Examples
 ///
@@ -299,15 +332,19 @@ pub fn normalize_unicode(value: &str, form: NormalizationForm) -> String {
 ///
 /// assert_eq!(upper_case("abCd0"), "ABCD0");
 /// assert_eq!(upper_case("ABCd0"), "ABCD0");
+/// assert_eq!(upper_case("straße"), "STRASSE");
+/// assert_eq!(upper_case("\u{FB01}le"), "FILE");
 /// ```
 #[must_use]
 pub fn upper_case(value: &str) -> String {
-    value.chars().map(simple_uppercase).collect()
+    full_uppercase(value)
 }
 
 /// [`fn:lower-case`](https://www.w3.org/TR/xpath-functions-31/#func-lower-case).
 ///
-/// As with [`upper_case`], the Unicode *simple* lowercase mapping is used.
+/// As with [`upper_case`], the Unicode default (language-agnostic, Root locale) *full* lowercase
+/// mapping is used, including the `Final_Sigma` context test that maps a word-final Greek capital
+/// sigma to `ς` rather than `σ`.
 ///
 /// # Examples
 ///
@@ -315,10 +352,11 @@ pub fn upper_case(value: &str) -> String {
 /// use oxixml_fn::strings::lower_case;
 ///
 /// assert_eq!(lower_case("ABc!D"), "abc!d");
+/// assert_eq!(lower_case("ΟΔΥΣΣΕΥΣ"), "οδυσσευς"); // final sigma -> ς
 /// ```
 #[must_use]
 pub fn lower_case(value: &str) -> String {
-    value.chars().map(simple_lowercase).collect()
+    full_lowercase(value)
 }
 
 /// [`fn:translate`](https://www.w3.org/TR/xpath-functions-31/#func-translate): replaces each
@@ -471,6 +509,34 @@ mod tests {
         Ok(())
     }
 
+    /// Which code points are characters is the processor's XML version. QT3 `fn/matches`-era
+    /// `K2-Serialization-7`/`-7a` write the two answers as a pair over the same query, so a
+    /// processor answers for exactly one version and the default is XML 1.0.
+    #[test]
+    fn codepoints_to_string_reads_the_declared_xml_version() -> FnResult<()> {
+        for control in [1_i64, 7, 8, 11, 12, 14, 31] {
+            assert!(
+                codepoints_to_string(&[control]).is_err(),
+                "{control} is no XML 1.0 character"
+            );
+            assert_eq!(
+                codepoints_to_string_in(&[control], XmlVersion::V11)?
+                    .chars()
+                    .count(),
+                1,
+                "{control} is an XML 1.1 character"
+            );
+        }
+        // Neither version has a character for NUL, a surrogate, or the two non-characters.
+        for never in [0_i64, 0xd800, 0xfffe, 0xffff, -1, 0x11_0000] {
+            assert!(codepoints_to_string_in(&[never], XmlVersion::V10).is_err());
+            assert!(codepoints_to_string_in(&[never], XmlVersion::V11).is_err());
+        }
+        // Tab, line feed and carriage return are characters in both.
+        assert_eq!(codepoints_to_string(&[9, 10, 13])?, "\t\n\r");
+        Ok(())
+    }
+
     #[test]
     fn normalize_unicode_composes_and_decomposes() {
         assert_eq!(
@@ -490,6 +556,19 @@ mod tests {
         assert_eq!(upper_case("abCd0"), "ABCD0");
         assert_eq!(lower_case("ABc!D"), "abc!d");
         assert_eq!(upper_case("\u{e9}"), "\u{c9}");
+    }
+
+    #[test]
+    fn case_conversion_applies_full_unicode_mappings() {
+        // ß uppercases to the two-character SS sequence (SpecialCasing.txt).
+        assert_eq!(upper_case("straße"), "STRASSE");
+        assert_eq!(upper_case("\u{df}"), "SS");
+        // Ligatures expand: ﬁ -> FI, ﬄ -> FFL.
+        assert_eq!(upper_case("\u{fb01}le"), "FILE");
+        assert_eq!(upper_case("a\u{fb04}e"), "AFFLE");
+        // Final-sigma: a word-final capital sigma lowercases to ς, an interior one to σ.
+        assert_eq!(lower_case("ΟΔΥΣΣΕΥΣ"), "οδυσσευς");
+        assert_eq!(lower_case("ΣΟΦΙΑ"), "σοφια");
     }
 
     #[test]

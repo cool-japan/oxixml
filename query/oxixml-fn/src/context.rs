@@ -15,12 +15,25 @@
 //!   when the context is built;
 //! * the **decimal formats** consulted by `fn:format-number`;
 //! * the destination of `fn:trace`.
+//!
+//! One further component is the processor's own, rather than the query's: the **version of XML**
+//! the processor implements. [XDM 3.1
+//! §2](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as an
+//! instance of the `Char` production of whichever XML version the implementation supports, so
+//! `fn:codepoints-to-string(8)` is a `FOCH0001` on an XML 1.0 processor and a backspace on an
+//! XML 1.1 one. The default is XML 1.0.
+//!
+//! One slot here belongs to no function in this crate: [`FnContext::host_state`] carries whatever
+//! the *host language* needs to travel with a context it hands out. XSLT uses it for the
+//! grouping focus a named function reference has to capture; nothing in this crate reads it.
 
 use crate::collation::{Collation, Collations};
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::numeric::DecimalFormat;
 use oxixml_infoset::ExpandedName;
+use oxixml_unicode::xml::XmlVersion;
 use oxixml_xsd::{DateTime, TimezoneOffset};
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
@@ -107,6 +120,19 @@ impl TraceSink for CollectingTrace {
     }
 }
 
+/// The host language's own state, carried by an [`FnContext`] but opaque to it.
+///
+/// The wrapper exists so that [`FnContext`] can stay `Debug`: a `dyn Any` is not, and printing a
+/// context should not depend on what a host happened to put in it.
+#[derive(Clone)]
+struct HostState(Arc<dyn Any + Send + Sync>);
+
+impl fmt::Debug for HostState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("HostState(..)")
+    }
+}
+
 /// The context the functions in this crate evaluate against.
 ///
 /// # Examples
@@ -138,6 +164,8 @@ pub struct FnContext {
     default_decimal_format: DecimalFormat,
     decimal_formats: HashMap<ExpandedName, DecimalFormat>,
     trace: Arc<dyn TraceSink>,
+    xml_version: XmlVersion,
+    host_state: Option<HostState>,
 }
 
 impl Default for FnContext {
@@ -167,7 +195,24 @@ impl FnContext {
             default_decimal_format: DecimalFormat::default(),
             decimal_formats: HashMap::new(),
             trace: Arc::new(StderrTrace),
+            xml_version: XmlVersion::V10,
+            host_state: None,
         }
+    }
+
+    /// Declares which version of XML the processor implements.
+    ///
+    /// This decides what counts as a *character*, which is what
+    /// [`fn:codepoints-to-string`](crate::strings::codepoints_to_string_in) admits: XML 1.0
+    /// rejects every C0 control other than tab, line feed and carriage return, while XML 1.1
+    /// admits all of them but `NUL`. The two W3C suites pin the pair over the same query — QT3
+    /// `K2-Serialization-7` requires `codepoints-to-string(1 to 31)` to succeed under 1.1 and
+    /// `-7a` requires `FOCH0001` under 1.0 — so a processor answers for exactly one version and
+    /// says which here. The default is [`XmlVersion::V10`].
+    #[must_use]
+    pub const fn with_xml_version(mut self, version: XmlVersion) -> Self {
+        self.xml_version = version;
+        self
     }
 
     /// Sets the static base URI, which `fn:resolve-uri` and `fn:parse-xml` resolve against.
@@ -227,6 +272,66 @@ impl FnContext {
     pub fn with_trace_sink(mut self, sink: Arc<dyn TraceSink>) -> Self {
         self.trace = sink;
         self
+    }
+
+    /// Attaches the host language's own state to the context.
+    ///
+    /// Nothing in this crate reads the value: the slot exists because a host language evaluates
+    /// its expressions against a context it builds here, and some of its state has to travel with
+    /// that context even though no F&O function names it. XSLT stores the grouping focus
+    /// (`current-group()`, `current-grouping-key()`) here, so that a named function reference
+    /// captured inside `xsl:for-each-group` still answers from the group it was written in rather
+    /// than from whatever group is current when it is finally called.
+    ///
+    /// The state is an [`Arc`] because a context is cloned freely — every capture shares one
+    /// value rather than copying it — and `Send + Sync` because a context may cross threads.
+    /// Read it back with [`FnContext::host_state`], or with
+    /// [`FnContext::host_state_as`] when the concrete type is known.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_fn::FnContext;
+    /// use std::sync::Arc;
+    ///
+    /// #[derive(Debug, PartialEq)]
+    /// struct GroupingFocus {
+    ///     key: String,
+    /// }
+    ///
+    /// let focus = GroupingFocus { key: "a".to_owned() };
+    /// let context = FnContext::new().with_host_state(Arc::new(focus));
+    ///
+    /// // A clone of the context shares the same state, which is what a capture relies on.
+    /// let captured = context.clone();
+    /// assert_eq!(
+    ///     captured.host_state_as::<GroupingFocus>().map(|focus| focus.key.as_str()),
+    ///     Some("a")
+    /// );
+    /// assert!(captured.host_state_as::<String>().is_none());
+    /// ```
+    #[must_use]
+    pub fn with_host_state(mut self, state: Arc<dyn Any + Send + Sync>) -> Self {
+        self.host_state = Some(HostState(state));
+        self
+    }
+
+    /// The host language's state, as set by [`FnContext::with_host_state`], or `None` when the
+    /// host set none.
+    ///
+    /// The [`Arc`] is returned rather than a bare reference so that a caller can keep the state
+    /// alive past the context — clone it, or take ownership of the concrete value with
+    /// [`Arc::downcast`].
+    #[must_use]
+    pub fn host_state(&self) -> Option<&Arc<dyn Any + Send + Sync>> {
+        self.host_state.as_ref().map(|state| &state.0)
+    }
+
+    /// The host language's state downcast to `T`, or `None` when there is none or it is of
+    /// another type.
+    #[must_use]
+    pub fn host_state_as<T: Any>(&self) -> Option<&T> {
+        self.host_state()?.downcast_ref::<T>()
     }
 
     /// The collation registry.
@@ -295,6 +400,12 @@ impl FnContext {
     #[must_use]
     pub const fn implicit_timezone(&self) -> TimezoneOffset {
         self.implicit_timezone
+    }
+
+    /// The version of XML the processor implements; see [`FnContext::with_xml_version`].
+    #[must_use]
+    pub const fn xml_version(&self) -> XmlVersion {
+        self.xml_version
     }
 
     /// The stable current instant, what `fn:current-dateTime` returns.
@@ -393,6 +504,41 @@ mod tests {
         );
         assert!(context.collation(Some("urn:example:nope")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn host_state_survives_a_clone_and_downcasts_to_its_own_type() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Grouping {
+            key: String,
+        }
+
+        let context = FnContext::new();
+        assert!(context.host_state().is_none());
+        assert!(context.host_state_as::<Grouping>().is_none());
+
+        let context = context.with_host_state(Arc::new(Grouping {
+            key: "first".to_owned(),
+        }));
+        let captured = context.clone();
+        // A later context replaces the slot; the earlier capture keeps what it captured, which is
+        // the whole point of the `Arc`.
+        let context = context.with_host_state(Arc::new(Grouping {
+            key: "second".to_owned(),
+        }));
+
+        assert_eq!(
+            captured.host_state_as::<Grouping>().map(|g| g.key.as_str()),
+            Some("first")
+        );
+        assert_eq!(
+            context.host_state_as::<Grouping>().map(|g| g.key.as_str()),
+            Some("second")
+        );
+        assert!(captured.host_state_as::<String>().is_none());
+        assert!(captured.host_state().is_some());
+        // `Debug` stays available whatever the host stored.
+        assert!(format!("{captured:?}").contains("HostState(..)"));
     }
 
     #[test]

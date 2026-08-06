@@ -23,6 +23,7 @@ pub struct NQuadsRecognizerContext {
     lexer_options: N3LexerOptions,
 }
 
+#[derive(Debug)]
 enum NQuadsState {
     ExpectSubject,
     ExpectPredicate,
@@ -369,7 +370,36 @@ impl RuleRecognizer for NQuadsRecognizer {
                 self.emit_quad(results, GraphName::DefaultGraph);
                 errors.push("Triples must be followed by a dot".into())
             }
-            _ => errors.push("Unexpected end".into()), // TODO
+            // An error was already reported when recovery started (see `error`); reaching the
+            // end of the file while still scanning for the resynchronization line jump is not a
+            // second, independent problem, so it stays silent rather than doubling up on it.
+            [.., NQuadsState::RecoverToLineJump] => (),
+            [.., NQuadsState::ExpectPredicate] => {
+                errors.push(
+                    "expected a predicate after the subject, found the end of the file".into(),
+                );
+            }
+            [.., NQuadsState::ExpectedObject] => {
+                errors.push(
+                    "expected an object after the predicate, found the end of the file".into(),
+                );
+            }
+            [.., NQuadsState::ExpectLiteralDatatype { .. }] => {
+                errors.push(
+                    "expected a literal datatype IRI after '^^', found the end of the file".into(),
+                );
+            }
+            // Every remaining state is reachable only nested inside an rdf-12 quoted triple
+            // (`<<( ... )>>`) that never reached its own end; the exact state names the
+            // sub-production that was interrupted.
+            [.., last] => {
+                errors.push(
+                    format!(
+                        "unexpected end of file inside a quoted triple (parser state: {last:?})"
+                    )
+                    .into(),
+                );
+            }
         }
     }
 

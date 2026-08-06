@@ -98,6 +98,9 @@ impl Tokenizer<'_> {
                 self.state = State::NumericCharacterReference;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.flush_code_points();
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -109,6 +112,12 @@ impl Tokenizer<'_> {
 
     /// <https://html.spec.whatwg.org/multipage/parsing.html#named-character-reference-state>
     fn named_character_reference_state(&mut self) {
+        // The longest match is over at most `MAX_NAME_LEN` bytes, and the
+        // attribute-value special case below peeks at the character after it,
+        // so one more byte than that settles this state for good.
+        if self.needs_lookahead(entities::MAX_NAME_LEN + 1) {
+            return;
+        }
         match entities::longest_match(self.rest()) {
             Some((length, replacement)) => {
                 let name = self.rest()[..length].to_owned();
@@ -157,6 +166,9 @@ impl Tokenizer<'_> {
                     return;
                 }
                 other => {
+                    if self.suspended {
+                        return;
+                    }
                     if let Some(ch) = other {
                         self.unconsume(ch);
                     }
@@ -176,6 +188,9 @@ impl Tokenizer<'_> {
                 self.state = State::HexadecimalCharacterReferenceStart;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -186,6 +201,11 @@ impl Tokenizer<'_> {
 
     /// The hexadecimal and decimal "start" states.
     fn numeric_start_state(&mut self, hexadecimal: bool) {
+        // This state looks at the next character without consuming it, so it
+        // needs one to be there.
+        if self.needs_lookahead(1) {
+            return;
+        }
         let digit = self.rest().chars().next().is_some_and(|ch| {
             if hexadecimal {
                 ch.is_ascii_hexdigit()
@@ -221,6 +241,9 @@ impl Tokenizer<'_> {
                     return;
                 }
                 other => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::MISSING_SEMICOLON_AFTER_CHARACTER_REFERENCE);
                     if let Some(ch) = other {
                         self.unconsume(ch);

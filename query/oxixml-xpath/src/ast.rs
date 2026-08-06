@@ -19,7 +19,7 @@
 //! [`SequenceType`] or [`SingleType`], so the tree is self-contained: evaluating it needs a
 //! [`DynamicContext`](crate::DynamicContext) and nothing else.
 
-use crate::types::{KindTest, NameTest, SequenceType, SingleType};
+use crate::types::{KindTest, ListType, NameTest, SequenceType, SingleType};
 use oxixml_infoset::{AtomicValue, Axis, ExpandedName};
 use std::sync::Arc;
 
@@ -342,6 +342,10 @@ pub enum Expr {
     Castable(Box<Expr>, SingleType),
     /// `E cast as T`
     Cast(Box<Expr>, SingleType),
+    /// `E castable as T`, where `T` is one of the built-in list types.
+    CastableList(Box<Expr>, ListType),
+    /// `E cast as T`, where `T` is one of the built-in list types.
+    CastList(Box<Expr>, ListType),
     /// A static function call.
     FunctionCall {
         /// The function's expanded name.
@@ -452,6 +456,7 @@ fn detach_children(expr: &mut Expr, worklist: &mut Vec<Expr>) {
         Expr::Unary { operand, .. } => detach(operand, worklist),
         Expr::InstanceOf(inner, _) | Expr::TreatAs(inner, _) => detach(inner, worklist),
         Expr::Castable(inner, _) | Expr::Cast(inner, _) => detach(inner, worklist),
+        Expr::CastableList(inner, _) | Expr::CastList(inner, _) => detach(inner, worklist),
         Expr::Step(step) => worklist.append(&mut std::mem::take(&mut step.predicates)),
         Expr::Sequence(items) | Expr::ArrayConstructor { members: items, .. } => {
             worklist.append(&mut std::mem::take(items));

@@ -16,9 +16,9 @@ language-tagged strings.
 
 ```toml
 [dependencies]
-oxixml-turtle = "0.1.0"
+oxixml-turtle = "0.1.1"
 # with RDF 1.2 (RDF-star) support:
-# oxixml-turtle = { version = "0.1.0", features = ["rdf-12"] }
+# oxixml-turtle = { version = "0.1.1", features = ["rdf-12"] }
 ```
 
 ## Example

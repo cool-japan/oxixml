@@ -28,10 +28,19 @@ fn simple() {
     );
 }
 
-/// Special case: empty sequence
+/// Special case: empty sequence. A struct field cannot tell "the element
+/// never appeared" apart from "the element appeared zero times" -- both look
+/// identical to `MapAccess`, which only ever calls `next_value_seed` for keys
+/// it actually saw. `#[serde(default)]` (or `Option<>`) is the documented
+/// workaround: it supplies the empty `Vec` when the field is missing.
 #[test]
-#[ignore = "it is impossible to distinguish between missed field and empty list: use `Option<>` or #[serde(default)]"]
 fn empty() {
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct List {
+        #[serde(default)]
+        item: Vec<()>,
+    }
+
     let data: List = from_str(r#"<root></root>"#).expect("should be Ok");
     assert_eq!(data, List { item: vec![] });
 

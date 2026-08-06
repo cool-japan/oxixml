@@ -22,19 +22,24 @@ use oxixml_xpath::{ItemType, Occurrence, SequenceType, XpathValue};
 pub(crate) struct RequiredType {
     /// The text as it was written, for diagnostics.
     text: String,
-    /// The parsed type, or `None` when the text is not a `SequenceType` this processor can
-    /// parse — an unparsable type is left unchecked rather than turned into a spurious static
-    /// error, since the conditions the suite tests for are all *value* mismatches.
+    /// The parsed type, or `None` when the text is a well-formed `SequenceType` naming something
+    /// this processor does not know — an unrecognized *name* is left unchecked rather than
+    /// turned into a static error, which is what forwards-compatible processing asks for. Text
+    /// that is not a `SequenceType` at all does not reach here: it is rejected at compile time.
     matcher: Option<SequenceType>,
 }
 
 impl RequiredType {
     /// Compiles the `as` attribute written on `element`, in the namespaces of `env`.
-    pub(crate) fn compile(env: &StaticEnv, text: &str) -> Self {
-        Self {
+    ///
+    /// # Errors
+    ///
+    /// `XPST0003` when the text is not a `SequenceType` at all.
+    pub(crate) fn compile(env: &StaticEnv, text: &str) -> XsltResult<Self> {
+        Ok(Self {
             text: text.to_owned(),
-            matcher: parse(env, text),
-        }
+            matcher: parse(env, text)?,
+        })
     }
 
     /// The type as it was written.
@@ -46,6 +51,20 @@ impl RequiredType {
     /// Whether the type was understood well enough to be enforced.
     pub(crate) const fn is_checked(&self) -> bool {
         self.matcher.is_some()
+    }
+
+    /// The parsed type, for a caller that has to *publish* it rather than check against it —
+    /// the signature an `xsl:function` contributes to the static context.
+    pub(crate) const fn sequence_type(&self) -> Option<&SequenceType> {
+        self.matcher.as_ref()
+    }
+
+    /// The type `item()*`, which every `as`-less declaration has.
+    pub(crate) const fn any_sequence() -> SequenceType {
+        SequenceType::Items {
+            item_type: ItemType::Item,
+            occurrence: Occurrence::ZeroOrMore,
+        }
     }
 
     /// Whether `value` matches this type *as it stands*, with no conversion at all.
@@ -170,18 +189,33 @@ fn cast(value: &AtomicValue, target: AtomicType) -> XsltResult<AtomicValue> {
 }
 
 /// Lifts a `SequenceType` out of the XPath parser by compiling `. instance of TYPE`.
-fn parse(env: &StaticEnv, text: &str) -> Option<SequenceType> {
+///
+/// Text the parser rejects — `as="xs:integer((("`, `as="as as as"`, a type naming a prefix
+/// nothing binds — is not a `SequenceType`, and [XSLT 3.0
+/// §5.4.1](https://www.w3.org/TR/xslt-30/#sequence-types) makes that a static error at the
+/// declaration: leaving it unchecked would silently discard exactly the check the author asked
+/// for. The one place it stays soft is forwards-compatible processing, where a module states a
+/// later version than this processor implements and §3.9 requires a construct it has never heard
+/// of to be tolerated rather than rejected.
+fn parse(env: &StaticEnv, text: &str) -> XsltResult<Option<SequenceType>> {
     let trimmed = text.trim();
-    if trimmed.is_empty() {
-        return None;
+    if trimmed.is_empty() && env.forwards_compatible() {
+        return Ok(None);
     }
-    let compiled = env
-        .compile_expression(&format!(". instance of {trimmed}"))
-        .ok()?;
-    match compiled.syntax_tree() {
+    let compiled = match env.compile_expression(&format!(". instance of {trimmed}")) {
+        Ok(compiled) => compiled,
+        Err(_) if env.forwards_compatible() => return Ok(None),
+        Err(error) => {
+            return Err(XsltError::stat1c(
+                error.code().unwrap_or("XPST0003"),
+                format!("`{trimmed}` is not a sequence type"),
+            ));
+        }
+    };
+    Ok(match compiled.syntax_tree() {
         Expr::InstanceOf(_, sequence_type) => Some(sequence_type.clone()),
         _ => None,
-    }
+    })
 }
 
 #[cfg(test)]
@@ -197,46 +231,118 @@ mod tests {
     }
 
     #[test]
-    fn a_sequence_type_is_lifted_out_of_the_parser() {
-        let required = RequiredType::compile(&env(), "xs:integer");
+    fn a_sequence_type_is_lifted_out_of_the_parser() -> XsltResult<()> {
+        let required = RequiredType::compile(&env(), "xs:integer")?;
         assert!(required.is_checked());
         assert_eq!(required.text(), "xs:integer");
-        assert!(RequiredType::compile(&env(), "element()*").is_checked());
+        assert!(RequiredType::compile(&env(), "element()*")?.is_checked());
+        Ok(())
     }
 
     #[test]
-    fn a_mismatch_carries_the_caller_s_code() {
-        let required = RequiredType::compile(&env(), "xs:integer");
+    fn a_mismatch_carries_the_caller_s_code() -> XsltResult<()> {
+        let required = RequiredType::compile(&env(), "xs:integer")?;
         let value = XpathValue::from(AtomicValue::boolean(true));
         let error = required
             .convert(value, "XTTE0570", "the variable `v`")
             .expect_err("a boolean is not an integer");
         assert!(error.is("XTTE0570"));
+        Ok(())
     }
 
     #[test]
     fn untyped_atomics_are_cast_and_numbers_promoted() -> XsltResult<()> {
-        let required = RequiredType::compile(&env(), "xs:double");
+        let required = RequiredType::compile(&env(), "xs:double")?;
         let value = XpathValue::from(AtomicValue::untyped_atomic("2.5"));
         let converted = required.convert(value, "XTTE0570", "v")?;
         assert_eq!(converted.len(), 1);
 
-        let integers = RequiredType::compile(&env(), "xs:double*");
+        let integers = RequiredType::compile(&env(), "xs:double*")?;
         let value = XpathValue::from_items([AtomicValue::integer(3).into()]);
         assert_eq!(integers.convert(value, "XTTE0570", "v")?.len(), 1);
         Ok(())
     }
 
     #[test]
-    fn cardinality_is_enforced() {
-        let required = RequiredType::compile(&env(), "xs:integer");
+    fn cardinality_is_enforced() -> XsltResult<()> {
+        let required = RequiredType::compile(&env(), "xs:integer")?;
         let value = XpathValue::from(Sequence::empty());
         assert!(required.convert(value, "XTTE0590", "p").is_err());
+        Ok(())
+    }
+
+    /// Rejecting text that is not a sequence type must not reject the ordinary type surface
+    /// along with it: every one of these is a type an `as` attribute legitimately carries.
+    /// (`schema-element(…)` and `schema-attribute(…)` are a separate matter — they name a
+    /// declaration in a schema, which a processor without schema awareness has none of, and
+    /// `XPST0008` for them is what the specification asks for.)
+    #[test]
+    fn the_ordinary_item_types_are_all_accepted() {
+        for text in [
+            "item()",
+            "empty-sequence()",
+            "xs:integer",
+            "xs:integer*",
+            "xs:integer?",
+            "xs:integer+",
+            "xs:dayTimeDuration",
+            "xs:anyAtomicType",
+            "node()",
+            "element()",
+            "element(a)",
+            "element(*)",
+            "attribute()",
+            "attribute(a)",
+            "document-node()",
+            "document-node(element(a))",
+            "text()",
+            "comment()",
+            "processing-instruction()",
+            "namespace-node()",
+            "map(*)",
+            "map(xs:string, item())",
+            "array(*)",
+            "array(item())",
+            "function(*)",
+            "function(item()) as item()",
+            "xs:numeric",
+            "xs:untypedAtomic",
+            "Q{http://www.w3.org/2001/XMLSchema}integer",
+            "element(a, xs:string)",
+            "element(*, xs:untyped)",
+            "attribute(*, xs:string)",
+        ] {
+            let compiled = RequiredType::compile(&env(), text);
+            assert!(
+                compiled.is_ok(),
+                "`{text}` was rejected: {:?}",
+                compiled.err()
+            );
+        }
     }
 
     #[test]
-    fn an_unparsable_type_is_left_unchecked() -> XsltResult<()> {
-        let required = RequiredType::compile(&env(), "not a type at all");
+    fn text_that_is_not_a_sequence_type_is_a_static_error() {
+        for text in [
+            "not a type at all",
+            "xs:integer(((",
+            "as as as",
+            "xs:nonesuch",
+            "",
+        ] {
+            let error = RequiredType::compile(&env(), text)
+                .expect_err("the text does not hold a sequence type");
+            assert_eq!(error.phase(), crate::error::ErrorPhase::Static);
+        }
+    }
+
+    #[test]
+    fn a_type_is_left_unchecked_in_forwards_compatible_mode() -> XsltResult<()> {
+        // A module written for a later version than this one may name a type this processor
+        // has never heard of, and §3.9 requires that to be tolerated rather than rejected.
+        let mut env = env();
+        env.set_version_text("4.0");
+        let required = RequiredType::compile(&env, "xs:nonesuch")?;
         assert!(!required.is_checked());
         let value = XpathValue::from(AtomicValue::boolean(true));
         assert_eq!(required.convert(value, "XTTE0570", "v")?.len(), 1);

@@ -4,7 +4,7 @@
 use super::Parser;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::lexer::Token;
-use crate::types::{ItemType, Occurrence, SequenceType, SingleType};
+use crate::types::{ItemType, ListType, Occurrence, SequenceType, SingleType};
 use crate::version::XPathVersion;
 use oxixml_infoset::{AtomicType, ExpandedName, XSD_NAMESPACE};
 
@@ -14,6 +14,18 @@ pub(crate) enum CastTarget {
     Single(SingleType),
     /// `xs:numeric`, with `true` when it carried a `?`.
     Numeric(bool),
+    /// One of the three built-in list types.
+    List(ListType),
+}
+
+/// The item type of the list type `local` names, for the three XML Schema declares.
+const fn list_member(local: &str) -> Option<AtomicType> {
+    match local.as_bytes() {
+        b"IDREFS" => Some(AtomicType::Idref),
+        b"NMTOKENS" => Some(AtomicType::Nmtoken),
+        b"ENTITIES" => Some(AtomicType::Entity),
+        _ => None,
+    }
 }
 
 impl Parser<'_> {
@@ -86,7 +98,18 @@ impl Parser<'_> {
                     | "text" => {
                         return Ok(ItemType::Kind(self.parse_kind_test()?));
                     }
-                    _ => {}
+                    // A name followed by `(` in item-type position must be one of the kind tests
+                    // or the parametric `item`/`function`/`map`/`array` tests handled above. An
+                    // atomic or union type is a bare name, never a call, so `document(…)` and the
+                    // like are a syntax error (`XPST0003`), not an unknown-type error.
+                    other => {
+                        let offset = self.offset();
+                        return Err(XPathError::new(
+                            XPathErrorCode::Xpst0003,
+                            format!("`{other}(` is not an item type"),
+                        )
+                        .at(offset));
+                    }
                 }
             }
         }
@@ -109,7 +132,35 @@ impl Parser<'_> {
             self.parse_element_name()?;
             return Ok(CastTarget::Numeric(self.eat(&Token::Question)));
         }
+        if let Some(member) = self.peek_list_member() {
+            self.parse_element_name()?;
+            return Ok(CastTarget::List(ListType::new(
+                member,
+                self.eat(&Token::Question),
+            )));
+        }
         Ok(CastTarget::Single(self.parse_single_type()?))
+    }
+
+    /// The item type of the built-in list type the next token names, if it names one.
+    ///
+    /// `xs:IDREFS`, `xs:NMTOKENS` and `xs:ENTITIES` are list types rather than atomic ones, so a
+    /// [`SingleType`] cannot carry them and [`Self::parse_single_type`] would report `XPST0051`.
+    /// They are none the less in scope in every processor — XML Schema declares them — and
+    /// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types) defines a cast
+    /// to them.
+    fn peek_list_member(&self) -> Option<AtomicType> {
+        let named = match self.peek()? {
+            Token::BracedName { uri, local } => {
+                return (uri == XSD_NAMESPACE).then(|| list_member(local)).flatten();
+            }
+            Token::Name(lexical) => lexical,
+            _ => return None,
+        };
+        let name = self.context.resolve_element_name(named).ok()?;
+        (name.namespace() == Some(XSD_NAMESPACE))
+            .then(|| list_member(name.local_name()))
+            .flatten()
     }
 
     /// Whether the next token spells `xs:numeric`, in either the prefixed or the braced form.
@@ -130,7 +181,19 @@ impl Parser<'_> {
     pub(crate) fn parse_single_type(&mut self) -> XPathResult<SingleType> {
         let offset = self.offset();
         let name = self.parse_element_name()?;
-        let atomic_type = self.atomic_type(&name, offset)?;
+        // The two host languages name the same mistake differently. XPath 3.1 reports an unknown
+        // cast target as `XPST0051`, the code it gives an unknown `AtomicOrUnionType`; XQuery 3.0
+        // gave the cast its own, `XQST0052`, and the suite pins both readings on the same query
+        // (`K-SeqExprCast-9` under `XQ10`, `K-SeqExprCast-9a` under `XQ30+`).
+        let atomic_type = self.atomic_type(&name, offset).map_err(|error| {
+            if self.context.is_xquery_host_language()
+                && error.code() == Some(XPathErrorCode::Xpst0051)
+            {
+                return XPathError::new(XPathErrorCode::Xqst0052, error.message().to_owned())
+                    .at(offset);
+            }
+            error
+        })?;
         if matches!(
             atomic_type,
             AtomicType::AnyAtomicType | AtomicType::Notation
@@ -357,5 +420,35 @@ mod tests {
             let failure = parse(source, XPathVersion::XPath31, &context).expect_err("illegal");
             assert_eq!(failure.code(), Some(XPathErrorCode::Xpst0080));
         }
+    }
+
+    #[test]
+    fn a_name_with_parentheses_that_is_not_a_kind_test_is_xpst0003() {
+        // `document(…)` is not a type: a name followed by `(` in item-type position must be a
+        // kind test or a parametric `item`/`function`/`map`/`array` test, so this is a syntax
+        // error rather than an unknown-type error (QT3 `K2-NodeTest-12`, `K2-NodeTest-13`).
+        for source in ["document()", "document(*)", "notatype()"] {
+            let failure = sequence_type(source).expect_err("not an item type");
+            assert_eq!(
+                failure.code(),
+                Some(XPathErrorCode::Xpst0003),
+                "for `{source}`"
+            );
+        }
+    }
+
+    #[test]
+    fn document_node_accepts_only_an_element_test() {
+        // `schema-attribute()` inside `document-node()` is a syntax error, and it must be caught
+        // as such before `schema-attribute`'s own `XPST0008` can pre-empt it (QT3
+        // `K2-NodeTest-18`).
+        let context = StaticContext::new();
+        let failure = parse(
+            "1 instance of document-node(schema-attribute(ncname))",
+            XPathVersion::XPath31,
+            &context,
+        )
+        .expect_err("schema-attribute is not a valid document-node() inner test");
+        assert_eq!(failure.code(), Some(XPathErrorCode::Xpst0003));
     }
 }

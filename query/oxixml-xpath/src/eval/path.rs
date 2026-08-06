@@ -50,13 +50,46 @@ fn root(context: &DynamicContext) -> XPathResult<XpathValue> {
     Ok(XpathValue::from(root))
 }
 
+/// Evaluates a path expression.
+///
+/// `/` is left-associative, so `a/b/c` is `Path(Path(a, b), c)` and a path of ten thousand steps
+/// leans ten thousand deep to the left. The parser builds that chain with a loop and [`Expr`]'s
+/// own `Drop` frees it with one; evaluating it recursively — once per step — would exhaust the
+/// thread's stack on a path the grammar does not bound, so the left spine is flattened onto the
+/// heap and the steps applied in a loop instead.
 fn path(left: &Expr, right: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
-    let input = super::evaluate(left, context)?;
+    // Collected outermost first, so applying them in reverse runs the steps left to right.
+    let mut steps: Vec<&Expr> = vec![right];
+    let mut base = left;
+    while let Expr::Path(inner_left, inner_right) = base {
+        steps.push(inner_right);
+        base = inner_left;
+    }
+    let mut value = super::evaluate(base, context)?;
+    let last = steps.len().saturating_sub(1);
+    for (ordinal, step) in steps.into_iter().rev().enumerate() {
+        value = step_over(value, step, context, ordinal == last)?;
+    }
+    Ok(value)
+}
+
+/// Applies one step of a path expression to the sequence the steps so far produced.
+///
+/// `last` says whether this is the final step: a step that mixes nodes and non-nodes is
+/// `XPTY0018` there, but anywhere earlier its result is the operand of the following `/`, which
+/// must be a sequence of nodes — `XPTY0019`.
+fn step_over(
+    input: XpathValue,
+    right: &Expr,
+    context: &DynamicContext,
+    last: bool,
+) -> XPathResult<XpathValue> {
     let size = input.len();
     let mut collected: Vec<XpathItem> = Vec::new();
     let mut saw_node = false;
     let mut saw_other = false;
     for (index, item) in input.iter().enumerate() {
+        super::EvaluationLimits::check_deadline()?;
         let Some(node) = item.as_node() else {
             return Err(XPathError::new(
                 XPathErrorCode::Xpty0019,
@@ -78,6 +111,13 @@ fn path(left: &Expr, right: &Expr, context: &DynamicContext) -> XPathResult<Xpat
         }
     }
     if saw_node && saw_other {
+        if !last {
+            return Err(XPathError::new(
+                XPathErrorCode::Xpty0019,
+                "a step of a path expression produced both nodes and non-nodes, and its result \
+                 is the input of the following step",
+            ));
+        }
         return Err(XPathError::new(
             XPathErrorCode::Xpty0018,
             "the last step of a path expression produced both nodes and non-nodes",
@@ -100,6 +140,7 @@ fn simple_map(left: &Expr, right: &Expr, context: &DynamicContext) -> XPathResul
     let size = input.len();
     let mut out = XpathValue::empty();
     for (index, item) in input.iter().enumerate() {
+        super::EvaluationLimits::check_deadline()?;
         let focus = Focus::new(item.clone(), index + 1, size);
         out.append(super::evaluate(right, &context.clone().with_focus(focus))?);
     }
@@ -154,6 +195,7 @@ fn filter_nodes(
     let size = nodes.len();
     let mut kept = Vec::with_capacity(nodes.len());
     for (index, node) in nodes.into_iter().enumerate() {
+        super::EvaluationLimits::check_deadline()?;
         let focus = Focus::new(node.clone(), index + 1, size);
         let value = super::evaluate(predicate, &context.clone().with_focus(focus))?;
         if predicate_holds(&value, index + 1)? {
@@ -173,10 +215,16 @@ pub(crate) fn filter(
     predicate: &Expr,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
+    // A constant positional predicate over a range — `(1 to 1000000000)[1]` — selects one item
+    // from the range's bounds, so the billion-item sequence is never built.
+    if let Some(result) = super::operators::range_at_position(base, predicate, context)? {
+        return Ok(result);
+    }
     let input = super::evaluate(base, context)?;
     let size = input.len();
     let mut kept = XpathValue::empty();
     for (index, item) in input.into_iter().enumerate() {
+        super::EvaluationLimits::check_deadline()?;
         let focus = Focus::new(item.clone(), index + 1, size);
         let value = super::evaluate(predicate, &context.clone().with_focus(focus))?;
         if predicate_holds(&value, index + 1)? {

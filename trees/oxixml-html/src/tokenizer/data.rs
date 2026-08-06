@@ -62,7 +62,12 @@ impl Tokenizer<'_> {
                 self.emit_char('\0');
             }
             Some(ch) => self.emit_char(ch),
-            None => self.emit_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.emit_eof();
+            }
         }
     }
 
@@ -83,7 +88,12 @@ impl Tokenizer<'_> {
                 self.emit_char(REPLACEMENT);
             }
             Some(ch) => self.emit_char(ch),
-            None => self.emit_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.emit_eof();
+            }
         }
     }
 
@@ -100,7 +110,12 @@ impl Tokenizer<'_> {
                 self.emit_char(REPLACEMENT);
             }
             Some(ch) => self.emit_char(ch),
-            None => self.emit_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.emit_eof();
+            }
         }
     }
 
@@ -117,7 +132,12 @@ impl Tokenizer<'_> {
                 self.emit_char(REPLACEMENT);
             }
             Some(ch) => self.emit_char(ch),
-            None => self.emit_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.emit_eof();
+            }
         }
     }
 
@@ -133,7 +153,12 @@ impl Tokenizer<'_> {
                 self.emit_char(REPLACEMENT);
             }
             Some(ch) => self.emit_char(ch),
-            None => self.emit_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.emit_eof();
+            }
         }
     }
 
@@ -167,6 +192,9 @@ impl Tokenizer<'_> {
                 self.state = State::Data;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_BEFORE_TAG_NAME);
                 self.emit_char('<');
                 self.emit_eof();
@@ -192,6 +220,9 @@ impl Tokenizer<'_> {
                 self.state = State::BogusComment;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_BEFORE_TAG_NAME);
                 self.emit_str("</");
                 self.emit_eof();
@@ -222,6 +253,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.tag.name.push(ch.to_ascii_lowercase()),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_TAG);
                     self.emit_eof();
                     return;
@@ -239,6 +273,9 @@ impl Tokenizer<'_> {
                 self.state = end_tag_open;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_char('<');
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -260,6 +297,9 @@ impl Tokenizer<'_> {
                 self.emit_str("<!");
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_char('<');
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -278,6 +318,9 @@ impl Tokenizer<'_> {
                 self.state = end_tag_name;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_str("</");
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -307,6 +350,9 @@ impl Tokenizer<'_> {
                 self.temp_buffer.push(ch);
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_str("</");
                 let buffer = std::mem::take(&mut self.temp_buffer);
                 self.emit_str(&buffer);

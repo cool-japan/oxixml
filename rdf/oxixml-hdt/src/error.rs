@@ -81,6 +81,18 @@ pub enum HdtError {
     /// A structural invariant of the file format was violated in a way not covered by a more
     /// specific variant above (e.g. inconsistent section lengths).
     Malformed(String),
+
+    /// [`BitmapTriples::write`](crate::triples::BitmapTriples::write) was asked to serialize a
+    /// structure [`built`](crate::triples::BitmapTriples::build) from a subject ID space that is
+    /// not dense and `1`-based.
+    ///
+    /// The `BitmapTriples` wire format has no field for an explicit subject ID list: a
+    /// conforming reader always treats the `k`-th `BitmapY` group as subject `k`. Writing a
+    /// gapped-subject structure out and reading it back would therefore silently renumber its
+    /// subjects, so `write` refuses instead. Densify subject IDs before writing -- any ID set
+    /// produced through [`FourSectionDictionary`](crate::dictionary::FourSectionDictionary)
+    /// already is.
+    NonDenseSubjectIds,
 }
 
 impl fmt::Display for HdtError {
@@ -122,6 +134,10 @@ impl fmt::Display for HdtError {
                 write!(f, "could not parse dictionary term {value:?}: {message}")
             }
             Self::Malformed(message) => write!(f, "malformed HDT file: {message}"),
+            Self::NonDenseSubjectIds => write!(
+                f,
+                "cannot write BitmapTriples: subject IDs are not dense and 1-based, and the HDT wire format cannot represent gaps in the subject ID space"
+            ),
         }
     }
 }

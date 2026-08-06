@@ -213,3 +213,40 @@ async fn async_parser_handles_chunked_reads() -> Result<(), Box<dyn std::error::
     }
     Ok(())
 }
+
+/// The JSON solutions reader must behave like a fused iterator after an error on the
+/// asynchronous path too: an undeclared-variable binding must fail on its own call, and every
+/// call after that must return `None` rather than feeding the next raw token into state left
+/// over from the error (which used to panic on the following, otherwise well-formed, solution).
+///
+/// The blocking `for_reader`/`for_slice` paths are covered in `src/json.rs`'s own unit tests;
+/// this is the same repro through `for_tokio_async_reader`, which shares the same inner reader.
+#[tokio::test]
+async fn async_json_solutions_are_fused_after_an_undeclared_variable_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let json = r#"{"head":{"vars":["x"]},"results":{"bindings":[
+        {"x":{"type":"uri","value":"http://example.com/1"}},
+        {"y":{"type":"uri","value":"http://example.com/bad"}},
+        {"x":{"type":"uri","value":"http://example.com/2"}}
+    ]}}"#;
+
+    let output = QueryResultsParser::from_format(QueryResultsFormat::Json)
+        .for_tokio_async_reader(json.as_bytes())
+        .await?;
+    let TokioAsyncReaderQueryResultsParserOutput::Solutions(mut solutions) = output else {
+        panic!("expected solutions");
+    };
+
+    let first = solutions.next().await.expect("a first item");
+    assert!(first.is_ok(), "the first, well-formed solution: {first:?}");
+    let second = solutions.next().await.expect("a second item");
+    assert!(second.is_err(), "the malformed solution must fail");
+    // Fused: every call from here on returns `None`, never `Some(Ok(_))` (recovering into the
+    // third, otherwise well-formed solution) nor a panic.
+    assert!(
+        solutions.next().await.is_none(),
+        "must be fused after the error"
+    );
+    assert!(solutions.next().await.is_none(), "must stay fused");
+    Ok(())
+}

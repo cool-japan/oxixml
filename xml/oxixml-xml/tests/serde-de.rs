@@ -422,56 +422,63 @@ macro_rules! maplike_errors {
 
             #[test]
             fn attributes() {
-                let err = from_str::<$attributes>(
-                    // Comment for prevent unnecessary formatting - we use the same style in all tests
-                    r#"<root float="42" string="answer""#,
-                )
-                .expect_err("should be Err");
+                // Comment for prevent unnecessary formatting - we use the same style in all tests
+                let xml = r#"<root float="42" string="answer""#;
+                let mut de = Deserializer::from_str(xml);
+                let err = <$attributes>::deserialize(&mut de).expect_err("should be Err");
                 match err {
-                    // TODO: add error position to errors and check it here
-                    // Related: https://github.com/tafia/quick-xml/issues/625
                     DeError::InvalidXml(Error::Syntax(SyntaxError::UnclosedTag)) => (),
                     _ => panic!(
                         "Expected `Err(InvalidXml(Syntax(UnclosedTag)))`, but got `{:?}`",
                         err
                     ),
                 }
+                // The unclosed tag starts at the very beginning of the document.
+                let reader = de.get_ref().get_ref();
+                assert_eq!(reader.error_position(), 0);
+                assert_eq!(reader.buffer_position(), xml.len() as u64);
             }
 
             #[test]
             fn elements_root() {
-                let err = from_str::<$mixed>(
-                    // Comment for prevent unnecessary formatting - we use the same style in all tests
-                    r#"<root float="42"><string>answer</string><root"#,
-                )
-                .expect_err("should be Err");
+                // Comment for prevent unnecessary formatting - we use the same style in all tests
+                let xml = r#"<root float="42"><string>answer</string><root"#;
+                let mut de = Deserializer::from_str(xml);
+                let err = <$mixed>::deserialize(&mut de).expect_err("should be Err");
                 match err {
-                    // TODO: add error position to errors and check it here
-                    // Related: https://github.com/tafia/quick-xml/issues/625
                     DeError::InvalidXml(Error::Syntax(SyntaxError::UnclosedTag)) => (),
                     _ => panic!(
                         "Expected `Err(InvalidXml(Syntax(UnclosedTag)))`, but got `{:?}`",
                         err
                     ),
                 }
+                // The unclosed tag is the second `<root`, not the first.
+                let reader = de.get_ref().get_ref();
+                let expected = xml.rfind("<root").expect("test fixture contains `<root`");
+                assert_eq!(reader.error_position(), expected as u64);
+                assert_eq!(reader.buffer_position(), xml.len() as u64);
             }
 
             #[test]
             fn elements_child() {
-                let err = from_str::<$mixed>(
-                    // Comment for prevent unnecessary formatting - we use the same style in all tests
-                    r#"<root float="42"><string>answer</string"#,
-                )
-                .expect_err("should be Err");
+                // Comment for prevent unnecessary formatting - we use the same style in all tests
+                let xml = r#"<root float="42"><string>answer</string"#;
+                let mut de = Deserializer::from_str(xml);
+                let err = <$mixed>::deserialize(&mut de).expect_err("should be Err");
                 match err {
-                    // TODO: add error position to errors and check it here
-                    // Related: https://github.com/tafia/quick-xml/issues/625
                     DeError::InvalidXml(Error::Syntax(SyntaxError::UnclosedTag)) => (),
                     _ => panic!(
                         "Expected `Err(InvalidXml(Syntax(UnclosedTag)))`, but got `{:?}`",
                         err
                     ),
                 }
+                // The unclosed tag is the truncated `</string` closing tag.
+                let reader = de.get_ref().get_ref();
+                let expected = xml
+                    .rfind("</string")
+                    .expect("test fixture contains `</string`");
+                assert_eq!(reader.error_position(), expected as u64);
+                assert_eq!(reader.buffer_position(), xml.len() as u64);
             }
         }
     };
@@ -595,7 +602,6 @@ mod flatten_struct {
     use super::*;
 
     #[test]
-    #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
     fn elements() {
         #[derive(Debug, Deserialize, PartialEq)]
         struct Struct {
@@ -606,7 +612,12 @@ mod flatten_struct {
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct Nested {
-            //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+            // Kept as `String` rather than `f64`: `#[serde(flatten)]` routes
+            // through `deserialize_any`, which surfaces a text-only element as
+            // its string content but has no way to know it should reparse that
+            // text as an `f64` (serde-rs/serde#1183). A `String` field accepts
+            // the value; an `f64` field could not be recovered from the buffered
+            // string.
             float: String,
         }
 
@@ -636,7 +647,12 @@ mod flatten_struct {
 
         #[derive(Debug, Deserialize, PartialEq)]
         struct Nested {
-            //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+            // Kept as `String` rather than `f64`: `#[serde(flatten)]` routes
+            // through `deserialize_any` regardless of the field's declared
+            // type or whether the source is an attribute or an element, so it
+            // always sees a string here too. Confirmed against the real
+            // upstream `quick-xml` 0.41.0 crate, which fails identically.
+            // Blocked on serde-rs/serde#1183, not on anything in this crate.
             #[serde(rename = "@float")]
             float: String,
         }
@@ -1315,4 +1331,50 @@ fn attribute_error_position_is_tag_relative() {
         describe("<!-- padding padding padding --><root a=unquoted/>"),
         "InvalidXml(InvalidAttr(UnquotedValue(7)))"
     );
+}
+
+/// A `$value`-typed primitive field expects the position it occupies to hold
+/// text (or be directly wrapped in one level of tag), not a nested element.
+/// When the parent has other content mapped to that field and the next thing
+/// in the document is itself a tag, deserialization must fail with an ordinary
+/// error rather than panicking.
+#[test]
+fn value_field_rejects_nested_element() {
+    #[derive(Debug, Deserialize)]
+    struct Root {
+        #[serde(rename = "$value")]
+        #[allow(dead_code)]
+        field: i32,
+    }
+
+    match from_str::<Root>("<root><child>1</child></root>") {
+        Err(DeError::UnexpectedStart(tag)) => assert_eq!(tag, b"child"),
+        x => panic!(
+            "Expected `Err(UnexpectedStart(\"child\"))`, but got `{:?}`",
+            x
+        ),
+    }
+}
+
+/// Pins a documented `quick-xml` 0.41 parity limitation: a field with a fixed
+/// name only merges a single run of consecutive text/CDATA content, so text
+/// interrupted by a nested element does not get concatenated into one string
+/// -- it fails with `UnexpectedStart` at the interrupting element, matching
+/// the real upstream `quick-xml` 0.41.0 crate exactly (see
+/// `MapValueDeserializer::read_string` in `src/de/map.rs`).
+#[test]
+fn string_field_rejects_element_interrupting_text_run() {
+    #[derive(Debug, Deserialize)]
+    struct Root {
+        #[allow(dead_code)]
+        tag: String,
+    }
+
+    match from_str::<Root>("<root><tag>before<nested>x</nested>after</tag></root>") {
+        Err(DeError::UnexpectedStart(tag)) => assert_eq!(tag, b"nested"),
+        x => panic!(
+            "Expected `Err(UnexpectedStart(\"nested\"))`, but got `{:?}`",
+            x
+        ),
+    }
 }

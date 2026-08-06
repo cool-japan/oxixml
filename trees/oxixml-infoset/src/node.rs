@@ -3,6 +3,7 @@
 
 use crate::error::XdmError;
 use crate::sequence::Sequence;
+use crate::tree::{Notation, SourcePosition, UnparsedEntity};
 use oxixml_qname::ExpandedName;
 use std::cmp::Ordering;
 use std::fmt;
@@ -195,6 +196,24 @@ pub trait XdmStore: fmt::Debug + Send + Sync {
     /// [XDM 3.1 §5.7](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-idrefs).
     fn is_idref(&self, node: NodeId) -> bool;
 
+    /// Whether a text node's content must be serialized *without* escaping.
+    ///
+    /// This is the data-model side of XSLT's
+    /// [`disable-output-escaping`](https://www.w3.org/TR/xslt-30/#disable-output-escaping)
+    /// attribute: a store that materializes the result of a transformation records the flag on
+    /// the text nodes it builds so that a later copy, a temporary tree, or the serializer can
+    /// still tell that `&lt;` was meant to reach the output as `<`. Every other store — and
+    /// every non-text node — answers `false`, which is why the default implementation says so
+    /// and no existing implementor has to change.
+    ///
+    /// Marked text is not otherwise special: it compares, sorts, and reports its string value
+    /// exactly like any other text node. Only serialization consults the flag, and a serializer
+    /// that cannot honour it (one writing to a data model rather than to characters) is free to
+    /// ignore it.
+    fn is_unescaped_text(&self, _node: NodeId) -> bool {
+        false
+    }
+
     /// The root of the tree `node` belongs to.
     ///
     /// The default implementation walks the parent chain, which is correct for every store;
@@ -205,6 +224,58 @@ pub trait XdmStore: fmt::Debug + Send + Sync {
             current = parent;
         }
         current
+    }
+
+    /// The unparsed (`NDATA`) general entity `name`, when `node` is a document node whose DTD
+    /// declared one.
+    ///
+    /// [XDM 3.1 §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode) makes
+    /// `unparsed-entities` an accessor of the *document* node, so an implementation returns
+    /// `None` for every other kind of node — which is what lets `fn:unparsed-entity-uri`
+    /// distinguish "no such entity" from "not rooted at a document".
+    ///
+    /// The default implementation reports a store that retains no DTD.
+    fn unparsed_entity(&self, node: NodeId, name: &str) -> Option<UnparsedEntity> {
+        let _ = (node, name);
+        None
+    }
+
+    /// The names of every unparsed entity `node` carries, in a stable order.
+    ///
+    /// The default implementation reports a store that retains no DTD.
+    fn unparsed_entity_names(&self, node: NodeId) -> Vec<String> {
+        let _ = node;
+        Vec::new()
+    }
+
+    /// The notation `name`, when `node` is a document node whose DTD declared one.
+    ///
+    /// The default implementation reports a store that retains no DTD.
+    fn notation(&self, node: NodeId, name: &str) -> Option<Notation> {
+        let _ = (node, name);
+        None
+    }
+
+    /// The names of every notation `node` carries, in a stable order.
+    ///
+    /// The default implementation reports a store that retains no DTD.
+    fn notation_names(&self, node: NodeId) -> Vec<String> {
+        let _ = node;
+        Vec::new()
+    }
+
+    /// Where `node` began in the text the tree was parsed from.
+    ///
+    /// This is diagnostic information rather than a property of the data model: a host language
+    /// that reports where in a source module something went wrong needs it, and nothing else does.
+    /// A store therefore only ever answers `Some` when it was explicitly asked to keep the
+    /// coordinates — [`ParseOptions::record_source_positions`](crate::ParseOptions::record_source_positions)
+    /// is how [`Tree`](crate::Tree) is asked — and a store built from anything but source text
+    /// (the result of a transformation, a constructed sequence) has none to give. That is why the
+    /// default implementation says `None` and no existing implementor has to change.
+    fn source_position(&self, node: NodeId) -> Option<SourcePosition> {
+        let _ = node;
+        None
     }
 }
 
@@ -411,6 +482,33 @@ pub trait XdmNode {
 
     /// The root of the node's tree.
     fn root(&self) -> NodeRef;
+
+    /// The unparsed (`NDATA`) general entity `name` declared by this document's DTD.
+    ///
+    /// `unparsed-entities` is a property of the *document* node
+    /// ([XDM 3.1 §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode)), so this is
+    /// `None` on every other kind of node — call it on
+    /// [`root`](XdmNode::root) to ask the question `fn:unparsed-entity-uri` asks.
+    fn unparsed_entity(&self, name: &str) -> Option<UnparsedEntity>;
+
+    /// The names of every unparsed entity this document declares, in a stable order.
+    fn unparsed_entity_names(&self) -> Vec<String>;
+
+    /// The notation `name` declared by this document's DTD, on the same terms as
+    /// [`unparsed_entity`](XdmNode::unparsed_entity).
+    fn notation(&self, name: &str) -> Option<Notation>;
+
+    /// The names of every notation this document declares, in a stable order.
+    fn notation_names(&self) -> Vec<String>;
+
+    /// Where this node began in the text its tree was parsed from, when the tree was asked to
+    /// record source positions.
+    ///
+    /// `None` whenever the coordinates were not kept: for a tree parsed without
+    /// [`ParseOptions::record_source_positions`](crate::ParseOptions::record_source_positions),
+    /// for a tree that was built rather than parsed, and for the node kinds a parse records
+    /// nothing for — see [`SourcePosition`].
+    fn source_position(&self) -> Option<SourcePosition>;
 }
 
 impl XdmNode for NodeRef {
@@ -488,6 +586,26 @@ impl XdmNode for NodeRef {
 
     fn root(&self) -> NodeRef {
         self.sibling_handle(self.store.root(self.id))
+    }
+
+    fn unparsed_entity(&self, name: &str) -> Option<UnparsedEntity> {
+        self.store.unparsed_entity(self.id, name)
+    }
+
+    fn unparsed_entity_names(&self) -> Vec<String> {
+        self.store.unparsed_entity_names(self.id)
+    }
+
+    fn notation(&self, name: &str) -> Option<Notation> {
+        self.store.notation(self.id, name)
+    }
+
+    fn notation_names(&self) -> Vec<String> {
+        self.store.notation_names(self.id)
+    }
+
+    fn source_position(&self) -> Option<SourcePosition> {
+        self.store.source_position(self.id)
     }
 }
 

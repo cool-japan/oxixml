@@ -79,13 +79,16 @@ const PUBLICID_URN_PREFIX: &str = "urn:publicid:";
 #[must_use]
 pub(crate) fn unwrap_publicid(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.len() < PUBLICID_URN_PREFIX.len() {
-        return None;
-    }
-    let (scheme, rest) = trimmed.split_at(PUBLICID_URN_PREFIX.len());
+    // `get` returns `None` both when `trimmed` is shorter than the prefix and
+    // when the prefix's length lands inside a multi-byte character, so this
+    // can never panic the way a bare `split_at` would on arbitrary input.
+    let scheme = trimmed.get(..PUBLICID_URN_PREFIX.len())?;
     if !scheme.eq_ignore_ascii_case(PUBLICID_URN_PREFIX) {
         return None;
     }
+    // Safe: `scheme` above only exists when `PUBLICID_URN_PREFIX.len()` is a
+    // valid char boundary of `trimmed`.
+    let rest = &trimmed[PUBLICID_URN_PREFIX.len()..];
     let mut substituted = String::with_capacity(rest.len());
     for ch in rest.chars() {
         match ch {
@@ -146,7 +149,27 @@ pub(crate) fn normalize_public_id(value: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{normalize_public_id, normalize_uri_ref};
+    use super::{normalize_public_id, normalize_uri_ref, unwrap_publicid};
+
+    #[test]
+    fn unwrap_publicid_does_not_panic_on_a_multibyte_char_straddling_the_prefix_boundary() {
+        // 12 ASCII bytes of the prefix (missing its trailing `:`) immediately
+        // followed by `\u{20AC}` (`€`, 3 bytes in UTF-8, occupying bytes
+        // 12..15) — byte offset 13 (`PUBLICID_URN_PREFIX.len()`) lands inside
+        // that character rather than on a boundary.
+        assert_eq!(
+            unwrap_publicid("urn:publicid\u{20ac}rest-of-the-system-id"),
+            None
+        );
+        // A handful of other multi-byte characters at, before, and after the
+        // same offset, so the boundary check is exercised on both sides.
+        assert_eq!(unwrap_publicid("urn:publici\u{20ac}d:rest"), None);
+        assert_eq!(unwrap_publicid("urn:public\u{20ac}id:rest"), None);
+        assert_eq!(unwrap_publicid("\u{20ac}"), None);
+        assert_eq!(unwrap_publicid(""), None);
+        // The exact-length ASCII prefix with nothing after it still unwraps.
+        assert_eq!(unwrap_publicid("urn:publicid:"), Some(String::new()));
+    }
 
     #[test]
     fn uri_ref_escapes_space_and_leaves_hash_percent() {

@@ -479,36 +479,40 @@ impl From<NamedOrBlankNode> for TermPattern {
     }
 }
 
-impl From<Term> for TermPattern {
+/// Converts a [`Term`] into a [`TermPattern`].
+///
+/// This is fallible — rather than the `From` every other lossless conversion in this file
+/// implements — because a `Term::Triple` value has no lossless `TermPattern` representation
+/// unless this crate's own `sparql-12` feature is enabled: see the `Err` arm below. Every other
+/// `Term` variant always converts, so matching on `Ok`/`Err` is only ever meaningful once
+/// `sparql-12` is off and the input might hold a triple term (reachable through
+/// `oxixml-model/rdf-12`, see below).
+impl TryFrom<Term> for TermPattern {
+    type Error = ();
+
     #[inline]
-    fn from(term: Term) -> Self {
+    fn try_from(term: Term) -> Result<Self, Self::Error> {
         match term {
-            Term::NamedNode(node) => node.into(),
-            Term::BlankNode(node) => node.into(),
-            Term::Literal(literal) => literal.into(),
+            Term::NamedNode(node) => Ok(node.into()),
+            Term::BlankNode(node) => Ok(node.into()),
+            Term::Literal(literal) => Ok(literal.into()),
             #[cfg(feature = "sparql-12")]
-            Term::Triple(t) => TriplePattern::from(*t).into(),
+            Term::Triple(t) => Ok(TriplePattern::try_from(*t)?.into()),
             // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12`
             // feature, which any other crate of the build may switch on through Cargo feature
             // unification even when this crate's `sparql-12` feature is off. Without this arm the
-            // match would then stop being exhaustive and the crate would fail to compile. Unlike
-            // the other conversions in this file this is an infallible `From`, and `TermPattern`'s
-            // own `Triple` variant is *also* gated on this crate's `sparql-12` (no unification risk
-            // for it specifically), so there is no lossless `TermPattern` value to fall back to in
-            // this build configuration. Every internal call site of `TermPattern::from`/`.into()`
-            // in this workspace only ever passes a `Variable`/`BlankNode`/`NamedNode`/`Literal`/
-            // `TriplePattern` (parser code building `TermPattern`s from parsed syntax, which never
-            // holds a bare `Term`), so this is unreachable in practice; it is public API surface
-            // for external callers only.
+            // match would then stop being exhaustive and the crate would fail to compile.
+            // `TermPattern`'s own `Triple` variant is *also* gated on this crate's `sparql-12` (no
+            // unification risk for it specifically), so there is no lossless `TermPattern` value
+            // to represent a triple term in this build configuration — reported as `Err`, exactly
+            // like `TryFrom<Term> for GroundTerm` above already treats the structurally analogous
+            // `Term::BlankNode` case for `GroundTerm` (which likewise cannot represent every
+            // `Term`).
             #[allow(
                 unreachable_patterns,
                 reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build without this crate's own sparql-12; there is no lossless TermPattern for a triple term in that configuration"
             )]
-            _ => unreachable!(
-                "a Term::Triple value requires this crate's `sparql-12` feature (which implies \
-                 `oxixml-model/rdf-12`) to convert into a TermPattern; enable it wherever RDF 1.2 \
-                 triple terms may reach this conversion"
-            ),
+            _ => Err(()),
         }
     }
 }
@@ -789,14 +793,16 @@ impl fmt::Display for TriplePattern {
     }
 }
 
-impl From<Triple> for TriplePattern {
+impl TryFrom<Triple> for TriplePattern {
+    type Error = ();
+
     #[inline]
-    fn from(triple: Triple) -> Self {
-        Self {
+    fn try_from(triple: Triple) -> Result<Self, Self::Error> {
+        Ok(Self {
             subject: triple.subject.into(),
             predicate: triple.predicate.into(),
-            object: triple.object.into(),
-        }
+            object: triple.object.try_into()?,
+        })
     }
 }
 

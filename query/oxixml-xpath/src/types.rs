@@ -19,9 +19,13 @@
 //!   `element(a, xs:string)` does not;
 //! * `schema-element(N)` and `schema-attribute(N)` match a node whose name is `N`, since without
 //!   a schema there are no substitution groups to widen the test with;
-//! * a *typed function test* (`function(xs:integer) as xs:integer`) checks arity only, because
-//!   a function item is a closure and carries no signature.
+//! * a *typed function test* (`function(xs:integer) as xs:integer`) is exact for an item that
+//!   declares a signature — an inline function, and a reference to a built-in whose signature
+//!   [`oxixml_fn::signature`] records — and falls back to comparing arity alone for one that
+//!   does not, since a function item is otherwise an opaque closure. The families that still
+//!   declare nothing are the higher-order, resource and `math:` built-ins.
 
+use crate::context::StaticContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{
@@ -175,7 +179,13 @@ impl KindTest {
                 node.node_kind() == NodeKind::Element
                     && name_matches(node, name.as_ref())
                     && type_matches(node, type_name.as_ref())
-                    && (*nillable || node.nilled() != Some(true))
+                    // The trailing `?` belongs to the type half of the test, and so does the
+                    // rule it relaxes: XPath 3.1 §2.5.5.3 excludes a nilled element from
+                    // `element(N, T)` but not from `element()`, `element(*)` or `element(N)`,
+                    // which "match any single element node, regardless of its name or type
+                    // annotation". A tree that was never validated has no nilled element in it
+                    // either way.
+                    && (type_name.is_none() || *nillable || node.nilled() != Some(true))
             }
             Self::Attribute { name, type_name } => {
                 node.node_kind() == NodeKind::Attribute
@@ -329,7 +339,8 @@ pub enum ItemType {
     Kind(KindTest),
     /// `function(*)`
     AnyFunction,
-    /// `function(T, …) as R`. Only the arity is checked — see the module documentation.
+    /// `function(T, …) as R`, judged against the item's declared signature when it has one and
+    /// on arity alone when it has not — see the module documentation.
     TypedFunction {
         /// The declared parameter types.
         parameters: Vec<SequenceType>,
@@ -430,6 +441,12 @@ impl ItemType {
             (Self::Atomic(actual), Self::Atomic(required)) => actual.is_derived_from(*required),
             (Self::Numeric, Self::Numeric) => true,
             (Self::Atomic(actual), Self::Numeric) => actual.is_numeric(),
+            // `xs:numeric` is the union of xs:double, xs:float and xs:decimal, whose only common
+            // atomic supertype is xs:anyAtomicType — so it is a subtype of that, and of nothing
+            // narrower. Without this a `function(xs:anyAtomicType) as R` is wrongly judged not to
+            // subsume a `function(xs:numeric) as R`, since the parameter check runs `xs:numeric`
+            // against `xs:anyAtomicType` contravariantly.
+            (Self::Numeric, Self::Atomic(required)) => *required == AtomicType::AnyAtomicType,
             (Self::Kind(actual), Self::Kind(required)) => actual.is_subtype_of(required),
             (
                 Self::AnyFunction
@@ -498,13 +515,126 @@ impl ItemType {
 }
 
 impl KindTest {
-    /// Whether every node this test selects is also selected by `required`.
+    /// Whether every node this test selects is also selected by `required` — the kind-test half
+    /// of the `subtype-itemtype` judgement of [XPath 3.1
+    /// §2.5.6.2](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
     ///
-    /// Only the containments this engine can decide without a schema are reported: the same
-    /// test, and any test inside `node()`.
+    /// The specification's list is followed literally, including its two asymmetries. A test that
+    /// names no type is *not* a subtype of one that does, however general that type is — so
+    /// `element(e)` is not a subtype of `element(e, xs:anyType)` — while `element()` and
+    /// `element(*)`, which name neither a name nor a type, subsume every element test there is.
+    /// xslt30 `higher-order-functions-034` gates all eight combinations of that at once.
+    ///
+    /// Two relations need a schema and so are answered conservatively: `schema-element(N)` and
+    /// `schema-attribute(N)` are judged subtypes of themselves alone, since deciding anything
+    /// more asks which declarations are in a substitution group.
     #[must_use]
     pub fn is_subtype_of(&self, required: &Self) -> bool {
-        matches!(required, Self::AnyKind) || self == required
+        match (self, required) {
+            // `node()` selects every node, so every test is a subtype of it — and, being the
+            // only test that selects nodes of every kind, it is a subtype of nothing else. (That
+            // second half is the fallback's doing: `node()` equals no other test.)
+            (_, Self::AnyKind) => true,
+            // `document-node()` subsumes every document test; a constrained one is decided by
+            // the test its element child must satisfy.
+            (Self::Document(_), Self::Document(None)) => true,
+            (Self::Document(Some(actual)), Self::Document(Some(required))) => {
+                actual.is_subtype_of(required)
+            }
+            // `processing-instruction()` subsumes the targeted form; two targeted tests are
+            // related only when they name the same target.
+            (Self::ProcessingInstruction(_), Self::ProcessingInstruction(None)) => true,
+            // `element()`/`element(*)` and `attribute()`/`attribute(*)` subsume every test of
+            // their own kind. A schema test is not one of them: `schema-element(N)` is a
+            // `SchemaElementTest`, not an `ElementTest`, and the specification relates it to
+            // nothing else.
+            (
+                Self::Element { .. },
+                Self::Element {
+                    name: None,
+                    type_name: None,
+                    ..
+                },
+            )
+            | (
+                Self::Attribute { .. },
+                Self::Attribute {
+                    name: None,
+                    type_name: None,
+                },
+            ) => true,
+            (
+                Self::Element {
+                    name: actual,
+                    type_name: None,
+                    ..
+                },
+                Self::Element {
+                    name: required @ Some(_),
+                    type_name: None,
+                    ..
+                },
+            )
+            | (
+                Self::Attribute {
+                    name: actual,
+                    type_name: None,
+                },
+                Self::Attribute {
+                    name: required @ Some(_),
+                    type_name: None,
+                },
+            ) => actual == required,
+            (
+                Self::Element {
+                    name: actual,
+                    type_name: Some(actual_type),
+                    nillable: actual_nillable,
+                },
+                Self::Element {
+                    name: required,
+                    type_name: Some(required_type),
+                    nillable: required_nillable,
+                },
+            ) => {
+                // `element(N, T)` admits no nilled element, so it is not subsumed by a test that
+                // demands one be admitted; `element(N, T?)` is subsumed by either.
+                (*required_nillable || !*actual_nillable)
+                    && name_subsumes(required.as_ref(), actual.as_ref())
+                    && derives_from(actual_type, required_type)
+            }
+            (
+                Self::Attribute {
+                    name: actual,
+                    type_name: Some(actual_type),
+                },
+                Self::Attribute {
+                    name: required,
+                    type_name: Some(required_type),
+                },
+            ) => {
+                name_subsumes(required.as_ref(), actual.as_ref())
+                    && derives_from(actual_type, required_type)
+            }
+            // Everything left is related only to itself: `text()`, `comment()`,
+            // `namespace-node()`, the two schema tests, one target-naming
+            // `processing-instruction(N)` against another, and every pair of tests over
+            // different node kinds.
+            _ => self == required,
+        }
+    }
+}
+
+/// Whether the name half of a kind test that names a type accepts every name the other does:
+/// `*` (spelled [`None`] here) accepts them all, and any other name only itself.
+///
+/// Only the forms that name a type use this. `element(N)` and `element()` are related by their
+/// own rules, which do not have the wildcard's leniency — `element(e)` is not a subtype of
+/// `element(*, xs:anyType)`, because the latter names a type and the former does not.
+fn name_subsumes(required: Option<&ExpandedName>, actual: Option<&ExpandedName>) -> bool {
+    match required {
+        None => true,
+        Some(required) => actual == Some(required),
     }
 }
 
@@ -639,6 +769,32 @@ pub enum SequenceType {
 }
 
 impl SequenceType {
+    /// Parses a `SequenceType` written in the XPath 3.1 type syntax.
+    ///
+    /// The names inside it — atomic types, element and attribute names, `Q{uri}local` — are
+    /// resolved against `context`, exactly as they would be inside an expression. A host
+    /// language that declares types away from any expression (XQuery's `declare function`,
+    /// `declare variable` and `declare context item`) uses this to obtain the same type this
+    /// engine would have parsed from an `instance of`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{SequenceType, StaticContext};
+    ///
+    /// let declared = SequenceType::parse("xs:integer?", &StaticContext::new())?;
+    /// assert!(declared.admits_the_empty_sequence());
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// `XPST0003` when the text is not a sequence type, `XPST0051` for an unknown atomic type,
+    /// and `XPST0081` for an unbound namespace prefix.
+    pub fn parse(text: &str, context: &StaticContext) -> XPathResult<Self> {
+        crate::parser::parse_type(text, context)
+    }
+
     /// Whether every value of this type is also a value of `other` — the *subtype* relation of
     /// [XPath 3.1 §2.5.6.1](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
     ///
@@ -761,6 +917,52 @@ impl fmt::Display for SingleType {
     }
 }
 
+/// One of the three built-in *list* types, as the target of `cast as` and `castable as`.
+///
+/// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types) casts to a list
+/// type by taking the input's string value, splitting it on white space, and casting each token
+/// to the list's *item* type — so the result is a sequence rather than a single value, which is
+/// why it cannot be carried by a [`SingleType`]. `xs:IDREFS`, `xs:NMTOKENS` and `xs:ENTITIES` are
+/// the only ones a processor without a schema has, and each is declared with `minLength = 1`, so
+/// a value that yields no token at all is not in the type.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListType {
+    /// The list's item type: `xs:IDREF`, `xs:NMTOKEN` or `xs:ENTITY`.
+    pub member: AtomicType,
+    /// Whether a trailing `?` allowed the empty sequence as the *input*.
+    pub optional: bool,
+}
+
+impl ListType {
+    /// Builds a list type from its item type.
+    #[must_use]
+    pub const fn new(member: AtomicType, optional: bool) -> Self {
+        Self { member, optional }
+    }
+
+    /// The list type's own name, as XML Schema spells it.
+    #[must_use]
+    pub const fn local_name(&self) -> &'static str {
+        match self.member {
+            AtomicType::Idref => "IDREFS",
+            AtomicType::Nmtoken => "NMTOKENS",
+            AtomicType::Entity => "ENTITIES",
+            // No other list type is built in, and the parser builds no other member.
+            _ => "anySimpleType",
+        }
+    }
+}
+
+impl fmt::Display for ListType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "xs:{}", self.local_name())?;
+        if self.optional {
+            f.write_str("?")?;
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +1010,32 @@ mod tests {
         assert!(map_type.is_subtype_of(&ItemType::AnyFunction));
         assert!(!map_type.is_subtype_of(&string_to_item));
         assert!(!ItemType::AnyMap.is_subtype_of(&map_type));
+    }
+
+    /// `xs:numeric` spans xs:double, xs:float and xs:decimal, so its only atomic supertype is
+    /// `xs:anyAtomicType`. The subtyping relation must reflect that, including through a function
+    /// signature's contravariant parameter position.
+    #[test]
+    fn numeric_is_a_subtype_of_any_atomic_type() {
+        assert!(ItemType::Numeric.is_subtype_of(&ItemType::Atomic(AtomicType::AnyAtomicType)));
+        assert!(ItemType::Numeric.is_subtype_of(&ItemType::Numeric));
+        assert!(ItemType::Numeric.is_subtype_of(&ItemType::Item));
+        // But not of any narrower atomic type.
+        assert!(!ItemType::Numeric.is_subtype_of(&ItemType::Atomic(AtomicType::Double)));
+        assert!(!ItemType::Numeric.is_subtype_of(&ItemType::Atomic(AtomicType::Decimal)));
+
+        // A function taking xs:anyAtomicType therefore subsumes one taking xs:numeric.
+        let one = |item_type: ItemType| SequenceType::new(item_type, Occurrence::One);
+        let takes_any = ItemType::TypedFunction {
+            parameters: vec![one(ItemType::Atomic(AtomicType::AnyAtomicType))],
+            result: Box::new(one(ItemType::Item)),
+        };
+        let takes_numeric = ItemType::TypedFunction {
+            parameters: vec![one(ItemType::Numeric)],
+            result: Box::new(one(ItemType::Item)),
+        };
+        assert!(takes_any.is_subtype_of(&takes_numeric));
+        assert!(!takes_numeric.is_subtype_of(&takes_any));
     }
 
     #[test]
@@ -880,6 +1108,157 @@ mod tests {
             })))
             .matches(&tree.root())
         );
+        Ok(())
+    }
+
+    /// xslt30 `higher-order-functions-034`, whole. A stylesheet function declared
+    /// `as element(e)?` is tested against eight result types with `instance of`, and the case
+    /// records the answer to each; the parameter types are held fixed so that only the result
+    /// relation moves. Rows six to eight are the ones worth keeping: a test that names no type
+    /// is not a subtype of one that does, however general.
+    #[test]
+    fn a_declared_result_type_answers_the_suites_eight_instance_of_tests() -> XPathResult<()> {
+        let context = StaticContext::new();
+        let declared =
+            SequenceType::parse("function(xs:long, xs:NCName) as element(e)?", &context)?;
+        for (required, expected) in [
+            ("element()", false),
+            ("element()+", false),
+            ("element()?", true),
+            ("element()*", true),
+            ("element(e)*", true),
+            ("element(e, xs:anyType)*", false),
+            ("element(*, xs:anyType)?", false),
+            ("element(*, xs:untyped)?", false),
+        ] {
+            let text = format!("function(xs:long, xs:NCName) as {required}");
+            let required_type = SequenceType::parse(&text, &context)?;
+            assert_eq!(
+                declared.is_subtype_of(&required_type),
+                expected,
+                "`local:f#2 instance of {text}`"
+            );
+        }
+        Ok(())
+    }
+
+    /// The rest of XPath 3.1 §2.5.6.2's kind-test list, one assertion per rule.
+    #[test]
+    fn kind_tests_relate_the_way_the_specification_lists() -> XPathResult<()> {
+        let context = StaticContext::new();
+        let related = |actual: &str, required: &str| -> XPathResult<bool> {
+            Ok(SequenceType::parse(actual, &context)?
+                .is_subtype_of(&SequenceType::parse(required, &context)?))
+        };
+        for (actual, required) in [
+            // `node()` subsumes every kind test, and only itself is a supertype of it.
+            ("element(e)", "node()"),
+            ("namespace-node()", "node()"),
+            ("node()", "node()"),
+            // A named or typed attribute test against the unnamed one, and by name.
+            ("attribute(a)", "attribute()"),
+            ("attribute(a, xs:string)", "attribute(*)"),
+            ("attribute(a)", "attribute(a)"),
+            ("attribute(a, xs:integer)", "attribute(a, xs:decimal)"),
+            ("attribute(a, xs:integer)", "attribute(*, xs:decimal)"),
+            // A nilled-tolerant element test is subsumed by another that tolerates one; a strict
+            // test is subsumed by either.
+            ("element(e, xs:integer?)", "element(*, xs:decimal?)"),
+            ("element(e, xs:integer)", "element(e, xs:decimal?)"),
+            // The document and processing-instruction forms.
+            ("document-node(element(e))", "document-node()"),
+            ("document-node(element(e))", "document-node(element())"),
+            ("processing-instruction(p)", "processing-instruction()"),
+            ("processing-instruction(p)", "processing-instruction(p)"),
+        ] {
+            assert!(related(actual, required)?, "`{actual}` is a `{required}`");
+        }
+        for (actual, required) in [
+            ("node()", "element()"),
+            ("node()", "text()"),
+            ("element(e)", "attribute(e)"),
+            ("text()", "comment()"),
+            ("element()", "element(e)"),
+            ("attribute()", "attribute(a)"),
+            ("attribute(b)", "attribute(a)"),
+            ("attribute(a, xs:decimal)", "attribute(a, xs:integer)"),
+            ("attribute(a, xs:string)", "attribute(b, xs:string)"),
+            // The nilled-tolerant test admits elements the strict one does not.
+            ("element(e, xs:integer?)", "element(e, xs:integer)"),
+            ("document-node(element(e))", "document-node(element(f))"),
+            ("document-node()", "document-node(element(e))"),
+            ("processing-instruction()", "processing-instruction(p)"),
+            ("processing-instruction(q)", "processing-instruction(p)"),
+        ] {
+            assert!(!related(actual, required)?, "`{actual}` is no `{required}`");
+        }
+
+        // The two schema tests are built rather than parsed — this processor imports no schema,
+        // so it rejects the syntax outright — and a substitution group is exactly what deciding
+        // anything more about them would need. Each is a subtype of itself, of `node()`, and of
+        // nothing else: an `ElementTest` is what `element()` subsumes, and a
+        // `SchemaElementTest` is not one.
+        let name = |local: &str| ExpandedName::new(None::<String>, local);
+        let any_element = KindTest::Element {
+            name: None,
+            type_name: None,
+            nillable: false,
+        };
+        assert!(
+            KindTest::SchemaElement(name("e")).is_subtype_of(&KindTest::SchemaElement(name("e")))
+        );
+        assert!(KindTest::SchemaElement(name("e")).is_subtype_of(&KindTest::AnyKind));
+        assert!(
+            !KindTest::SchemaElement(name("e")).is_subtype_of(&KindTest::SchemaElement(name("f")))
+        );
+        assert!(!KindTest::SchemaElement(name("e")).is_subtype_of(&any_element));
+        assert!(!any_element.is_subtype_of(&KindTest::SchemaElement(name("e"))));
+        assert!(
+            KindTest::SchemaAttribute(name("a"))
+                .is_subtype_of(&KindTest::SchemaAttribute(name("a")))
+        );
+        assert!(
+            !KindTest::SchemaAttribute(name("a")).is_subtype_of(&KindTest::Attribute {
+                name: None,
+                type_name: None,
+            })
+        );
+        Ok(())
+    }
+
+    /// XPath 3.1 §2.5.5.3: `element()`, `element(*)` and `element(N)` "match any single element
+    /// node, regardless of its name or type annotation" — a nilled element included. Only a test
+    /// that names a type excludes one, and only without the trailing `?`.
+    #[test]
+    fn a_nilled_element_is_excluded_only_by_a_test_that_names_a_type() -> XPathResult<()> {
+        let mut builder = oxixml_infoset::TreeBuilder::new();
+        builder.start_annotated_element(
+            ExpandedName::new(None::<String>, "e"),
+            oxixml_infoset::Annotation {
+                nilled: Some(true),
+                ..oxixml_infoset::Annotation::default()
+            },
+        )?;
+        builder.end_element()?;
+        let tree = builder.build()?;
+        let element = tree.document_element().expect("a document element");
+        assert_eq!(element.nilled(), Some(true));
+
+        let context = StaticContext::new();
+        for (test, expected) in [
+            ("element()", true),
+            ("element(*)", true),
+            ("element(e)", true),
+            ("element(*, xs:anyType?)", true),
+            ("element(*, xs:anyType)", false),
+            ("element(e, xs:untyped)", false),
+        ] {
+            assert_eq!(
+                SequenceType::parse(test, &context)?.matches(&XpathValue::from(element.clone())),
+                expected,
+                "`{test}`"
+            );
+        }
         Ok(())
     }
 

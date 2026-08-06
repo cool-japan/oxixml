@@ -6,7 +6,7 @@
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 use oxixml_infoset::{
-    Axis, ExpandedName, NodeKind, NodeRef, TreeBuilder, XdmError, XdmNode, axis_nodes,
+    Annotation, Axis, ExpandedName, NodeKind, NodeRef, TreeBuilder, XdmError, XdmNode, axis_nodes,
     descendant_or_self, is_ancestor_of, sort_document_order,
 };
 use oxixml_qname::XML_NAMESPACE;
@@ -14,8 +14,12 @@ use oxixml_qname::XML_NAMESPACE;
 /// [`fn:name`](https://www.w3.org/TR/xpath-functions-31/#func-name): the node's name in its
 /// lexical `QName` form, or the zero-length string for a node with no name.
 ///
-/// The prefix is the one the node's own `ExpandedName` cannot carry, so this reports the
-/// *lexical* name by looking the namespace up among the element's in-scope bindings.
+/// F&O 3.1 §14.1.2 defines this as `string(node-name($arg))`, and XDM 3.1 §5.4 makes a node
+/// name a *triple* whose third component is the prefix the name was written with. So the
+/// node's own prefix is what this reports whenever the name carries one — a computed attribute
+/// named `QName('urn:example', 'p:foo')` is `p:foo` even with no parent to look anything up in,
+/// and even where an ancestor happens to bind `p` to a different namespace. Only a name that
+/// retained no prefix falls back to the in-scope bindings of the element the name belongs to.
 ///
 /// # Examples
 ///
@@ -38,6 +42,9 @@ pub fn name(node: &NodeRef) -> String {
     let Some(namespace) = expanded.namespace() else {
         return expanded.local_name().to_owned();
     };
+    if let Some(prefix) = expanded.prefix() {
+        return format!("{prefix}:{}", expanded.local_name());
+    }
     if namespace == XML_NAMESPACE {
         return format!("xml:{}", expanded.local_name());
     }
@@ -254,7 +261,19 @@ fn path_step(node: &NodeRef) -> String {
                 format!("@Q{{{namespace}}}{local}")
             }
         }
-        NodeKind::Namespace => format!("namespace::{local}"),
+        // F&O 3.1 §14.7.1: a namespace node's step is `namespace::<prefix>`, but the node that
+        // binds the *default* namespace has no name to spell, and the specification gives it a
+        // predicate instead of a name test (QT3 `path013`).
+        NodeKind::Namespace => {
+            if local.is_empty() {
+                format!(
+                    "namespace::*[Q{{{}}}local-name()=\"\"]",
+                    oxixml_fn_namespace()
+                )
+            } else {
+                format!("namespace::{local}")
+            }
+        }
         NodeKind::Text => format!("text()[{}]", sibling_position(node)),
         NodeKind::Comment => format!("comment()[{}]", sibling_position(node)),
         NodeKind::ProcessingInstruction => {
@@ -319,11 +338,19 @@ pub fn outermost(nodes: &[NodeRef]) -> Vec<NodeRef> {
 }
 
 /// Splits an `fn:id` argument into whitespace-separated `xs:ID` tokens.
+///
+/// [F&O 3.1 §14.5.1](https://www.w3.org/TR/xpath-functions-31/#func-id) reads each string in the
+/// argument "as a whitespace-separated sequence of tokens", which is the `xs:IDREFS` list
+/// separator: XML's four characters — space, tab, carriage return and line feed — and no others.
+/// Every other character Unicode calls white space, the no-break space among them, stays inside
+/// the token it appears in, where it makes that token no `xs:ID` and so a candidate that matches
+/// nothing.
 #[must_use]
 pub fn id_tokens(values: &[String]) -> Vec<String> {
     values
         .iter()
-        .flat_map(|value| value.split_whitespace())
+        .flat_map(|value| value.split(oxixml_text::ws::is_xml_ws))
+        .filter(|token| !token.is_empty())
         .map(str::to_owned)
         .collect()
 }
@@ -372,24 +399,51 @@ pub fn element_with_id(values: &[String], node: &NodeRef) -> FnResult<Vec<NodeRe
 }
 
 /// [`fn:idref`](https://www.w3.org/TR/xpath-functions-31/#func-idref): the nodes of `node`'s tree
-/// whose `xs:IDREF` or `xs:IDREFS` value contains one of the supplied tokens.
+/// whose `xs:IDREF` or `xs:IDREFS` value contains one of the supplied candidate values.
+///
+/// The argument is *not* tokenized. [F&O 3.1
+/// §14.5.3](https://www.w3.org/TR/xpath-functions-31/#func-idref) reserves the whitespace
+/// tokenization of [`id`] for `fn:id` alone: here each string in `values` is one candidate IDREF
+/// value in its own right. A candidate that could not be an IDREF at all — one holding
+/// whitespace, or the empty string — therefore matches nothing, because the values it is compared
+/// against are the individual whitespace-separated tokens of a node's `xs:IDREFS` value and every
+/// one of those is a non-empty name.
 ///
 /// # Errors
 ///
 /// [`FnErrorCode::Fodc0001`] when `node` is not in a tree whose root is a document node.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_fn::nodes::idref;
+/// use oxixml_infoset::{Tree, XdmNode};
+///
+/// let tree = Tree::parse_str(
+///     "<!DOCTYPE r [<!ELEMENT r (a*)><!ELEMENT a EMPTY>\
+///      <!ATTLIST a id ID #REQUIRED><!ATTLIST a ref IDREFS #IMPLIED>]>\
+///      <r><a id='x'/><a id='y' ref='x z'/></r>",
+/// )?;
+/// let root = tree.document_element().expect("a document element");
+///
+/// // `ref='x z'` holds the token `x`, so its attribute node is the answer …
+/// assert_eq!(idref(&["x".to_owned()], &root)?.len(), 1);
+/// // … but `"x z"` as a whole is not an IDREF value, and matches nothing.
+/// assert!(idref(&["x z".to_owned()], &root)?.is_empty());
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
 pub fn idref(values: &[String], node: &NodeRef) -> FnResult<Vec<NodeRef>> {
-    let tokens = id_tokens(values);
     let root = require_document_root(node, "fn:idref")?;
     let mut found = Vec::new();
     for element in descendant_or_self(&root) {
         if element.node_kind() != NodeKind::Element {
             continue;
         }
-        if element.is_idref() && references(&element.string_value(), &tokens) {
+        if element.is_idref() && references(&element.string_value(), values) {
             found.push(element.clone());
         }
         for attribute in axis_nodes(&element, Axis::Attribute) {
-            if attribute.is_idref() && references(&attribute.string_value(), &tokens) {
+            if attribute.is_idref() && references(&attribute.string_value(), values) {
                 found.push(attribute);
             }
         }
@@ -410,10 +464,18 @@ fn element_has_id(element: &NodeRef, tokens: &[String]) -> bool {
     })
 }
 
-fn references(value: &str, tokens: &[String]) -> bool {
+/// Whether the `xs:IDREF`/`xs:IDREFS` string `value` holds a reference equal to one of the
+/// `candidates`.
+///
+/// An `xs:IDREFS` value is a list, and a list is separated by XML's four whitespace characters
+/// and no others — the same rule [`id_tokens`] states, and for the same reason: splitting on any
+/// other character Unicode calls white space would break a single reference in two and answer
+/// for a document that does not say what the split one says.
+fn references(value: &str, candidates: &[String]) -> bool {
     value
-        .split_whitespace()
-        .any(|reference| tokens.iter().any(|token| token == reference))
+        .split(oxixml_text::ws::is_xml_ws)
+        .filter(|reference| !reference.is_empty())
+        .any(|reference| candidates.iter().any(|candidate| candidate == reference))
 }
 
 fn require_document_root(node: &NodeRef, what: &str) -> FnResult<NodeRef> {
@@ -441,12 +503,13 @@ fn require_document_root(node: &NodeRef, what: &str) -> FnResult<NodeRef> {
 /// # Errors
 ///
 /// [`FnErrorCode::Fodc0006`] when `node` is an [`NodeKind::Attribute`], [`NodeKind::Namespace`]
-/// or [`NodeKind::Text`] node with no parent element supplying it — a node the copy of which
-/// would itself have to be parentless. [`TreeBuilder`] — the general-purpose tree constructor
+/// or [`NodeKind::Text`] node — a node the copy of which would itself have to be parentless,
+/// since `copy_of` carries no parent over. [`TreeBuilder`] — the general-purpose tree constructor
 /// every copy in this crate goes through — always roots what it builds at a document node,
 /// which XDM does not allow a text node to be a direct child of, and which an attribute or a
 /// namespace node never has anyway; every other kind, and every node *nested inside* a larger
-/// copy regardless of its own kind, copies without error.
+/// copy regardless of its own kind, copies without error. [`snapshot`] does carry the parent
+/// over, and so copies all three whenever they have one.
 ///
 /// # Examples
 ///
@@ -473,6 +536,11 @@ pub fn copy_of(node: &NodeRef) -> FnResult<NodeRef> {
         return Err(error);
     }
     let mut builder = TreeBuilder::new();
+    if node.node_kind() == NodeKind::Document {
+        // The copy *is* a document node standing for the same document, so it carries the
+        // document's own properties — see `carry_declarations`.
+        builder.carry_declarations(node)?;
+    }
     copy_subtree(&mut builder, node)?;
     Ok(extract_copy(builder, node.node_kind())?)
 }
@@ -483,9 +551,15 @@ pub fn copy_of(node: &NodeRef) -> FnResult<NodeRef> {
 /// descendants — so that `root()` and the parent axis still work on the result the way they did
 /// on `node` itself.
 ///
+/// Because the ancestors come too, an attribute, namespace or text node that *has* a parent
+/// snapshots successfully here even though [`copy_of`] cannot copy one: the copy is attached to
+/// the copy of that parent, and it is the attached node — not the root of what was built — that
+/// is returned.
+///
 /// # Errors
 ///
-/// As [`copy_of`].
+/// [`FnErrorCode::Fodc0006`] for an attribute, namespace or text node with no parent, whose copy
+/// would itself have to be parentless. See [`copy_of`].
 ///
 /// # Examples
 ///
@@ -524,13 +598,19 @@ pub fn snapshot(node: &NodeRef) -> FnResult<NodeRef> {
     // `node`, a leading `Document` contributes no explicit level of its own — becomes one level
     // of nesting under `TreeBuilder`'s own implicit document; `node` itself is one level deeper
     // still, unless it *is* the document (which never has ancestors, and is `TreeBuilder`'s
-    // implicit root already).
+    // implicit root already) or an attribute or namespace node, which is not a child of the
+    // copied parent element but a property of it and so adds no level at all.
     let element_ancestors = chain[..chain.len() - 1]
         .iter()
         .filter(|ancestor| ancestor.node_kind() == NodeKind::Element)
         .count();
-    let descents = element_ancestors + usize::from(node.node_kind() != NodeKind::Document);
+    let attached = matches!(node.node_kind(), NodeKind::Attribute | NodeKind::Namespace);
+    let descents =
+        element_ancestors + usize::from(!attached && node.node_kind() != NodeKind::Document);
     let mut builder = TreeBuilder::new();
+    // A snapshot keeps the path back to the root, so its root stands for the root of the tree
+    // `node` was taken from — and carries that document node's own properties with it.
+    builder.carry_declarations(node)?;
     copy_ancestor_chain(&mut builder, &chain)?;
     let tree = builder.build()?;
     let mut cursor = tree.root();
@@ -542,23 +622,56 @@ pub fn snapshot(node: &NodeRef) -> FnResult<NodeRef> {
             )
         })?;
     }
+    if attached {
+        return attached_copy(&cursor, node);
+    }
     Ok(cursor)
+}
+
+/// Picks the copy of attribute or namespace node `original` out of `element`, the copy of the
+/// element that owns it.
+///
+/// `open_element_shell` writes every attribute and every namespace binding of an ancestor, so the
+/// copy is already there and only has to be found again — by name. That is enough to identify it:
+/// an element's attribute names are distinct, and the namespaces it reports are the ones *in
+/// scope* on it, where a prefix stands for exactly one URI however many ancestors also bind it
+/// (the default binding being the one whose name is [`None`]).
+fn attached_copy(element: &NodeRef, original: &NodeRef) -> FnResult<NodeRef> {
+    let wanted = original.node_name();
+    let candidates = match original.node_kind() {
+        NodeKind::Attribute => element.attributes(),
+        _ => element.namespaces(),
+    };
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.node_name() == wanted)
+        .ok_or_else(|| {
+            FnError::new(
+                FnErrorCode::Fodc0006,
+                format!(
+                    "the snapshot of a {} node lost it from the copy of its parent element",
+                    original.node_kind()
+                ),
+            )
+        })
 }
 
 /// Whether `copy_of`/`snapshot` can build a copy of `node` at all, given that
 /// [`TreeBuilder`] always roots what it builds at a document node.
 ///
-/// An [`NodeKind::Attribute`] or [`NodeKind::Namespace`] copy would have to be parentless —
-/// neither kind can be a document's or an element's child — and `TreeBuilder` has no way to
-/// build a node with no parent whatsoever. A [`NodeKind::Text`] copy needs *some* element to be
-/// its parent, since XDM does not allow a text node to be a direct child of a document node
-/// either: `snapshot` (`carries_ancestor = true`) supplies one whenever `node` itself has a
-/// parent to carry over, but `copy_of` never carries the original parent over, so a text node's
-/// copy is unsupported there regardless.
+/// Three kinds need an element to belong to. An [`NodeKind::Attribute`] and a
+/// [`NodeKind::Namespace`] node are properties of an element rather than children of anything,
+/// and a [`NodeKind::Text`] node needs *some* element to be its parent because XDM does not allow
+/// a text node to be a direct child of a document node. `snapshot` (`carries_ancestor = true`)
+/// supplies that element whenever `node` itself has a parent to carry over; `copy_of` never
+/// carries the original parent over, so for it all three are unsupported regardless. What is left
+/// in either case — a node of one of those kinds with no parent at all — would have to be copied
+/// as a node with no parent whatsoever, which `TreeBuilder` has no way to build.
 fn standalone_copy_unsupported(node: &NodeRef, carries_ancestor: bool) -> Option<FnError> {
     let blocked = match node.node_kind() {
-        NodeKind::Attribute | NodeKind::Namespace => true,
-        NodeKind::Text => !(carries_ancestor && node.parent().is_some()),
+        NodeKind::Attribute | NodeKind::Namespace | NodeKind::Text => {
+            !(carries_ancestor && node.parent().is_some())
+        }
         _ => false,
     };
     blocked.then(|| {
@@ -598,8 +711,10 @@ fn copy_subtree(builder: &mut TreeBuilder, node: &NodeRef) -> Result<(), XdmErro
         NodeKind::ProcessingInstruction => {
             builder.processing_instruction(pi_target(node), node.string_value())?;
         }
-        // Neither kind can be a document's or an element's child; `copy_of`/`snapshot` handle
-        // them — the only place either can be the argument itself — before calling here.
+        // Neither kind can be a document's or an element's child, and both are written by
+        // `open_element_shell` as part of the element that owns them. The only way either can
+        // reach here is as the copied node itself: `copy_of` rejects that outright and
+        // `snapshot` picks the copy back out of the parent element it just wrote.
         NodeKind::Attribute | NodeKind::Namespace => {}
     }
     Ok(())
@@ -662,7 +777,19 @@ fn open_element_shell(builder: &mut TreeBuilder, node: &NodeRef) -> Result<(), X
         let name = attribute
             .node_name()
             .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
-        builder.attribute(name, attribute.string_value())?;
+        // A copy is the same attribute in a new tree, so the properties that make it an ID or a
+        // reference to one travel with it: XSLT 3.0 §19.5.1 keeps `[is-id]` and `[is-idref]` on a
+        // copied node, and without them `fn:id` over a copied subtree would answer differently
+        // from `fn:id` over the original.
+        builder.annotated_attribute(
+            name,
+            attribute.string_value(),
+            Annotation {
+                is_id: attribute.is_id(),
+                is_idref: attribute.is_idref(),
+                ..Annotation::default()
+            },
+        )?;
     }
     Ok(())
 }
@@ -686,10 +813,10 @@ fn extract_copy(builder: TreeBuilder, kind: NodeKind) -> Result<NodeRef, XdmErro
                 "the copy has no document element",
             )
         }),
-        // `copy_of`/`snapshot` reject a standalone attribute or namespace before ever building,
-        // so in practice only `Text`, `Comment` and `ProcessingInstruction` reach this arm; it
-        // is written to degrade to the same "no node was written" error rather than panic if
-        // that ever stops being true.
+        // Only `copy_of` materializes through here, and it rejects an attribute, a namespace and
+        // a text node before ever building — so in practice only `Comment` and
+        // `ProcessingInstruction` reach this arm; it is written to degrade to the same "no node
+        // was written" error rather than panic if that ever stops being true.
         NodeKind::Attribute
         | NodeKind::Namespace
         | NodeKind::Text
@@ -725,6 +852,84 @@ mod tests {
         assert_eq!(name(&tree.root()), "");
         assert_eq!(local_name(&tree.root()), "");
         assert_eq!(namespace_uri(&tree.root()), "");
+        Ok(())
+    }
+
+    /// `fn:name` is `string(node-name($arg))`, so the prefix the *name itself* carries wins over
+    /// anything in scope: an attribute named `QName('http://www.example.com/', 'sgml:foo')` is
+    /// `sgml:foo` even inside an element that binds `sgml` to some other namespace, and even
+    /// with no element to look anything up in (QT3 `cbcl-constr-compattr-007`).
+    #[test]
+    fn name_prefers_the_names_own_prefix() -> Result<(), Box<dyn std::error::Error>> {
+        let mut builder = TreeBuilder::new();
+        builder.start_element(ExpandedName::new(None::<&str>, "element"))?;
+        builder.declare_namespace(Some("sgml"), "http://www.example.com/other")?;
+        builder.attribute(
+            ExpandedName::new(Some("http://www.example.com/"), "foo").with_prefix("sgml"),
+            "",
+        )?;
+        builder.end_element()?;
+        let tree = builder.build()?;
+        let element = tree.document_element().ok_or("no document element")?;
+        let attribute = element
+            .attributes()
+            .first()
+            .cloned()
+            .ok_or("no attribute")?;
+        assert_eq!(name(&attribute), "sgml:foo");
+        assert_eq!(namespace_uri(&attribute), "http://www.example.com/");
+
+        // A name that retained no prefix still falls back to the element's in-scope bindings.
+        let mut builder = TreeBuilder::new();
+        builder.start_element(ExpandedName::new(None::<&str>, "element"))?;
+        builder.declare_namespace(Some("sgml"), "http://www.example.com/other")?;
+        builder.attribute(
+            ExpandedName::new(Some("http://www.example.com/other"), "bar"),
+            "",
+        )?;
+        builder.end_element()?;
+        let tree = builder.build()?;
+        let element = tree.document_element().ok_or("no document element")?;
+        let attribute = element
+            .attributes()
+            .first()
+            .cloned()
+            .ok_or("no attribute")?;
+        assert_eq!(name(&attribute), "sgml:bar");
+        Ok(())
+    }
+
+    /// F&O 3.1 §14.7.1 has no name to put in a `namespace::` step for the node that binds the
+    /// default namespace, and gives it a predicate instead (QT3 `path013`).
+    #[test]
+    fn path_of_an_unnamed_namespace_node_uses_the_predicate_form()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<test-set xmlns='urn:example' xmlns:p='urn:p'/>")?;
+        let element = tree.document_element().ok_or("no document element")?;
+        let namespaces = element.namespaces();
+        let default = namespaces
+            .iter()
+            .find(|node| node.node_name().is_none())
+            .cloned()
+            .ok_or("no default-namespace node")?;
+        assert_eq!(
+            path(&default),
+            concat!(
+                "/Q{urn:example}test-set[1]/namespace::*",
+                "[Q{http://www.w3.org/2005/xpath-functions}local-name()=\"\"]"
+            )
+        );
+
+        // A named binding still gets the plain name test.
+        let prefixed = namespaces
+            .iter()
+            .find(|node| {
+                node.node_name()
+                    .is_some_and(|name| name.local_name() == "p")
+            })
+            .cloned()
+            .ok_or("no `p` namespace node")?;
+        assert_eq!(path(&prefixed), "/Q{urn:example}test-set[1]/namespace::p");
         Ok(())
     }
 
@@ -792,6 +997,158 @@ mod tests {
             id_tokens(&["a  b".to_owned(), "\tc\n".to_owned()]),
             vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]
         );
+        // A separator at either end contributes no token, and an argument that is nothing but
+        // separators contributes none at all.
+        assert_eq!(id_tokens(&[" x ".to_owned()]), vec!["x".to_owned()]);
+        assert!(id_tokens(&[" \r\n\t".to_owned(), String::new()]).is_empty());
+        // Only XML's four separators split: every other white-space character stays in its token.
+        assert_eq!(
+            id_tokens(&["a\u{a0}b".to_owned()]),
+            vec!["a\u{a0}b".to_owned()]
+        );
+    }
+
+    /// A leading space in the argument and a trailing one in the `xml:id` are both separators,
+    /// so neither can defeat the lookup: F&O 3.1 §14.5.1 tokenizes the argument, and
+    /// [xml:id 1.0 §4](https://www.w3.org/TR/xml-id/#processing) normalizes the attribute value
+    /// as if it had been declared `ID`.
+    #[test]
+    fn id_ignores_space_around_the_token_and_around_the_identifier()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree =
+            Tree::parse_str("<doc><div xml:id='id3 '><title>Expressions</title></div></doc>")?;
+        let root = tree.document_element().ok_or("no root")?;
+        let found = id(&[" id3".to_owned()], &root)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(local_name(&found[0]), "div");
+        Ok(())
+    }
+
+    /// An attribute an `<!ATTLIST …>` declares `ID` is one, which is what makes `fn:id` answer
+    /// anything at all for a document that does not use `xml:id`.
+    #[test]
+    fn id_finds_elements_by_a_dtd_declared_id() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str(
+            "<!DOCTYPE doc [<!ATTLIST b code ID #IMPLIED>]>\
+             <doc><b code='one'/><b code='two'/><c code='one'/></doc>",
+        )?;
+        let root = tree.document_element().ok_or("no root")?;
+        let found = id(&["one".to_owned()], &root)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(local_name(&found[0]), "b");
+        // `<c code='one'>` is not selected: the declaration named `b`, so `c`'s attribute is
+        // ordinary `CDATA`.
+        assert!(id(&["two".to_owned()], &root)?.len() == 1);
+        Ok(())
+    }
+
+    /// The mirror image: an `IDREF`/`IDREFS` attribute is what `fn:idref` searches.
+    #[test]
+    fn idref_finds_nodes_by_a_dtd_declared_reference() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str(
+            "<!DOCTYPE doc [<!ATTLIST b to IDREFS #IMPLIED><!ATTLIST c to CDATA #IMPLIED>]>\
+             <doc><b to='one two'/><c to='one'/></doc>",
+        )?;
+        let root = tree.document_element().ok_or("no root")?;
+        let found = idref(&["two".to_owned()], &root)?;
+        assert_eq!(found.len(), 1);
+        assert_eq!(
+            found[0]
+                .node_name()
+                .map(|name| name.local_name().to_owned()),
+            Some("to".to_owned())
+        );
+        assert!(idref(&["three".to_owned()], &root)?.is_empty());
+        Ok(())
+    }
+
+    /// The document the XSLT 3.0 suite's `id-04x` cases are written against: four `a` elements
+    /// cross-referring through one `IDREFS` attribute.
+    fn cross_referring_document() -> Result<oxixml_infoset::Tree, XdmError> {
+        Tree::parse_str(
+            "<!DOCTYPE t04 [<!ELEMENT t04 (a*)><!ELEMENT a EMPTY>\
+             <!ATTLIST a id ID #REQUIRED><!ATTLIST a ref IDREFS #IMPLIED>]>\
+             <t04><a id='a'/><a id='b' ref='c d'/><a id='c' ref='d a'/><a id='d' ref='a b'/></t04>",
+        )
+    }
+
+    /// The `id` of every element holding a reference the call matched, which is the shape the
+    /// suite's cases report (`for $n in idref(…) return $n/../@id`).
+    fn referring_ids(found: &[NodeRef]) -> Vec<String> {
+        found
+            .iter()
+            .filter_map(|node| node.parent())
+            .flat_map(|element| element.attributes())
+            .filter(|attribute| attribute.is_id())
+            .map(|attribute| attribute.string_value())
+            .collect()
+    }
+
+    /// `fn:idref` does not tokenize its argument the way `fn:id` does: each supplied string is
+    /// one candidate IDREF value, and one holding whitespace is not a legal IDREF at all, so it
+    /// can never match (`id-041`, whose own description states the rule).
+    #[test]
+    fn idref_does_not_tokenize_its_argument() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = cross_referring_document()?;
+        let root = tree.document_element().ok_or("no root")?;
+        for id in ["a", "b", "c", "d"] {
+            let candidate = format!("a {id}");
+            assert!(
+                idref(std::slice::from_ref(&candidate), &root)?.is_empty(),
+                "`{candidate}` is one candidate value, not two tokens"
+            );
+        }
+        // `fn:id`, by contrast, keeps tokenizing: the same string finds both elements.
+        assert_eq!(id(&["a b".to_owned()], &root)?.len(), 2);
+        Ok(())
+    }
+
+    /// Each string of the argument sequence is its own candidate, and all of them are searched
+    /// for (`id-042`: `idref(('a', @id))` finds every reference to either).
+    #[test]
+    fn idref_searches_for_every_supplied_candidate() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = cross_referring_document()?;
+        let root = tree.document_element().ok_or("no root")?;
+        assert_eq!(
+            referring_ids(&idref(&["a".to_owned(), "a".to_owned()], &root)?),
+            vec!["c".to_owned(), "d".to_owned()]
+        );
+        assert_eq!(
+            referring_ids(&idref(&["a".to_owned(), "c".to_owned()], &root)?),
+            vec!["b".to_owned(), "c".to_owned(), "d".to_owned()]
+        );
+        Ok(())
+    }
+
+    /// An `IDREFS` value is a list separated by XML's four whitespace characters and no others,
+    /// so a reference holding a no-break space — a `NameChar` — stays one reference. The mirror
+    /// of the rule `id_tokens` states for the argument side.
+    #[test]
+    fn an_idrefs_value_is_split_on_xml_whitespace_only() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str(
+            "<!DOCTYPE doc [<!ATTLIST b to IDREFS #IMPLIED>]>\
+             <doc><b to='one\u{a0}two'/></doc>",
+        )?;
+        let root = tree.document_element().ok_or("no root")?;
+        assert_eq!(idref(&["one\u{a0}two".to_owned()], &root)?.len(), 1);
+        assert!(idref(&["one".to_owned()], &root)?.is_empty());
+        assert!(idref(&["two".to_owned()], &root)?.is_empty());
+        Ok(())
+    }
+
+    /// The second argument names the document to search, which need not be the one the caller is
+    /// standing in (`id-043`: `idref(('a', .), doc('id302.xml'))`).
+    #[test]
+    fn idref_searches_the_tree_of_the_node_it_is_given() -> Result<(), Box<dyn std::error::Error>> {
+        let elsewhere = cross_referring_document()?;
+        let here = Tree::parse_str("<root/>")?;
+        let root = here.document_element().ok_or("no root")?;
+        assert!(idref(&["a".to_owned()], &root)?.is_empty());
+        assert_eq!(
+            referring_ids(&idref(&["a".to_owned()], &elsewhere.root())?),
+            vec!["c".to_owned(), "d".to_owned()]
+        );
+        Ok(())
     }
 
     #[test]
@@ -1004,6 +1361,248 @@ mod tests {
         assert_eq!(copy.children().len(), 1);
         let wrapping_document = copy.parent().ok_or("the implicit document root")?;
         assert_eq!(wrapping_document.node_kind(), NodeKind::Document);
+        Ok(())
+    }
+
+    /// An attribute node has ancestors, so `fn:snapshot` of one succeeds and answers the copy of
+    /// the attribute itself — attached to the copy of the element that carries it, which keeps
+    /// its own other attributes and its in-scope namespaces (xslt30 `snapshot-0101e`, which reads
+    /// `snapshot(//@srsName)/parent::Envelope` back out of the result).
+    #[test]
+    fn snapshot_of_an_attribute_keeps_it_on_its_copied_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<r xmlns:p='urn:p'><e x='1' y='2'><f/></e></r>")?;
+        let root = tree.document_element().ok_or("no root")?;
+        let e = root.children()[0].clone();
+        let x = e.attributes()[0].clone();
+
+        let copy = snapshot(&x)?;
+        assert_eq!(copy.node_kind(), NodeKind::Attribute);
+        assert_eq!(local_name(&copy), "x");
+        assert_eq!(copy.string_value(), "1");
+        assert_ne!(copy, x, "a fresh identity");
+
+        let parent = copy.parent().ok_or("the attribute's element was kept")?;
+        assert_eq!(local_name(&parent), "e");
+        assert_eq!(
+            parent.attributes().len(),
+            2,
+            "an ancestor keeps all of its attributes"
+        );
+        assert!(
+            parent.children().is_empty(),
+            "but none of its other descendants"
+        );
+        let grandparent = parent.parent().ok_or("the whole ancestor path was kept")?;
+        assert_eq!(local_name(&grandparent), "r");
+        assert_eq!(copy.root().node_kind(), NodeKind::Document);
+        Ok(())
+    }
+
+    /// The same of a namespace node, whose parent is the element that binds the prefix (xslt30
+    /// `snapshot-0101f`). The `xml` binding every tree has implicitly is included, so the lookup
+    /// has to find a binding no ancestor declared explicitly.
+    #[test]
+    fn snapshot_of_a_namespace_node_keeps_it_on_its_copied_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<r xmlns:p='urn:p' xmlns='urn:d'><e/></r>")?;
+        let root = tree.document_element().ok_or("no root")?;
+        for (prefix, uri) in [
+            (Some("p"), "urn:p"),
+            (None, "urn:d"),
+            (Some("xml"), "http://www.w3.org/XML/1998/namespace"),
+        ] {
+            let binding = root
+                .namespaces()
+                .into_iter()
+                .find(|binding| {
+                    binding.node_name().map(|name| name.local_name().to_owned())
+                        == prefix.map(str::to_owned)
+                })
+                .ok_or("the binding is in scope on the original")?;
+            let copy = snapshot(&binding)?;
+            assert_eq!(copy.node_kind(), NodeKind::Namespace);
+            assert_eq!(copy.string_value(), uri);
+            let parent = copy.parent().ok_or("the binding's element was kept")?;
+            assert_eq!(local_name(&parent), "r");
+            assert!(parent.children().is_empty(), "and none of its descendants");
+        }
+        Ok(())
+    }
+
+    /// A namespace node reports the bindings in scope on its element, not the ones that element
+    /// declared, so the snapshot of one has to come back with the binding that is in scope *there*
+    /// — the inner one where a prefix is rebound, and the inherited one where it is not.
+    #[test]
+    fn the_snapshot_of_a_rebound_prefix_keeps_the_inner_binding()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<r xmlns:p='urn:a' xmlns:q='urn:q'><e xmlns:p='urn:b'/></r>")?;
+        let root = tree.document_element().ok_or("no root")?;
+        let e = root.children()[0].clone();
+        for (prefix, uri) in [("p", "urn:b"), ("q", "urn:q")] {
+            let binding = e
+                .namespaces()
+                .into_iter()
+                .find(|binding| {
+                    binding.node_name().map(|name| name.local_name().to_owned())
+                        == Some(prefix.to_owned())
+                })
+                .ok_or("the binding is in scope on the original")?;
+            assert_eq!(binding.string_value(), uri, "on the original");
+
+            let copy = snapshot(&binding)?;
+            assert_eq!(copy.node_kind(), NodeKind::Namespace);
+            assert_eq!(copy.string_value(), uri, "on the snapshot");
+            let parent = copy.parent().ok_or("the binding's element was kept")?;
+            assert_eq!(local_name(&parent), "e");
+            // The outer declaration is still there, shadowed, on the copied ancestor.
+            let outer = parent.parent().ok_or("e's ancestor r was kept")?;
+            assert_eq!(local_name(&outer), "r");
+            assert!(
+                outer.namespaces().into_iter().any(|binding| {
+                    binding.node_name().map(|name| name.local_name().to_owned())
+                        == Some("p".to_owned())
+                        && binding.string_value() == "urn:a"
+                }),
+                "r's own binding of `p` is unchanged by the copy"
+            );
+        }
+        Ok(())
+    }
+
+    /// `fn:copy-of` is unchanged by any of that: it never carries the parent over, so a copy of
+    /// an attribute or a namespace node would have nowhere to live whether or not the original
+    /// has one.
+    #[test]
+    fn copy_of_still_rejects_an_attribute_that_has_a_parent()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<r xmlns:p='urn:p'><e x='1'/></r>")?;
+        let root = tree.document_element().ok_or("no root")?;
+        let e = root.children()[0].clone();
+        for node in [e.attributes()[0].clone(), e.namespaces()[0].clone()] {
+            assert!(node.parent().is_some());
+            let error = copy_of(&node).expect_err("copy_of has no parent to attach the copy to");
+            assert!(error.is(FnErrorCode::Fodc0006));
+        }
+        Ok(())
+    }
+
+    /// The XML the unparsed-entity cases are written against: two unparsed entities, one with a
+    /// public identifier and one without, each naming a notation.
+    const WITH_UNPARSED_ENTITIES: &str = r#"<!DOCTYPE r [
+        <!NOTATION gif SYSTEM "image/gif">
+        <!ENTITY hatch-pic SYSTEM "grafix/OpenHatch.gif" NDATA gif>
+        <!ENTITY watch-pic PUBLIC "-//Textuality//TEXT boilerplate//EN"
+                                  "grafix/OpenHatch.gif" NDATA gif>
+      ]><r><a/></r>"#;
+
+    fn with_unparsed_entities() -> Result<Tree, Box<dyn std::error::Error>> {
+        Ok(Tree::parse_str_with(
+            WITH_UNPARSED_ENTITIES,
+            oxixml_infoset::ParseOptions::default().document_uri("http://example.com/fn/doc.xml"),
+        )?)
+    }
+
+    /// Both properties, as `fn:unparsed-entity-uri` and `fn:unparsed-entity-public-id` read
+    /// them, plus the notations — asserted the same way for the original and for a copy.
+    fn declarations(node: &NodeRef) -> (Option<String>, Option<String>, Vec<String>) {
+        let hatch = node
+            .unparsed_entity("hatch-pic")
+            .and_then(|entity| entity.uri);
+        let watch = node
+            .unparsed_entity("watch-pic")
+            .and_then(|entity| entity.public_id);
+        (hatch, watch, node.notation_names())
+    }
+
+    /// xslt30 `unparsed-entity-07`: `fn:copy-of` of a document node keeps `[unparsed entities]`
+    /// and `[notations]`, with the system identifiers still resolved — the copy has no document
+    /// URI of its own to resolve them against a second time.
+    #[test]
+    fn copy_of_a_document_carries_its_unparsed_entities_and_notations()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = with_unparsed_entities()?;
+        let expected = (
+            Some("http://example.com/fn/grafix/OpenHatch.gif".to_owned()),
+            Some("-//Textuality//TEXT boilerplate//EN".to_owned()),
+            vec!["gif".to_owned()],
+        );
+        assert_eq!(declarations(&tree.root()), expected, "the original");
+
+        let copy = copy_of(&tree.root())?;
+        assert_eq!(declarations(&copy), expected, "the copy");
+        Ok(())
+    }
+
+    /// xslt30 `unparsed-entity-08`: the same of `fn:snapshot`, whose copy keeps the path back to
+    /// the root — from the document node itself and from a node deep inside it.
+    #[test]
+    fn snapshot_carries_the_unparsed_entities_of_the_root_it_keeps()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let tree = with_unparsed_entities()?;
+        let expected = declarations(&tree.root());
+
+        assert_eq!(declarations(&snapshot(&tree.root())?), expected);
+
+        let a = tree
+            .document_element()
+            .ok_or("no document element")?
+            .children()
+            .first()
+            .cloned()
+            .ok_or("no child")?;
+        assert_eq!(declarations(&snapshot(&a)?.root()), expected);
+        Ok(())
+    }
+
+    /// A copy of an *element* is not a copy of the document, so it declares nothing: XDM makes
+    /// both properties properties of the document node.
+    #[test]
+    fn copy_of_an_element_carries_no_declarations() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = with_unparsed_entities()?;
+        let copy = copy_of(&tree.document_element().ok_or("no document element")?)?;
+        assert_eq!(
+            declarations(&copy.root()),
+            (None, None, Vec::new()),
+            "the wrapping document node stands for no document"
+        );
+        Ok(())
+    }
+
+    /// XSLT 3.0 §19.5.1 keeps `[is-id]` and `[is-idref]` on a copied node, so `fn:id` answers the
+    /// same over a copy as over the original — including for the DTD-declared attributes that
+    /// only the document type declaration of the *source* made IDs.
+    #[test]
+    fn a_copy_keeps_the_id_properties_of_its_attributes() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let tree = Tree::parse_str(
+            "<!DOCTYPE doc [<!ATTLIST b code ID #IMPLIED to IDREF #IMPLIED>]>\
+             <doc><b code='one' to='two' plain='three'/></doc>",
+        )?;
+        let root = tree.document_element().ok_or("no root")?;
+        for copy in [copy_of(&root)?, snapshot(&root)?] {
+            let child = copy.children().first().cloned().ok_or("no child")?;
+            let properties: Vec<(String, bool, bool)> = child
+                .attributes()
+                .iter()
+                .map(|attribute| {
+                    (
+                        attribute.string_value(),
+                        attribute.is_id(),
+                        attribute.is_idref(),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                properties,
+                [
+                    ("one".to_owned(), true, false),
+                    ("two".to_owned(), false, true),
+                    ("three".to_owned(), false, false),
+                ]
+            );
+            assert_eq!(id(&["one".to_owned()], &child)?.len(), 1);
+        }
         Ok(())
     }
 

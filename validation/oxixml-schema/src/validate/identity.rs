@@ -28,11 +28,17 @@ impl<'a> Validator<'a> {
     /// [`None`] means the value binds nothing — an `ID`-typed element whose
     /// parent lies outside the ·validation root· — which §3.3.4.5 clause 1
     /// rejects just as it rejects a dangling `IDREF`.
+    ///
+    /// `carrier` is the node the value was *written on*, which is what a
+    /// failure has to be reported against: the dangling-reference checks run
+    /// after the whole document has been walked, so the node cannot be
+    /// recovered from the walk itself any more.
     pub(crate) fn note_identifier(
         &mut self,
         type_id: TypeId,
         normalized: &str,
         binding: Option<NodeId>,
+        carrier: NodeId,
         path: &str,
     ) {
         let mut ids = Vec::new();
@@ -58,36 +64,47 @@ impl<'a> Validator<'a> {
                         path,
                         format!("`{value}` is not the name of an unparsed entity"),
                     );
+                    self.mark_invalid(carrier);
                 }
             }
         }
+        // XSD 1.1 §3.17.5.2 counts *elements* rather than occurrences: an
+        // element that carries the same `ID` value twice — on two attributes,
+        // or on two `xs:ID`-typed children of the same parent — still makes a
+        // one-member ·binding·, and clause 2 is about the size of that set.
+        // XSD 1.0 asked instead that every `ID` value in a document be
+        // distinct, so the repeat is an error there
+        // (`msData/element/elemZ016`, invalid under 1.0 and valid under 1.1,
+        // and the suite says so in as many words: "two child elements of type
+        // xs:ID are permitted if the ID is the same").
+        let one_binding_per_element = self.schema.version().is_1_1();
         for value in ids {
             let Some(owner) = binding else {
                 // The string still gets an entry in the table — with an empty
                 // ·binding·, which clause 1 of §3.3.4.5 rejects unless some
                 // *other* item binds the same string.
                 self.ids.entry(value.clone()).or_default();
-                self.unbound_ids.push((value, path.to_owned()));
+                self.unbound_ids.push((value, path.to_owned(), carrier));
                 continue;
             };
             let owners = self.ids.entry(value.clone()).or_default();
-            if owners.contains(&owner) {
+            if one_binding_per_element && owners.contains(&owner) {
                 continue;
             }
             owners.push(owner);
             // §3.3.4.5 clause 2: the ·binding· must not have more than one
-            // member. Two `ID` attributes of the same value on *one* element
-            // make a one-member set and are therefore fine.
+            // member.
             if owners.len() > 1 {
                 self.error(
                     "cvc-id.2",
                     path,
                     format!("the ID `{value}` is not unique in the document"),
                 );
+                self.mark_invalid(carrier);
             }
         }
         for value in references {
-            self.idrefs.push((value, path.to_owned()));
+            self.idrefs.push((value, path.to_owned(), carrier));
         }
     }
 
@@ -146,17 +163,18 @@ impl<'a> Validator<'a> {
     /// actually identify an element inside the ·validation root·.
     pub(crate) fn check_id_references(&mut self) {
         let references = std::mem::take(&mut self.idrefs);
-        for (value, path) in references {
+        for (value, path, carrier) in references {
             if !self.is_bound(&value) {
                 self.error(
                     "cvc-id.1",
                     &path,
                     format!("there is no ID matching the IDREF `{value}`"),
                 );
+                self.mark_invalid(carrier);
             }
         }
         let unbound = std::mem::take(&mut self.unbound_ids);
-        for (value, path) in unbound {
+        for (value, path, carrier) in unbound {
             if !self.is_bound(&value) {
                 self.error(
                     "cvc-id.1",
@@ -166,6 +184,7 @@ impl<'a> Validator<'a> {
                          identifies its parent, and this one has none within the validation root"
                     ),
                 );
+                self.mark_invalid(carrier);
             }
         }
     }
@@ -186,7 +205,7 @@ impl<'a> Validator<'a> {
         // descendant of it, and *only* those, so a `keyref` can never be satisfied by a key that
         // exists solely in an unrelated sibling's subtree.
         let mut key_tables: Vec<(u32, NodeId, Vec<Vec<Value>>)> = Vec::new();
-        let mut references: Vec<(u32, NodeId, Vec<Value>, String)> = Vec::new();
+        let mut references: Vec<(u32, NodeId, Vec<Value>, String, NodeId)> = Vec::new();
 
         for node in nodes {
             let Some(declaration) = self.elements.get(&node).and_then(|psvi| psvi.declaration)
@@ -221,10 +240,13 @@ impl<'a> Validator<'a> {
                         // zero or more ·skipped· nodes, at most one node whose
                         // ·governing· type definition is … simple, and no other
                         // nodes" — the skipped ones simply do not contribute.
-                        let matched: Vec<NodeId> = self
-                            .evaluate(target, field)
+                        let matched: Vec<FieldMatch> = self
+                            .evaluate_field(target, field)
                             .into_iter()
-                            .filter(|selected| !self.is_skipped(*selected))
+                            .filter(|selected| match selected {
+                                FieldMatch::Node(node) => !self.is_skipped(*node),
+                                FieldMatch::Defaulted(_) => true,
+                            })
                             .collect();
                         if matched.len() > 1 {
                             self.error(
@@ -235,6 +257,7 @@ impl<'a> Validator<'a> {
                                     field.source, constraint.name
                                 ),
                             );
+                            self.mark_invalid(target);
                             complete = false;
                             break;
                         }
@@ -242,7 +265,7 @@ impl<'a> Validator<'a> {
                         // *simple* type. An element with element-only or mixed content has
                         // none, so synthesizing a string value from its character data would
                         // silently accept a schema-invalid constraint.
-                        if let Some(selected) = matched.first()
+                        if let Some(FieldMatch::Node(selected)) = matched.first()
                             && self.has_complex_content(*selected)
                         {
                             self.error(
@@ -254,10 +277,14 @@ impl<'a> Validator<'a> {
                                     field.source, constraint.name
                                 ),
                             );
+                            self.mark_invalid(target);
                             complete = false;
                             break;
                         }
-                        match matched.first().and_then(|node| self.node_value(*node)) {
+                        match matched.first().and_then(|selected| match selected {
+                            FieldMatch::Node(node) => self.node_value(*node),
+                            FieldMatch::Defaulted(value) => Some(value.clone()),
+                        }) {
                             Some(value) => sequence.push(value),
                             None => {
                                 complete = false;
@@ -275,11 +302,12 @@ impl<'a> Validator<'a> {
                                     constraint.name
                                 ),
                             );
+                            self.mark_invalid(target);
                         }
                         continue;
                     }
                     if constraint.category == IdcCategory::KeyRef {
-                        references.push((constraint_id.0, node, sequence, target_path));
+                        references.push((constraint_id.0, node, sequence, target_path, target));
                         continue;
                     }
                     if table
@@ -296,6 +324,7 @@ impl<'a> Validator<'a> {
                             &target_path,
                             format!("duplicate key sequence for `{}`", constraint.name),
                         );
+                        self.mark_invalid(target);
                     } else {
                         table.push(sequence);
                     }
@@ -306,7 +335,7 @@ impl<'a> Validator<'a> {
             }
         }
 
-        for (constraint_raw, scope, sequence, path) in references {
+        for (constraint_raw, scope, sequence, path, target) in references {
             let constraint = &self.schema.identity_constraints[constraint_raw as usize];
             let name = constraint.name.clone();
             let Some(refer) = constraint.refer else {
@@ -331,6 +360,7 @@ impl<'a> Validator<'a> {
                     &path,
                     format!("the key reference `{name}` matches no key"),
                 );
+                self.mark_invalid(target);
             }
         }
     }
@@ -348,6 +378,12 @@ impl<'a> Validator<'a> {
     pub(crate) fn is_skipped(&self, node: NodeId) -> bool {
         if self.skipped.is_empty() {
             return false;
+        }
+        // An *attribute* is skipped in its own right when it is the one
+        // ·attributed to· a skip wildcard; the walk below then answers the
+        // other half of §3.10.4.1, "or one of its ancestor elements is".
+        if self.skipped.contains(&node) {
+            return true;
         }
         let start = match self.doc.kind(node) {
             Some(NodeKind::Attr) => match self.doc.owner_element(node) {
@@ -373,7 +409,13 @@ impl<'a> Validator<'a> {
         let Some(psvi) = self.elements.get(&node) else {
             return false;
         };
-        if psvi.nil || psvi.value.is_some() {
+        // `xsi:nil` empties an element's content but leaves its type alone: a
+        // nilled element governed by a complex type still has no simple type
+        // for a field to select, which is what clause 3 asks for
+        // (`msData/identityConstraint/idF018`, where one of the two nilled
+        // elements carries `xsi:type="xsd:string"` and the other keeps the
+        // declaration's `xs:anyType`).
+        if psvi.value.is_some() {
             return false;
         }
         let Some(type_id) = psvi.type_definition else {
@@ -414,42 +456,111 @@ impl<'a> Validator<'a> {
         }
     }
 
-    /// Evaluates a restricted-XPath path set from `from`.
+    /// Evaluates a `field` path set from `from`, over the **augmented**
+    /// infoset.
+    ///
+    /// §3.11.4 evaluates selectors and fields against the
+    /// post-schema-validation infoset, and §3.4.5 has already added an
+    /// attribute information item to \[attributes\] for every attribute use
+    /// with a `default` or `fixed` {value constraint} the element did not
+    /// carry. Those additions have no node in the source document, so they are
+    /// yielded as values rather than as node identifiers: an element that
+    /// leaves `val` to its `default="test"` contributes the very same key as
+    /// one that writes `val="test"` out (`msData/identityConstraint/idF016`,
+    /// `idG011`, `idZ011_a`).
+    ///
+    /// Only the attribute step can select an addition — a defaulted
+    /// *element*, unlike a defaulted attribute, is not added to \[children\] —
+    /// so every other step still walks the document itself.
+    fn evaluate_field(&self, from: NodeId, set: &PathSet) -> Vec<FieldMatch> {
+        let mut result: Vec<FieldMatch> = Vec::new();
+        for path in &set.paths {
+            let owners = self.walk_steps(from, path);
+            let Some(test) = &path.attribute else {
+                for node in owners {
+                    let matched = FieldMatch::Node(node);
+                    if !result
+                        .iter()
+                        .any(|existing| existing.is_same_node(&matched))
+                    {
+                        result.push(matched);
+                    }
+                }
+                continue;
+            };
+            for owner in owners {
+                for attribute in self.doc.attributes(owner) {
+                    if let Some(data) = self.doc.attr(attribute)
+                        && attribute_matches(test, data.namespace_uri(), data.local_name())
+                    {
+                        let matched = FieldMatch::Node(attribute);
+                        if !result
+                            .iter()
+                            .any(|existing| existing.is_same_node(&matched))
+                        {
+                            result.push(matched);
+                        }
+                    }
+                }
+                // An attribute is defaulted only when the element does not
+                // carry one of that name, so this can never double up with
+                // the loop above.
+                for defaulted in self.idc_defaults.get(&owner).into_iter().flatten() {
+                    if !attribute_matches(test, defaulted.namespace.as_deref(), &defaulted.local) {
+                        continue;
+                    }
+                    result.push(FieldMatch::Defaulted(defaulted.value.clone()));
+                }
+            }
+        }
+        result
+    }
+
+    /// The nodes a path's steps reach from `from`, before its optional
+    /// attribute step.
+    fn walk_steps(&self, from: NodeId, path: &crate::xpath::Path) -> Vec<NodeId> {
+        let mut current: Vec<NodeId> = if path.descendant_or_self {
+            let mut nodes = vec![from];
+            nodes.extend(
+                self.doc
+                    .descendants(from)
+                    .filter(|node| self.doc.kind(*node) == Some(NodeKind::Element)),
+            );
+            nodes
+        } else {
+            vec![from]
+        };
+        for step in &path.steps {
+            match step {
+                Step::SelfNode => {}
+                Step::Child(test) => {
+                    let mut next = Vec::new();
+                    for node in &current {
+                        for child in self.doc.children(*node) {
+                            if self.doc.kind(child) != Some(NodeKind::Element) {
+                                continue;
+                            }
+                            if let Some(element) = self.doc.element(child)
+                                && test.matches(element.namespace_uri(), element.local_name())
+                            {
+                                next.push(child);
+                            }
+                        }
+                    }
+                    current = next;
+                }
+            }
+        }
+        current
+    }
+
+    /// Evaluates a restricted-XPath path set from `from`, over the document as
+    /// written — which is what a `selector` needs, since it can only ever
+    /// yield element nodes.
     fn evaluate(&self, from: NodeId, set: &PathSet) -> Vec<NodeId> {
         let mut result: Vec<NodeId> = Vec::new();
         for path in &set.paths {
-            let mut current: Vec<NodeId> = if path.descendant_or_self {
-                let mut nodes = vec![from];
-                nodes.extend(
-                    self.doc
-                        .descendants(from)
-                        .filter(|node| self.doc.kind(*node) == Some(NodeKind::Element)),
-                );
-                nodes
-            } else {
-                vec![from]
-            };
-            for step in &path.steps {
-                match step {
-                    Step::SelfNode => {}
-                    Step::Child(test) => {
-                        let mut next = Vec::new();
-                        for node in &current {
-                            for child in self.doc.children(*node) {
-                                if self.doc.kind(child) != Some(NodeKind::Element) {
-                                    continue;
-                                }
-                                if let Some(element) = self.doc.element(child)
-                                    && test.matches(element.namespace_uri(), element.local_name())
-                                {
-                                    next.push(child);
-                                }
-                            }
-                        }
-                        current = next;
-                    }
-                }
-            }
+            let mut current = self.walk_steps(from, path);
             if let Some(test) = &path.attribute {
                 let mut next = Vec::new();
                 for node in &current {
@@ -470,6 +581,28 @@ impl<'a> Validator<'a> {
             }
         }
         result
+    }
+}
+
+/// One member of the node-set a `field` evaluates to.
+///
+/// A field selects either something written in the instance — an element or an
+/// attribute node — or an attribute the schema supplied through a `default` or
+/// `fixed` {value constraint}, which exists only in the augmented infoset and
+/// therefore has no node identifier to name it by.
+#[derive(Debug, Clone)]
+enum FieldMatch {
+    Node(NodeId),
+    Defaulted(Value),
+}
+
+impl FieldMatch {
+    /// Whether two matches are the same *node* — used to keep the result of a
+    /// path set duplicate-free, as `evaluate` does. Two defaulted values are
+    /// never merged: they come from different elements even when they are
+    /// equal, which is exactly what makes them a duplicate key.
+    fn is_same_node(&self, other: &Self) -> bool {
+        matches!((self, other), (Self::Node(left), Self::Node(right)) if left == right)
     }
 }
 

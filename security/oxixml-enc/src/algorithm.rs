@@ -10,6 +10,12 @@
 //! * [`KeyTransport`] — what protects a content-encryption key with a *public* key
 //!   (`EncryptedKey/EncryptionMethod`).
 //!
+//! Two more name the halves of a key *agreement*, which produces a key-encryption key rather
+//! than transporting one (`ds:KeyInfo/xenc:AgreementMethod`):
+//!
+//! * [`KeyAgreement`] — how the two parties reach a shared secret.
+//! * [`KeyDerivation`] — how that shared secret becomes a key.
+//!
 //! Each type parses from a URI, renders back to the canonical URI, and reports the key size it
 //! requires, so an `EncryptionMethod` can be validated without string comparisons leaking into
 //! the rest of the crate.
@@ -19,9 +25,9 @@
 //! * **Triple DES** (`tripledes-cbc`, `kw-tripledes`). XMLEnc 1.0 made it mandatory; XMLEnc 1.1
 //!   §5.1.1 demotes it and NIST SP 800-131A has since disallowed it outright for encryption.
 //!   Implementing it would mean shipping a cipher no new document should use.
-//! * **Key agreement** (`dh`, `dh-es`, `ECDH-ES`) and **key derivation** (`ConcatKDF`,
-//!   `pbkdf2`). These need Diffie–Hellman or elliptic-curve arithmetic, which belongs in a
-//!   dedicated crate rather than here.
+//! * **PBKDF2** (`pbkdf2`). It derives a key from a passphrase rather than from a shared secret,
+//!   it is OPTIONAL in XMLEnc 1.1, and a passphrase-derived key-encryption key is a different
+//!   security model that belongs to the application rather than to this crate.
 //! * **`EXI`** as a `Type` value: the compression is a separate specification.
 //!
 //! An `EncryptionMethod` naming any of these parses fine — the [model](crate::model) keeps the
@@ -55,6 +61,14 @@ pub const XMLENC11_NS: &str = "http://www.w3.org/2009/xmlenc11#";
 /// The XML Signature namespace name, `http://www.w3.org/2000/09/xmldsig#`, which `ds:KeyInfo`
 /// and `ds:DigestMethod` live in.
 pub const XMLDSIG_NS: &str = "http://www.w3.org/2000/09/xmldsig#";
+
+/// The XML Signature 1.1 namespace name, `http://www.w3.org/2009/xmldsig11#`.
+///
+/// XML Signature 1.1 defines `dsig11:ECKeyValue` here for a named-curve public key inside a
+/// `ds:KeyValue`. This crate also accepts the same element spelled in the [`XMLENC11_NS`]
+/// namespace, which is what its own [`agreement`](crate::agreement) documentation and some
+/// XML Encryption 1.1 implementations use; see [`crate::model::EcKeyValue`].
+pub const XMLDSIG11_NS: &str = "http://www.w3.org/2009/xmldsig11#";
 
 /// The `Type` attribute value for an encrypted *element*, `…xmlenc#Element`.
 pub const TYPE_ELEMENT: &str = "http://www.w3.org/2001/04/xmlenc#Element";
@@ -293,6 +307,107 @@ impl KeyTransport {
     }
 }
 
+/// A key-agreement algorithm: how two parties reach a shared secret that becomes a
+/// key-encryption key, rather than one of them encrypting a key for the other.
+///
+/// This is what an `xenc:AgreementMethod` inside a `ds:KeyInfo` names. The agreement itself only
+/// produces a shared secret; a [`KeyDerivation`] turns that into key material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeyAgreement {
+    /// `http://www.w3.org/2001/04/xmlenc#dh` — finite-field Diffie–Hellman with the fixed digest
+    /// construction XMLEnc 1.0 §5.5.2 defines. The key derivation is *implied* by this
+    /// identifier; a `KeyDerivationMethod` does not apply to it.
+    Dh,
+    /// `http://www.w3.org/2009/xmlenc11#dh-es` — finite-field Diffie–Hellman in ephemeral-static
+    /// mode, with the key derivation named explicitly by a `xenc11:KeyDerivationMethod`.
+    DhEs,
+    /// `http://www.w3.org/2009/xmlenc11#ECDH-ES` — elliptic-curve Diffie–Hellman in
+    /// ephemeral-static mode, with an explicit key derivation. REQUIRED by XMLEnc 1.1, and the
+    /// default here: it is the only one of the three a new document should use.
+    #[default]
+    EcdhEs,
+}
+
+impl KeyAgreement {
+    /// Every key-agreement algorithm this crate implements.
+    pub const ALL: [Self; 3] = [Self::Dh, Self::DhEs, Self::EcdhEs];
+
+    /// Returns the algorithm named by `uri`, or `None`.
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        match uri {
+            "http://www.w3.org/2001/04/xmlenc#dh" => Some(Self::Dh),
+            "http://www.w3.org/2009/xmlenc11#dh-es" => Some(Self::DhEs),
+            "http://www.w3.org/2009/xmlenc11#ECDH-ES" => Some(Self::EcdhEs),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical URI for the algorithm.
+    #[must_use]
+    pub const fn uri(self) -> &'static str {
+        match self {
+            Self::Dh => "http://www.w3.org/2001/04/xmlenc#dh",
+            Self::DhEs => "http://www.w3.org/2009/xmlenc11#dh-es",
+            Self::EcdhEs => "http://www.w3.org/2009/xmlenc11#ECDH-ES",
+        }
+    }
+
+    /// Returns `true` when the agreement is over an elliptic curve rather than a prime field.
+    #[must_use]
+    pub const fn is_elliptic(self) -> bool {
+        matches!(self, Self::EcdhEs)
+    }
+
+    /// Returns `true` when a `xenc11:KeyDerivationMethod` selects the key derivation.
+    ///
+    /// It is `false` for the legacy `dh` identifier, whose derivation is fixed by XMLEnc 1.0
+    /// §5.5.2 — an `AgreementMethod` that names `dh` *and* carries a `KeyDerivationMethod` is
+    /// contradicting itself, and a decryptor that quietly obeyed the element would derive a
+    /// different key from the sender.
+    #[must_use]
+    pub const fn uses_explicit_key_derivation(self) -> bool {
+        matches!(self, Self::DhEs | Self::EcdhEs)
+    }
+}
+
+/// A key-derivation algorithm: how a shared secret becomes key material.
+///
+/// This is what a `xenc11:KeyDerivationMethod` names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum KeyDerivation {
+    /// `http://www.w3.org/2009/xmlenc11#ConcatKDF` — the single-step key-derivation function of
+    /// NIST SP 800-56A §5.8.1. REQUIRED by XMLEnc 1.1, and the only one this crate implements;
+    /// see [`crate::crypto::kdf`].
+    #[default]
+    ConcatKdf,
+}
+
+impl KeyDerivation {
+    /// Every key-derivation algorithm this crate implements.
+    pub const ALL: [Self; 1] = [Self::ConcatKdf];
+
+    /// Returns the algorithm named by `uri`, or `None`.
+    ///
+    /// In particular this returns `None` for `xenc11:pbkdf2`, which is deliberately not
+    /// implemented; see the [module documentation](self).
+    #[must_use]
+    pub fn from_uri(uri: &str) -> Option<Self> {
+        match uri {
+            crate::crypto::kdf::CONCAT_KDF_URI => Some(Self::ConcatKdf),
+            _ => None,
+        }
+    }
+
+    /// Returns the canonical URI for the algorithm.
+    #[must_use]
+    pub const fn uri(self) -> &'static str {
+        match self {
+            Self::ConcatKdf => crate::crypto::kdf::CONCAT_KDF_URI,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -323,14 +438,68 @@ mod tests {
     }
 
     #[test]
+    fn every_key_agreement_uri_round_trips() {
+        for algorithm in KeyAgreement::ALL {
+            assert_eq!(KeyAgreement::from_uri(algorithm.uri()), Some(algorithm));
+        }
+        assert_eq!(KeyAgreement::from_uri("urn:example:rot13"), None);
+        // The identifier is case-sensitive, and only the 1.1 spelling is `ECDH-ES`.
+        assert_eq!(
+            KeyAgreement::from_uri("http://www.w3.org/2009/xmlenc11#ecdh-es"),
+            None
+        );
+    }
+
+    #[test]
+    fn every_key_derivation_uri_round_trips() {
+        for algorithm in KeyDerivation::ALL {
+            assert_eq!(KeyDerivation::from_uri(algorithm.uri()), Some(algorithm));
+        }
+        // PBKDF2 is named by the specification and deliberately not implemented.
+        assert_eq!(
+            KeyDerivation::from_uri(crate::crypto::kdf::PBKDF2_URI),
+            None
+        );
+        assert_eq!(KeyDerivation::from_uri("urn:example:kdf"), None);
+    }
+
+    #[test]
+    fn only_the_1_1_agreements_take_an_explicit_key_derivation() {
+        assert!(!KeyAgreement::Dh.uses_explicit_key_derivation());
+        assert!(KeyAgreement::DhEs.uses_explicit_key_derivation());
+        assert!(KeyAgreement::EcdhEs.uses_explicit_key_derivation());
+        assert!(KeyAgreement::EcdhEs.is_elliptic());
+        assert!(!KeyAgreement::Dh.is_elliptic());
+        assert!(!KeyAgreement::DhEs.is_elliptic());
+        assert_eq!(KeyAgreement::default(), KeyAgreement::EcdhEs);
+        assert_eq!(KeyDerivation::default(), KeyDerivation::ConcatKdf);
+    }
+
+    #[test]
     fn the_families_are_disjoint() {
         for algorithm in BlockEncryption::ALL {
             assert_eq!(KeyWrap::from_uri(algorithm.uri()), None);
             assert_eq!(KeyTransport::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyAgreement::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyDerivation::from_uri(algorithm.uri()), None);
         }
         for algorithm in KeyWrap::ALL {
             assert_eq!(BlockEncryption::from_uri(algorithm.uri()), None);
             assert_eq!(KeyTransport::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyAgreement::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyDerivation::from_uri(algorithm.uri()), None);
+        }
+        for algorithm in KeyAgreement::ALL {
+            assert_eq!(BlockEncryption::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyWrap::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyTransport::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyDerivation::from_uri(algorithm.uri()), None);
+        }
+        for algorithm in KeyDerivation::ALL {
+            assert_eq!(BlockEncryption::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyWrap::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyTransport::from_uri(algorithm.uri()), None);
+            assert_eq!(KeyAgreement::from_uri(algorithm.uri()), None);
         }
     }
 

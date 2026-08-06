@@ -213,9 +213,19 @@ impl Parser<'_> {
         let mut patterns = Vec::new();
         loop {
             let save = self.pos;
-            if self.triples_same_subject(&mut patterns).is_err() {
-                self.pos = save;
-                break;
+            // `ConstructTemplate ::= '{' TriplesTemplate? '}'` makes the whole template optional,
+            // so even the *first* iteration backtracks to an empty template on an ordinary,
+            // non-fatal parse failure here — unlike `triples_template`'s own loop, whose leading
+            // statement is mandatory. A *fatal* error (for example `enter_recursion` rejecting a
+            // template nested too deeply) is a different matter either way: it must still abort
+            // the parse instead of being silently reinterpreted as "this template is empty".
+            match self.triples_same_subject(&mut patterns) {
+                Ok(()) => {}
+                Err(e) if e.fatal => return Err(e),
+                Err(_) => {
+                    self.pos = save;
+                    break;
+                }
             }
             self.ws();
             if self.try_str(".") {
@@ -457,6 +467,13 @@ impl Parser<'_> {
         )
     }
 
+    /// `HavingClause ::= 'HAVING' HavingCondition+`
+    ///
+    /// A flat list of `n` conditions folds into a tree `n - 1` levels deep, so — exactly like a
+    /// genuinely nested construct — every condition after the first charges
+    /// [`Parser::enter_recursion`] before it is parsed. See [`Parser::leave_recursion_by`] for why
+    /// the charge happens before, not after, and why it is released once for the whole clause
+    /// rather than per condition.
     fn having_clause(&mut self) -> R<Option<Expression>> {
         let save = self.pos;
         if !self.try_kw("HAVING") {
@@ -465,23 +482,36 @@ impl Parser<'_> {
         }
         self.ws();
         let mut conditions = Vec::new();
+        let mut charged = 0_u32;
         loop {
             let save = self.pos;
+            let is_first = conditions.is_empty();
+            if !is_first {
+                self.enter_recursion()?;
+            }
             match self.constraint() {
                 Ok(c) => {
+                    if !is_first {
+                        charged += 1;
+                    }
                     conditions.push(c);
                     self.ws();
                 }
                 Err(e) if e.fatal => return Err(e),
                 Err(_) => {
+                    if !is_first {
+                        self.leave_recursion();
+                    }
                     self.pos = save;
                     break;
                 }
             }
         }
-        match not_empty_fold(conditions.into_iter(), |a, b| {
+        let result = not_empty_fold(conditions.into_iter(), |a, b| {
             Expression::And(Box::new(a), Box::new(b))
-        }) {
+        });
+        self.leave_recursion_by(charged);
+        match result {
             Ok(e) => Ok(Some(e)),
             Err(_) => self.mk_err("expected having condition"),
         }

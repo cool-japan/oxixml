@@ -375,9 +375,7 @@ impl InnerRdfXmlWriter {
                     } else {
                         let (prop_qname, prop_xmlns) = self.uri_to_qname_and_xmlns(t);
                         let mut description_start = BytesStart::new(prop_qname.clone());
-                        if let Some(prop_xmlns) = prop_xmlns {
-                            description_start.push_attribute(prop_xmlns);
-                        }
+                        push_optional_xmlns(&mut description_start, prop_xmlns)?;
                         self.current_resource_tag = Some(prop_qname.into_owned());
                         (description_start, true)
                     }
@@ -387,12 +385,13 @@ impl InnerRdfXmlWriter {
             } else {
                 (BytesStart::new("rdf:Description"), false)
             };
-            description_start.push_attribute(match &triple.subject {
+            let (attr_name, attr_value) = match &triple.subject {
                 NamedOrBlankNode::NamedNode(node) => {
                     ("rdf:about", relative_iri(node.as_str(), &self.base_iri))
                 }
-                NamedOrBlankNode::BlankNode(node) => ("rdf:nodeID", node.as_str().into()),
-            });
+                NamedOrBlankNode::BlankNode(node) => ("rdf:nodeID", Cow::Borrowed(node.as_str())),
+            };
+            push_escaped_attribute(&mut description_start, attr_name, &attr_value)?;
             output.push(Event::Start(description_start));
             if with_type_tag {
                 return Ok(()); // No need for a value
@@ -417,30 +416,26 @@ impl InnerRdfXmlWriter {
 
         let (prop_qname, prop_xmlns) = self.uri_to_qname_and_xmlns(predicate);
         let mut property_open = BytesStart::new(prop_qname.clone());
-        if let Some(prop_xmlns) = prop_xmlns {
-            property_open.push_attribute(prop_xmlns);
-        }
+        push_optional_xmlns(&mut property_open, prop_xmlns)?;
         match object {
             Term::NamedNode(node) => {
-                property_open
-                    .push_attribute(("rdf:resource", relative_iri(node.as_str(), &self.base_iri)));
+                let resource = relative_iri(node.as_str(), &self.base_iri);
+                push_escaped_attribute(&mut property_open, "rdf:resource", &resource)?;
                 output.push(Event::Empty(property_open));
             }
             Term::BlankNode(node) => {
-                property_open.push_attribute(("rdf:nodeID", node.as_str()));
+                push_escaped_attribute(&mut property_open, "rdf:nodeID", node.as_str())?;
                 output.push(Event::Empty(property_open));
             }
             Term::Literal(literal) => {
                 if let Some(language) = literal.language() {
-                    property_open.push_attribute(("xml:lang", language));
+                    push_escaped_attribute(&mut property_open, "xml:lang", language)?;
                 } else if *literal.datatype() != xsd::STRING {
-                    property_open.push_attribute((
-                        "rdf:datatype",
-                        relative_iri(literal.datatype().as_str(), &self.base_iri),
-                    ));
+                    let datatype = relative_iri(literal.datatype().as_str(), &self.base_iri);
+                    push_escaped_attribute(&mut property_open, "rdf:datatype", &datatype)?;
                 }
                 output.push(Event::Start(property_open));
-                output.push(Event::Text(BytesText::new(literal.value())));
+                push_literal_text(output, literal.value())?;
                 output.push(Event::End(BytesEnd::new(prop_qname)));
             }
             // `Term::Triple` only exists when `oxixml-model` is built with its `rdf-12` feature,
@@ -524,6 +519,117 @@ impl InnerRdfXmlWriter {
     }
 }
 
+/// Pushes a literal's value as element text content, escaping an embedded carriage return and
+/// rejecting any code point the XML `Char` production forbids outright.
+///
+/// # Carriage returns
+///
+/// XML's end-of-line handling ([XML 1.0 §2.11]) requires every conformant parser to silently
+/// rewrite a raw, unescaped `\r` (and `\r\n`) in text content to `\n`; a character reference is
+/// explicitly exempt from that rewrite. So a literal value containing a lone `\r` is written as
+/// two [`Event::Text`] runs around a `&#13;` reference (itself carried by a `Event::Text` built
+/// with [`BytesText::from_escaped`], which -- unlike [`BytesText::new`] -- writes its argument
+/// verbatim instead of re-escaping it) rather than as one run that a re-parse would silently
+/// turn into `\n`.
+///
+/// # Code points XML cannot represent
+///
+/// The C0 controls other than tab/LF/CR, and the two byte-order-mark-adjacent noncharacters
+/// U+FFFE/U+FFFF, are outside the XML `Char` production: there is no legal way to write them,
+/// escaped or not, because a character reference still expands back to the same forbidden code
+/// point on re-parse. Rather than silently emit a document that is not well-formed XML, such a
+/// literal is rejected with [`io::ErrorKind::InvalidInput`].
+///
+/// [XML 1.0 §2.11]: https://www.w3.org/TR/xml/#sec-line-ends
+fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) -> io::Result<()> {
+    reject_illegal_xml_char(value)?;
+    let mut parts = value.split('\r');
+    if let Some(first) = parts.next() {
+        output.push(Event::Text(BytesText::new(first)));
+    }
+    for part in parts {
+        output.push(Event::Text(BytesText::from_escaped("&#13;")));
+        output.push(Event::Text(BytesText::new(part)));
+    }
+    Ok(())
+}
+
+/// Returns an error naming the first code point in `value` that the XML 1.0 `Char` production
+/// forbids, if any: `Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] |
+/// [#x10000-#x10FFFF]` ([XML 1.0 §2.2]).
+///
+/// [XML 1.0 §2.2]: https://www.w3.org/TR/xml/#charsets
+fn reject_illegal_xml_char(value: &str) -> io::Result<()> {
+    if let Some(c) = value.chars().find(|c| !is_xml_char(*c)) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "literal value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized as RDF/XML",
+                c as u32
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether `c` is allowed by the XML 1.0 `Char` production; see
+/// [`reject_illegal_xml_char`].
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&c)
+        || ('\u{E000}'..='\u{FFFD}').contains(&c)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&c)
+}
+
+/// Adds `name="value"` to `start`, escaping `value` for attribute syntax and rejecting any code
+/// point the XML `Char` production forbids outright (see [`push_literal_text`]).
+///
+/// `value` here is always an IRI, a blank node label, a language tag, or a namespace IRI pulled
+/// out of one of those for an inline `xmlns` declaration -- never itself XML-validated by
+/// `oxixml-model` before an `_unchecked` constructor, exactly like a literal's value.
+/// `oxixml_xml`'s own attribute constructor escapes `<`, `>`, `&`, `'` and `"` but, like
+/// [`BytesText::new`], leaves tab/CR/LF alone; for an *attribute* value that is a worse defect
+/// than for text content, because XML attribute-value normalization ([XML 1.0
+/// §3.3.3](https://www.w3.org/TR/xml/#AVNormalize)) collapses a raw, unescaped one of the three
+/// to a single space on every conformant re-parse, silently changing the value rather than only
+/// its line-ending spelling. A character reference is exempt from that normalization the same
+/// way it is exempt from end-of-line handling, so `value` is escaped by hand into a plain
+/// `String` and pushed through `oxixml_xml`'s raw-bytes attribute constructor (bypassing its own
+/// escaping, which would otherwise re-escape the `&` these character references start with).
+fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -> io::Result<()> {
+    reject_illegal_xml_char(value)?;
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '&' => escaped.push_str("&amp;"),
+            '\'' => escaped.push_str("&apos;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t' => escaped.push_str("&#9;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\r' => escaped.push_str("&#13;"),
+            _ => escaped.push(ch),
+        }
+    }
+    start.push_attribute((name.as_bytes(), escaped.as_bytes()));
+    Ok(())
+}
+
+/// Adds the `("xmlns"` or `"xmlns:oxprefix", namespace_iri)` attribute
+/// [`uri_to_qname_and_xmlns`](InnerRdfXmlWriter::uri_to_qname_and_xmlns) returns, if any, to
+/// `start` -- escaping `namespace_iri` exactly like [`push_escaped_attribute`]'s other callers.
+/// `namespace_iri` is a slice of a [`NamedNode`]'s own IRI text (the predicate's, or an
+/// `rdf:type` object's, when it is written as a typed node element name instead), so it carries
+/// exactly the same "not necessarily validated by `oxixml-model`" risk as `rdf:about`,
+/// `rdf:resource`, and the rest.
+fn push_optional_xmlns(start: &mut BytesStart<'_>, xmlns: Option<(&str, &str)>) -> io::Result<()> {
+    if let Some((name, namespace_iri)) = xmlns {
+        push_escaped_attribute(start, name, namespace_iri)?;
+    }
+    Ok(())
+}
+
 /// Splits an IRI into the longest namespace prefix and the trailing XML `Name`.
 fn split_iri(iri: &str) -> (&str, &str) {
     if let Some(position_base) = iri.rfind(|c| !is_name_char(c) || c == ':') {
@@ -554,7 +660,7 @@ fn relative_iri<'a>(iri: &'a str, base_iri: &Option<Iri<String>>) -> Cow<'a, str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxixml_model::{Literal, NamedNode};
+    use oxixml_model::{BlankNode, Literal, NamedNode};
     use std::error::Error;
 
     #[test]
@@ -634,6 +740,193 @@ mod tests {
             output.contains("rdf:datatype=\"http://example.com/dt\""),
             "{output}"
         );
+        Ok(())
+    }
+
+    /// Regression test: a literal's embedded `\r` used to be written as a raw, unescaped byte.
+    /// XML mandates that a conformant parser silently rewrite that to `\n` on re-parse (XML 1.0
+    /// end-of-line handling), so the value did not round-trip. It must now survive as a `&#13;`
+    /// character reference, which end-of-line handling does not touch.
+    #[test]
+    fn literal_with_carriage_return_round_trips() -> Result<(), Box<dyn Error>> {
+        let value = "a\tb\nc\rd";
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s")?,
+            NamedNode::new("http://example.com/p")?,
+            Literal::new_simple_literal(value),
+        ))?;
+        let output = serializer.finish()?;
+        assert!(
+            String::from_utf8_lossy(&output).contains("&#13;"),
+            "expected an escaped carriage return in {}",
+            String::from_utf8_lossy(&output)
+        );
+        let triples = crate::RdfXmlParser::new()
+            .for_slice(&output)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| {
+                panic!(
+                    "re-parsing the serialized document failed: {e}\n---\n{}",
+                    String::from_utf8_lossy(&output)
+                )
+            });
+        assert_eq!(triples.len(), 1);
+        let Term::Literal(literal) = &triples[0].object else {
+            panic!("expected a literal object, got {:?}", triples[0].object);
+        };
+        assert_eq!(literal.value(), value);
+        Ok(())
+    }
+
+    /// Regression test: code points the XML `Char` production forbids (here, NUL and the
+    /// noncharacter U+FFFE) must be rejected rather than written as non-well-formed XML.
+    #[test]
+    fn literal_with_illegal_xml_char_is_rejected() -> Result<(), Box<dyn Error>> {
+        for value in ["\u{0}", "\u{fffe}", "\u{b}"] {
+            let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+            let error = serializer
+                .serialize_triple(&Triple::new(
+                    NamedNode::new("http://example.com/s")?,
+                    NamedNode::new("http://example.com/p")?,
+                    Literal::new_simple_literal(value),
+                ))
+                .expect_err("illegal XML character");
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        }
+        Ok(())
+    }
+
+    /// Regression test: `rdf:about`/`rdf:resource`/`rdf:nodeID`/`xml:lang`/`rdf:datatype` are
+    /// attribute values carrying an IRI, a blank node label or a language tag -- the same class
+    /// of "arbitrary text this crate did not itself validate" as a literal's value, reachable
+    /// through an `_unchecked` constructor. They used to go through `oxixml_xml`'s own attribute
+    /// escaping, which (like `BytesText::new`) never escapes tab/CR/LF; for an *attribute* value
+    /// that is worse than for text content, since attribute-value normalization collapses a raw
+    /// one of the three to a single space on re-parse rather than only rewriting `\r` to `\n`.
+    ///
+    /// Unlike a literal's value, every one of these fields has its own grammar (IRI syntax,
+    /// `NCName`, BCP 47) that a bare `\r` violates regardless of how the XML layer carries it, so
+    /// re-parsing this output back into equal terms is not the right check (the same reasoning
+    /// `oxixml-trix`'s equivalent test documents for `<uri>`/`<id>`). This asserts the byte-level
+    /// fix instead: the serialized document must carry `&#13;`, not a raw carriage return.
+    #[test]
+    fn attribute_values_escape_carriage_return_instead_of_corrupting() -> Result<(), Box<dyn Error>>
+    {
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        // subject (rdf:nodeID), object (rdf:resource).
+        serializer.serialize_triple(&Triple::new(
+            BlankNode::new_unchecked("s\r1"),
+            NamedNode::new("http://example.com/p")?,
+            NamedNode::new_unchecked("http://example.com/o\r1"),
+        ))?;
+        // object (rdf:nodeID on a fresh subject, so a new rdf:Description is opened).
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s2")?,
+            NamedNode::new("http://example.com/p2")?,
+            BlankNode::new_unchecked("o\r2"),
+        ))?;
+        // xml:lang and rdf:datatype.
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s3")?,
+            NamedNode::new("http://example.com/p3")?,
+            Literal::new_language_tagged_literal_unchecked("hello", "en\r"),
+        ))?;
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s4")?,
+            NamedNode::new("http://example.com/p4")?,
+            Literal::new_typed_literal("1", NamedNode::new_unchecked("http://example.com/dt\r1")),
+        ))?;
+        let output = serializer.finish()?;
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            !text.contains('\r'),
+            "a raw carriage return leaked through: {text}"
+        );
+        assert_eq!(
+            text.matches("&#13;").count(),
+            5,
+            "expected one escaped carriage return per attribute value: {text}"
+        );
+        Ok(())
+    }
+
+    /// Regression test: the same illegal-code-point rejection as
+    /// [`literal_with_illegal_xml_char_is_rejected`], but for an attribute value (`rdf:about`).
+    #[test]
+    fn attribute_value_with_illegal_xml_char_is_rejected() -> Result<(), Box<dyn Error>> {
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        let error = serializer
+            .serialize_triple(&Triple::new(
+                NamedNode::new_unchecked("http://example.com/s\u{0}"),
+                NamedNode::new("http://example.com/p")?,
+                NamedNode::new("http://example.com/o")?,
+            ))
+            .expect_err("illegal XML character in rdf:about");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    /// Regression test: `uri_to_qname_and_xmlns` injects an inline `xmlns` declaration whose
+    /// value is a slice of the predicate's own IRI text (the namespace half `split_iri` finds),
+    /// reachable through `NamedNode::new_unchecked` exactly like `rdf:about`/`rdf:resource`; it
+    /// used to go through the raw, unescaping `push_attribute` instead of
+    /// [`push_escaped_attribute`]. A `\r` in it must now come out as `&#13;` rather than
+    /// silently corrupting on re-parse, the same as every other attribute value in this file.
+    #[test]
+    fn predicate_xmlns_declaration_escapes_carriage_return() -> Result<(), Box<dyn Error>> {
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s")?,
+            NamedNode::new_unchecked("http://example.com/p\r/pred"),
+            NamedNode::new("http://example.com/o")?,
+        ))?;
+        let output = serializer.finish()?;
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            !text.contains('\r'),
+            "a raw carriage return leaked through the predicate's xmlns declaration: {text}"
+        );
+        assert!(text.contains("&#13;"), "{text}");
+        Ok(())
+    }
+
+    /// Same defect as [`predicate_xmlns_declaration_escapes_carriage_return`], reached through
+    /// the other call site: an `rdf:type` object written as a typed node element name (instead
+    /// of an `rdf:Description` with a plain `rdf:type` property) carries its own inline `xmlns`
+    /// declaration the same way a predicate does.
+    #[test]
+    fn typed_node_xmlns_declaration_escapes_carriage_return() -> Result<(), Box<dyn Error>> {
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        serializer.serialize_triple(&Triple::new(
+            NamedNode::new("http://example.com/s")?,
+            rdf::TYPE,
+            NamedNode::new_unchecked("http://example.com/T\r/Type"),
+        ))?;
+        let output = serializer.finish()?;
+        let text = String::from_utf8_lossy(&output);
+        assert!(
+            !text.contains('\r'),
+            "a raw carriage return leaked through the typed node's xmlns declaration: {text}"
+        );
+        assert!(text.contains("&#13;"), "{text}");
+        Ok(())
+    }
+
+    /// Regression test: the same illegal-code-point rejection as
+    /// [`attribute_value_with_illegal_xml_char_is_rejected`], but for the predicate's inline
+    /// `xmlns` declaration (see [`predicate_xmlns_declaration_escapes_carriage_return`]).
+    #[test]
+    fn predicate_xmlns_declaration_rejects_illegal_xml_char() -> Result<(), Box<dyn Error>> {
+        let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+        let error = serializer
+            .serialize_triple(&Triple::new(
+                NamedNode::new("http://example.com/s")?,
+                NamedNode::new_unchecked("http://example.com/p\u{0}/pred"),
+                NamedNode::new("http://example.com/o")?,
+            ))
+            .expect_err("illegal XML character in the predicate's xmlns declaration");
+        assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
     }
 }

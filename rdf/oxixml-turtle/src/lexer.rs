@@ -222,7 +222,16 @@ impl N3Lexer {
                             self.raw_buffer
                                 .extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
                         }
-                        Err(e) => return Some((i, Err(e))),
+                        Err(e) => {
+                            // Consume through the IRIREF's closing '>' before returning the
+                            // error, exactly as `recognize_string` already does for its closing
+                            // quote: otherwise the *next* `parse_next` call resumes mid-IRIREF,
+                            // re-lexes whatever text remains inside it as if it were fresh
+                            // top-level tokens, and reports a spurious error for each one it
+                            // fails to make sense of on top of this genuine one.
+                            let end = memchr(b'>', &data[i..])?;
+                            return Some((i + end + 1, Err(e)));
+                        }
                     }
                 }
                 _ => unreachable!(),
@@ -790,11 +799,43 @@ impl N3Lexer {
                             self.raw_buffer
                                 .extend_from_slice(c.encode_utf8(&mut [0; 4]).as_bytes());
                         }
-                        Err(e) => return Some((i, Err(e))),
+                        Err(e) => {
+                            // As in `recognize_string`: consume through the closing delimiter
+                            // before returning the error, so the next `parse_next` call resumes
+                            // after this (already-reported-broken) string rather than re-lexing
+                            // its remaining content as fresh top-level tokens and cascading one
+                            // genuine error into several spurious ones. A long string's own
+                            // delimiter is a *run of three*, not one -- a bare `Self::memchr`
+                            // could stop on a single delimiter character that is legal content
+                            // partway through the string -- so this scans for that longer
+                            // pattern specifically.
+                            let end = Self::find_long_string_end(&data[i..], delimiter)?;
+                            return Some((i + end, Err(e)));
+                        }
                     }
                 }
                 _ => unreachable!(),
             }
+        }
+    }
+
+    /// Scans `data` for the byte just past the first run of three consecutive `delimiter` bytes
+    /// (the closing `'''`/`"""` of a long string), returning `None` if the buffer runs out
+    /// first (the caller's own `?` then asks for more input, exactly like every other
+    /// `recognize_*` method here). Used only for error recovery, after a bad escape has already
+    /// been reported: a genuine long string never contains an *unescaped* run of three
+    /// delimiters before its own closing one (that run would itself be the closing delimiter, by
+    /// the grammar quoted on [`recognize_long_string`]), so this always lands exactly on it.
+    fn find_long_string_end(data: &[u8], delimiter: u8) -> Option<usize> {
+        let mut offset = 0;
+        loop {
+            let found = memchr(delimiter, &data[offset..])?;
+            offset += found;
+            if data.get(offset + 1) == Some(&delimiter) && data.get(offset + 2) == Some(&delimiter)
+            {
+                return Some(offset + 3);
+            }
+            offset += 1;
         }
     }
 
@@ -902,6 +943,15 @@ impl N3Lexer {
         is_ending.then_some(data.len())
     }
 
+    /// Recognizes a single `UCHAR` or (when `with_echar` is set) `ECHAR` escape starting at
+    /// `data[0]` (the `\`).
+    ///
+    /// On `Err`, the returned `usize` is only how far *this* method looked ahead to identify the
+    /// bad escape -- never how far the surrounding string/IRI extends. Every caller
+    /// ([`Self::recognize_iri`], [`Self::recognize_string`], [`Self::recognize_long_string`])
+    /// is responsible for continuing to scan past its own closing delimiter before returning the
+    /// error, so that the next lexer call resumes cleanly after the whole broken token instead
+    /// of re-lexing whatever text remains inside it as fresh, spuriously-erroring tokens.
     fn recognize_escape(
         &self,
         data: &[u8],
@@ -943,7 +993,7 @@ impl N3Lexer {
                     format!("Unexpected escape character '\\{}'", char::from(c)),
                 )
                     .into()),
-            )), // TODO: read until end of string
+            )),
         }
     }
 
@@ -1004,7 +1054,10 @@ impl N3Lexer {
             )
         })?;
 
-        // TODO: replace with [`u16::is_utf16_surrogate`] when #94919 is stable
+        // `u16::is_utf16_surrogate` would read better than the range match below, but it is
+        // still gated behind the unstable `utf16_extra` feature (rust-lang/rust#94919, confirmed
+        // still unstable against this workspace's toolchain); this crate builds on stable only,
+        // so the equivalent range check stays until that feature stabilizes.
         if !matches!(surrogate_high, 0xD800..=0xDFFF) {
             return Err((
                 position..position + 6,

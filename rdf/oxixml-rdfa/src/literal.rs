@@ -20,26 +20,42 @@ use oxixml_dom::{Document, NodeId, NodeKind, XMLNS_NAMESPACE};
 /// `declarations` are the namespace declarations to reproduce on every top-level element, as
 /// `(prefix, namespace name)` pairs with `None` as the prefix standing for the default namespace.
 /// A declaration the element itself makes always wins over an inherited one.
+///
+/// Returns `None` instead of a value if `element`'s descendants are nested more than `max_depth`
+/// levels deep (counting `element`'s direct children as depth `0`): [`write_xml_node`] and
+/// [`write_xml_element`] recurse into each other with one native stack frame per level, so an
+/// unbounded subtree would otherwise turn a modestly-sized document into a process-aborting stack
+/// overflow. This is the same class of risk [`Processor`](crate::eval::Processor) itself guards
+/// against while walking the document, and is bounded by the same `max_depth`, but is tracked
+/// independently: an `rdf:XMLLiteral` element's descendants are a fresh subtree, unrelated to how
+/// deep that element itself sits in the outer document.
 pub(crate) fn xml_literal(
     document: &Document,
     element: NodeId,
     declarations: &BTreeMap<Option<String>, String>,
-) -> String {
+    max_depth: usize,
+) -> Option<String> {
     let mut out = String::new();
     for child in document.children(element) {
-        write_xml_node(document, child, Some(declarations), &mut out);
+        write_xml_node(document, child, Some(declarations), &mut out, 0, max_depth)?;
     }
-    out
+    Some(out)
 }
 
 /// Serializes the children of `element` as an `rdf:HTML` literal: the HTML fragment serialization,
 /// with no namespace fixup at all.
-pub(crate) fn html_literal(document: &Document, element: NodeId) -> String {
+///
+/// Returns `None` on excessive nesting; see [`xml_literal`], whose depth bound this mirrors.
+pub(crate) fn html_literal(
+    document: &Document,
+    element: NodeId,
+    max_depth: usize,
+) -> Option<String> {
     let mut out = String::new();
     for child in document.children(element) {
-        write_html_node(document, child, &mut out);
+        write_html_node(document, child, &mut out, 0, max_depth)?;
     }
-    out
+    Some(out)
 }
 
 /// The namespace declarations in scope at `node`, innermost first, as an RDFa processor needs them
@@ -84,12 +100,22 @@ pub(crate) fn in_scope_declarations(
     declarations
 }
 
+/// Writes one node of an `rdf:XMLLiteral`.
+///
+/// `depth` is `node`'s own nesting level (see [`xml_literal`]); returns `None` without writing
+/// anything once it reaches `max_depth`, which the caller must propagate outward rather than
+/// paper over, since the literal built so far is incomplete.
 fn write_xml_node(
     document: &Document,
     node: NodeId,
     declarations: Option<&BTreeMap<Option<String>, String>>,
     out: &mut String,
-) {
+    depth: usize,
+    max_depth: usize,
+) -> Option<()> {
+    if depth >= max_depth {
+        return None;
+    }
     match document.kind(node) {
         Some(NodeKind::Text | NodeKind::CdataSection) => {
             if let Some(text) = document.character_data(node) {
@@ -106,9 +132,12 @@ fn write_xml_node(
                 let _ = write!(out, "<?{} {}?>", data.target(), data.data());
             }
         }
-        Some(NodeKind::Element) => write_xml_element(document, node, declarations, out),
+        Some(NodeKind::Element) => {
+            write_xml_element(document, node, declarations, out, depth, max_depth)?;
+        }
         _ => {}
     }
+    Some(())
 }
 
 fn write_xml_element(
@@ -116,9 +145,11 @@ fn write_xml_element(
     element: NodeId,
     declarations: Option<&BTreeMap<Option<String>, String>>,
     out: &mut String,
-) {
+    depth: usize,
+    max_depth: usize,
+) -> Option<()> {
     let Some(data) = document.element(element) else {
-        return;
+        return Some(());
     };
     let name = data.qualified_name();
     out.push('<');
@@ -164,9 +195,10 @@ fn write_xml_element(
 
     out.push('>');
     for child in document.children(element) {
-        write_xml_node(document, child, None, out);
+        write_xml_node(document, child, None, out, depth + 1, max_depth)?;
     }
     let _ = write!(out, "</{name}>");
+    Some(())
 }
 
 fn write_declarations(declarations: &BTreeMap<Option<String>, String>, out: &mut String) {
@@ -183,7 +215,18 @@ fn write_declarations(declarations: &BTreeMap<Option<String>, String>, out: &mut
     }
 }
 
-fn write_html_node(document: &Document, node: NodeId, out: &mut String) {
+/// Writes one node of an `rdf:HTML` literal; see [`write_xml_node`], whose depth handling this
+/// mirrors.
+fn write_html_node(
+    document: &Document,
+    node: NodeId,
+    out: &mut String,
+    depth: usize,
+    max_depth: usize,
+) -> Option<()> {
+    if depth >= max_depth {
+        return None;
+    }
     match document.kind(node) {
         Some(NodeKind::Text | NodeKind::CdataSection) => {
             if let Some(text) = document.character_data(node) {
@@ -197,7 +240,7 @@ fn write_html_node(document: &Document, node: NodeId, out: &mut String) {
         }
         Some(NodeKind::Element) => {
             let Some(data) = document.element(node) else {
-                return;
+                return Some(());
             };
             let name = data.local_name().to_ascii_lowercase();
             out.push('<');
@@ -213,15 +256,16 @@ fn write_html_node(document: &Document, node: NodeId, out: &mut String) {
             }
             out.push('>');
             if oxixml_html::is_void_element(&name) {
-                return;
+                return Some(());
             }
             for child in document.children(node) {
-                write_html_node(document, child, out);
+                write_html_node(document, child, out, depth + 1, max_depth)?;
             }
             let _ = write!(out, "</{name}>");
         }
         _ => {}
     }
+    Some(())
 }
 
 fn escape_text(text: &str, out: &mut String) {

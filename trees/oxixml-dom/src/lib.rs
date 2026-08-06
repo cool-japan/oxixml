@@ -89,7 +89,9 @@
 pub mod build;
 mod document;
 mod dtd;
+mod entity;
 mod error;
+pub mod external;
 pub mod iter;
 mod names;
 mod node;
@@ -100,7 +102,9 @@ pub use document::Document;
 pub use error::{
     BuildError, DomError, DomResult, HierarchyRequest, NamespaceViolation, NotFound, SerializeError,
 };
-pub use names::{XML_NAMESPACE, XMLNS_NAMESPACE, is_xml_char};
+pub use names::{
+    XML_NAMESPACE, XMLNS_NAMESPACE, is_xml_char, is_xml11_char, is_xml11_restricted_char,
+};
 pub use node::{
     AttrData, DocumentTypeData, ElementData, NodeId, NodeKind, ProcessingInstructionData,
 };

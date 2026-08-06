@@ -4,6 +4,7 @@ use crate::{
     de::resolver::EntityResolver,
     de::simple_type::SimpleTypeDeserializer,
     de::{DeEvent, Deserializer, TEXT_KEY, XmlRead},
+    errors::Error,
     errors::serialize::DeError,
 };
 use serde::de::value::BorrowedStrDeserializer;
@@ -40,15 +41,18 @@ where
     where
         V: DeserializeSeed<'de>,
     {
+        // Fetched ahead of the `peek()` below: the End arm needs it to build an error,
+        // but by then `peek()`'s return value is still borrowing `self.de`.
+        let decoder = self.de.reader.decoder();
         let (name, is_text) = match self.de.peek()? {
             DeEvent::Start(e) => (seed.deserialize(QNameDeserializer::from_elem(e)?)?, false),
             DeEvent::Text(_) => (
                 seed.deserialize(BorrowedStrDeserializer::<DeError>::new(TEXT_KEY))?,
                 true,
             ),
-            // SAFETY: The reader is guaranteed that we don't have unmatched tags
-            // If we here, then our deserializer has a bug
-            DeEvent::End(e) => unreachable!("{:?}", e),
+            // Normally impossible, the reader guarantees tags are balanced; reachable
+            // only when `Config::allow_unmatched_ends` lets a stray closing tag through.
+            DeEvent::End(e) => return Err(Error::unmatched_end(e.name(), decoder).into()),
             DeEvent::Eof => return Err(DeError::UnexpectedEof),
         };
         Ok((

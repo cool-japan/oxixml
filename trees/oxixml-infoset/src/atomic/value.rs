@@ -1,5 +1,6 @@
 //! [`AtomicValue`] and its payload enum [`AtomicData`].
 
+use super::bignum::{BigDecimal, BigInteger};
 use super::binary::{encode_base64, encode_hex};
 use super::qname_value::QNameValue;
 use super::types::AtomicType;
@@ -43,6 +44,22 @@ pub enum AtomicData {
     Decimal(Decimal),
     /// `xs:integer` and every type derived from it.
     Integer(Integer),
+    /// An `xs:integer` (or a type derived from it) whose value does not fit an `i64`.
+    ///
+    /// This variant only ever holds a value the fixed-width [`AtomicData::Integer`] cannot: it is
+    /// reachable exclusively through [`AtomicData::from_big_integer`], which demotes on fit, so a
+    /// value representable in both widths is always the fixed one. That invariant is what keeps
+    /// the discriminant-sensitive [`Hash`] consistent with the cross-width numeric equality the
+    /// map-key relation needs. It cannot be constructed from outside this crate.
+    #[non_exhaustive]
+    BigInteger(BigInteger),
+    /// An `xs:decimal` whose value does not fit the fixed-width [`AtomicData::Decimal`] — it needs
+    /// more than eighteen fractional digits or a magnitude beyond `i128`.
+    ///
+    /// Like [`AtomicData::BigInteger`], it is reachable only through the demoting
+    /// [`AtomicData::from_big_decimal`] and never holds a fixed-width-representable value.
+    #[non_exhaustive]
+    BigDecimal(BigDecimal),
     /// `xs:double`.
     Double(Double),
     /// `xs:float`.
@@ -77,6 +94,45 @@ pub enum AtomicData {
 }
 
 impl AtomicData {
+    /// Builds an `xs:integer` payload from a [`BigInteger`], demoting to the fixed-width
+    /// [`AtomicData::Integer`] whenever the value fits an `i64`.
+    ///
+    /// This is the *only* way a [`AtomicData::BigInteger`] is ever produced. The demotion keeps
+    /// the invariant that a value representable in both widths always takes the fixed form, which
+    /// is what lets the discriminant-first [`Hash`] agree with the cross-width numeric equality
+    /// the map-key relation compares by.
+    #[must_use]
+    pub fn from_big_integer(value: BigInteger) -> Self {
+        match value.to_i64() {
+            Some(small) => Self::Integer(Integer::from(small)),
+            None => {
+                debug_assert!(
+                    value.to_i64().is_none(),
+                    "a BigInteger payload must not hold an i64-representable value"
+                );
+                Self::BigInteger(value)
+            }
+        }
+    }
+
+    /// Builds an `xs:decimal` payload from a [`BigDecimal`], demoting to the fixed-width
+    /// [`AtomicData::Decimal`] whenever the value fits it (at most eighteen fractional digits and
+    /// an `i128` significand). This is the only way a [`AtomicData::BigDecimal`] is produced; see
+    /// [`AtomicData::from_big_integer`] for why the demotion matters.
+    #[must_use]
+    pub fn from_big_decimal(value: BigDecimal) -> Self {
+        match value.to_fixed() {
+            Some(small) => Self::Decimal(small),
+            None => {
+                debug_assert!(
+                    value.to_fixed().is_none(),
+                    "a BigDecimal payload must not hold a fixed-width-representable value"
+                );
+                Self::BigDecimal(value)
+            }
+        }
+    }
+
     /// The primitive type whose value space this payload belongs to.
     ///
     /// [`AtomicData::Binary`] answers `xs:hexBinary` and [`AtomicData::DateTime`] answers
@@ -89,6 +145,8 @@ impl AtomicData {
             Self::Boolean(_) => AtomicType::Boolean,
             Self::Decimal(_) => AtomicType::Decimal,
             Self::Integer(_) => AtomicType::Integer,
+            Self::BigInteger(_) => AtomicType::Integer,
+            Self::BigDecimal(_) => AtomicType::Decimal,
             Self::Double(_) => AtomicType::Double,
             Self::Float(_) => AtomicType::Float,
             Self::Duration(_) => AtomicType::Duration,
@@ -112,7 +170,12 @@ impl AtomicData {
     pub const fn is_numeric(&self) -> bool {
         matches!(
             self,
-            Self::Decimal(_) | Self::Integer(_) | Self::Double(_) | Self::Float(_)
+            Self::Decimal(_)
+                | Self::Integer(_)
+                | Self::BigInteger(_)
+                | Self::BigDecimal(_)
+                | Self::Double(_)
+                | Self::Float(_)
         )
     }
 
@@ -125,8 +188,35 @@ impl AtomicData {
         match self {
             Self::Decimal(value) => Some(f64::from(Double::from(*value))),
             Self::Integer(value) => Some(f64::from(Double::from(*value))),
+            Self::BigInteger(value) => Some(value.to_f64()),
+            Self::BigDecimal(value) => Some(value.to_f64()),
             Self::Double(value) => Some(f64::from(*value)),
             Self::Float(value) => Some(f64::from(*value)),
+            _ => None,
+        }
+    }
+
+    /// The arbitrary-precision integer this payload holds, if it is one that overflowed the fixed
+    /// width. A fixed-width [`AtomicData::Integer`] answers [`None`] — read it through
+    /// [`AtomicData::Integer`] directly — so a consumer that wants *any* integer must check both.
+    ///
+    /// This is the read half of the pair whose write half is the demoting
+    /// [`AtomicData::from_big_integer`]; together they let a consumer work with big values without
+    /// being able to construct a non-canonical one.
+    #[must_use]
+    pub fn as_big_integer(&self) -> Option<&BigInteger> {
+        match self {
+            Self::BigInteger(value) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The arbitrary-precision decimal this payload holds, if it is one that overflowed the fixed
+    /// width; see [`AtomicData::as_big_integer`].
+    #[must_use]
+    pub fn as_big_decimal(&self) -> Option<&BigDecimal> {
+        match self {
+            Self::BigDecimal(value) => Some(value),
             _ => None,
         }
     }
@@ -150,6 +240,11 @@ impl PartialEq for AtomicData {
             (Self::Boolean(a), Self::Boolean(b)) => a == b,
             (Self::Decimal(a), Self::Decimal(b)) => a == b,
             (Self::Integer(a), Self::Integer(b)) => a == b,
+            // A `BigInteger`/`BigDecimal` never holds a fixed-width-representable value, so it is
+            // only ever equal to another of the same variant — a `BigInteger` and an `Integer`
+            // are, by construction, never the same value and correctly fall to the `_` arm.
+            (Self::BigInteger(a), Self::BigInteger(b)) => a == b,
+            (Self::BigDecimal(a), Self::BigDecimal(b)) => a == b,
             (Self::Double(a), Self::Double(b)) => a.is_identical_with(*b),
             (Self::Float(a), Self::Float(b)) => a.is_identical_with(*b),
             (Self::Duration(a), Self::Duration(b)) => a == b,
@@ -180,6 +275,8 @@ impl Hash for AtomicData {
             Self::Boolean(value) => value.hash(state),
             Self::Decimal(value) => value.hash(state),
             Self::Integer(value) => value.hash(state),
+            Self::BigInteger(value) => value.hash(state),
+            Self::BigDecimal(value) => value.hash(state),
             // Hash the raw IEEE-754 bits so that `Hash` agrees with the identity-based
             // `PartialEq` above (which distinguishes `0.0` from `-0.0` and treats `NaN` as
             // equal to a bit-identical `NaN`).
@@ -324,6 +421,20 @@ impl AtomicValue {
     #[must_use]
     pub fn decimal(value: impl Into<Decimal>) -> Self {
         Self::new_unchecked(AtomicType::Decimal, AtomicData::Decimal(value.into()))
+    }
+
+    /// An `xs:integer` value from an arbitrary-precision [`BigInteger`], demoting to the
+    /// fixed-width payload when it fits an `i64`.
+    #[must_use]
+    pub fn from_big_integer(value: BigInteger) -> Self {
+        Self::new_unchecked(AtomicType::Integer, AtomicData::from_big_integer(value))
+    }
+
+    /// An `xs:decimal` value from an arbitrary-precision [`BigDecimal`], demoting to the
+    /// fixed-width payload when it fits.
+    #[must_use]
+    pub fn from_big_decimal(value: BigDecimal) -> Self {
+        Self::new_unchecked(AtomicType::Decimal, AtomicData::from_big_decimal(value))
     }
 
     /// An `xs:double` value.
@@ -533,6 +644,8 @@ impl AtomicValue {
             AtomicData::Boolean(value) => value.to_string(),
             AtomicData::Decimal(value) => value.to_string(),
             AtomicData::Integer(value) => value.to_string(),
+            AtomicData::BigInteger(value) => value.to_string(),
+            AtomicData::BigDecimal(value) => value.to_string(),
             AtomicData::Double(value) => xpath_float_string(f64::from(*value)),
             AtomicData::Float(value) => xpath_float32_string(f32::from(*value)),
             AtomicData::Duration(value) => value.to_string(),
@@ -653,6 +766,11 @@ pub(crate) fn label_matches_payload(atomic_type: AtomicType, data: &AtomicData) 
                 && !atomic_type.is_derived_from(AtomicType::Integer)
         }
         AtomicData::Integer(_) => atomic_type.is_derived_from(AtomicType::Integer),
+        AtomicData::BigInteger(_) => atomic_type.is_derived_from(AtomicType::Integer),
+        AtomicData::BigDecimal(_) => {
+            atomic_type.is_derived_from(AtomicType::Decimal)
+                && !atomic_type.is_derived_from(AtomicType::Integer)
+        }
         AtomicData::Double(_) => atomic_type.is_derived_from(AtomicType::Double),
         AtomicData::Float(_) => atomic_type.is_derived_from(AtomicType::Float),
         AtomicData::Duration(_) => atomic_type == AtomicType::Duration,
@@ -796,6 +914,33 @@ mod tests {
     fn display_is_the_string_value() {
         assert_eq!(AtomicValue::boolean(true).to_string(), "true");
         assert_eq!(AtomicValue::integer(-5_i64).to_string(), "-5");
+    }
+
+    #[test]
+    fn big_payloads_demote_to_the_fixed_width_when_they_fit() {
+        use crate::{BigDecimal, BigInteger};
+
+        // A fits-in-i64 value pushed through the big path comes back as the fixed variant.
+        let small = AtomicData::from_big_integer(BigInteger::from_i64(5));
+        assert!(matches!(small, AtomicData::Integer(_)));
+        // ... and one that does not fit stays big.
+        let big = BigInteger::from_i128(1_i128 << 100);
+        assert!(matches!(
+            AtomicData::from_big_integer(big),
+            AtomicData::BigInteger(_)
+        ));
+
+        // A decimal with at most 18 fractional digits and an i128 significand demotes.
+        let fits = BigDecimal::from_fixed(Decimal::from(3_i64));
+        assert!(matches!(
+            AtomicData::from_big_decimal(fits),
+            AtomicData::Decimal(_)
+        ));
+        // The `AtomicValue` constructors demote too, keeping the fixed type label.
+        assert_eq!(
+            AtomicValue::from_big_integer(BigInteger::from_i64(7)),
+            AtomicValue::integer(7_i64)
+        );
     }
 
     #[test]

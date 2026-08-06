@@ -71,6 +71,7 @@ pub mod c14n;
 pub mod env;
 pub mod isomorphism;
 pub mod json_ld;
+pub mod ledger;
 pub mod manifest;
 pub mod qt3;
 pub mod rdf_canon;
@@ -141,6 +142,9 @@ mod tests {
         if std::env::var_os(env::XML_SUITES_DIR_VAR).is_some()
             || std::env::var_os(env::TESTSUITE_DIR_VAR).is_some()
             || std::env::var_os(env::RDFA_SUITE_DIR_VAR).is_some()
+            // A narrowed QT3 run deliberately renames its rows to say so (`qt3::ONLY_VAR`), which
+            // is exactly the shape this test asserts is absent.
+            || std::env::var_os(qt3::ONLY_VAR).is_some()
         {
             return;
         }

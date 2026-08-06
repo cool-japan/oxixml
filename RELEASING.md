@@ -6,7 +6,7 @@ documentation for the maintainer to execute deliberately.
 
 ## Scope
 
-The workspace has **45 member crates**. **44** are published to crates.io; `oxixml-testsuite`
+The workspace has **46 member crates**. **45** are published to crates.io; `oxixml-testsuite`
 carries `publish = false` (it is a development-only conformance harness that drives externally
 provisioned W3C/oxigraph suites and ships no reusable API).
 
@@ -88,6 +88,7 @@ cargo publish -p oxixml-html
 cargo publish -p oxixml-relaxng
 cargo publish -p oxixml-sparql-results
 cargo publish -p oxixml-sparql-syntax
+cargo publish -p oxixml-svg
 cargo publish -p oxixml-turtle
 cargo publish -p oxixml-vocab
 cargo publish -p oxixml-xinclude
@@ -139,11 +140,29 @@ dependency **will fail** with `no matching package named 'oxixml-…' found` —
 crates.io yet. That failure is expected and is not a defect; it disappears tier by tier as the
 real publish proceeds. Only the tier-1 leaf crates can be dry-run meaningfully ahead of time.
 
-Baseline for the 0.1.0 release (`cargo publish --dry-run -p <crate> --allow-dirty`, run over all
-44 publishable crates): the three tier-1 crates — `oxixml-support`, `oxixml-unicode`,
-`oxixml-xsd` — package and verify cleanly; the other 41 stop at
+Baseline for the 0.1.0 release (`cargo publish --dry-run -p <crate> --allow-dirty`, run over the
+44 crates publishable at that version — `oxixml-svg` was added in 0.1.1, making 45): the three
+tier-1 crates — `oxixml-support`, `oxixml-unicode`, `oxixml-xsd` — package and verify cleanly; the
+other 41 stop at
 `failed to prepare local package for uploading / no matching package named 'oxixml-…' found`.
 No crate failed for any other reason.
+
+## Yanking 0.1.0
+
+0.1.1 breaks API and behaviour compatibility with 0.1.0 on purpose and ships no compatibility
+shims — the list is the `### Breaking` section at the head of the 0.1.1 entry in
+[`CHANGELOG.md`](CHANGELOG.md). 0.1.0 is therefore to be **yanked** once 0.1.1 is live, so that
+nothing new resolves to it:
+
+```bash
+# Only after every 0.1.1 crate is live on crates.io. Maintainer action, one crate at a time.
+cargo yank <crate>@0.1.0
+```
+
+A yank does not delete the version and does not break an existing `Cargo.lock`; it stops new
+resolutions from choosing it. Yank in the reverse of the publish order (facade and binary first,
+leaves last) so that no intermediate state advertises a crate whose dependencies are already
+yanked.
 
 ## After the release
 

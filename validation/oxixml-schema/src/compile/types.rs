@@ -61,8 +61,10 @@ impl Compiler {
         self.type_state[id.index()] = BuildState::Building;
         let info = self.info(source.doc);
         let name = self.schema.types[id.index()].name.clone();
-        let definition = self.build_type(&info, source.node, source.redefine.as_ref(), name)?;
-        self.schema.types[id.index()] = definition;
+        self.enter_definition("type")?;
+        let built = self.build_type(&info, source.node, source.redefine.as_ref(), name);
+        self.leave_definition();
+        self.schema.types[id.index()] = built?;
         self.type_state[id.index()] = BuildState::Built;
         Ok(())
     }
@@ -237,6 +239,18 @@ impl Compiler {
             )
             .at(node_path(&doc, node)));
         }
+        // Datatypes §3.4.1: `xs:anySimpleType` is the ·simple ur-type
+        // definition·, and has no {variety} for a restriction to inherit and
+        // no facets for one to constrain. It is therefore not available as the
+        // base of a user-defined simple type — the derivation would leave the
+        // new type with no variety at all (`msData/additional/addB110`).
+        if base == self.schema.any_simple_type() {
+            return Err(SchemaError::new(
+                "cos-st-restricts",
+                "`xs:anySimpleType` has no variety, so a simple type may not restrict it",
+            )
+            .at(node_path(&doc, node)));
+        }
         let variety = base_simple.variety.clone();
         let primitive = base_simple.primitive;
         let base_facets = base_simple.facets.clone();
@@ -388,6 +402,26 @@ impl Compiler {
                 return Err(SchemaError::new(
                     "st-props-correct.3",
                     format!("`{}` is `final=\"union\"`", self.schema.type_name(*member)),
+                )
+                .at(node_path(&doc, node)));
+            }
+            // Datatypes §3.4.1: XSD 1.1 makes `xs:anySimpleType` ·special· —
+            // it has no {variety} and so no value space for a union to take a
+            // member from — and forbids naming it as a member type. XSD 1.0
+            // had no such rule, and the suite splits the verdict by version
+            // (`msData/simpleType/stE053`).
+            if self.schema.version().is_1_1()
+                && matches!(
+                    definition.as_simple().map(|simple| &simple.variety),
+                    Some(Variety::Absent)
+                )
+            {
+                return Err(SchemaError::new(
+                    "src-union-memberTypes-or-simpleTypes",
+                    format!(
+                        "`{}` has no variety, so it may not be a member type of a union",
+                        self.schema.type_name(*member)
+                    ),
                 )
                 .at(node_path(&doc, node)));
             }
@@ -653,9 +687,28 @@ impl Compiler {
     ) -> Result<crate::components::OpenContent, SchemaError> {
         let doc = Rc::clone(&info.doc);
         let mode = attr_token(&doc, node, "mode").unwrap_or_else(|| "interleave".to_owned());
-        let wildcard = content_children(&doc, node)
+        let any = content_children(&doc, node)
             .into_iter()
-            .find(|child| xsd_name(&doc, *child) == Some("any"))
+            .find(|child| xsd_name(&doc, *child) == Some("any"));
+        // The schema for schemas declares the `any` inside `xs:openContent`
+        // and `xs:defaultOpenContent` with type `xs:wildcard`, which — unlike
+        // the type of a `<xs:any>` particle — carries no occurrence
+        // attributes. Open content is not a particle: it says which elements
+        // may appear beside the content model, not how many times, so
+        // `minOccurs` and `maxOccurs` have nothing to say here
+        // (`saxonData/Open/open048`; W3C bug 15618).
+        if let Some(child) = any
+            && let Some(offender) = ["minOccurs", "maxOccurs"]
+                .into_iter()
+                .find(|name| attr(&doc, child, name).is_some())
+        {
+            return Err(SchemaError::new(
+                "src-openContent",
+                format!("the `xs:any` of an open content may not carry `{offender}`"),
+            )
+            .at(node_path(&doc, child)));
+        }
+        let wildcard = any
             .map(|child| {
                 crate::parse::wildcard(
                     &doc,
@@ -765,10 +818,34 @@ impl Compiler {
             TypeKind::Complex(complex) => match &complex.content {
                 ContentType::Simple(inner) => Some(*inner),
                 ContentType::Mixed(particle)
-                    if derivation == Derivation::Restriction && particle_is_empty(particle) =>
+                    if derivation == Derivation::Restriction && particle.is_emptiable() =>
                 {
-                    // Restricting a mixed, emptiable content type down to a
+                    // Restricting a mixed, ·emptiable· content type down to a
                     // simple one is allowed (§3.4.6 derivation-ok, case 1.4.2).
+                    // ·Emptiable· is "can match the empty sequence", not "can
+                    // match nothing else": a particle of
+                    // `<xs:any minOccurs="0" maxOccurs="unbounded"/>` is
+                    // emptiable and its type may be restricted to a simple one
+                    // (`saxonData/CTA/cta0001`).
+                    //
+                    // §3.4.2.2 clause 1.2 grants this case only to a
+                    // restriction that writes the simple type itself: there is
+                    // nothing in a mixed base for the {content type} to be
+                    // derived *from*, so without an `xs:simpleType` child the
+                    // derivation has no simple type to name
+                    // (`msData/complexType/ctD004`, restricting `xs:anyType`
+                    // with nothing at all).
+                    if inline_simple.is_none() {
+                        return Err(SchemaError::new(
+                            "src-ct.2.2",
+                            format!(
+                                "`{}` has mixed content, so a `simpleContent` restriction of it \
+                                 must write an `xs:simpleType`",
+                                self.schema.type_name(base)
+                            ),
+                        )
+                        .at(node_path(&doc, child)));
+                    }
                     None
                 }
                 _ => {
@@ -812,6 +889,53 @@ impl Compiler {
                     None => base_simple_content.unwrap_or(self.schema.any_simple_type),
                 };
                 self.ensure_type(restriction_base)?;
+                // Datatypes §3.2.1.3: "When a new datatype is defined by
+                // facet-based restriction, `anySimpleType` must not be used as
+                // the base type." §3.4.2.2 maps an `xs:simpleContent`
+                // `xs:restriction` with no `xs:simpleType` child onto exactly
+                // such a definition — one restricting the {content type} of
+                // the base type, with the facets written here, of which there
+                // may be none (Datatypes §2.4.2.1). A base whose simple
+                // content is the ·simple ur-type definition· therefore leaves
+                // nothing to restrict. XSD 1.0 had no such rule, and the suite
+                // splits the verdict by version (`msData/simpleType/stZ007`,
+                // `stZ047`, `stZ055`; W3C bug 14559).
+                if self.schema.version().is_1_1()
+                    && inline_simple.is_none()
+                    && base_simple_content == Some(self.schema.any_simple_type())
+                {
+                    return Err(SchemaError::new(
+                        "cos-st-restricts",
+                        format!(
+                            "the simple content of `{}` is `xs:anySimpleType`, which has no \
+                             variety for a restriction to constrain",
+                            self.schema.type_name(base)
+                        ),
+                    )
+                    .at(node_path(&doc, child)));
+                }
+                // §3.4.6 *derivation-ok-restriction* clause 5.1.1: when both
+                // the restriction and its base have simple content, the
+                // restriction's simple type must be validly ·derived· from the
+                // base's given the empty set. An `xs:simpleType` written
+                // inside the `xs:restriction` replaces the base's outright, so
+                // nothing else checks it: without this a `list` of `xs:int`
+                // passes for a restriction of `xs:decimal`
+                // (`msData/particles/particlesZ018`).
+                if let Some(inner) = base_simple_content
+                    && !self.schema.is_derived_from(restriction_base, inner)
+                {
+                    return Err(SchemaError::new(
+                        "derivation-ok-restriction.5.1.1",
+                        format!(
+                            "`{}` is not derived from `{}`, which is the simple content of the \
+                             base type",
+                            self.schema.type_name(restriction_base),
+                            self.schema.type_name(inner)
+                        ),
+                    )
+                    .at(node_path(&doc, child)));
+                }
                 if facet_nodes.is_empty() {
                     ContentType::Simple(restriction_base)
                 } else {
@@ -1079,6 +1203,42 @@ impl Compiler {
         self.check_derivation_allowed(base, derivation, &doc, child)?;
 
         let grand_children = content_children(&doc, child);
+        // The schema for schemas writes the content model of an
+        // `xs:restriction` as
+        //
+        // ```xml
+        // <xs:choice minOccurs="0">
+        //   <xs:sequence>
+        //     <xs:element ref="xs:openContent" minOccurs="0"/>
+        //     <xs:group ref="xs:typeDefParticle"/>
+        //   </xs:sequence>
+        //   <xs:group ref="xs:simpleRestrictionModel"/>
+        // </xs:choice>
+        // ```
+        //
+        // — the particle is *required* once an `xs:openContent` is written.
+        // `xs:extension` has the two as independent optional members, so only
+        // a restriction is bound by this (`saxonData/Complex/complex018`, W3C
+        // bug 16786: the XML representation summary appeared to allow it and
+        // the schema for schemas did not, which the schema for schemas won).
+        if derivation == Derivation::Restriction
+            && let Some(written) = grand_children
+                .iter()
+                .find(|member| xsd_name(&doc, **member) == Some("openContent"))
+            && !grand_children.iter().any(|member| {
+                matches!(
+                    xsd_name(&doc, *member),
+                    Some("sequence" | "choice" | "all" | "group")
+                )
+            })
+        {
+            return Err(SchemaError::new(
+                "src-ct",
+                "an `xs:restriction` that writes an `xs:openContent` must write its content \
+                 model too",
+            )
+            .at(node_path(&doc, *written)));
+        }
         let (own_content, own_uses, own_wildcard, assertions, open_content) =
             self.build_content_shorthand(info, child, &grand_children, redefine, mixed)?;
         let (attribute_uses, attribute_wildcard) =
@@ -1087,6 +1247,29 @@ impl Compiler {
         let content = match derivation {
             Derivation::Restriction => own_content,
             _ => self.extend_content(base, own_content, mixed, &doc, child)?,
+        };
+        // §3.4.2.3.3: the document's `xs:defaultOpenContent` reaches a type
+        // that writes no `xs:openContent` of its own, and — when it says
+        // `appliesToEmpty="false"` — only one whose {content type} is not
+        // empty. That is the content type the definition *ends up* with: an
+        // extension whose own particle is empty takes the base's content, and
+        // the base's may be anything but. `build_content_shorthand` decided
+        // this on the explicit content alone, which is all it can see, so the
+        // question is asked again here now that the derivation has been
+        // carried out (`saxonData/Open/open046.bad`; its neighbour `open031`
+        // is the same schema with an `<xs:openContent mode="none"/>` on the
+        // extension, which keeps the default out and is valid).
+        let open_content = match open_content {
+            Some(written) => Some(written),
+            None if !matches!(content, ContentType::Empty) => {
+                let host = self.defaults_document(info, child);
+                let host_doc = Rc::clone(&host.doc);
+                match default_open_content(&host_doc, host.root) {
+                    Some(default) => Some(self.build_open_content(&host, default)?),
+                    None => None,
+                }
+            }
+            None => None,
         };
 
         // §3.4.2: the {assertions} of a derived complex type are the base's,
@@ -1139,6 +1322,24 @@ impl Compiler {
         Ok(match (base_particle, own_particle) {
             (None, None) => {
                 if matches!(base_content, ContentType::Simple(_)) {
+                    // §3.4.3 *src-ct.1*: XSD 1.1 narrowed which base an
+                    // `xs:complexContent` may name to one whose {content type}
+                    // is not simple. Under 1.0 the derivation is legal and
+                    // clause 4.2.2 hands the base's simple content type
+                    // straight through, which is why the suite splits the
+                    // verdict by version (`msData/particles/particlesZ031`;
+                    // W3C bug 15629).
+                    if self.schema.version().is_1_1() {
+                        return Err(SchemaError::new(
+                            "src-ct.1",
+                            format!(
+                                "`{}` has simple content, so `complexContent` may not derive \
+                                 from it in XML Schema 1.1",
+                                self.schema.type_name(base)
+                            ),
+                        )
+                        .at(node_path(doc, node)));
+                    }
                     base_content
                 } else if mixed {
                     ContentType::Mixed(Box::new(empty_particle()))
@@ -1146,7 +1347,28 @@ impl Compiler {
                     ContentType::Empty
                 }
             }
-            (None, Some(particle)) => wrap_content(particle, mixed),
+            (None, Some(particle)) => {
+                // §3.4.6 *cos-ct-extends* clause 1.4.3.2: an extension that
+                // brings a particle of its own may only sit on a base whose
+                // {content type} is empty (clause 1.4.3.2.1) or is mixed or
+                // element-only to match (clause 1.4.3.2.2.1). A base with
+                // **simple** content is neither — its instances carry a value
+                // where the extension wants elements — so element content
+                // cannot be added to it (`msData/additional/addB033`,
+                // `addB036`).
+                if matches!(base_content, ContentType::Simple(_)) {
+                    return Err(SchemaError::new(
+                        "cos-ct-extends.1.4.3.2",
+                        format!(
+                            "`{}` has simple content, so an extension of it may not add element \
+                             content",
+                            self.schema.type_name(base)
+                        ),
+                    )
+                    .at(node_path(doc, node)));
+                }
+                wrap_content(particle, mixed)
+            }
             (Some(particle), None) => {
                 let base_mixed = matches!(base_content, ContentType::Mixed(_));
                 // §3.4.2.3.3 clause 3.1: with no particle of its own the
@@ -1271,22 +1493,59 @@ impl Compiler {
         merged.retain(|use_| use_.kind != AttributeUseKind::Prohibited);
         let wildcard = match derivation {
             Derivation::Extension => match (base_wildcard, own_wildcard) {
-                (Some(base), Some(own)) => Some(Wildcard {
-                    namespace: base
+                (Some(base), Some(own)) => {
+                    let namespace = base
                         .namespace
                         .union_with(&own.namespace)
-                        .unwrap_or(crate::components::NamespaceConstraint::Any),
-                    process_contents: base.process_contents,
-                    // §3.10.6.3: the union disallows a name only when
-                    // *neither* wildcard would have allowed it.
-                    disallowed: crate::components::union_disallowed_names(&base, &own),
-                }),
+                        .unwrap_or(crate::components::NamespaceConstraint::Any);
+                    self.check_union_expressible(&namespace, doc, node)?;
+                    Some(Wildcard {
+                        namespace,
+                        process_contents: base.process_contents,
+                        // §3.10.6.3: the union disallows a name only when
+                        // *neither* wildcard would have allowed it.
+                        disallowed: crate::components::union_disallowed_names(&base, &own),
+                    })
+                }
                 (Some(only), None) | (None, Some(only)) => Some(only),
                 (None, None) => None,
             },
             _ => own_wildcard,
         };
         Ok((merged, wildcard))
+    }
+
+    /// §3.10.6 *Attribute Wildcard Union*, as XSD 1.0 Errata E1-10 restates it:
+    /// clause 5.3 has no value to give.
+    ///
+    /// A 1.0 namespace constraint is `any`, a set of namespace names and
+    /// ·absent·, a pair of `not` and a namespace name — which does not match
+    /// ·absent· either — or (E1-10's addition) a pair of `not` and ·absent·.
+    /// Uniting `not(N)` with a set that contains ·absent· but not `N` would
+    /// have to say "anything but `N`, ·absent· included", and none of those
+    /// four shapes says that: the union is *not expressible*, and a schema that
+    /// asks for one is in error. XSD 1.1 replaced the whole scheme with a
+    /// negation of a *set*, which expresses it, so the suite splits the verdict
+    /// by version (`msData/wildcards/wildZ013`).
+    fn check_union_expressible(
+        &self,
+        namespace: &crate::components::NamespaceConstraint,
+        doc: &oxixml_dom::Document,
+        node: NodeId,
+    ) -> Result<(), SchemaError> {
+        if self.schema.version().is_1_1() {
+            return Ok(());
+        }
+        if let crate::components::NamespaceConstraint::Not(excluded) = namespace
+            && !excluded.contains(&None)
+        {
+            return Err(SchemaError::new(
+                "cos-aw-union",
+                "the union of the two attribute wildcards is not expressible in XML Schema 1.0",
+            )
+            .at(node_path(doc, node)));
+        }
+        Ok(())
     }
 }
 
@@ -1322,23 +1581,40 @@ fn wrap_content(particle: Particle, mixed: bool) -> ContentType {
 }
 
 fn merge_all_groups(base: &Particle, own: &Particle) -> Result<Particle, SchemaError> {
-    let mut particles = Vec::new();
-    for source in [base, own] {
-        match &source.term {
-            Term::Group(group) if group.compositor == Compositor::All => {
-                particles.extend(group.particles.iter().cloned());
-            }
-            _ if particle_is_empty(source) => {}
-            _ => {
-                return Err(SchemaError::new(
-                    "cos-all-limited.1.2",
-                    "an `all` group can only be extended by another `all` group",
-                ));
-            }
-        }
+    let all_group = |particle: &Particle| match &particle.term {
+        Term::Group(group) if group.compositor == Compositor::All => Some(group.particles.clone()),
+        _ => None,
+    };
+    // §3.4.6.2 *cos-ct-extends* clause 1.4.3.2.2.3: the two particles are
+    // joined into an `all` group only when *both* of them are one; a base whose
+    // ·effective content· is the synthesized empty **sequence** of clause
+    // 3.1.2 — which is what a `mixed` base with no content model has — cannot
+    // be extended by an `all` group, because the alternative is a `sequence`
+    // holding it, and an `all` group may not sit inside one
+    // (`saxonData/All/all308`; W3C bug 6202).
+    let (Some(base_members), Some(own_members)) = (all_group(base), all_group(own)) else {
+        return Err(SchemaError::new(
+            "cos-ct-extends.1.4.3.2",
+            "an `all` group can only be extended by, and only extend, another `all` group",
+        ));
+    };
+    // Same clause: the joined group keeps one {min occurs}, so the two must
+    // agree — an `xs:all minOccurs="0"` extending an `xs:all` that is required
+    // says two different things at once (`saxonData/All/all313`).
+    if base.min_occurs != own.min_occurs {
+        return Err(SchemaError::new(
+            "cos-ct-extends.1.4.3.2",
+            format!(
+                "an `all` group extending an `all` group must have the same `minOccurs`, but \
+                 the base has {} and the extension {}",
+                base.min_occurs, own.min_occurs
+            ),
+        ));
     }
+    let mut particles = base_members;
+    particles.extend(own_members);
     Ok(Particle {
-        min_occurs: base.min_occurs.min(own.min_occurs),
+        min_occurs: base.min_occurs,
         max_occurs: MaxOccurs::Bounded(1),
         term: Term::Group(ModelGroup {
             compositor: Compositor::All,

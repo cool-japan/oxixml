@@ -16,11 +16,16 @@
 //!   is *implicitly anchored to the whole string*, has no flags, no anchors, and
 //!   no back-references, but supports character-class **range subtraction**
 //!   (`[a-z-[aeiou]]`, nestable), the XML-name-aware escapes `\i` `\c`, and
-//!   `\p{...}` category and `\p{Is...}` block escapes.
+//!   `\p{...}` category and `\p{Is...}` block escapes. It reads the pattern
+//!   against XSD 1.1; [`Regex::xsd_versioned`] selects the stricter XSD 1.0
+//!   grammar instead (see [`XsdVersion`]).
 //! * [`Regex::xpath`] — the [XPath / XQuery `fn:matches`][fo] flavour. It adds
 //!   the anchors `^` and `$`, the flags `s` `m` `i` `x` `q`, reluctant
 //!   quantifiers (`a*?`), non-capturing groups (`(?:…)`), and back-references
-//!   (`\1`…`\9`), and it is **not** implicitly anchored.
+//!   (`\1`…`\9`), and it is **not** implicitly anchored. F&O defines its
+//!   character-class grammar by reference to XML Schema's, so this dialect is
+//!   read against an [`XsdVersion`] too — [`DEFAULT_XSD_VERSION`] unless
+//!   [`Regex::xpath_versioned`] says otherwise.
 //!
 //! Patterns without back-references compile to a linear-time Pike VM, so they
 //! cannot suffer catastrophic back-tracking. Patterns *with* back-references run
@@ -99,6 +104,58 @@ use parser::{Dialect, Flags};
 use pikevm::Captures;
 use program::Program;
 
+/// Which version of [XML Schema][xsd] a pattern is read against.
+///
+/// This governs *both* dialects. A `pattern` facet is read against the version
+/// of the schema that declares it; an XPath pattern is read against the version
+/// the processor implements, because [F&O 3.1 §5.6.1][fo] defines the XPath
+/// syntax by reference to the XML Schema grammar rather than restating it.
+///
+/// The two Appendices give the same grammar except in a character class, where
+/// XSD 1.1 relaxed two XSD 1.0 rules:
+///
+/// * a raw `-` may stand as a member anywhere in a character group, not only as
+///   its first or last member — so `[a-a-x-x]`, `[a-c-1-4x-z-7-9]`, and
+///   `[^a-d-b-c]` compile under 1.1 and are rejected under 1.0. This one
+///   applies in both dialects.
+/// * an unrecognised `\p{Is…}` block name matches every character rather than
+///   being an error — so `\p{IsaA0-a9}` compiles under 1.1 and is rejected
+///   under 1.0. This one is the **`pattern`-facet dialect's only**: the
+///   XPath dialect rejects an unknown block name whatever the version, which
+///   is what QT3 `fn-matches.re` `re00216` requires of that very pattern with
+///   no `<dependency>` on either side.
+///
+/// Everything else, including range subtraction and the rule that an unescaped
+/// `-` is never a range *endpoint*, is common to both.
+///
+/// [xsd]: https://www.w3.org/TR/xmlschema-2/#regexs
+/// [fo]: https://www.w3.org/TR/xpath-functions-31/#regex-syntax
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum XsdVersion {
+    /// [XML Schema 1.0][spec], Appendix F.
+    ///
+    /// [spec]: https://www.w3.org/TR/xmlschema-2/#regexs
+    V1_0,
+    /// [XML Schema 1.1][spec], Appendix G.
+    ///
+    /// [spec]: https://www.w3.org/TR/xmlschema11-2/#regexs
+    V1_1,
+}
+
+/// The XML Schema version [`Regex::xpath`] reads a pattern against.
+///
+/// An XPath processor answers for exactly one version — the suites write the
+/// two readings as pairs over the same pattern and gate them on it — and this
+/// workspace's processor reports `1.0`: `system-property('xsl:xsd-version')`
+/// answers `1.0`, and the XSLT 3.0 driver declares the catalogue's `XSD_1.1`
+/// feature unsupported. A host that implements XSD 1.1 compiles its patterns
+/// with [`Regex::xpath_versioned`] instead.
+///
+/// This is deliberately *not* [`Regex::xsd`]'s default: a `pattern` facet is
+/// read against the version of the schema document that carries it, which the
+/// validator knows and passes to [`Regex::xsd_versioned`] explicitly.
+pub const DEFAULT_XSD_VERSION: XsdVersion = XsdVersion::V1_0;
+
 /// Which anchoring rule applies when deciding whether an input matches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum MatchMode {
@@ -160,18 +217,21 @@ pub struct Regex {
 }
 
 impl Regex {
-    /// Compiles `pattern` as an [XML Schema regular expression][xsd].
+    /// Compiles `pattern` as an [XML Schema 1.1 regular expression][xsd].
     ///
     /// The pattern is matched against the **whole** input string (implicit
     /// anchoring), there are no flags, `^` and `$` are literal characters, and
     /// back-references are not permitted.
+    ///
+    /// This is [`Regex::xsd_versioned`] with [`XsdVersion::V1_1`]; a validator
+    /// running in XSD 1.0 mode must call that instead.
     ///
     /// # Errors
     ///
     /// Returns [`RegexError::InvalidPattern`] (`FORX0002`) if the pattern is not
     /// syntactically valid.
     ///
-    /// [xsd]: https://www.w3.org/TR/xmlschema-2/#regexs
+    /// [xsd]: https://www.w3.org/TR/xmlschema11-2/#regexs
     ///
     /// # Examples
     ///
@@ -184,8 +244,35 @@ impl Regex {
     /// # Ok::<(), oxixml_regex::RegexError>(())
     /// ```
     pub fn xsd(pattern: &str) -> Result<Regex, RegexError> {
+        Self::xsd_versioned(pattern, XsdVersion::V1_1)
+    }
+
+    /// Compiles `pattern` as an XML Schema regular expression, reading it
+    /// against the grammar of the given [`XsdVersion`].
+    ///
+    /// Matching behaves exactly as for [`Regex::xsd`]; the version only decides
+    /// which patterns are accepted at all.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RegexError::InvalidPattern`] (`FORX0002`) if the pattern is not
+    /// syntactically valid under `version`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_regex::{Regex, XsdVersion};
+    ///
+    /// // A '-' chained between two ranges: XSD 1.1 reads it as a literal
+    /// // hyphen member, XSD 1.0 rejects the pattern outright.
+    /// let lenient = Regex::xsd_versioned("[a-a-x-x]+", XsdVersion::V1_1)?;
+    /// assert!(lenient.is_match("a-x"));
+    /// assert!(Regex::xsd_versioned("[a-a-x-x]+", XsdVersion::V1_0).is_err());
+    /// # Ok::<(), oxixml_regex::RegexError>(())
+    /// ```
+    pub fn xsd_versioned(pattern: &str, version: XsdVersion) -> Result<Regex, RegexError> {
         let flags = Flags::default();
-        let parsed = parser::parse(pattern, Dialect::Xsd, flags)?;
+        let parsed = parser::parse(pattern, Dialect::Xsd, version, flags)?;
         // XSD patterns can never contain a back-reference.
         let program = program::compile(&parsed.ast, parsed.group_count)?;
         Ok(Regex {
@@ -202,6 +289,10 @@ impl Regex {
     ///
     /// Matching is unanchored: [`is_match`](Regex::is_match) returns `true` if
     /// any substring matches.
+    ///
+    /// Character classes are read against [`DEFAULT_XSD_VERSION`], the version
+    /// this workspace's processor reports; [`Regex::xpath_versioned`] names
+    /// another.
     ///
     /// # Errors
     ///
@@ -225,8 +316,49 @@ impl Regex {
     /// # Ok::<(), oxixml_regex::RegexError>(())
     /// ```
     pub fn xpath(pattern: &str, flags: &str) -> Result<Regex, RegexError> {
+        Self::xpath_versioned(pattern, flags, DEFAULT_XSD_VERSION)
+    }
+
+    /// Compiles `pattern` as an [XPath / XQuery regular expression][fo],
+    /// reading its character classes against the grammar of the given
+    /// [`XsdVersion`].
+    ///
+    /// [F&O 3.1 §5.6.1][fo] defines the XPath regular-expression syntax by
+    /// reference to the XML Schema grammar, so which of the two Appendices
+    /// applies is a property of the *processor* — the XSD version it
+    /// implements and reports — rather than of the call. [`Regex::xpath`] names
+    /// [`DEFAULT_XSD_VERSION`]; a processor that implements the other one calls
+    /// this instead.
+    ///
+    /// Matching behaves exactly as for [`Regex::xpath`]; the version only
+    /// decides which patterns are accepted at all, and it decides it for the
+    /// two rules [`XsdVersion`] documents.
+    ///
+    /// # Errors
+    ///
+    /// [`RegexError::InvalidFlags`] (`FORX0001`) for an unsupported flag, or
+    /// [`RegexError::InvalidPattern`] (`FORX0002`) if the pattern is not
+    /// syntactically valid under `version`.
+    ///
+    /// [fo]: https://www.w3.org/TR/xpath-functions-31/#regex-syntax
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_regex::{Regex, XsdVersion};
+    ///
+    /// // QT3 `fn-matches.re` writes this pattern twice, once per XSD version.
+    /// assert!(Regex::xpath_versioned("[^a-d-b-c]", "", XsdVersion::V1_0).is_err());
+    /// assert!(Regex::xpath_versioned("[^a-d-b-c]", "", XsdVersion::V1_1)?.is_match("x"));
+    /// # Ok::<(), oxixml_regex::RegexError>(())
+    /// ```
+    pub fn xpath_versioned(
+        pattern: &str,
+        flags: &str,
+        version: XsdVersion,
+    ) -> Result<Regex, RegexError> {
         let flags = Flags::parse(flags)?;
-        let parsed = parser::parse(pattern, Dialect::Xpath, flags)?;
+        let parsed = parser::parse(pattern, Dialect::Xpath, version, flags)?;
         let engine = if parsed.ast.has_backref() {
             Engine::Backtrack(backtrack::compile(&parsed.ast, parsed.group_count)?)
         } else {
@@ -309,14 +441,17 @@ impl Regex {
                 };
                 Ok(pikevm::run(program, &chars, 0, anchored, full, ci, ml).is_some())
             }
-            Engine::Backtrack(program) => match self.mode {
-                MatchMode::Search => {
-                    backtrack::is_match_search(program, &chars, ci, ml, backtrack::DEFAULT_BUDGET)
+            Engine::Backtrack(program) => {
+                let mut budget = backtrack::DEFAULT_BUDGET;
+                match self.mode {
+                    MatchMode::Search => {
+                        backtrack::is_match_search(program, &chars, ci, ml, &mut budget)
+                    }
+                    MatchMode::Full => {
+                        backtrack::is_match_full(program, &chars, ci, ml, &mut budget)
+                    }
                 }
-                MatchMode::Full => {
-                    backtrack::is_match_full(program, &chars, ci, ml, backtrack::DEFAULT_BUDGET)
-                }
-            },
+            }
         }
     }
 
@@ -420,8 +555,13 @@ impl Regex {
         }
         let mut out = String::new();
         let mut last = 0;
+        // One budget for the whole call: every match this loop looks for
+        // shares it, rather than each starting fresh, so a back-reference
+        // pattern cannot buy unbounded total work by matching (cheaply)
+        // over and over across a long input. See `backtrack::find_from`.
+        let mut budget = backtrack::DEFAULT_BUDGET;
         loop {
-            match self.find_from(&chars, last)? {
+            match self.find_from(&chars, last, &mut budget)? {
                 None => break,
                 Some(m) => {
                     out.extend(chars[last..m.start].iter());
@@ -485,8 +625,11 @@ impl Regex {
         }
         let mut result = Vec::new();
         let mut last = 0;
+        // See the identical comment in `replace`: one budget for the whole
+        // call, shared across every match found.
+        let mut budget = backtrack::DEFAULT_BUDGET;
         loop {
-            match self.find_from(&chars, last)? {
+            match self.find_from(&chars, last, &mut budget)? {
                 None => break,
                 Some(m) => {
                     result.push(chars[last..m.start].iter().collect());
@@ -508,10 +651,27 @@ impl Regex {
     /// coordinates. Shared by `replace`, `tokenize`, and
     /// [`Matches`](matches::Matches), the engine underneath
     /// [`Regex::find_iter`].
+    ///
+    /// `budget` is only consulted for a back-reference pattern (the
+    /// [`Engine::Pike`] branch below never touches it, since the linear-time
+    /// Pike VM cannot suffer catastrophic back-tracking in the first place);
+    /// it is shared across every starting position tried *within this one
+    /// call*, so a search that is expensive at many positions is bounded,
+    /// not only a search that is catastrophic at a single one — see
+    /// `backtrack::find_from`. Whether that same budget also carries across
+    /// more than one call to `find_from` is the caller's choice: `replace`
+    /// and `tokenize` each keep one budget alive across every match found
+    /// during that single call, since the whole call is one logical
+    /// operation with one result, while [`Matches`](matches::Matches) hands
+    /// each match its own fresh budget, since an iterator over a huge
+    /// document is expected to keep finding matches for as long as the
+    /// document has more to give — that is ordinary operation, not the
+    /// runaway back-tracking this budget exists to catch.
     pub(crate) fn find_from(
         &self,
         chars: &[char],
         pos: usize,
+        budget: &mut u64,
     ) -> Result<Option<RawMatch>, RegexError> {
         self.check_unexpandable(chars.len())?;
         let ci = self.flags.case_insensitive;
@@ -519,7 +679,7 @@ impl Regex {
         let caps = match &self.engine {
             Engine::Pike(program) => pikevm::run(program, chars, pos, false, false, ci, ml),
             Engine::Backtrack(program) => {
-                backtrack::find_from(program, chars, pos, ci, ml, backtrack::DEFAULT_BUDGET)?
+                backtrack::find_from(program, chars, pos, ci, ml, budget)?
             }
         };
         Ok(caps.and_then(RawMatch::from_captures))
@@ -552,7 +712,8 @@ impl Regex {
                 Ok(pikevm::run(program, &empty, 0, false, false, ci, ml).is_some())
             }
             Engine::Backtrack(program) => {
-                backtrack::is_match_search(program, &empty, ci, ml, backtrack::DEFAULT_BUDGET)
+                let mut budget = backtrack::DEFAULT_BUDGET;
+                backtrack::is_match_search(program, &empty, ci, ml, &mut budget)
             }
         }
     }

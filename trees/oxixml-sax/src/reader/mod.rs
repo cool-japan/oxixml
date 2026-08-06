@@ -7,13 +7,14 @@
 
 mod tracking;
 
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
 use oxixml_support::pos::TextPosition;
 use oxixml_xml::XmlVersion;
-use oxixml_xml::escape::resolve_predefined_entity;
+use oxixml_xml::escape::resolve_xml_entity;
 use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use oxixml_xml::name::{Namespace, PrefixDeclaration, QName, ResolveResult};
 use oxixml_xml::reader::{Config, NsReader};
@@ -21,6 +22,7 @@ use oxixml_xml::{encoding::EncodingError, errors::Error as XmlError};
 
 use crate::attributes::{Attribute, Attributes};
 use crate::dtd_subset::{dispatch_internal_subset, parse_doctype_header, reborrow};
+use crate::entity::{ExpandError, Expander, MAX_ENTITY_DEPTH};
 use crate::error::{Result, SaxError};
 use crate::handlers::{Feature, Handlers};
 use crate::locator::{Locator, SaxParseException};
@@ -215,6 +217,12 @@ struct Driver {
     /// (XML 1.0 §3: every start tag must have a matching end tag) and to tell
     /// content inside the document element from content outside it.
     open_elements: Vec<String>,
+    /// The internal general entities declared by the document's `<!DOCTYPE>`,
+    /// keyed on their name, each holding the replacement text of
+    /// [XML 1.0 §4.5](https://www.w3.org/TR/xml/#intern-replacement).
+    entities: HashMap<String, String>,
+    /// The expansion budget for this document's entity references.
+    expander: Expander,
 }
 
 impl Driver {
@@ -226,6 +234,8 @@ impl Driver {
             xml_version: XmlVersion::Implicit1_0,
             prefix_stack: Vec::new(),
             open_elements: Vec::new(),
+            entities: HashMap::new(),
+            expander: Expander::default(),
         }
     }
 
@@ -352,6 +362,7 @@ impl Driver {
             Event::Decl(decl) => {
                 if let Ok(version) = decl.xml_version() {
                     self.xml_version = version;
+                    self.expander.set_version(version);
                 }
                 Ok(())
             }
@@ -412,7 +423,9 @@ impl Driver {
                 Ok(())
             }
             Event::DocType(doctype) => self.dispatch_doctype(&doctype, handlers),
-            Event::GeneralRef(reference) => self.dispatch_general_ref(&reference, handlers),
+            Event::GeneralRef(reference) => {
+                self.dispatch_general_ref(&reference, position, handlers)
+            }
             Event::Eof => Ok(()),
         }
     }
@@ -448,10 +461,7 @@ impl Driver {
                 let Some(declaration) = attribute.key.as_namespace_binding() else {
                     continue;
                 };
-                let uri = attribute
-                    .normalized_value(self.xml_version)
-                    .map_err(SaxError::Xml)?
-                    .into_owned();
+                let uri = self.normalized_value(&attribute)?.into_owned();
                 let prefix = match declaration {
                     PrefixDeclaration::Default => None,
                     PrefixDeclaration::Named(name) => Some(decode_utf8(name)?),
@@ -495,6 +505,45 @@ impl Driver {
         Ok(())
     }
 
+    /// Normalizes an attribute value, resolving the general entities declared by
+    /// the document's internal subset as well as the predefined ones.
+    ///
+    /// XML 1.0 §4.4 has an internal general entity *included in literal* inside
+    /// an attribute value, exactly as it is included in content, so an attribute
+    /// that uses one must not be rejected as an unknown escape.
+    fn normalized_value<'a>(
+        &mut self,
+        attribute: &oxixml_xml::events::attributes::Attribute<'a>,
+    ) -> Result<std::borrow::Cow<'a, str>> {
+        let entities = &self.entities;
+        let expander = &mut self.expander;
+        // The budget is charged from inside the resolver because
+        // `normalized_value_with` walks the nested references itself: it is the
+        // only point at which each occurrence — including the ones it reaches
+        // recursively — is visible. Refusing to resolve is how a spent budget is
+        // signalled, and is reported as the well-formedness violation it is.
+        let mut over_budget: Option<String> = None;
+        let value = attribute.normalized_value_with(self.xml_version, MAX_ENTITY_DEPTH, |name| {
+            if let Some(text) = resolve_xml_entity(name) {
+                return Some(text);
+            }
+            let text = entities.get(name)?;
+            if over_budget.is_some() || !expander.charge_attribute_expansion(name, text.len()) {
+                over_budget.get_or_insert_with(|| name.to_owned());
+                return None;
+            }
+            Some(text.as_str())
+        });
+        match (value, over_budget) {
+            (Ok(value), _) => Ok(value),
+            (Err(_), Some(entity)) => Err(SaxError::NotWellFormed(format!(
+                "expanding the general entity `&{entity};` would exceed the limits on entity \
+                 expansion"
+            ))),
+            (Err(error), None) => Err(SaxError::Xml(error)),
+        }
+    }
+
     /// Resolves an element's (or end tag's) name into `(uri, local_name, qname)`.
     /// Unknown prefixes (a document that declares no binding for a prefix it
     /// uses) are treated permissively as unbound, matching this crate's
@@ -518,7 +567,7 @@ impl Driver {
     }
 
     fn collect_attributes<R: BufRead>(
-        &self,
+        &mut self,
         reader: &NsReader<PositionTrackingReader<R>>,
         start: &BytesStart<'_>,
     ) -> Result<Attributes> {
@@ -534,10 +583,7 @@ impl Driver {
             }
 
             let qname = decode_utf8(attribute.key.as_ref())?;
-            let value = attribute
-                .normalized_value(self.xml_version)
-                .map_err(SaxError::Xml)?
-                .into_owned();
+            let value = self.normalized_value(&attribute)?.into_owned();
 
             let (uri, local_name) = if !self.namespaces {
                 (None, qname.clone())
@@ -563,9 +609,18 @@ impl Driver {
         Ok(attributes)
     }
 
+    /// Reports a `&…;` reference found in content.
+    ///
+    /// XML 1.0 §4.4 has a non-validating processor *include* an internal general
+    /// entity unconditionally: its replacement text is part of the document
+    /// itself, so there is nothing to fetch and nothing to skip. Only an entity
+    /// that is undeclared, external, or whose replacement text is markup rather
+    /// than character data reaches
+    /// [`ContentHandler::skipped_entity`](crate::ContentHandler::skipped_entity).
     fn dispatch_general_ref(
-        &self,
+        &mut self,
         reference: &BytesRef<'_>,
+        position: TextPosition,
         handlers: &mut Handlers<'_>,
     ) -> Result<()> {
         if reference.is_char_ref() {
@@ -580,14 +635,38 @@ impl Driver {
         }
 
         let name = reference.decode().map_err(|e| SaxError::Xml(e.into()))?;
-        if let Some(replacement) = resolve_predefined_entity(&name) {
+        if let Some(replacement) = resolve_xml_entity(&name) {
             if let Some(content) = reborrow(&mut handlers.content) {
                 content.characters(replacement)?;
             }
-        } else if let Some(content) = reborrow(&mut handlers.content) {
-            content.skipped_entity(&name)?;
+            return Ok(());
         }
-        Ok(())
+        match self.expander.expand(&name, &self.entities) {
+            Ok(text) => {
+                if let Some(lexical) = reborrow(&mut handlers.lexical) {
+                    lexical.start_entity(&name)?;
+                }
+                if !text.is_empty() {
+                    if let Some(content) = reborrow(&mut handlers.content) {
+                        content.characters(&text)?;
+                    }
+                }
+                if let Some(lexical) = reborrow(&mut handlers.lexical) {
+                    lexical.end_entity(&name)?;
+                }
+                Ok(())
+            }
+            Err(ExpandError::Undeclared { .. } | ExpandError::Markup { .. }) => {
+                if let Some(content) = reborrow(&mut handlers.content) {
+                    content.skipped_entity(&name)?;
+                }
+                Ok(())
+            }
+            // Recursion is a well-formedness violation, and an exhausted budget
+            // means the document is trying to expand without bound; neither may
+            // be reported as a merely skipped entity.
+            Err(error) => Err(self.fatal_not_well_formed(error.to_string(), position, handlers)?),
+        }
     }
 
     fn dispatch_doctype(
@@ -622,6 +701,8 @@ impl Driver {
                 handlers.dtd.take(),
                 handlers.decl.take(),
                 handlers.entity_resolver.take(),
+                &mut self.entities,
+                self.xml_version,
             )?;
         }
         if let Some(lexical) = reborrow(&mut handlers.lexical) {

@@ -184,6 +184,115 @@ fn pattern_search_matches_full_scan_baseline() {
     }
 }
 
+/// A naive, wholly independent oracle for a triple pattern: linear-scan `triples` itself,
+/// keeping each bound field's equality check separate from anything [`Hdt`] does internally.
+fn naive_pattern_scan(
+    triples: &[Triple],
+    subject: Option<&NamedOrBlankNode>,
+    predicate: Option<&NamedNode>,
+    object: Option<&Term>,
+) -> Vec<Triple> {
+    triples
+        .iter()
+        .filter(|t| {
+            subject.is_none_or(|expected| &t.subject == expected)
+                && predicate.is_none_or(|expected| &t.predicate == expected)
+                && object.is_none_or(|expected| &t.object == expected)
+        })
+        .cloned()
+        .collect()
+}
+
+/// Every one of the eight triple-pattern bound/unbound shapes -- including the `?P?`, `??O`, and
+/// `?PO` shapes that [`Hdt`] now resolves via a lazily-built PSO/OSP secondary index rather than
+/// a full scan -- must return exactly the same result set as [`naive_pattern_scan`], a plain
+/// linear scan over the original (pre-HDT) corpus kept as an oracle right here in the test.
+///
+/// The corpus is large enough, and dense enough in shared entities (see [`seeded_corpus`]), that
+/// an index probe and a full scan would disagree on at least one of these patterns if the
+/// PSO/OSP routing were wrong -- this is a correctness check, not a timing one.
+#[test]
+fn pattern_search_all_eight_shapes_match_full_scan_baseline() {
+    let triples = seeded_corpus(0xFACE_B00C, 400);
+    let mut bytes = Vec::new();
+    HdtWriter::new()
+        .write(&mut bytes, triples.clone())
+        .expect("write");
+    let hdt = Hdt::from_bytes(&bytes).expect("read");
+
+    let assert_pattern = |subject: Option<&NamedOrBlankNode>,
+                          predicate: Option<&NamedNode>,
+                          object: Option<&Term>| {
+        let expected = naive_pattern_scan(&triples, subject, predicate, object);
+        let actual: Vec<Triple> = hdt
+            .triples_matching(
+                subject.map(NamedOrBlankNode::as_ref),
+                predicate.map(NamedNode::as_ref),
+                object.map(Term::as_ref),
+            )
+            .collect::<Result<_, _>>()
+            .expect("resolves cleanly");
+        assert_same_triple_set(&expected, &actual);
+    };
+
+    let mut subjects: Vec<NamedOrBlankNode> = triples.iter().map(|t| t.subject.clone()).collect();
+    subjects.sort_by_key(ToString::to_string);
+    subjects.dedup_by_key(|s| s.to_string());
+    let mut predicates: Vec<NamedNode> = triples.iter().map(|t| t.predicate.clone()).collect();
+    predicates.sort_by_key(ToString::to_string);
+    predicates.dedup_by_key(|p| p.to_string());
+    let mut objects: Vec<Term> = triples.iter().map(|t| t.object.clone()).collect();
+    objects.sort_by_key(ToString::to_string);
+    objects.dedup_by_key(|o| o.to_string());
+
+    // (_, _, _): nothing bound, still the full-scan path.
+    assert_pattern(None, None, None);
+
+    // (S, _, _), (S, P, _), (S, _, O): unchanged SPO subject-bound path.
+    for subject in subjects.iter().take(6) {
+        assert_pattern(Some(subject), None, None);
+        for predicate in predicates.iter().take(3) {
+            assert_pattern(Some(subject), Some(predicate), None);
+        }
+        for object in objects.iter().take(3) {
+            assert_pattern(Some(subject), None, Some(object));
+        }
+    }
+
+    // (_, P, _), (_, P, O): newly index-routed via PSO.
+    for predicate in predicates.iter().take(6) {
+        assert_pattern(None, Some(predicate), None);
+        for object in objects.iter().take(3) {
+            assert_pattern(None, Some(predicate), Some(object));
+        }
+    }
+
+    // (_, _, O): newly index-routed via OSP.
+    for object in objects.iter().take(6) {
+        assert_pattern(None, None, Some(object));
+    }
+
+    // (S, P, O): fully bound, still the SPO subject-bound path.
+    for subject in subjects.iter().take(3) {
+        for predicate in predicates.iter().take(2) {
+            for object in objects.iter().take(2) {
+                assert_pattern(Some(subject), Some(predicate), Some(object));
+            }
+        }
+    }
+
+    // Bound-but-absent ids for every newly-routed shape must yield an empty result, not a
+    // panic or a stray match from an unrelated group.
+    let unknown_predicate =
+        NamedNode::new("http://example.org/prop/does-not-exist").expect("valid iri");
+    let unknown_object: Term = NamedNode::new("http://example.org/entity/does-not-exist")
+        .expect("valid iri")
+        .into();
+    assert_pattern(None, Some(&unknown_predicate), None);
+    assert_pattern(None, None, Some(&unknown_object));
+    assert_pattern(None, Some(&unknown_predicate), Some(&unknown_object));
+}
+
 #[test]
 fn round_trips_a_header_payload() {
     let header = b"<http://example.org/> <http://purl.org/dc/terms/format> \"hdt\" .\n";

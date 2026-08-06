@@ -7,8 +7,18 @@
 //! fragment of the algebra those queries actually use: basic graph patterns (with blank nodes in
 //! the query acting as non-distinguished variables), `OPTIONAL`, `UNION`, `MINUS`, `FILTER`, and
 //! the `isBLANK` / `isIRI` / `isLITERAL` / `LANG` / `STR` / `BOUND` / `=` / `!` / `&&` / `||`
-//! builtins. Anything else evaluates to no solutions, which fails the case loudly rather than
-//! passing it by accident.
+//! builtins.
+//!
+//! The loud-failure guarantee below is **pattern-level only**: an algebra shape [`evaluate`]
+//! does not implement (its `_ => None` fallback) propagates as `None` out of [`ask`], which the
+//! caller turns into an explicit "unsupported construct" failure rather than a silent pass.
+//! Inside a `FILTER`, though, an unrecognized [`Expression`] (an unimplemented `FunctionCall`, for
+//! instance) evaluates to `None`, and [`effective_boolean`] correctly maps that to `false` per
+//! SPARQL's own effective-boolean-value rules for an unbound or erroring expression — the same
+//! outcome as a builtin this evaluator *does* implement genuinely evaluating to `false`. The two
+//! are indistinguishable from the caller's side, so a case whose `expectedResults` is `false` and
+//! whose `ASK` relies on a `FILTER` builtin this file does not implement can pass without that
+//! `FILTER` having meaningfully exercised the extracted graph at all.
 //!
 //! This file is a test-support module rather than a test; it declares one `#[test]` covering the
 //! evaluator itself so that `cargo test` exercises it directly.

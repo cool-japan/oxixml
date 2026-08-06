@@ -6,11 +6,21 @@
 //! implementation that ships here, and the one the crate's own tests and examples navigate.
 
 mod builder;
+mod dtd;
+mod entity;
+pub mod external;
 mod parse;
+mod position;
 mod store;
 mod tree_impl;
 
 pub use builder::{Annotation, TreeBuilder};
+pub use dtd::{Notation, UnparsedEntity};
+pub use external::{
+    DEFAULT_MAX_ENTITY_BYTES, EXTERNAL_SUBSET_NAME, ExternalEntity, ExternalEntityError,
+    ExternalEntityResolver, FileEntityResolver,
+};
 pub use parse::ParseOptions;
+pub use position::SourcePosition;
 pub use store::next_tree_id;
 pub use tree_impl::Tree;

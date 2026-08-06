@@ -249,6 +249,35 @@ impl ConformanceReport {
     pub fn total_attempted(&self) -> usize {
         self.available().map(SuiteReport::attempted).sum()
     }
+
+    /// A per-suite tally of *why* cases were skipped, most frequent reason first.
+    ///
+    /// A skip count on its own says nothing: a case skipped because the catalogue declares a
+    /// dependency this workspace does not implement is accounted for, while one skipped because
+    /// the runner could not check an assertion kind is a verdict nobody knows. The two are
+    /// indistinguishable in the summary table and are exactly what this breaks apart, so that a
+    /// reader of the report can see which skips are gaps in the *measurement* rather than in the
+    /// implementation. Suites that skipped nothing are omitted; an empty string means nothing
+    /// anywhere was skipped.
+    #[must_use]
+    pub fn skip_breakdown(&self) -> String {
+        use fmt::Write;
+
+        let mut out = String::new();
+        for report in self.available() {
+            if report.skip_reasons.is_empty() {
+                continue;
+            }
+            let mut reasons: Vec<(&String, &usize)> = report.skip_reasons.iter().collect();
+            // Most frequent first, ties broken by the reason itself so the order is stable.
+            reasons.sort_by(|left, right| right.1.cmp(left.1).then_with(|| left.0.cmp(right.0)));
+            let _ = writeln!(out, "{} — {} skipped:", report.suite, report.skipped);
+            for (reason, count) in reasons {
+                let _ = writeln!(out, "  {count:>8}  {reason}");
+            }
+        }
+        out
+    }
 }
 
 impl FromIterator<SuiteReport> for ConformanceReport {
@@ -414,6 +443,39 @@ mod tests {
         assert_eq!(report.total_failed(), 1);
         assert_eq!(report.total_passed(), 2);
         assert_eq!(report.total_attempted(), 3);
+    }
+
+    #[test]
+    fn skip_breakdown_lists_each_reason_most_frequent_first() {
+        let mut suite = SuiteReport::new("alpha");
+        suite.record_pass();
+        suite.record_skip("dependency:streaming");
+        suite.record_skip("dependency:streaming");
+        suite.record_skip("unsupported-assertion:assert-warning");
+        let quiet = SuiteReport::new("beta");
+
+        let report: ConformanceReport = [suite, quiet].into_iter().collect();
+        let breakdown = report.skip_breakdown();
+        assert!(breakdown.starts_with("alpha — 3 skipped:"), "{breakdown}");
+        let streaming = breakdown
+            .find("dependency:streaming")
+            .expect("the frequent reason is listed");
+        let assertion = breakdown
+            .find("unsupported-assertion:assert-warning")
+            .expect("the rare reason is listed");
+        assert!(streaming < assertion, "most frequent first: {breakdown}");
+        assert!(
+            !breakdown.contains("beta"),
+            "a suite that skipped nothing is omitted: {breakdown}"
+        );
+    }
+
+    #[test]
+    fn skip_breakdown_is_empty_when_nothing_was_skipped() {
+        let mut suite = SuiteReport::new("alpha");
+        suite.record_pass();
+        let report: ConformanceReport = [suite].into_iter().collect();
+        assert!(report.skip_breakdown().is_empty());
     }
 
     #[test]

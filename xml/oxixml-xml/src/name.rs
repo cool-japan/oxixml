@@ -9,10 +9,13 @@
 //!
 //! [spec]: https://www.w3.org/TR/xml-names11
 
+use crate::escape::normalize_xml10_attribute_value;
+use crate::escape::{is_xml10_normalization_char, resolve_xml_entity};
 use crate::events::attributes::Attribute;
 use crate::events::{BytesStart, Event};
 use crate::utils::{Bytes, write_byte_string};
 use oxixml_support::bytes::memchr;
+use std::borrow::Cow;
 use std::fmt::{self, Debug, Formatter};
 use std::iter::FusedIterator;
 
@@ -512,6 +515,45 @@ impl Default for NamespaceResolver {
     }
 }
 
+/// Applies [XML §3.3.3] attribute-value normalization to the raw bytes of an
+/// `xmlns` / `xmlns:*` attribute, so that the namespace name a prefix is bound to
+/// is the one an application reading the same attribute would see.
+///
+/// Returns `None` when the raw bytes are already normal — the overwhelmingly
+/// common case, which then costs one scan and no allocation — and also when they
+/// cannot be normalized here at all: bytes that are not UTF-8, or a reference to
+/// an entity declared by the document rather than by the specification, which
+/// only the reader holding the internal subset can resolve. Neither is a
+/// namespace name this resolver can improve on, and neither is this resolver's
+/// to report: the raw bytes are bound, and the reader's own well-formedness
+/// checks — which do see the document's entity declarations — finish the job.
+///
+/// Only the five entities [XML §4.6] predefines are resolved, never a wider set:
+/// a namespace name is part of a document's identity, and which names two
+/// prefixes bind must not depend on whether this crate was built with HTML
+/// entity support.
+///
+/// The rules applied are XML 1.0's. XML 1.1 additionally folds U+0085 and U+2028
+/// as line breaks, but neither is permitted in a namespace name — which
+/// [Namespaces in XML §3] requires to be an IRI reference — so the two versions
+/// cannot disagree on a namespace name that is valid in the first place.
+///
+/// [XML §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
+/// [XML §4.6]: https://www.w3.org/TR/xml/#sec-predefined-ent
+/// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#ns-decl
+fn normalized_namespace(raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.iter().any(is_xml10_normalization_char) {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    // A depth of 1 is enough: `resolve_xml_entity` never yields a replacement
+    // that holds a reference of its own.
+    match normalize_xml10_attribute_value(text, 1, resolve_xml_entity) {
+        Ok(Cow::Owned(normalized)) => Some(normalized.into_bytes()),
+        Ok(Cow::Borrowed(_)) | Err(_) => None,
+    }
+}
+
 impl NamespaceResolver {
     /// Adds a new binding of `prefix` to `namespace` at the current nesting level.
     ///
@@ -589,7 +631,20 @@ impl NamespaceResolver {
     /// Begins a new scope and adds to it all [namespace bindings] found in the
     /// specified start element.
     ///
+    /// The namespace name a declaration binds is its attribute's **normalized**
+    /// value: [Namespaces in XML §3] defines it as "the attribute value in the
+    /// namespace declaration", which [XML §3.3.3] has already normalized by the
+    /// time the value reaches an application. So a declaration written with a
+    /// literal tab in it binds a name with a *space* where the tab was, while
+    /// one written `urn:a&#9;b` binds a name that still holds the tab — a
+    /// character reference stands for the character it names, and is not white
+    /// space the algorithm folds. Either way the binding is the very string
+    /// [`Attribute::normalized_value`](crate::events::attributes::Attribute::normalized_value)
+    /// reports for the same attribute: one document cannot have two answers.
+    ///
     /// [namespace bindings]: https://www.w3.org/TR/xml-names11/#dt-NSDecl
+    /// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#ns-decl
+    /// [XML §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
     pub fn push(&mut self, start: &BytesStart) -> Result<(), NamespaceError> {
         // `usize` cannot realistically be exhausted by genuine XML nesting (it
         // would require more open elements than fit in addressable memory),
@@ -610,7 +665,10 @@ impl NamespaceResolver {
                         ));
                     }
                     count += 1;
-                    self.add(prefix, Namespace(&v))?;
+                    match normalized_namespace(&v) {
+                        Some(normalized) => self.add(prefix, Namespace(&normalized))?,
+                        None => self.add(prefix, Namespace(&v))?,
+                    }
                 }
             } else {
                 break;

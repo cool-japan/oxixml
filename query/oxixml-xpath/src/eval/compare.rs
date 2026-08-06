@@ -29,7 +29,7 @@ use crate::ast::{Expr, GeneralOp, NodeOp, ValueOp};
 use crate::context::DynamicContext;
 use crate::error::{XPathError, XPathResult};
 use crate::value::{XpathItem, XpathValue};
-use oxixml_infoset::{AtomicType, AtomicValue, XdmNode, compare_atomic_in_context};
+use oxixml_infoset::{AtomicType, AtomicValue, BigInteger, XdmNode, compare_atomic_in_context};
 use oxixml_xsd::Duration;
 use std::cmp::Ordering;
 
@@ -134,38 +134,190 @@ pub(crate) fn general(
     right: &Expr,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    let left = evaluate(left, context)?;
-    let right = evaluate(right, context)?;
     if context.version().is_xpath_10() {
+        let left = evaluate(left, context)?;
+        let right = evaluate(right, context)?;
         return Ok(boolean(general_10(op, &left, &right, context)?));
     }
-    let left = left.atomize()?;
-    let right = right.atomize()?;
-    let mut deferred: Option<XPathError> = None;
+    // A `to` range on either side is answered from its two bounds, so
+    // `100000000002 = 100000000000 to 100001000003` costs two comparisons rather than a million
+    // (`RangeExpr-408c`, `-408d`, `-409c`, `-409d`).
+    if let Some(verdict) = general_with_range(op, left, right, context)? {
+        return Ok(boolean(verdict));
+    }
+    let left = evaluate(left, context)?.atomize()?;
+    let right = evaluate(right, context)?.atomize()?;
+    // XPath 3.1 §3.7.2 evaluates the pairs and raises whatever comparing one of them raises:
+    // `xs:anyURI('a') = 1` is `XPTY0004` for the same reason `xs:anyURI('a') eq 1` is. A
+    // processor may stop as soon as a pair satisfies the comparison — this one does — but it may
+    // not step *over* a pair that fails and look for a satisfying one further on, which is what
+    // makes `(xs:anyURI('u'), QName('u','a')) = (1, QName('u','a'))` a type error rather than
+    // true (`K-GenCompEq-23`).
     for a in &left {
         for b in &right {
-            let (a, b) = match promote_pair(a, b, context) {
-                Ok(pair) => pair,
-                Err(error) => {
-                    deferred.get_or_insert(error);
-                    continue;
-                }
-            };
-            match apply_value(op.value_op(), &a, &b, context) {
-                Ok(true) => return Ok(boolean(true)),
-                Ok(false) => {}
-                Err(error) => {
-                    deferred.get_or_insert(error);
-                }
+            let (a, b) = promote_pair(a, b, context)?;
+            if apply_value(op.value_op(), &a, &b, context)? {
+                return Ok(boolean(true));
             }
         }
     }
-    match deferred {
-        // The specification allows a processor to stop as soon as one pair satisfies the
-        // comparison, so an error is only reported when no pair did.
-        Some(error) => Err(error),
-        None => Ok(boolean(false)),
+    Ok(boolean(false))
+}
+
+/// A general comparison with a `to` range on one side, answered from the range's two bounds.
+///
+/// [XPath 3.1 §3.7.2](https://www.w3.org/TR/xpath-31/#id-general-comparisons) quantifies over
+/// every pair, but every item of `E1 to E2` is an `xs:integer` and they ascend, so the quantifier
+/// collapses: some item exceeds a value exactly when the *last* one does, some item is exceeded
+/// by it exactly when the *first* one is, and some item equals it exactly when it is a whole
+/// number between the two. That is what lets `100000000002 = 100000000000 to 100001000003`
+/// answer without the million items in between — and what lets the arbitrary-precision
+/// `1000000000000000020001 = 1000000000000000000000 to 1000000000000010000003` answer at all.
+///
+/// [`None`] means neither operand is a range and the ordinary rule applies.
+///
+/// # Errors
+///
+/// Whatever evaluating an operand raises, and `XPTY0004` for a value that cannot be compared
+/// with an `xs:integer` — raised for the same pair, and after the same earlier pairs, as the
+/// ordinary rule would raise it for.
+fn general_with_range(
+    op: GeneralOp,
+    left: &Expr,
+    right: &Expr,
+    context: &DynamicContext,
+) -> XPathResult<Option<bool>> {
+    if let Some(bounds) = super::operators::range_bounds(right, context)? {
+        let others = evaluate(left, context)?.atomize()?;
+        return Ok(Some(match bounds {
+            None => false,
+            Some((from, to)) => against_range(op, &others, &from, &to, false, context)?,
+        }));
     }
+    if let Some(bounds) = super::operators::range_bounds(left, context)? {
+        let others = evaluate(right, context)?.atomize()?;
+        return Ok(Some(match bounds {
+            None => false,
+            Some((from, to)) => against_range(op, &others, &from, &to, true, context)?,
+        }));
+    }
+    Ok(None)
+}
+
+/// Whether some item of the ascending range `from` … `to` satisfies `op` with some value of
+/// `others`.
+///
+/// `range_first` says which side of the operator the range is on, which decides both the meaning
+/// of an asymmetric operator and the order the pairs are enumerated in.
+fn against_range(
+    op: GeneralOp,
+    others: &[AtomicValue],
+    from: &BigInteger,
+    to: &BigInteger,
+    range_first: bool,
+    context: &DynamicContext,
+) -> XPathResult<bool> {
+    let from_value = AtomicValue::from_big_integer(from.clone());
+    let to_value = AtomicValue::from_big_integer(to.clone());
+    if range_first {
+        // With the range on the left the pairs are enumerated with it in the outer loop, so the
+        // first sweep — every `other` against `from` — settles the question of order on its own:
+        // whether a value can be compared with an integer does not depend on *which* integer, so
+        // an incomparable value raises here or never, and a pair that satisfies the comparison
+        // earlier than that raises is found here too.
+        for other in others {
+            if pair(op, &from_value, other, context)? {
+                return Ok(true);
+            }
+        }
+    }
+    for other in others {
+        if satisfied_by_some(op, other, &from_value, &to_value, range_first, context)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether some item of the range satisfies `op` with the single value `other`.
+fn satisfied_by_some(
+    op: GeneralOp,
+    other: &AtomicValue,
+    from: &AtomicValue,
+    to: &AtomicValue,
+    range_first: bool,
+    context: &DynamicContext,
+) -> XPathResult<bool> {
+    // Read every operator from the non-range value's side, so that one set of rules serves both
+    // operand orders: `(1 to 5) lt $x` asks the same question as `$x gt (1 to 5)`.
+    let op = if range_first { converse(op) } else { op };
+    // `xs:untypedAtomic` takes the range's type once, up front, so that the wholeness test below
+    // sees the same value the comparisons do.
+    let (other, _) = promote_pair(other, from, context)?;
+    match op {
+        GeneralOp::Less => pair(GeneralOp::Less, &other, to, context),
+        GeneralOp::LessEqual => pair(GeneralOp::LessEqual, &other, to, context),
+        GeneralOp::Greater => pair(GeneralOp::Greater, &other, from, context),
+        GeneralOp::GreaterEqual => pair(GeneralOp::GreaterEqual, &other, from, context),
+        GeneralOp::Equal => {
+            if !pair(GeneralOp::GreaterEqual, &other, from, context)?
+                || !pair(GeneralOp::LessEqual, &other, to, context)?
+            {
+                return Ok(false);
+            }
+            is_whole(&other, context)
+        }
+        GeneralOp::NotEqual => {
+            // The comparison has to be attempted whatever the answer, so that an incomparable
+            // value is still a type error; `from` and `to` differ exactly when the range holds
+            // more than one integer, and then some integer necessarily differs from `other`.
+            let equals_first = pair(GeneralOp::Equal, &other, from, context)?;
+            Ok(from != to || !equals_first)
+        }
+    }
+}
+
+/// The operator with its operands swapped, so `a op b` and `b converse(op) a` ask the same thing.
+const fn converse(op: GeneralOp) -> GeneralOp {
+    match op {
+        GeneralOp::Equal => GeneralOp::Equal,
+        GeneralOp::NotEqual => GeneralOp::NotEqual,
+        GeneralOp::Less => GeneralOp::Greater,
+        GeneralOp::LessEqual => GeneralOp::GreaterEqual,
+        GeneralOp::Greater => GeneralOp::Less,
+        GeneralOp::GreaterEqual => GeneralOp::LessEqual,
+    }
+}
+
+/// One pair of a general comparison: promoted and compared exactly as the ordinary rule does it.
+fn pair(
+    op: GeneralOp,
+    left: &AtomicValue,
+    right: &AtomicValue,
+    context: &DynamicContext,
+) -> XPathResult<bool> {
+    let (left, right) = promote_pair(left, right, context)?;
+    apply_value(op.value_op(), &left, &right, context)
+}
+
+/// Whether `value` is equal to some `xs:integer` — the condition membership of an integer range
+/// adds to lying between its bounds.
+///
+/// The test is `value mod 1 eq 0`, computed through the numeric tower so that it is exact for
+/// `xs:decimal` at any precision and correct for the two floating-point types, where `NaN` and
+/// the infinities all answer `false`.
+fn is_whole(value: &AtomicValue, context: &DynamicContext) -> XPathResult<bool> {
+    let remainder = oxixml_fn::numeric::arithmetic(
+        oxixml_fn::numeric::ArithOp::Modulus,
+        value,
+        &AtomicValue::integer(1_i64),
+    )?;
+    apply_value(
+        ValueOp::Equal,
+        &remainder,
+        &AtomicValue::integer(0_i64),
+        context,
+    )
 }
 
 /// XPath 2.0's rule for making a pair of atomic values comparable: `xs:untypedAtomic` takes the

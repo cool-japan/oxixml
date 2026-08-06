@@ -83,7 +83,8 @@ mod resolve;
 
 pub use error::CatalogError;
 pub use model::Prefer;
-pub use resolve::CatalogLoader;
+pub use parser::MAX_GROUP_DEPTH;
+pub use resolve::{CatalogLoader, MAX_DELEGATE_DEPTH};
 
 use model::CatalogFile;
 use oxixml_iri::Iri;
@@ -173,6 +174,12 @@ impl Catalog {
     /// Resolves a `SYSTEM` external identifier (OASIS XML Catalogs 1.1
     /// §7.1.2), following `nextCatalog` and `delegateSystem` entries through
     /// `loader` when one is supplied.
+    ///
+    /// A chain of `delegateSystem` restarts longer than
+    /// [`MAX_DELEGATE_DEPTH`] contributes no match, the same as a catalog
+    /// `loader` cannot reach at all — this bounds how far a misbehaving
+    /// `loader` that keeps delegating to new, never-before-seen catalog URIs
+    /// can recurse.
     #[must_use]
     pub fn resolve_system_with(
         &self,
@@ -209,6 +216,10 @@ impl Catalog {
     /// [`resolve_system_with`](Self::resolve_system_with); the `public_id`
     /// path is only consulted where the `prefer` scope in effect is
     /// [`Prefer::Public`], or `system_id` is `None`.
+    ///
+    /// As with [`resolve_system_with`](Self::resolve_system_with), a
+    /// delegate chain longer than [`MAX_DELEGATE_DEPTH`] contributes no
+    /// match rather than recursing without bound.
     #[must_use]
     pub fn resolve_public_with(
         &self,
@@ -239,6 +250,10 @@ impl Catalog {
     /// Resolves a URI reference (OASIS XML Catalogs 1.1 §7.2), following
     /// `nextCatalog` and `delegateURI` entries through `loader` when one is
     /// supplied.
+    ///
+    /// As with [`resolve_system_with`](Self::resolve_system_with), a
+    /// delegate chain longer than [`MAX_DELEGATE_DEPTH`] contributes no
+    /// match rather than recursing without bound.
     #[must_use]
     pub fn resolve_uri_with(
         &self,

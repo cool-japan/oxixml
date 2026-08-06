@@ -100,6 +100,24 @@ impl ControlInformation {
             .unwrap_or(0)
     }
 
+    /// Returns `true` if this block's `format` is an acceptable spelling of `expected`.
+    ///
+    /// The comparison ignores whether the IRI is wrapped in angle brackets: both spellings (e.g.
+    /// `<http://purl.org/HDT/hdt#HDTv1>` and `http://purl.org/HDT/hdt#HDTv1`) are seen across HDT
+    /// implementations in the wild, and neither this crate's own [`write`](Self::write) callers
+    /// nor the wire format itself require one form over the other.
+    #[must_use]
+    pub fn format_matches(&self, expected: &str) -> bool {
+        /// Strips a single pair of surrounding angle brackets, if present.
+        fn bare(value: &str) -> &str {
+            value
+                .strip_prefix('<')
+                .and_then(|value| value.strip_suffix('>'))
+                .unwrap_or(value)
+        }
+        bare(&self.format) == bare(expected)
+    }
+
     /// Serializes this block, appending it to `out`.
     pub fn write(&self, out: &mut Vec<u8>) {
         let start = out.len();
@@ -227,6 +245,15 @@ mod tests {
         let decoded = ControlInformation::read(&buffer, &mut pos, "test")?;
         assert!(decoded.properties.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn format_matches_ignores_angle_brackets() {
+        let info =
+            ControlInformation::new(ControlInfoType::Global, "<http://purl.org/HDT/hdt#HDTv1>");
+        assert!(info.format_matches("<http://purl.org/HDT/hdt#HDTv1>"));
+        assert!(info.format_matches("http://purl.org/HDT/hdt#HDTv1"));
+        assert!(!info.format_matches("<http://purl.org/HDT/hdt#totally-different>"));
     }
 
     #[test]

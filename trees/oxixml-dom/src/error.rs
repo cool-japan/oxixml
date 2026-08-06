@@ -349,6 +349,16 @@ pub enum BuildError {
         /// The name of the entity, without the leading `&` and trailing `;`.
         name: String,
     },
+    /// A declared entity could not be expanded: it refers to itself, which
+    /// [XML 1.0](https://www.w3.org/TR/xml/#norecursion) forbids, or its
+    /// expansion would exceed the depth, count or size limits that bound how far
+    /// a declaration is allowed to multiply its own replacement text.
+    EntityExpansion {
+        /// The name of the entity, without the leading `&` and trailing `;`.
+        name: String,
+        /// What made the expansion impossible.
+        detail: String,
+    },
     /// The stream ended without ever producing a document element.
     NoDocumentElement,
     /// Two attributes of the same element share one expanded name, which
@@ -365,6 +375,14 @@ pub enum BuildError {
         /// The offending character data.
         text: String,
     },
+    /// A character of the XML 1.1 `RestrictedChar` production appeared
+    /// literally. [XML 1.1 §2.1](https://www.w3.org/TR/xml11/#sec-well-formed)
+    /// subtracts those characters from the `document` production, so they can
+    /// only be written as a character reference.
+    RestrictedCharacter {
+        /// The offending character.
+        character: char,
+    },
 }
 
 impl fmt::Display for BuildError {
@@ -379,6 +397,7 @@ impl fmt::Display for BuildError {
                 write!(f, "the namespace prefix {prefix:?} is not declared")
             }
             Self::UnknownEntity { name } => write!(f, "unknown entity `&{name};`"),
+            Self::EntityExpansion { detail, .. } => f.write_str(detail),
             Self::NoDocumentElement => f.write_str("the document has no document element"),
             Self::DuplicateAttribute { qualified_name } => write!(
                 f,
@@ -387,6 +406,12 @@ impl fmt::Display for BuildError {
             Self::ContentOutsideDocumentElement { text } => {
                 write!(f, "character data outside the document element: {text:?}")
             }
+            Self::RestrictedCharacter { character } => write!(
+                f,
+                "the restricted character U+{:04X} may only be written as a character reference \
+                 in an XML 1.1 document",
+                u32::from(*character)
+            ),
         }
     }
 }

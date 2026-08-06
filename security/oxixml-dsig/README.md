@@ -7,9 +7,11 @@ document, reached through a pipeline: dereference a `URI` to a node-set or an oc
 it through a chain of transforms, canonicalize whatever comes out, digest that. Only then does
 any cryptography happen, over `<ds:SignedInfo>` rather than over the content itself.
 `oxixml-dsig` implements that pipeline exactly, on top of `oxixml-dom` for the tree and
-`oxixml-c14n` for canonicalization. HMAC and RSASSA-PKCS1-v1_5 over SHA-1/224/256/384/512 are
-implemented for both signing and verification; DSA, ECDSA, RSASSA-PSS and the XSLT transform are
-recognised and reported by name rather than silently accepted.
+`oxixml-c14n` for canonicalization. HMAC, RSASSA-PKCS1-v1_5 and RSASSA-PSS over
+SHA-1/224/256/384/512, DSA over SHA-1/256, and ECDSA over P-256/P-384 (with all five digests) are
+all implemented for both signing and verification, alongside X.509 parsing and RFC 5280 §6.1
+certification-path validation; the XSLT transform is recognised and reported by name rather than
+silently accepted.
 
 Part of the [OxiXML](https://github.com/cool-japan/oxixml) workspace, the Pure-Rust foundation
 for XML and RDF processing in the COOLJAPAN ecosystem.
@@ -18,7 +20,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-dsig = "0.1.0"
+oxixml-dsig = "0.1.1"
 ```
 
 ## Example
@@ -69,12 +71,13 @@ Signatures.
 
 Verified against the 45 W3C XML Signature 1.1 interoperability documents (`tests/known_answers.rs`,
 `tests/interop_xmldsig11.rs`) whenever `OXIXML_XML_SUITES_DIR` is set — produced by an
-implementation sharing no code with this one. Last measured: of the 45 documents, **15 are core
-valid** under the algorithms this crate implements (the rest need ECDSA, which is a documented
-gap — see the crate's rustdoc), and every one of those 15 correctly **stops** verifying once its
-payload or its `SignatureValue` is tampered with; 6 HMAC documents correctly reject a wrong
-shared secret. The signing direction is covered by round-trips across every algorithm,
-canonicalization method and transform (`tests/roundtrip.rs`).
+implementation sharing no code with this one. Last measured: of the 45 documents, **26 are core
+valid** under the algorithms this crate implements, and each of those 26 correctly **stops**
+verifying once its payload or its `SignatureValue` is tampered with; 1 further document is
+correctly rejected for a truncated HMAC output length; the remaining 18 need keying material this
+crate cannot resolve from the document alone (a documented gap — see the crate's rustdoc). The
+signing direction is covered by round-trips across every algorithm, canonicalization method and
+transform (`tests/roundtrip.rs`).
 
 ## License
 

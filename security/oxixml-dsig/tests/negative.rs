@@ -124,23 +124,63 @@ fn an_over_long_hmac_output_length_is_refused() -> Result<(), Failure> {
     Ok(())
 }
 
+/// Builds a `<ds:Signature>` whose `SignatureMethod` is `method`, with an empty
+/// signature value and one reference to an empty `<ds:Object>`.
+fn signature_with_method(method: &str) -> String {
+    format!(
+        concat!(
+            r##"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo>"##,
+            r##"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>"##,
+            r##"<ds:SignatureMethod Algorithm="{}"/>"##,
+            r##"<ds:Reference URI="#o">"##,
+            r##"<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>"##,
+            r##"<ds:DigestValue>2jmj7l5rSw0yVb/vlWAYkK/YBwk=</ds:DigestValue></ds:Reference>"##,
+            r##"</ds:SignedInfo><ds:SignatureValue>AA==</ds:SignatureValue>"##,
+            r##"<ds:Object Id="o"/></ds:Signature>"##,
+        ),
+        method
+    )
+}
+
+/// Every `SignatureMethod` XML Signature 1.1 defines is implemented, so an
+/// unusable one is now a *keying* failure rather than an algorithm failure —
+/// and it must still be an error, never a "not valid" verdict a caller could
+/// mistake for a checked signature.
 #[test]
-fn an_unsupported_signature_algorithm_is_an_error_not_a_verdict() {
-    let document = parse(concat!(
-        r##"<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#"><ds:SignedInfo>"##,
-        r##"<ds:CanonicalizationMethod Algorithm="http://www.w3.org/TR/2001/REC-xml-c14n-20010315"/>"##,
-        r##"<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256"/>"##,
-        r##"<ds:Reference URI="#o">"##,
-        r##"<ds:DigestMethod Algorithm="http://www.w3.org/2000/09/xmldsig#sha1"/>"##,
-        r##"<ds:DigestValue>2jmj7l5rSw0yVb/vlWAYkK/YBwk=</ds:DigestValue></ds:Reference>"##,
-        r##"</ds:SignedInfo><ds:SignatureValue>AA==</ds:SignatureValue>"##,
-        r##"<ds:Object Id="o"/></ds:Signature>"##,
-    ));
-    let signature = Signature::find(&document).expect("the signature parses");
-    assert!(matches!(
-        Verifier::new().verify(&document, &signature, &secret()),
-        Err(DsigError::UnsupportedAlgorithm(_))
-    ));
+fn a_method_with_no_key_of_the_right_kind_is_an_error_not_a_verdict() {
+    for method in [
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        "http://www.w3.org/2000/09/xmldsig#dsa-sha1",
+        "http://www.w3.org/2007/05/xmldsig-more#rsa-pss",
+    ] {
+        let source = signature_with_method(method);
+        let document = parse(&source);
+        let signature = Signature::find(&document).expect("the signature parses");
+        assert!(
+            signature
+                .signed_info()
+                .signature_method()
+                .algorithm()
+                .is_supported(),
+            "{method}"
+        );
+        // A shared secret cannot key any of them.
+        assert!(
+            matches!(
+                Verifier::new().verify(&document, &signature, &secret()),
+                Err(DsigError::NoKey(_))
+            ),
+            "{method}"
+        );
+        // Nor can the document's own KeyInfo, which it does not have.
+        assert!(
+            matches!(
+                Verifier::new().verify(&document, &signature, &UntrustedKeyInfo),
+                Err(DsigError::NoKey(_))
+            ),
+            "{method}"
+        );
+    }
 }
 
 #[test]

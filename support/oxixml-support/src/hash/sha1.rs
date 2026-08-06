@@ -1,6 +1,6 @@
 //! SHA-1 (FIPS 180-4, section 6.1).
 
-use super::Digest;
+use super::{Digest, LengthError};
 
 /// Block size in bytes.
 const BLOCK_SIZE: usize = 64;
@@ -115,8 +115,15 @@ impl Digest for Sha1 {
     }
 
     #[inline]
-    fn digest_into(self, out: &mut [u8]) {
+    fn digest_into(self, out: &mut [u8]) -> Result<(), LengthError> {
+        if out.len() < OUTPUT_SIZE {
+            return Err(LengthError {
+                expected: OUTPUT_SIZE,
+                actual: out.len(),
+            });
+        }
         out[..OUTPUT_SIZE].copy_from_slice(&self.finalize());
+        Ok(())
     }
 }
 
@@ -211,5 +218,17 @@ mod tests {
     #[test]
     fn one_shot_matches() {
         assert_eq!(hex(&crate::hash::sha1(b"abc")), digest(b"abc"));
+    }
+
+    #[test]
+    fn digest_into_reports_undersized_buffer_instead_of_panicking() {
+        let mut hasher = Sha1::new();
+        hasher.update(b"abc");
+        let mut short = [0u8; 19]; // OUTPUT_SIZE is 20.
+        let err = hasher
+            .digest_into(&mut short)
+            .expect_err("19 bytes is one short of OUTPUT_SIZE");
+        assert_eq!(err.expected, 20);
+        assert_eq!(err.actual, 19);
     }
 }

@@ -464,6 +464,28 @@ fn error_missing_root_element_on_empty_input() {
     assert!(message.contains("missing document element"), "{message}");
 }
 
+/// Regression test: the iterator must fuse (keep returning `None`) once it has reported the
+/// "missing document element" error, not repeat the same `Err` forever. `.take(5)` bounds how
+/// many times `next()` is called so a regression fails fast with a length mismatch instead of
+/// hanging the test process.
+#[test]
+fn iterator_terminates_after_error_on_empty_input() {
+    let results: Vec<_> = TriXParser::new().for_slice("").take(5).collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].is_err(), "{results:?}");
+}
+
+/// Same regression as above, but for the "unexpected end of file: an element was not closed"
+/// path (truncated input rather than empty input) -- the two error branches of `on_eof` used to
+/// both skip setting `finished`.
+#[test]
+fn iterator_terminates_after_error_on_truncated_input() {
+    let xml = format!(r#"<TriX {NS_DECL}><graph>"#);
+    let results: Vec<_> = TriXParser::new().for_slice(&xml).take(5).collect();
+    assert_eq!(results.len(), 1, "{results:?}");
+    assert!(results[0].is_err(), "{results:?}");
+}
+
 /// Regression test: a self-closing term element is spec-legal XML for an element with empty
 /// content. It used to desynchronize the parser, which consumed the *following* sibling's
 /// events looking for an `End` tag that a self-closing element never produces.

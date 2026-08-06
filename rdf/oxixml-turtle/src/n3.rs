@@ -1314,7 +1314,34 @@ impl RuleRecognizer for N3Recognizer {
     ) {
         match &*self.stack {
             [] | [N3State::N3Doc] => (),
-            _ => errors.push("Unexpected end".into()), // TODO
+            // As in `TriGRecognizer::recognize_end`, only the most common truncation points get
+            // a bespoke message here; everything else falls through to the generic arm at the
+            // end, which names the exact parser state rather than enumerating the rest of this
+            // grammar's ~30 states one by one for marginal benefit over that name alone.
+            [
+                ..,
+                N3State::FormulaContent | N3State::FormulaContentExpectDot,
+            ] => {
+                errors.push("a formula '{' was not closed with '}'".into());
+            }
+            [
+                ..,
+                N3State::CollectionBeginning | N3State::CollectionPossibleEnd,
+            ] => {
+                errors.push("a collection '(' was not closed with ')'".into());
+            }
+            [
+                ..,
+                N3State::PropertyListMiddle | N3State::PropertyListEnd | N3State::IriPropertyList,
+            ] => {
+                errors.push("a blank node property list '[' was not closed with ']'".into());
+            }
+            [.., N3State::Verb | N3State::AfterVerbIs] => {
+                errors.push("expected a predicate, found the end of the file".into());
+            }
+            [.., last] => {
+                errors.push(format!("unexpected end of file (parser state: {last:?})").into());
+            }
         }
     }
 
@@ -1436,5 +1463,48 @@ impl<'a> Iterator for N3PrefixesIter<'a> {
     #[inline]
     fn size_hint(&self) -> (usize, Option<usize>) {
         self.inner.size_hint()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Regression test: truncated input used to be rejected with the same uninformative
+    /// "Unexpected end" message no matter what the parser was in the middle of. Correctness on
+    /// invalid input is unchanged (still exactly one error, never a hang or a panic); what
+    /// changes is that the message now says what was actually expected.
+    #[test]
+    fn truncated_input_names_what_was_expected() {
+        let cases = [
+            (
+                "<http://example.com/s> <http://example.com/p> (",
+                "collection",
+            ),
+            (
+                "<http://example.com/s> <http://example.com/p> [",
+                "property list",
+            ),
+            (
+                "{ <http://example.com/s> <http://example.com/p> <http://example.com/o> .",
+                "formula",
+            ),
+        ];
+        for (input, expected_substring) in cases {
+            let errors: Vec<_> = N3Parser::new()
+                .for_slice(input)
+                .filter_map(Result::err)
+                .collect();
+            assert_eq!(errors.len(), 1, "{input:?} -> {errors:?}");
+            let message = errors[0].to_string();
+            assert!(
+                message.contains(expected_substring),
+                "{input:?} -> {message:?}, expected it to contain {expected_substring:?}"
+            );
+            assert!(
+                !message.contains("Unexpected end"),
+                "{input:?} -> {message:?} still uses the generic message"
+            );
+        }
     }
 }

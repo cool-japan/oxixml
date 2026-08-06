@@ -21,9 +21,9 @@ reused from `oxixml-model`, exactly like `spargebra` reuses `oxrdf`.
 
 ```toml
 [dependencies]
-oxixml-sparql-syntax = "0.1.0"
+oxixml-sparql-syntax = "0.1.1"
 # or, for SPARQL 1.2 / SPARQL-star:
-# oxixml-sparql-syntax = { version = "0.1.0", features = ["sparql-12"] }
+# oxixml-sparql-syntax = { version = "0.1.1", features = ["sparql-12"] }
 ```
 
 ## Usage
@@ -47,8 +47,8 @@ checking both accept/reject decisions and algebra round-trip stability. Current 
 | suite | positive | negative | round-trips |
 |---|---|---|---|
 | SPARQL 1.0 | 149 / 149 | 50 / 50 | 149 / 149 |
-| SPARQL 1.1 | 108 / 108 | 53 / 53 | 108 / 108 |
-| SPARQL 1.2 (`sparql-12`) | 122 / 122 | 64 / 64 | 122 / 122 |
+| SPARQL 1.1 | 108 / 108 | 61 / 61 | 108 / 108 |
+| SPARQL 1.2 (`sparql-12`) | 126 / 126 | 72 / 72 | 126 / 126 |
 
 ## License
 

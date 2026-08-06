@@ -313,6 +313,81 @@ fn delegate_cycle_terminates_and_finds_no_match() -> Result<(), CatalogError> {
     Ok(())
 }
 
+/// Answers every `chain:N` request with a catalog that delegates to `chain:N+1` — a URI it has
+/// never been asked for before — forever.
+struct ChainLoader;
+
+impl CatalogLoader for ChainLoader {
+    fn load(&self, uri: &str) -> Option<String> {
+        let index: usize = uri.strip_prefix("chain:")?.parse().ok()?;
+        Some(format!(
+            r#"<catalog {NS}><delegateSystem systemIdStartString="urn:" catalog="chain:{}"/></catalog>"#,
+            index + 1
+        ))
+    }
+}
+
+#[test]
+fn a_delegate_chain_of_ever_new_uris_terminates_instead_of_recursing_without_bound()
+-> Result<(), CatalogError> {
+    // The `visited` loop detector only stops a chain from re-entering a URI it has already
+    // seen; it does nothing to bound a chain that only ever delegates to *new* URIs, which is
+    // exactly what `ChainLoader` produces. Without the depth cap this recurses the native call
+    // stack without bound.
+    let root_xml = format!(
+        r#"<catalog {NS}><delegateSystem systemIdStartString="urn:" catalog="chain:0"/></catalog>"#
+    );
+    let catalog = Catalog::parse(&root_xml, "http://example.org/catalog.xml")?;
+    assert_eq!(
+        catalog.resolve_system_with("urn:example:anything", Some(&ChainLoader)),
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn a_delegate_chain_within_the_depth_cap_still_finds_its_match() -> Result<(), CatalogError> {
+    /// Like [`ChainLoader`], but the chain ends in a direct match after a fixed number of hops
+    /// instead of continuing forever.
+    struct BoundedChainLoader {
+        last: usize,
+    }
+    impl CatalogLoader for BoundedChainLoader {
+        fn load(&self, uri: &str) -> Option<String> {
+            let index: usize = uri.strip_prefix("chain:")?.parse().ok()?;
+            if index == self.last {
+                Some(format!(
+                    r#"<catalog {NS}><system systemId="urn:example:target" uri="found.dtd"/></catalog>"#
+                ))
+            } else {
+                Some(format!(
+                    r#"<catalog {NS}><delegateSystem systemIdStartString="urn:" catalog="chain:{}"/></catalog>"#,
+                    index + 1
+                ))
+            }
+        }
+    }
+
+    // One hop short of the cap, so the match is found on the very last catalog the cap allows.
+    let loader = BoundedChainLoader {
+        last: oxixml_catalog::MAX_DELEGATE_DEPTH - 1,
+    };
+    let root_xml = format!(
+        r#"<catalog {NS}><delegateSystem systemIdStartString="urn:" catalog="chain:0"/></catalog>"#
+    );
+    let catalog = Catalog::parse(&root_xml, "http://example.org/catalog.xml")?;
+    // The exact resolved URI depends only on ordinary relative-reference resolution against
+    // the deepest catalog's own URI (already covered elsewhere); what matters here is that a
+    // legitimate chain landing exactly on the cap still finds its match rather than being
+    // mistaken for the unbounded case.
+    assert!(
+        catalog
+            .resolve_system_with("urn:example:target", Some(&loader))
+            .is_some()
+    );
+    Ok(())
+}
+
 #[test]
 fn unreachable_next_catalog_is_treated_as_no_match_not_an_error() -> Result<(), CatalogError> {
     struct NeverLoader;

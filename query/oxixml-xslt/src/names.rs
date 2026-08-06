@@ -5,6 +5,17 @@ use oxixml_infoset::{NodeRef, XdmNode};
 /// The XSLT namespace, `http://www.w3.org/1999/XSL/Transform`.
 pub const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";
 
+/// The key an expression's XPath static context carries the *default namespace declaration* in
+/// scope where it was written under.
+///
+/// [XSLT 3.0 §5.1](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) expands the argument of
+/// `element-available` with "the default namespace of the defining element" — the `xmlns="…"` in
+/// scope — which is a different thing from `[xsl:]xpath-default-namespace`, the *default
+/// namespace for elements and types* that the XPath static context already holds. The two must
+/// travel separately, so the compiler binds the first under this key, which is deliberately not
+/// an `NCName`: no prefix a lexical `QName` can name collides with it.
+pub(crate) const DEFAULT_NAMESPACE_KEY: &str = "#default";
+
 /// Every element name XSLT 1.0, 2.0 and 3.0 define, as a static table so that the compiler can
 /// dispatch on a `&'static str`.
 const XSLT_ELEMENTS: &[&str] = &[
@@ -149,9 +160,11 @@ pub fn is_available_instruction(local: &str) -> bool {
         "analyze-string"
             | "apply-imports"
             | "apply-templates"
+            | "assert"
             | "attribute"
             | "break"
             | "call-template"
+            | "catch"
             | "choose"
             | "comment"
             | "copy"
@@ -177,6 +190,7 @@ pub fn is_available_instruction(local: &str) -> bool {
             | "result-document"
             | "sequence"
             | "text"
+            | "try"
             | "value-of"
             | "variable"
             | "where-populated"

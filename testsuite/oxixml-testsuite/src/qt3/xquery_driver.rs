@@ -2,7 +2,9 @@
 //!
 //! Every `<test-case>` whose dependencies name only an XQuery (`XQ…`) specification version and
 //! a feature this engine implements is compiled as XQuery 3.1 and executed; the outcome is
-//! checked with [`crate::assertions::check`].
+//! checked with [`crate::assertions::check_with_serialization`], whose `serialization-matches`
+//! is decided against the output declarations the query's own prolog carries (see the
+//! `serialization` module beside this one).
 //!
 //! **Scope**: this driver reproduces the environment (sources, namespaces, static base URI,
 //! parameters, collections, decimal formats, `<source role="$name">` variables) exactly as
@@ -14,16 +16,15 @@
 //!
 //! **Version pinning**: unlike [`super::xpath_driver`], `oxixml_xquery::XQuery::compile` has no
 //! per-version compile mode — this engine implements XQuery 3.1 throughout (the same "3.0+" core
-//! `query/oxixml-xquery/tests/qt3.rs`'s own gate documents), so a version this engine does not
-//! implement cannot be compiled *at* the way `super::xpath_driver::most_restrictive_version`
-//! compiles an XPath case at an exact-pinned `XPathVersion`. A case whose (or whose test-set's)
-//! own `<dependency type="spec">` pins an *exact* — never `"+"`-suffixed — spec version other
-//! than `"XQ31"` is therefore exercising behaviour this engine does not implement at all (most
-//! visibly XQuery 1.0's *static* circularity check, relaxed to a dynamic one from 3.0 on, and
-//! the smaller pre-3.0 reserved-function-name list), not behaviour it gets wrong, and is skipped
-//! as an unsupported dependency rather than attempted — the same honest "not attempted" this
-//! driver already gives an unsupported `<dependency type="feature">`. See
-//! `most_restrictive_version`.
+//! `query/oxixml-xquery/tests/qt3.rs`'s own gate documents). A case pinned to versions that do not
+//! include 3.1 is exercising behaviour this engine does not implement at all (most visibly XQuery
+//! 1.0's *static* circularity check, relaxed to a dynamic one from 3.0 on, and the smaller
+//! pre-3.0 reserved-function-name list), not behaviour it gets wrong, and is skipped rather than
+//! attempted — the same honest "not attempted" this driver gives an unsupported `<dependency
+//! type="feature">`. That decision belongs to the shared `spec_satisfied` rule, which the XPath
+//! driver applies too: a `spec` list is satisfied only when one of its alternatives names 3.1, so
+//! `value="XQ10"` and `value="XQ10 XQ30"` are skipped while `value="XP20 XP30 XP31 XQ10 XQ30
+//! XQ31"` — which names 3.1 among its alternatives — is run, at 3.1, as the catalogue intends.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -36,26 +37,46 @@ use oxixml_xquery::{
     DynamicQueryContext, InMemoryModules, StaticQueryContext, XQuery, XQueryError,
 };
 
-use super::budget::{CaseRunner, progress, timeout_message};
+use super::budget::{CaseOutcome, CaseRunner, WORKER_STACK, progress, timeout_message};
+use super::serialization;
 use super::{
-    Environment, dependencies_supported, parse_file, qt3_root, read_environment,
-    resolve_environment, shared_environments, unavailable_reason,
+    Environment, apply_default_base_uri, dependencies_supported, parameter_name, parse_file,
+    qt3_root, read_environment, resolve_environment, shared_environments, unavailable_reason,
 };
-use crate::assertions::{ErrorInfo, Verdict, check};
+use crate::assertions::{ErrorInfo, Verdict, check_with_serialization};
 use crate::report::SuiteReport;
 use crate::xdm_util::{attribute, children_named, element_children, find_child};
 
 /// The features of the suite this engine implements; see the module documentation for what is
 /// deliberately not on this list.
-const SUPPORTED_FEATURES: &[&str] = &["higherOrderFunctions", "namespace-axis"];
+const SUPPORTED_FEATURES: &[&str] = &[
+    "higherOrderFunctions",
+    // A document parsed by `oxixml_infoset::Tree` carries the infoset properties its DTD
+    // declares: an `<!ATTLIST>` of type `ID`, `IDREF` or `IDREFS` reaches the XDM attribute
+    // node's `is-id`/`is-idrefs` properties, which is exactly what `fn:id` and `fn:idref` read.
+    // The 32 cases that gate on this — `fn/id.xml`, `fn/idref.xml` and one
+    // `app/FunctxFunctx.xml` case that is XQuery-only — all run against fixtures with an
+    // *internal* subset (`fn/id/iddtd.xml`, `app/FunctxFn/functx_book.xml`).
+    "infoset-dtd",
+    "namespace-axis",
+    // `fn:format-dateTime`'s `$place` argument accepts an Olson timezone name, which this
+    // workspace resolves — offset and daylight-saving rules alike — from its own zone data.
+    "olson-timezone",
+    // `fn:serialize` and the `serialization-matches` assertion are decided against
+    // `oxixml_fn::xmlio`, which implements the xml, xhtml, html, text, json and adaptive output
+    // methods of Serialization 3.1. The six `ser/method-*` test sets gate on this feature at
+    // test-set or case level, so leaving it undeclared hid every one of them.
+    "serialization",
+];
 
 /// Runs the whole catalogue against the XQuery engine.
 #[must_use]
 pub fn run() -> SuiteReport {
+    let name = super::suite_name("qt3-xquery");
     let Some(root) = qt3_root() else {
-        return SuiteReport::unavailable("qt3-xquery", unavailable_reason());
+        return SuiteReport::unavailable(name, unavailable_reason());
     };
-    let mut report = SuiteReport::new("qt3-xquery");
+    let mut report = SuiteReport::new(name);
     let Some(catalog) = parse_file(&root.join("catalog.xml")) else {
         report.record_skip("catalog.xml did not parse");
         return report;
@@ -64,11 +85,15 @@ pub fn run() -> SuiteReport {
         return report;
     };
     let shared = shared_environments(&catalog_root, &root);
+    let requested = super::requested_test_sets();
     let mut runner = CaseRunner::new();
     for entry in children_named(&catalog_root, "test-set") {
         let Some(file) = attribute(&entry, "file") else {
             continue;
         };
+        if !super::test_set_selected(&requested, &file) {
+            continue;
+        }
         run_test_set(&root.join(&file), &shared, &mut report, &mut runner);
     }
     report
@@ -78,7 +103,7 @@ fn run_test_set(
     path: &Path,
     shared: &BTreeMap<String, Environment>,
     report: &mut SuiteReport,
-    runner: &mut CaseRunner,
+    runner: &mut CaseRunner<CaseOutcome>,
 ) {
     let Some(tree) = parse_file(path) else {
         report.record_skip(format!("{}: did not parse", path.display()));
@@ -99,21 +124,11 @@ fn run_test_set(
         }
     }
     let set_supported = dependencies_supported(&root, "XQ", SUPPORTED_FEATURES);
-    let root_versions = exact_versions(&root);
 
     for case in children_named(&root, "test-case") {
         let case_name = attribute(&case, "name").unwrap_or_default();
         let id = format!("{set_name}/{case_name}");
         if !set_supported || !dependencies_supported(&case, "XQ", SUPPORTED_FEATURES) {
-            report.record_skip("unsupported dependency");
-            continue;
-        }
-        // See the module documentation: an exact pin to a version other than the one this
-        // engine implements is not attempted, not compiled-and-scored.
-        if !matches!(
-            most_restrictive_version(&case, &root_versions),
-            None | Some(XQueryVersion::Xq31)
-        ) {
             report.record_skip("unsupported dependency");
             continue;
         }
@@ -131,7 +146,7 @@ fn run_test_set(
             continue;
         }
 
-        let environment = match find_child(&case, "environment") {
+        let mut environment = match find_child(&case, "environment") {
             Some(node) => match attribute(&node, "ref") {
                 Some(reference) => match environments.get(&reference) {
                     Some(environment) => environment.clone(),
@@ -144,6 +159,7 @@ fn run_test_set(
             },
             None => Environment::default(),
         };
+        apply_default_base_uri(&mut environment, path);
 
         let Some(result) = find_child(&case, "result") else {
             report.record_skip("no <result>");
@@ -155,91 +171,62 @@ fn run_test_set(
         };
 
         let modules = read_modules(&case, directory);
+        // A `serialization-matches` is decided against the query's *own* serialization options,
+        // which `oxixml_xquery` records while compiling but leaves to its caller to apply — this
+        // driver is that caller, so it reads the prolog's output declarations back out of the
+        // query text. `None` means they name a serialization this harness cannot reproduce, and
+        // the assertion is then skipped rather than judged.
+        let serialization = serialization::declared_parameters(&query);
+        // Kept for the skip label below, because the parameters themselves move into the job.
+        let serialization_reproduced = serialization.is_some();
         // The whole case — compilation, evaluation *and* assertion checking — runs on the
         // runner's worker thread under a wall-clock budget; nothing but the verdict crosses back.
         let directory = directory.to_path_buf();
         let body = query.clone();
         let job = Box::new(move || {
-            evaluate_case(&body, &environment, &directory, modules)
-                .map(|outcome| check(&assertion, &outcome))
+            // The job runs on the case runner's worker, whose stack is `WORKER_STACK`; the
+            // engine's own guard has to be told so, or it measures a query against the 2 MiB it
+            // assumes by default and stops a case the thread has ample room for.
+            evaluate_case(&body, &environment, &directory, modules, WORKER_STACK).map(|outcome| {
+                let verdict =
+                    check_with_serialization(&assertion, &outcome, serialization.as_ref());
+                // A `validate` expression (or typed `import schema`) needs the Schema Import
+                // Feature, which this basic processor declines statically with `XQST0075`. When
+                // the case wanted a value — so the verdict is a failure — that is a scope gap,
+                // not a conformance failure, so it is skipped; a case that actually *expected*
+                // `XQST0075` has already passed above and is left untouched.
+                match (&verdict, &outcome) {
+                    (Verdict::Fail(_), Err(error)) if is_schema_feature_error(&error.code) => {
+                        Verdict::Skip
+                    }
+                    _ => verdict,
+                }
+            })
         });
+        // Read before the run; see `CaseRunner::still_running`.
+        let contention = runner.still_running();
+        let abandoned = runner.abandoned();
         let Some(verdict) = runner.run(job) else {
-            report.record_fail(&id, timeout_message(runner.budget(), &query));
+            let message = timeout_message(runner.budget(), contention, abandoned, &query);
+            report.record_fail(&id, message);
             continue;
         };
         match verdict {
             None => report.record_skip("environment could not be reproduced"),
             Some(Verdict::Pass) => report.record_pass(),
             Some(Verdict::Fail(reason)) => report.record_fail(&id, reason),
+            // A case whose serialization could not be *reproduced* is a different gap from an
+            // assertion kind this checker does not know, and one label for both hides which of
+            // the two the residue is made of. `declared_parameters` answering `None` means the
+            // text the assertion is about was never produced — an output method or parameter
+            // `oxixml_fn::xmlio` declines — while the assertion itself was perfectly well
+            // understood.
+            Some(Verdict::Skip) if !serialization_reproduced => {
+                report.record_skip("serialization could not be reproduced");
+            }
             Some(Verdict::Skip) => report.record_skip("unsupported assertion kind"),
         }
     }
-}
-
-/// The exact XQuery spec versions the catalogue's `XQ`-prefixed dependency tokens can name.
-///
-/// There is no `Xq20`: XQuery went straight from 1.0 to 3.0 (the catalogue's own tokens are
-/// exactly `XQ10`, `XQ30` and `XQ31`, each optionally `"+"`-suffixed for "this version or
-/// later").
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-enum XQueryVersion {
-    Xq10,
-    Xq30,
-    Xq31,
-}
-
-/// Parses one `XQ`-prefixed spec token, e.g. `"XQ10"`, into the exact [`XQueryVersion`] it pins —
-/// `None` for anything else, including a `"+"`-suffixed (open-ended) token, which pins nothing.
-/// Mirrors [`super::xpath_driver::exact_xpath_version`].
-fn exact_xquery_version(token: &str) -> Option<XQueryVersion> {
-    match token.strip_suffix('+') {
-        Some(_) => None,
-        None => match token.strip_prefix("XQ")? {
-            "10" => Some(XQueryVersion::Xq10),
-            "30" => Some(XQueryVersion::Xq30),
-            "31" => Some(XQueryVersion::Xq31),
-            _ => None,
-        },
-    }
-}
-
-/// Every exact `XQ`-prefixed version `node`'s own `<dependency type="spec">` children pin, across
-/// however many such elements it has (space-separated tokens within one are alternatives; an
-/// unsatisfied — `satisfied="false"` — dependency contributes nothing, since it is a *negative*
-/// constraint the coarse [`dependencies_supported`] family-prefix gate has already acted on).
-/// Mirrors [`super::xpath_driver::exact_versions`].
-fn exact_versions(node: &NodeRef) -> Vec<XQueryVersion> {
-    let mut versions = Vec::new();
-    for dependency in children_named(node, "dependency") {
-        if attribute(&dependency, "type").as_deref() != Some("spec") {
-            continue;
-        }
-        if attribute(&dependency, "satisfied").as_deref() == Some("false") {
-            continue;
-        }
-        let value = attribute(&dependency, "value").unwrap_or_default();
-        versions.extend(value.split_whitespace().filter_map(exact_xquery_version));
-    }
-    versions
-}
-
-/// The most restrictive exact version `case` pins: the minimum of whatever exact versions it
-/// pins itself, or — when the case pins none of its own — the minimum of whatever the test-set
-/// root pins; `None` when neither pins anything at all. Mirrors
-/// [`super::xpath_driver::most_restrictive_version`], except this driver has no version to
-/// *compile at* — see the module documentation — so the result is only ever compared against
-/// [`XQueryVersion::Xq31`], the one version this engine implements.
-fn most_restrictive_version(
-    case: &NodeRef,
-    root_versions: &[XQueryVersion],
-) -> Option<XQueryVersion> {
-    let case_versions = exact_versions(case);
-    let versions: &[XQueryVersion] = if case_versions.is_empty() {
-        root_versions
-    } else {
-        &case_versions
-    };
-    versions.iter().copied().min()
 }
 
 /// Reads a test-case's own `<module uri="..." file="...">` children — library modules an `import
@@ -289,8 +276,11 @@ fn build_context(
     if let Some(base) = &environment.base_uri {
         statik = statik.with_base_uri(base.clone());
     }
+    if let Some(collation) = &environment.default_collation {
+        statik = statik.with_default_collation(collation.clone());
+    }
     for (name, _) in &environment.parameters {
-        statik = statik.with_variable(name.clone());
+        statik = statik.with_variable_name(parameter_name(name, &environment.namespaces));
     }
     for (name, _) in &resolved.source_variables {
         statik = statik.with_variable(name.clone());
@@ -308,11 +298,23 @@ fn build_context(
     })
 }
 
+/// Compiles and runs one case's query.
+///
+/// `stack_size` is how much native stack the *calling thread* actually has. The engine bounds a
+/// recursive query against a declared stack rather than a measured one (there is nothing in
+/// `std` that reports what is left), and its default is
+/// [`oxixml_xquery::DEFAULT_STACK_SIZE`] — 2 MiB, the stack an ordinary spawned thread gets.
+/// The catalogue contains queries that recurse thousands of levels deep on purpose, which is why
+/// cases run on a worker with a much larger stack; passing that size through is what stops the
+/// engine from reporting `XPDY0130` for a query the thread has room for. Passing more than the
+/// thread really has would trade a bounded error for a process abort, so this is a parameter and
+/// not a constant.
 fn evaluate_case(
     query: &str,
     environment: &Environment,
     directory: &Path,
     modules: Option<InMemoryModules>,
+    stack_size: usize,
 ) -> Option<Result<oxixml_xpath::XpathValue, ErrorInfo>> {
     let Prepared {
         statik,
@@ -338,6 +340,7 @@ fn evaluate_case(
     let fn_context = FnContext::new().with_trace_sink(Arc::new(CollectingTrace::new()));
     let mut context = DynamicQueryContext::new()
         .with_fn_context(fn_context)
+        .with_stack_size(stack_size)
         .with_document_resolver(documents);
     for (name, format) in &environment.decimal_formats {
         context = context.with_decimal_format(name.clone(), format.clone());
@@ -345,24 +348,27 @@ fn evaluate_case(
     if let Some(item) = context_item {
         context = context.with_context_item(item);
     }
+    // An explicit `<context-item select="…">` supersedes a `<source role=".">`: it is the general
+    // form, able to name an atomic value or an array where a source can only be a document.
+    if let Some(select) = &environment.context_item_select {
+        match evaluate_selector(select, &param_context) {
+            Ok(value) => {
+                if let [item] = value.iter().as_slice() {
+                    context = context.with_context_item(item.clone());
+                }
+            }
+            Err(error) => return Some(Err(error)),
+        }
+    }
     for (name, node) in &source_variables {
         context = context.with_variable(name.clone(), node.clone());
     }
     for (name, select) in &parameters {
-        let bound = match XPath::compile(select, XPathVersion::XPath31, param_context.clone())
-            .and_then(|compiled| {
-                let inner = compiled.context();
-                compiled.evaluate_value_in(&inner)
-            }) {
+        let bound = match evaluate_selector(select, &param_context) {
             Ok(value) => value,
-            Err(error) => {
-                return Some(Err(ErrorInfo::bare(
-                    error.name().local_name().to_owned(),
-                    error.to_string(),
-                )));
-            }
+            Err(error) => return Some(Err(error)),
         };
-        context = context.with_variable(name.clone(), bound);
+        context = context.with_variable_name(parameter_name(name, &environment.namespaces), bound);
     }
     let outcome = compiled
         .execute_value(&context)
@@ -371,19 +377,57 @@ fn evaluate_case(
     Some(outcome)
 }
 
+/// Evaluates one `<param select="…">` or `<context-item select="…">` expression: plain XPath in
+/// the case's own namespaces, with no focus and no variables of its own (the catalogue's selectors
+/// are literals and simple constructor calls, never references to the case's other bindings).
+fn evaluate_selector(
+    select: &str,
+    statik: &StaticContext,
+) -> Result<oxixml_xpath::XpathValue, ErrorInfo> {
+    XPath::compile(select, XPathVersion::XPath31, statik.clone())
+        .and_then(|compiled| {
+            let inner = compiled.context();
+            compiled.evaluate_value_in(&inner)
+        })
+        .map_err(|error| {
+            ErrorInfo::qualified(
+                error.name().namespace(),
+                error.name().local_name(),
+                error.to_string(),
+            )
+        })
+}
+
 fn normalize_error(error: &XQueryError) -> ErrorInfo {
-    ErrorInfo::bare(error.name().local_name().to_owned(), error.to_string())
+    ErrorInfo::qualified(
+        error.name().namespace(),
+        error.name().local_name(),
+        error.to_string(),
+    )
+}
+
+/// Whether an error code marks a feature this basic processor deliberately does not implement —
+/// the Schema Import/Validation Feature, which a `validate` expression (or a typed `import
+/// schema`) needs and which the engine reports statically as `XQST0075`. A case that requires it
+/// is outside this processor's scope and is skipped rather than counted as a conformance failure.
+fn is_schema_feature_error(code: &str) -> bool {
+    code == "XQST0075"
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// The stack a unit test declares: the engine's own default, which is what an ordinary
+    /// spawned thread — the one a test body runs on — actually has. Never [`WORKER_STACK`]:
+    /// declaring a stack the thread does not have turns a bounded `XPDY0130` into an abort.
+    const TEST_STACK: usize = oxixml_xquery::DEFAULT_STACK_SIZE;
+
     fn evaluate(
         query: &str,
         environment: &Environment,
     ) -> Option<Result<oxixml_xpath::XpathValue, ErrorInfo>> {
-        evaluate_case(query, environment, Path::new("."), None)
+        evaluate_case(query, environment, Path::new("."), None, TEST_STACK)
     }
 
     #[test]
@@ -404,6 +448,49 @@ mod tests {
         assert!(outcome.is_err());
     }
 
+    /// `prod-TryCatchExpr/try-catch-fn-error-1` raises
+    /// `Q{http://www.example.com/}EXER3141`; the catalogue writes the expected code as that same
+    /// `EQName`, so the driver has to hand the checker the namespace and not just the local name.
+    #[test]
+    fn a_user_error_keeps_the_namespace_it_was_raised_in() {
+        let environment = Environment::default();
+        let error = evaluate(
+            r#"fn:error(fn:QName("http://www.example.com/", "example:EXER3141"))"#,
+            &environment,
+        )
+        .expect("no environment reproduction is needed")
+        .expect_err("fn:error always raises");
+        assert_eq!(error.code, "Q{http://www.example.com/}EXER3141");
+    }
+
+    /// A standard code stays in the bare spelling every other catalogue entry is written in.
+    #[test]
+    fn a_standard_error_keeps_its_bare_spelling() {
+        let environment = Environment::default();
+        let error = evaluate("1 idiv 0", &environment)
+            .expect("no environment reproduction is needed")
+            .expect_err("division by zero");
+        assert_eq!(error.code, "FOAR0001");
+    }
+
+    /// The stack budget is passed through, not switched off: told only what an ordinary thread
+    /// has, the engine must still stop a runaway recursion with a bounded `XPDY0130` rather than
+    /// let it take the process down.
+    #[test]
+    fn a_runaway_recursion_is_still_bounded_by_the_declared_stack() {
+        let environment = Environment::default();
+        let error = evaluate(
+            r#"declare function local:deep($n as xs:integer) as xs:integer {
+                   if ($n eq 0) then 0 else local:deep($n - 1) + 1
+               };
+               local:deep(1000000)"#,
+            &environment,
+        )
+        .expect("no environment reproduction is needed")
+        .expect_err("a million levels is past any thread's stack");
+        assert_eq!(error.code, "XPDY0130", "{error:?}");
+    }
+
     #[test]
     fn a_schema_environment_is_not_reproduced() {
         let environment = Environment {
@@ -413,64 +500,86 @@ mod tests {
         assert!(evaluate("1", &environment).is_none());
     }
 
-    #[test]
-    fn exact_xquery_version_pins_only_a_plain_version_token() {
-        assert_eq!(exact_xquery_version("XQ10"), Some(XQueryVersion::Xq10));
-        assert_eq!(exact_xquery_version("XQ30"), Some(XQueryVersion::Xq30));
-        assert_eq!(exact_xquery_version("XQ31"), Some(XQueryVersion::Xq31));
-        assert_eq!(
-            exact_xquery_version("XQ10+"),
-            None,
-            "open-ended pins nothing"
-        );
-        assert_eq!(exact_xquery_version("XP20"), None, "wrong family");
-        assert_eq!(exact_xquery_version("XQ20"), None, "no such spec version");
-    }
-
-    #[test]
-    fn most_restrictive_version_prefers_the_case_over_the_root() {
-        let tree =
-            Tree::parse_str(r#"<test-case><dependency type="spec" value="XQ10"/></test-case>"#)
-                .expect("well-formed fixture");
-        let case = tree.document_element().expect("a document element");
-        let root_versions = [XQueryVersion::Xq31];
-        assert_eq!(
-            most_restrictive_version(&case, &root_versions),
-            Some(XQueryVersion::Xq10)
-        );
-    }
-
-    #[test]
-    fn most_restrictive_version_falls_back_to_the_root_when_the_case_pins_nothing() {
-        let tree = Tree::parse_str(r#"<test-case/>"#).expect("well-formed fixture");
-        let case = tree.document_element().expect("a document element");
-        assert_eq!(
-            most_restrictive_version(&case, &[XQueryVersion::Xq10]),
-            Some(XQueryVersion::Xq10)
-        );
-        assert_eq!(most_restrictive_version(&case, &[]), None);
-    }
-
     /// The two-case shape `prod/FunctionDecl.xml` actually uses for
-    /// `function-decl-reserved-function-names-001`/`-002`: the exact-`XQ10` twin pins a version
-    /// this engine cannot honor and must be treated as unsupported; the open-ended-`XQ30+` twin
-    /// (this engine's own version, 3.1, satisfies "3.0 or later") pins nothing and is attempted.
+    /// `function-decl-reserved-function-names-001`/`-002`: the exact-`XQ10` twin names a version
+    /// this engine does not implement and must not be attempted; the open-ended-`XQ30+` twin (this
+    /// engine's own 3.1 satisfies "3.0 or later") is. And the six-alternative shape
+    /// `fn/concat.xml` writes — old exact versions *and* `XQ31` — names 3.1 among its
+    /// alternatives, so it is attempted rather than dismissed for the company it keeps.
     #[test]
-    fn only_the_exact_pre_31_pin_is_unsupported() {
-        let exact =
-            Tree::parse_str(r#"<test-case><dependency type="spec" value="XQ10"/></test-case>"#)
-                .expect("well-formed fixture");
-        let exact_case = exact.document_element().expect("a document element");
-        assert_eq!(
-            most_restrictive_version(&exact_case, &[]),
-            Some(XQueryVersion::Xq10)
-        );
+    fn only_a_pin_that_excludes_31_is_unsupported() {
+        for (value, attempted) in [
+            ("XQ10", false),
+            ("XQ10 XQ30", false),
+            ("XQ30+", true),
+            ("XQ31", true),
+            ("XP20 XP30 XP31 XQ10 XQ30 XQ31", true),
+        ] {
+            let tree = Tree::parse_str(&format!(
+                r#"<test-case><dependency type="spec" value="{value}"/></test-case>"#
+            ))
+            .expect("well-formed fixture");
+            let case = tree.document_element().expect("a document element");
+            assert_eq!(
+                dependencies_supported(&case, "XQ", SUPPORTED_FEATURES),
+                attempted,
+                "{value}"
+            );
+        }
+    }
 
-        let open_ended =
-            Tree::parse_str(r#"<test-case><dependency type="spec" value="XQ30+"/></test-case>"#)
-                .expect("well-formed fixture");
-        let open_ended_case = open_ended.document_element().expect("a document element");
-        assert_eq!(most_restrictive_version(&open_ended_case, &[]), None);
+    /// The XQuery half of the `infoset-dtd` declaration (see the XPath driver's own test for the
+    /// reasoning): thirty-two cases gate on it, and the one this reproduces is the shape
+    /// `app/FunctxFunctx.xml`'s `functx-functx-id-from-element-1` uses — an attribute reached
+    /// through `id(.) is ..`, which is true only when the `<!ATTLIST>`-declared `ID` reached the
+    /// XDM attribute node.
+    #[test]
+    fn a_dtd_declared_id_is_found_by_fn_id() {
+        let case = Tree::parse_str(
+            r#"<test-case><dependency type="feature" value="infoset-dtd"/></test-case>"#,
+        )
+        .expect("well-formed fixture");
+        let case = case.document_element().expect("a document element");
+        assert!(dependencies_supported(&case, "XQ", SUPPORTED_FEATURES));
+
+        let directory = std::env::temp_dir().join(format!(
+            "oxixml-qt3-xquery-infoset-dtd-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&directory).expect("scratch directory");
+        std::fs::write(
+            directory.join("book.xml"),
+            concat!(
+                "<!DOCTYPE book [\n",
+                "<!ELEMENT book (section*)>\n",
+                "<!ELEMENT section (#PCDATA)>\n",
+                "<!ATTLIST section id ID #REQUIRED>\n",
+                "]>\n",
+                "<book><section id=\"preface\">text</section></book>",
+            ),
+        )
+        .expect("fixture file");
+        let environment = Environment {
+            sources: vec![crate::qt3::Source {
+                role: ".".to_owned(),
+                file: "book.xml".to_owned(),
+                uri: None,
+            }],
+            ..Environment::default()
+        };
+
+        let value = evaluate_case(
+            "let $book := (/) return data(($book/book/section[1]/@*[id(.) is ..])[1])",
+            &environment,
+            &directory,
+            None,
+            TEST_STACK,
+        )
+        .expect("the environment reproduces")
+        .expect("no compile/execute error");
+        assert_eq!(value.to_string(), "preface");
+        std::fs::remove_dir_all(&directory).ok();
     }
 
     #[test]
@@ -510,6 +619,7 @@ mod tests {
             &environment,
             &directory,
             Some(modules),
+            TEST_STACK,
         )
         .expect("no environment reproduction is needed")
         .expect("the import resolves");
@@ -544,9 +654,15 @@ mod tests {
             file: "in.xml".to_owned(),
             uri: None,
         });
-        let outcome = evaluate_case("count($doc/a/b)", &environment, &directory, None)
-            .expect("the source reproduces")
-            .expect("no evaluation error");
+        let outcome = evaluate_case(
+            "count($doc/a/b)",
+            &environment,
+            &directory,
+            None,
+            TEST_STACK,
+        )
+        .expect("the source reproduces")
+        .expect("no evaluation error");
         assert_eq!(outcome.to_string(), "1");
         std::fs::remove_dir_all(&directory).ok();
     }

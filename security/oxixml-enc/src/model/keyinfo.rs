@@ -1,5 +1,6 @@
 //! `ds:KeyInfo` as XML Encryption extends it, plus `xenc:ReferenceList`.
 
+use crate::model::agreement::{AgreementMethod, DhKeyValue, EcKeyValue};
 use crate::model::cipher::XmlFragment;
 use crate::model::encrypted::EncryptedKey;
 
@@ -7,18 +8,25 @@ use crate::model::encrypted::EncryptedKey;
 ///
 /// XML Signature defines a long list of `KeyInfo` children — `KeyValue`, `X509Data`,
 /// `PGPData`, `SPKIData`, `MgmtData` — and XMLEnc §3.5 adds two more: `xenc:EncryptedKey` and
-/// `xenc:AgreementMethod`. Only three of them affect *decryption*, so only those three are
-/// modelled structurally:
+/// `xenc:AgreementMethod`. The children that affect *decryption* are modelled structurally:
 ///
 /// * [`KeyName`](KeyInfoItem::KeyName) — names a key the recipient already has.
 /// * [`EncryptedKey`](KeyInfoItem::EncryptedKey) — carries the content-encryption key, wrapped.
 /// * [`RetrievalMethod`](KeyInfoItem::RetrievalMethod) — points at an `EncryptedKey` elsewhere
 ///   in the same document.
+/// * [`AgreementMethod`](KeyInfoItem::AgreementMethod) — derives a key-encryption key by
+///   agreement instead of transporting one; see [`crate::model::AgreementMethod`].
+/// * [`EcKeyValue`](KeyInfoItem::EcKeyValue) and [`DhKeyValue`](KeyInfoItem::DhKeyValue) — the
+///   public-key forms an `AgreementMethod`'s `OriginatorKeyInfo`/`RecipientKeyInfo` carry,
+///   whether they appear bare or wrapped in a `ds:KeyValue`.
 ///
 /// Everything else round-trips verbatim as [`Other`](KeyInfoItem::Other). That is not a
 /// shortcut: an encryption implementation has no business interpreting an X.509 chain, and a
 /// deployment that needs one plugs in its own [`KeyResolver`](crate::KeyResolver) which can read
-/// the fragment.
+/// the fragment. In particular a `ds:KeyValue` that carries anything other than a recognized
+/// `ECKeyValue`/`DHKeyValue` — a `ds:RSAKeyValue`, a `ds:DSAKeyValue`, an unrecognized extension
+/// — is kept as one opaque `Other` fragment, exactly as before this crate understood key
+/// agreement at all.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct KeyInfo {
     /// The optional `Id` attribute.
@@ -79,6 +87,33 @@ impl KeyInfo {
         })
     }
 
+    /// Returns the first `xenc:AgreementMethod`, if any.
+    #[must_use]
+    pub fn agreement_method(&self) -> Option<&AgreementMethod> {
+        self.items.iter().find_map(|item| match item {
+            KeyInfoItem::AgreementMethod(method) => Some(method.as_ref()),
+            _ => None,
+        })
+    }
+
+    /// Returns the first elliptic-curve public-key value, if any.
+    #[must_use]
+    pub fn ec_key_value(&self) -> Option<&EcKeyValue> {
+        self.items.iter().find_map(|item| match item {
+            KeyInfoItem::EcKeyValue(value) => Some(value),
+            _ => None,
+        })
+    }
+
+    /// Returns the first finite-field Diffie–Hellman public-key value, if any.
+    #[must_use]
+    pub fn dh_key_value(&self) -> Option<&DhKeyValue> {
+        self.items.iter().find_map(|item| match item {
+            KeyInfoItem::DhKeyValue(value) => Some(value),
+            _ => None,
+        })
+    }
+
     /// Returns `true` when there are no children.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -101,6 +136,14 @@ pub enum KeyInfoItem {
     },
     /// `xenc:EncryptedKey` — the content-encryption key, itself encrypted.
     EncryptedKey(Box<EncryptedKey>),
+    /// `xenc:AgreementMethod` — derives a key-encryption key by agreement rather than
+    /// transporting one.
+    AgreementMethod(Box<AgreementMethod>),
+    /// An elliptic-curve public-key value (`ECKeyValue`), bare or unwrapped from a `ds:KeyValue`.
+    EcKeyValue(EcKeyValue),
+    /// A finite-field Diffie–Hellman public-key value (`xenc:DHKeyValue`), bare or unwrapped
+    /// from a `ds:KeyValue`.
+    DhKeyValue(DhKeyValue),
     /// Any other child, kept verbatim.
     Other(XmlFragment),
 }

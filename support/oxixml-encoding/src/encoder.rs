@@ -5,6 +5,7 @@
 //! would decode back to that text — or, if some character has no representation in the target
 //! encoding, report exactly which one and where.
 
+use crate::cjk::{big5, euc_kr, gb18030};
 use crate::jis::{euc_jp, iso2022jp, shift_jis};
 use crate::label::Encoding;
 use crate::tables::{
@@ -38,9 +39,13 @@ impl std::error::Error for EncodeError {}
 /// Encode `input` into `encoding`, appending the resulting bytes to `dst`.
 ///
 /// [`Encoding::Utf8`] and the two UTF-16 variants can represent every Rust `char` (i.e. every
-/// Unicode scalar value) and therefore never fail. [`Encoding::Latin1`], [`Encoding::Windows1252`]
-/// and [`Encoding::Ascii`] can only represent a subset of Unicode; the first character outside
-/// that subset is reported as an [`EncodeError`]. Characters encoded before the failing one have
+/// Unicode scalar value) and therefore never fail. [`Encoding::Gb18030`] is *almost* total in the
+/// same sense — every scalar value except `U+E5E5` has a representation (see the type's own docs
+/// for why that one code point is excluded) — but every other encoding, including
+/// [`Encoding::Latin1`], [`Encoding::Windows1252`], [`Encoding::Ascii`], and the remaining legacy
+/// multi-byte encodings ([`Encoding::Gbk`], [`Encoding::Big5`], [`Encoding::EucKr`], and the three
+/// legacy Japanese ones), can only represent a subset of Unicode; the first character outside that
+/// subset is reported as an [`EncodeError`]. Characters encoded before the failing one have
 /// already been appended to `dst`, so partial output is available even after an error (useful
 /// for producing a best-effort diagnostic, or for switching strategies — e.g. falling back to a
 /// numeric character reference — and resuming from `error.position`).
@@ -87,6 +92,10 @@ pub fn encode_from_utf8(
         Encoding::ShiftJis => shift_jis::encode(input, dst),
         Encoding::EucJp => euc_jp::encode(input, dst),
         Encoding::Iso2022Jp => iso2022jp::encode(input, dst),
+        Encoding::Gbk => gb18030::encode(input, dst, true),
+        Encoding::Gb18030 => gb18030::encode(input, dst, false),
+        Encoding::Big5 => big5::encode(input, dst),
+        Encoding::EucKr => euc_kr::encode(input, dst),
         // Every remaining variant is one of the 26 legacy single-byte encodings.
         other => encode_legacy_single_byte_str(input, dst, other),
     }
@@ -306,6 +315,26 @@ mod tests {
         let mut dst = Vec::new();
         encode_from_utf8("日", Encoding::Iso2022Jp, &mut dst)?;
         assert_eq!(dst, vec![0x1B, 0x24, 0x42, 0x46, 0x7C, 0x1B, 0x28, 0x42]);
+        Ok(())
+    }
+
+    #[test]
+    fn gbk_gb18030_big5_euc_kr_are_routed_to_the_cjk_module() -> Result<(), EncodeError> {
+        let mut dst = Vec::new();
+        encode_from_utf8("中", Encoding::Gbk, &mut dst)?;
+        assert_eq!(dst, vec![0xD6, 0xD0]);
+
+        let mut dst = Vec::new();
+        encode_from_utf8("中", Encoding::Gb18030, &mut dst)?;
+        assert_eq!(dst, vec![0xD6, 0xD0]);
+
+        let mut dst = Vec::new();
+        encode_from_utf8("中", Encoding::Big5, &mut dst)?;
+        assert_eq!(dst, vec![0xA4, 0xA4]);
+
+        let mut dst = Vec::new();
+        encode_from_utf8("한", Encoding::EucKr, &mut dst)?;
+        assert_eq!(dst, vec![0xC7, 0xD1]);
         Ok(())
     }
 }

@@ -124,6 +124,16 @@ impl LexicalHandler for LexicalRecorder {
         self.0.push("EndCData".to_string());
         Ok(())
     }
+
+    fn start_entity(&mut self, name: &str) -> Result<(), oxixml_sax::SaxError> {
+        self.0.push(format!("StartEntity({name})"));
+        Ok(())
+    }
+
+    fn end_entity(&mut self, name: &str) -> Result<(), oxixml_sax::SaxError> {
+        self.0.push(format!("EndEntity({name})"));
+        Ok(())
+    }
 }
 
 fn record(xml: &str) -> Vec<String> {
@@ -503,4 +513,331 @@ fn white_space_around_the_document_element_is_allowed() {
     };
     assert!(result.is_ok(), "Misc white space is legal around the root");
     assert!(error_recorder.fatal_errors.is_empty());
+}
+
+/// Documents whose internal subset declares an entity whose value itself holds
+/// references: `(name, internal subset, the reference as written, the character
+/// data it stands for)`.
+///
+/// XML 1.0 §4.4 gives this a two-phase answer: a character reference inside an
+/// `EntityValue` is resolved where the entity is *declared*, a general entity
+/// reference where it is *used*, and neither pass rescans what it produced. The
+/// same answer is required in content and in an attribute value, and
+/// `oxixml-dom` and `oxixml-infoset` are held to this very table, so a document
+/// means the same thing wherever the reference appears and whichever of the
+/// three crates reads it.
+const ENTITY_EXPANSIONS: &[(&str, &str, &str, &str)] = &[
+    (
+        "predefined-inside-the-value",
+        r#"<!ENTITY e "bar &amp; baz">"#,
+        "&e;",
+        "bar & baz",
+    ),
+    (
+        "character-reference-inside-the-value",
+        r#"<!ENTITY copy "&#169;">"#,
+        "&copy;",
+        "\u{a9}",
+    ),
+    (
+        "character-reference-in-running-text",
+        r#"<!ENTITY nbsp "&#160;">"#,
+        "x&nbsp;y",
+        "x\u{a0}y",
+    ),
+    (
+        "hexadecimal-character-reference",
+        r#"<!ENTITY e "&#xe9;t&#xe9;">"#,
+        "&e;",
+        "\u{e9}t\u{e9}",
+    ),
+    (
+        "nested-general-entity",
+        r#"<!ENTITY inner "in"><!ENTITY outer "[&inner;]">"#,
+        "&outer;",
+        "[in]",
+    ),
+    (
+        "escaped-markup-stays-text",
+        r#"<!ENTITY tag "&lt;foo&gt;">"#,
+        "&tag;",
+        "<foo>",
+    ),
+    (
+        // A `>` needs no escape anywhere, so the scanner that finds the end of
+        // the declaration has to look past the one inside the quotes.
+        "unescaped-greater-than-in-the-value",
+        r#"<!ENTITY e "a > b">"#,
+        "&e;",
+        "a > b",
+    ),
+    (
+        // A literal delimited by apostrophes may hold quotation marks, and a
+        // quotation mark that reaches an attribute value through an entity is
+        // data rather than the end of the literal (XML 1.0 §4.4, "Included in
+        // Literal").
+        "quotation-marks-in-an-apostrophe-quoted-value",
+        r#"<!ENTITY e 'say "hi"'>"#,
+        "&e;",
+        "say \"hi\"",
+    ),
+    (
+        "doubly-escaped-less-than",
+        r#"<!ENTITY e "&#38;#60;">"#,
+        "&e;",
+        "<",
+    ),
+    (
+        "doubly-escaped-ampersand",
+        r#"<!ENTITY e "&#38;#38;">"#,
+        "&e;",
+        "&",
+    ),
+    (
+        "triply-escaped-ampersand",
+        r#"<!ENTITY e "&#38;#38;#38;">"#,
+        "&e;",
+        "&#38;",
+    ),
+    (
+        "the-specifications-own-example",
+        r#"<!ENTITY rights "All rights reserved"><!ENTITY book "La Peste: &#38;#38; 1947, &#38;rights;">"#,
+        "&book;",
+        "La Peste: & 1947, All rights reserved",
+    ),
+];
+
+/// The document that puts `reference` in content.
+fn in_content(subset: &str, reference: &str) -> String {
+    format!("<!DOCTYPE r [{subset}]><r>{reference}</r>")
+}
+
+/// The document that puts `reference` in an attribute value.
+fn in_attribute(subset: &str, reference: &str) -> String {
+    format!("<!DOCTYPE r [{subset}]><r a=\"{reference}\"/>")
+}
+
+/// The values of every attribute reported to `start_element`.
+fn attribute_values(xml: &str) -> Vec<String> {
+    #[derive(Default)]
+    struct Collect(Vec<String>);
+    impl ContentHandler for Collect {
+        fn start_element(
+            &mut self,
+            _uri: Option<&str>,
+            _local_name: &str,
+            _qname: &str,
+            attributes: &Attributes,
+        ) -> Result<(), oxixml_sax::SaxError> {
+            self.0
+                .extend(attributes.iter().map(|attribute| attribute.value.clone()));
+            Ok(())
+        }
+    }
+
+    let mut collect = Collect::default();
+    {
+        let mut handlers = Handlers::new().with_content(&mut collect);
+        XMLReader::new()
+            .parse_str(xml, &mut handlers)
+            .expect("well-formed document parses");
+    }
+    collect.0
+}
+
+/// Concatenates everything reported through [`ContentHandler::characters`].
+fn text_of(xml: &str) -> String {
+    #[derive(Default)]
+    struct Collect(String);
+    impl ContentHandler for Collect {
+        fn characters(&mut self, text: &str) -> Result<(), oxixml_sax::SaxError> {
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+
+    let mut collect = Collect::default();
+    {
+        let mut handlers = Handlers::new().with_content(&mut collect);
+        XMLReader::new()
+            .parse_str(xml, &mut handlers)
+            .expect("well-formed document parses");
+    }
+    collect.0
+}
+
+#[test]
+fn declared_entities_expand_to_the_agreed_character_data() {
+    for &(name, subset, reference, expected) in ENTITY_EXPANSIONS {
+        assert_eq!(text_of(&in_content(subset, reference)), expected, "{name}");
+    }
+}
+
+#[test]
+fn an_attribute_value_expands_to_the_same_character_data_as_content() {
+    for &(name, subset, reference, expected) in ENTITY_EXPANSIONS {
+        assert_eq!(
+            attribute_values(&in_attribute(subset, reference)),
+            [expected],
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn an_expanded_entity_is_bracketed_by_the_lexical_handler() {
+    let events = record(r#"<!DOCTYPE r [<!ENTITY e "text">]><r>&e;</r>"#);
+    assert_eq!(
+        events,
+        vec![
+            "StartDocument".to_string(),
+            "StartElement(None, r, r, [])".to_string(),
+            "StartEntity(e)".to_string(),
+            r#"Characters("text")"#.to_string(),
+            "EndEntity(e)".to_string(),
+            "EndElement(None, r, r)".to_string(),
+            "EndDocument".to_string(),
+        ]
+    );
+}
+
+#[test]
+fn only_entities_without_replacement_text_are_skipped() {
+    // Undeclared, external, and "the replacement text is markup" are the three
+    // cases a SAX2 processor has no replacement text for.
+    for (name, xml) in [
+        ("undeclared", "<r>&undeclared;</r>"),
+        (
+            "external",
+            r#"<!DOCTYPE r [<!ENTITY e SYSTEM "e.xml">]><r>&e;</r>"#,
+        ),
+        (
+            "markup",
+            r#"<!DOCTYPE r [<!ENTITY e "<b>x</b>">]><r>&e;</r>"#,
+        ),
+    ] {
+        let events = record(xml);
+        let expected = if name == "undeclared" {
+            "SkippedEntity(undeclared)"
+        } else {
+            "SkippedEntity(e)"
+        };
+        assert!(
+            events.iter().any(|event| event == expected),
+            "{name}: {events:?}"
+        );
+        assert!(
+            !events.iter().any(|event| event.starts_with("StartEntity(")),
+            "{name}: a skipped entity is not bracketed: {events:?}"
+        );
+    }
+
+    // A declared internal entity, by contrast, is never skipped.
+    let events = record(r#"<!DOCTYPE r [<!ENTITY e "text">]><r>&e;</r>"#);
+    assert!(
+        !events
+            .iter()
+            .any(|event| event.starts_with("SkippedEntity(")),
+        "{events:?}"
+    );
+}
+
+#[test]
+fn a_recursive_entity_is_rejected_instead_of_hanging() {
+    for xml in [
+        r#"<!DOCTYPE r [<!ENTITY e "&e;">]><r>&e;</r>"#,
+        r#"<!DOCTYPE r [<!ENTITY a "&b;"><!ENTITY b "&a;">]><r>&a;</r>"#,
+    ] {
+        let mut handlers = Handlers::new();
+        let error = XMLReader::new()
+            .parse_str(xml, &mut handlers)
+            .expect_err("a recursive entity must be rejected");
+        assert!(
+            matches!(error, oxixml_sax::SaxError::NotWellFormed(ref message) if message.contains("refers to itself")),
+            "{error}"
+        );
+    }
+}
+
+#[test]
+fn a_billion_laughs_declaration_is_refused() {
+    let mut xml = String::from(r#"<!DOCTYPE r [<!ENTITY lol0 "lololololololololol">"#);
+    for level in 1..10 {
+        xml.push_str(&format!(
+            r#"<!ENTITY lol{level} "{}">"#,
+            format!("&lol{};", level - 1).repeat(10)
+        ));
+    }
+    xml.push_str("]><r>&lol9;</r>");
+
+    let mut handlers = Handlers::new();
+    let error = XMLReader::new()
+        .parse_str(&xml, &mut handlers)
+        .expect_err("an exponential expansion must be refused");
+    assert!(
+        matches!(error, oxixml_sax::SaxError::NotWellFormed(_)),
+        "{error}"
+    );
+}
+
+#[test]
+fn the_first_declaration_of_an_entity_binds() {
+    assert_eq!(
+        text_of(r#"<!DOCTYPE r [<!ENTITY e "first"><!ENTITY e "second">]><r>&e;</r>"#),
+        "first"
+    );
+}
+
+#[test]
+fn a_reference_may_be_repeated_as_often_as_a_document_likes() {
+    // Repeating a reference is not "amplification": what the entity stands for
+    // is written out once per occurrence, so an ordinary page with tens of
+    // thousands of `&nbsp;` in it must parse like any other.
+    const OCCURRENCES: usize = 50_000;
+    let mut xml = String::from(r#"<!DOCTYPE r [<!ENTITY nbsp "&#160;">]><r>"#);
+    for _ in 0..OCCURRENCES {
+        xml.push_str("&nbsp;");
+    }
+    xml.push_str("</r>");
+
+    let text = text_of(&xml);
+    assert_eq!(text.chars().count(), OCCURRENCES);
+    assert!(text.chars().all(|character| character == '\u{a0}'));
+}
+
+/// The internal subset of a "billion laughs" declaration: ten levels, each
+/// naming the previous one ten times, so the expansion of `&lol9;` is 10^9
+/// copies of the innermost text while the document itself stays a few hundred
+/// bytes long.
+fn billion_laughs_subset() -> String {
+    let mut subset = String::from(r#"<!ENTITY lol0 "lololololololololol">"#);
+    for level in 1..10 {
+        subset.push_str(&format!(
+            r#"<!ENTITY lol{level} "{}">"#,
+            format!("&lol{};", level - 1).repeat(10)
+        ));
+    }
+    subset
+}
+
+#[test]
+fn a_billion_laughs_attribute_value_is_refused_like_one_in_content() {
+    // The attribute path expands through the underlying reader rather than
+    // through this crate's own expander, so it needs its own proof that the
+    // budget still bites: a *wide* declaration multiplies enormously without
+    // ever nesting deeply enough to trip the depth limit alone.
+    let subset = billion_laughs_subset();
+    for xml in [
+        format!("<!DOCTYPE r [{subset}]><r>&lol9;</r>"),
+        format!("<!DOCTYPE r [{subset}]><r a=\"&lol9;\"/>"),
+    ] {
+        let mut handlers = Handlers::new();
+        let error = XMLReader::new()
+            .parse_str(&xml, &mut handlers)
+            .expect_err("an exponential expansion must be refused");
+        assert!(
+            matches!(error, oxixml_sax::SaxError::NotWellFormed(_)),
+            "{error}"
+        );
+    }
 }

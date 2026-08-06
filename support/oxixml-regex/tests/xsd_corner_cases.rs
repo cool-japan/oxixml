@@ -8,7 +8,7 @@
 //!
 //! [xsts]: https://github.com/w3c/xsdtests
 
-use oxixml_regex::{ForxCode, Regex};
+use oxixml_regex::{ForxCode, Regex, XsdVersion};
 
 // ---------------------------------------------------------------------------
 // \p{Is...} block-escape legacy aliases (XSD 1.0/Unicode-3.1 spellings).
@@ -44,6 +44,24 @@ fn legacy_block_alias_combining_marks_for_symbols() {
 }
 
 #[test]
+fn legacy_block_alias_cyrillic_supplementary() {
+    // Not exercised by XSTS itself (no `msData/regex` test names it), but
+    // the same class of drift as the three aliases above: `\p{IsCyrillic
+    // Supplementary}` was the Unicode 3.2.0/4.0.0 spelling XSD's block-name
+    // table is built from; Unicode 4.0.1 renamed the block "Cyrillic
+    // Supplement". Without this alias, `resolve_block_name` would return
+    // `None` for the legacy spelling and the XSD dialect would silently
+    // fall through to `PropName::UnknownBlock`, matching *every* character
+    // instead of just U+0500..=U+052F -- so this checks match/non-match
+    // through `Regex::xsd`, not just that the name string resolves.
+    let re = Regex::xsd("\\p{IsCyrillicSupplementary}+").expect("known legacy block name");
+    assert!(re.is_match("\u{0500}"));
+    assert!(re.is_match("\u{052F}"));
+    assert!(!re.is_match("A"));
+    assert!(!re.is_match("\u{0400}")); // just outside the block, in plain "Cyrillic"
+}
+
+#[test]
 fn legacy_block_alias_combined_with_subtraction() {
     // XSTS RegexTest_433: exercises the alias resolution feeding straight
     // into ordinary class-subtraction parsing, with no separate fix needed.
@@ -73,56 +91,100 @@ fn surrogate_blocks_compile_and_match_nothing() {
 }
 
 // ---------------------------------------------------------------------------
-// Degenerate character-class ranges (regression protection: XSD 1.1 accepts
-// these; the crate already handled them correctly).
+// Degenerate character-class ranges: a bare '-' chained between two ranges.
+// XSD 1.1 reads it as an ordinary literal member; XSD 1.0 confines a bare '-'
+// to the first or last member of a character group and so rejects all three
+// patterns below. Each test pins both directions.
 // ---------------------------------------------------------------------------
 
 #[test]
 fn degenerate_single_char_range_in_class() {
     // XSTS reH19/reH20/reH21: each carries two `<expected>` elements,
-    // `version="1.0" validity="invalid"` and `version="1.1" validity="valid"`
-    // — this crate targets XSD 1.1, so `valid` is the relevant one.
-    // `[a-a-x-x]` is a class of "a", "-", and "x": two single-character
-    // ranges (`a-a`, `x-x`) either side of a literal `-` that does not
-    // itself start a second range.
+    // `version="1.0" validity="invalid"` and `version="1.1" validity="valid"`.
+    // Under 1.1, `[a-a-x-x]` is a class of "a", "-", and "x": two
+    // single-character ranges (`a-a`, `x-x`) either side of a literal `-`
+    // that does not itself start a second range.
     let re = Regex::xsd("[a-a-x-x]+").expect("valid under XSD 1.1");
     assert!(re.is_match("a-x"));
     assert!(re.is_match("xx--aa"));
     assert!(!re.is_match("b"));
+    assert_eq!(
+        Regex::xsd_versioned("[a-a-x-x]+", XsdVersion::V1_0)
+            .err()
+            .and_then(|e| e.forx_code()),
+        Some(ForxCode::Forx0002),
+        "reH19-reH21: `<expected version=\"1.0\" validity=\"invalid\"/>`"
+    );
 }
 
 #[test]
 fn multiple_ranges_separated_by_literal_hyphens() {
-    // XSTS reG26-reG33: same dual-`<expected>` shape, `valid` under 1.1.
-    // `[a-c-1-4x-z-7-9]` chains three ranges (a-c, 1-4, x-z... reading
-    // greedily) separated by literal '-' members.
+    // XSTS reG26-reG33: same dual-`<expected>` shape. `[a-c-1-4x-z-7-9]`
+    // chains three ranges (a-c, 1-4, x-z... reading greedily) separated by
+    // literal '-' members.
     let re = Regex::xsd("[a-c-1-4x-z-7-9]*").expect("valid under XSD 1.1");
     assert!(re.is_match("a-1x-7"));
     assert!(re.is_match(""));
+    assert_eq!(
+        Regex::xsd_versioned("[a-c-1-4x-z-7-9]*", XsdVersion::V1_0)
+            .err()
+            .and_then(|e| e.forx_code()),
+        Some(ForxCode::Forx0002),
+        "reG26-reG33: `<expected version=\"1.0\" validity=\"invalid\"/>`"
+    );
 }
 
 #[test]
 fn hyphen_heavy_class_still_parses() {
     // XSTS reF20/reF21/reF22/reF23: same dual-`<expected>` shape as
-    // reH19-reH21 above (`invalid` under 1.0, `valid` under 1.1, this
-    // crate's target). `[^a-d-b-c]` is "not (a-d, or '-', or b-c)".
+    // reH19-reH21 above. `[^a-d-b-c]` is "not (a-d, or '-', or b-c)" under
+    // 1.1, and no pattern at all under 1.0.
     let re = Regex::xsd("[^a-d-b-c]").expect("valid under XSD 1.1");
     assert!(re.is_match("z"));
     assert!(!re.is_match("a"));
     assert!(!re.is_match("-"));
+    assert_eq!(
+        Regex::xsd_versioned("[^a-d-b-c]", XsdVersion::V1_0)
+            .err()
+            .and_then(|e| e.forx_code()),
+        Some(ForxCode::Forx0002),
+        "reF20-reF23: `<expected version=\"1.0\" validity=\"invalid\"/>`"
+    );
 }
 
 #[test]
-fn class_range_chaining_valid_in_xpath_dialect_too() {
-    // Round-3 conformance uplift: a prior pass flagged the three tests
-    // above (`[^a-d-b-c]`, `[a-c-1-4x-z-7-9]*`, `[a-a-x-x]+`) as needing a
-    // fix in the *opposite* direction -- a second `-` opening a new range
-    // right after a completed one "must be REJECTED per the XSD regex
-    // grammar". Reproduced mechanically against the compiled crate and
-    // both reference suites before touching any code, per the working
-    // instructions; that claim does not hold for the XSD-1.1-targeting
-    // dialect this crate implements (`Parser`'s doc comment; there is no
-    // XSD-1.0 mode), and "reject" would be a regression, not a fix:
+fn hyphen_at_either_end_of_a_group_stays_valid_in_both_versions() {
+    // The negative half of the rule above: XSD 1.0 restricts *where* a bare
+    // '-' may stand, it does not outlaw it. These five shapes all carry a
+    // single, unconditional `<expected validity="valid"/>` in XSTS and so
+    // must compile under both versions.
+    for (name, pattern) in [
+        ("reH16", "[-]"),
+        ("reH17", "[-a]+"),
+        ("reH18", "[a-]*"),
+        ("reF14", "[^-z]+"),
+        ("RegexTest_466", "[-e-g]+"),
+        // The case that makes "last member" mean "last before the
+        // subtraction operator" and not merely "last before `]`": the group
+        // is `a-z` plus a literal '-', and the *second* hyphen opens the
+        // `-[b-z]` subtraction.
+        ("reF56", "[a-z--[b-z]]"),
+    ] {
+        for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+            assert!(
+                Regex::xsd_versioned(pattern, version).is_ok(),
+                "{name}: {pattern:?} must compile under {version:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn class_range_chaining_follows_the_xpath_dialects_xsd_version_too() {
+    // The three patterns above (`[^a-d-b-c]`, `[a-c-1-4x-z-7-9]*`,
+    // `[a-a-x-x]+`) are a genuine XSD-version split, not a shape one dialect
+    // may reject outright -- checked mechanically against both reference
+    // suites, not assumed:
     //
     // * XSTS msMeta's `<schemaTest>` for reF20-23/reG26-33/reH19-21 all
     //   carry *both* `<expected version="1.0" validity="invalid"/>` *and*
@@ -135,17 +197,43 @@ fn class_range_chaining_valid_in_xpath_dialect_too() {
     //   `re00056` (`xsd-version=1.0`) expects `FORX0002` for
     //   `[^a-d-b-c]`, while `re00056a` (byte-for-byte the same pattern,
     //   `xsd-version=1.1`) expects success. Likewise `re00086`/`re00086a`
-    //   for `[a-c-1-4x-z-7-9]*` and `re00102`/`re00102a` for `[a-a-x-x]+`.
+    //   for `[a-c-1-4x-z-7-9]*` and `re00102a`/`re00102` for `[a-a-x-x]+`.
+    //   The XSLT 3.0 catalogue splits its own `regex-syntax-0056`/`-0086`/
+    //   `-0102` the same way, on `<feature value="XSD_1.1" satisfied="..."/>`.
     //
-    // Confirmed here for the XPath dialect specifically (`Regex::xpath`),
-    // which the XSD-only tests above do not exercise, using QT3's own
-    // `re00086a` value list.
-    let f = Regex::xpath("^(?:[^a-d-b-c])$", "").expect("valid under XSD 1.1");
+    // So the *dialect* does not decide it: the XSD version the processor
+    // implements does, in the XPath dialect exactly as in the `pattern`-facet
+    // one. `Regex::xpath` names the version this workspace reports
+    // (`system-property('xsl:xsd-version')` = `1.0`), and
+    // `Regex::xpath_versioned` names the other. Both directions are pinned
+    // here, with QT3's own value lists.
+    for pattern in [
+        "^(?:[^a-d-b-c])$",
+        "^(?:[a-c-1-4x-z-7-9]*)$",
+        "^(?:[a-a-x-x]+)$",
+    ] {
+        assert_eq!(
+            Regex::xpath(pattern, "").err().and_then(|e| e.forx_code()),
+            Some(ForxCode::Forx0002),
+            "{pattern:?} is FORX0002 for an XSD 1.0 processor"
+        );
+        assert_eq!(
+            Regex::xpath_versioned(pattern, "", XsdVersion::V1_0)
+                .err()
+                .and_then(|e| e.forx_code()),
+            Some(ForxCode::Forx0002),
+            "{pattern:?} is FORX0002 under an explicit XSD 1.0"
+        );
+    }
+
+    let f = Regex::xpath_versioned("^(?:[^a-d-b-c])$", "", XsdVersion::V1_1)
+        .expect("valid under XSD 1.1");
     assert!(f.is_match("z"));
     assert!(!f.is_match("a"));
     assert!(!f.is_match("-"));
 
-    let g = Regex::xpath("^(?:[a-c-1-4x-z-7-9]*)$", "").expect("valid under XSD 1.1");
+    let g = Regex::xpath_versioned("^(?:[a-c-1-4x-z-7-9]*)$", "", XsdVersion::V1_1)
+        .expect("valid under XSD 1.1");
     for s in [
         "",
         "a-1x-7",
@@ -159,10 +247,71 @@ fn class_range_chaining_valid_in_xpath_dialect_too() {
         assert!(g.is_match(s), "{s:?} should match (QT3 re00086a)");
     }
 
-    let h = Regex::xpath("^(?:[a-a-x-x]+)$", "").expect("valid under XSD 1.1");
+    let h = Regex::xpath_versioned("^(?:[a-a-x-x]+)$", "", XsdVersion::V1_1)
+        .expect("valid under XSD 1.1");
     assert!(h.is_match("a-x"));
     assert!(!h.is_match("j"));
     assert!(!h.is_match("a-b"));
+}
+
+/// The same split, on the three further patterns a mechanical sweep of both catalogues turned
+/// up: every pattern string in `qt3tests` and `xslt30-test` (15 417 distinct ones — every
+/// `regex="..."` attribute, every `<param name="regex">`, and every quoted literal in the
+/// `matches`/`replace`/`tokenize`/`analyze-string` files) was compiled under both versions, and
+/// the *only* patterns whose acceptance differs are the three above and these three. Each is
+/// gated on the XSD version by the catalogue itself, and each must be `FORX0002` for a processor
+/// that reports XSD 1.0:
+///
+/// * `[0-9-.]*/` — QT3 `fn/matches` `K2-MatchesFunc-16a` (`<dependency type="xsd-version"
+///   value="1.0"/>`, `<error code="FORX0002"/>`) against `-16` (`value="1.1"`, answers `false`).
+/// * `([\d-z]+)` and `([\d-\s]+)` — QT3 `fn/matches/perl-tests.xml` `p888`-`p891`, driven by
+///   `fn-matches-50`, which carries `<dependency type="xsd-version" value="1.0"/>` and the
+///   comment *"four of the subtests assume XSD 1.0 rules on hyphens"*. That case's own logic
+///   accepts a raised error for a subtest whose `@result` is neither `y` nor `n`, and reports a
+///   `<fail>` for a *successful* match — so the lenient reading is what would fail it.
+#[test]
+fn the_hyphen_rule_covers_every_further_pattern_the_catalogues_gate_on_the_version() {
+    for pattern in ["[0-9-.]*/", r"([\d-z]+)", r"([\d-\s]+)"] {
+        assert_eq!(
+            Regex::xpath(pattern, "").err().and_then(|e| e.forx_code()),
+            Some(ForxCode::Forx0002),
+            "{pattern:?} is FORX0002 for an XSD 1.0 processor"
+        );
+        assert!(
+            Regex::xpath_versioned(pattern, "", XsdVersion::V1_1).is_ok(),
+            "{pattern:?} compiles under XSD 1.1"
+        );
+    }
+}
+
+/// The negative half, in the XPath dialect: XSD 1.0 restricts *where* a bare
+/// `-` may stand, it does not outlaw it, and it changes nothing outside a
+/// character class. Every one of these carries a single unconditional
+/// `<expected validity="valid"/>` in XSTS or an unconditional pass in QT3, so
+/// none of them may move when the XPath dialect starts reading XSD 1.0.
+#[test]
+fn the_xpath_dialect_keeps_every_hyphen_both_versions_allow() {
+    for pattern in [
+        "[-]",
+        "[-a]+",
+        "[a-]*",
+        "[^-z]+",
+        "[-e-g]+",
+        "[a-z--[b-z]]",
+        "[a-z-[aeiou]]+",
+        "[A-Z-[IO]]+",
+        "[^a-z-[c-e]]",
+        r"[\n\r\t\\\|\.\-\^\?\*\+\{\}\[\]\(\)]*",
+        r"[a-d\--[bc]]",
+        // Outside a class a hyphen is an ordinary character in both versions.
+        "a-b-c",
+        "-",
+    ] {
+        assert!(
+            Regex::xpath(pattern, "").is_ok(),
+            "{pattern:?} must still compile for an XSD 1.0 processor"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -274,9 +423,9 @@ fn escaped_hyphen_is_a_legal_range_endpoint() {
 }
 
 // ---------------------------------------------------------------------------
-// \p{Ll} / \p{M} category-membership audit (round-3 conformance uplift): the
-// mapping in `src/charclass.rs` is unchanged, verified correct as-is. See
-// the doc comment on `charclass::PropName` for the full evidence trail.
+// \p{Ll} / \p{M} category-membership audit: the mapping in
+// `src/charclass.rs` is unchanged, verified correct as-is. See the doc
+// comment on `charclass::PropName` for the full evidence trail.
 // ---------------------------------------------------------------------------
 
 #[test]
@@ -295,12 +444,17 @@ fn category_escapes_use_current_unicode_not_stale_xsts_metadata() {
     // (`type='valid'`), is marked `status="queried"` (not `"accepted"`) in
     // msMeta, and cites W3C Bugzilla #4113 (filed by Michael Kay -- Saxon's
     // author and the editor of the QT3 `fn-matches.re` catalogue this crate
-    // is also graded against), which states plainly that the "invalid"
-    // correction is itself the mistake and traces it to Unicode code points
-    // (overwhelmingly in the Supplementary Multilingual Plane) that were
-    // unassigned when XSTS's regex suite was authored (circa 2001-2004) and
-    // have since been allocated a real category. The bug was never
-    // resolved before the old W3C Bugzilla was archived in 2019.
+    // is also graded against), whose archived text identifies the common
+    // thread across this and its siblings as "Unicode character classes
+    // assigned to characters outside the BMP" -- not an assignment-timing
+    // problem: U+1D7C9 and every code point in `nine_marks` already carried
+    // its present-day category in Unicode 3.1.0 (March 2001), at or before
+    // XSTS's own "circa 2001-2004" authoring window (checked against the
+    // vendored `UnicodeData-3.1.0.txt`). The bug was never resolved before
+    // the old W3C Bugzilla was archived in 2019; see the full evidence
+    // trail on `charclass::PropName`'s doc comment and
+    // `tests/w3c_regex_w3c.rs`, which runs this same audit over the whole
+    // `Regex_w3c` cluster rather than just these two testGroups.
     let ll = Regex::xsd("\\p{Ll}*").expect("valid pattern");
     assert!(
         ll.is_match("a\u{1D7C9}"),

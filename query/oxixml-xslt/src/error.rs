@@ -12,7 +12,7 @@
 //! `XPTY0004`.
 
 use oxixml_fn::FnError;
-use oxixml_infoset::XdmError;
+use oxixml_infoset::{Sequence, SourcePosition, XdmError};
 use oxixml_xpath::XPathError;
 use std::error::Error;
 use std::fmt;
@@ -65,6 +65,16 @@ pub struct XsltError {
     namespace: Option<String>,
     message: String,
     phase: ErrorPhase,
+    /// The value the failing construct associated with the error, which an `xsl:catch` body
+    /// reads as `$err:value` — [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch).
+    /// Only a construct that *has* such a value carries one: a terminating `xsl:message` passes
+    /// its content, and every condition the specification names on its own passes nothing.
+    value: Option<Sequence>,
+    /// Where in the stylesheet the failing instruction is written, which an `xsl:catch` body
+    /// reads as `$err:line-number` and `$err:column-number`. It is present only when the
+    /// stylesheet was parsed with source positions recorded and the failure travelled through
+    /// an instruction that carries them.
+    position: Option<SourcePosition>,
 }
 
 impl XsltError {
@@ -78,6 +88,8 @@ impl XsltError {
             namespace: Some(ERROR_NAMESPACE.to_owned()),
             message: message.into(),
             phase: ErrorPhase::Static,
+            value: None,
+            position: None,
         }
     }
 
@@ -89,6 +101,8 @@ impl XsltError {
             namespace: Some(ERROR_NAMESPACE.to_owned()),
             message: message.into(),
             phase: ErrorPhase::Dynamic,
+            value: None,
+            position: None,
         }
     }
 
@@ -105,6 +119,8 @@ impl XsltError {
             namespace,
             message: message.into(),
             phase: ErrorPhase::Dynamic,
+            value: None,
+            position: None,
         }
     }
 
@@ -145,6 +161,47 @@ impl XsltError {
         self
     }
 
+    /// Attaches the value the failing construct associated with the error.
+    ///
+    /// [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch) hands it to an `xsl:catch`
+    /// body as `$err:value`; a terminating `xsl:message` supplies the sequence its content
+    /// constructed, which the suite's message-0501 reads back as an element with a comment
+    /// child, so the nodes have to survive rather than being flattened into the description.
+    #[must_use]
+    pub(crate) fn with_value(mut self, value: Sequence) -> Self {
+        self.value = Some(value);
+        self
+    }
+
+    /// The value an `xsl:catch` body sees as `$err:value`, when the failing construct had one.
+    #[must_use]
+    pub(crate) fn value(&self) -> Option<&Sequence> {
+        self.value.as_ref()
+    }
+
+    /// Records that the error passed out of an instruction written at `position`.
+    ///
+    /// The *first* attachment wins, because an error travels outwards: the instruction that
+    /// raised it attaches its own position before any of the instructions containing it get the
+    /// chance, so keeping the first is what makes the position the innermost one. The position an
+    /// `xsl:catch` body is meant to see is that of the failing instruction rather than of the
+    /// construct that happens to catch it, which the suite's try-022 settles: with an
+    /// `xsl:value-of` that divides by zero inside an `xsl:result-document` inside an `xsl:try`,
+    /// the line it asserts is the `xsl:value-of`'s.
+    #[must_use]
+    pub(crate) fn at(mut self, position: SourcePosition) -> Self {
+        if self.position.is_none() {
+            self.position = Some(position);
+        }
+        self
+    }
+
+    /// Where the failing instruction is written, when the stylesheet recorded source positions.
+    #[must_use]
+    pub(crate) const fn position(&self) -> Option<SourcePosition> {
+        self.position
+    }
+
     /// Prefixes the message with `context`, keeping the code.
     #[must_use]
     pub fn contextualize(mut self, context: &str) -> Self {
@@ -176,6 +233,8 @@ impl From<XPathError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.message().to_owned(),
             phase,
+            value: None,
+            position: None,
         }
     }
 }
@@ -187,6 +246,8 @@ impl From<FnError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.description().to_owned(),
             phase: ErrorPhase::Dynamic,
+            value: None,
+            position: None,
         }
     }
 }
@@ -198,6 +259,8 @@ impl From<XdmError> for XsltError {
             namespace: Some(ERROR_NAMESPACE.to_owned()),
             message: error.message().to_owned(),
             phase: ErrorPhase::Dynamic,
+            value: None,
+            position: None,
         }
     }
 }

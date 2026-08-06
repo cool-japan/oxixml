@@ -15,7 +15,7 @@ back out, grouping consecutive same-graph quads under one `<graph>` element.
 
 ```toml
 [dependencies]
-oxixml-trix = "0.1.0"
+oxixml-trix = "0.1.1"
 ```
 
 ## Example

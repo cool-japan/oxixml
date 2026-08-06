@@ -1122,4 +1122,32 @@ mod tests {
             .expect_err("digit collides with decimal-separator");
         assert!(error.is(FnErrorCode::Fodf1280));
     }
+
+    /// §4.7.3 classifies a character as *active* by the decimal format in force, not by what it
+    /// looks like: with `grouping-separator="'"` an apostrophe groups digits, and the picture
+    /// that uses it is valid however unusual the character is. (A picture that pairs the same
+    /// apostrophe with the *default* format is the passive character between two active ones
+    /// that `FODF1310` forbids, which is what makes the format the formatter is handed the
+    /// thing that decides.)
+    #[test]
+    fn an_unusual_grouping_separator_is_an_active_character() {
+        let swiss = DecimalFormat::default().with_grouping_separator('\'');
+        assert_eq!(
+            format_number(Some(&decimal("123456.789")), "#'###'###.###", &swiss)
+                .expect("a valid picture"),
+            "123'456.789"
+        );
+        assert_eq!(
+            format_number(Some(&AtomicValue::double(1e9)), "#'###'###'##0.00", &swiss)
+                .expect("a valid picture"),
+            "1'000'000'000.00"
+        );
+        let error = format_number(
+            Some(&decimal("123456.789")),
+            "#'###'###.###",
+            &DecimalFormat::default(),
+        )
+        .expect_err("an apostrophe between two active characters");
+        assert!(error.is(FnErrorCode::Fodf1310), "{error}");
+    }
 }

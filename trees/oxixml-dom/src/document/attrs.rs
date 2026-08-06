@@ -100,7 +100,7 @@ impl Document {
         value: impl Into<String>,
     ) -> DomResult<NodeId> {
         let value = value.into();
-        check_chars(&value)?;
+        check_chars(&value, self.char_version())?;
         self.require_element(element)?;
         if let Some(existing) = self.get_attribute_node(element, name) {
             if let NodeContent::Attr(data) = &mut self.node_mut(existing)?.content {
@@ -135,7 +135,7 @@ impl Document {
         value: impl Into<String>,
     ) -> DomResult<NodeId> {
         let value = value.into();
-        check_chars(&value)?;
+        check_chars(&value, self.char_version())?;
         self.require_element(element)?;
 
         // Validate the qualified name and resolve the expanded name *before*

@@ -331,31 +331,89 @@ impl FoTree {
     #[must_use]
     pub fn outline(&self) -> String {
         let mut out = String::new();
-        self.write_outline(self.root, 0, &mut out);
+        self.write_outline(&mut out);
         out
     }
 
-    fn write_outline(&self, id: NodeId, depth: usize, out: &mut String) {
-        let node = self.node(id);
-        for _ in 0..depth {
-            out.push_str("  ");
-        }
-        match &node.kind {
-            NodeKind::Fo(element) => out.push_str(&element.qualified_name()),
-            NodeKind::Text(text) => {
-                out.push('"');
-                out.push_str(text.trim());
-                out.push('"');
+    /// Depth-first, but as an explicit stack rather than a recursive call: the
+    /// nesting of a source document is chosen by whoever wrote it, not by this
+    /// crate, and a recursive walk turns a few kilobytes of nested `<fo:block>`
+    /// elements into a stack overflow — which aborts the process outright,
+    /// rather than this diagnostics helper ever failing gracefully. Keeping the
+    /// pending work on the heap makes the depth a matter of memory, not of
+    /// stack.
+    fn write_outline(&self, out: &mut String) {
+        let mut stack: Vec<(NodeId, usize)> = vec![(self.root, 0)];
+        while let Some((id, depth)) = stack.pop() {
+            let node = self.node(id);
+            for _ in 0..depth {
+                out.push_str("  ");
             }
-            NodeKind::Foreign(element) => {
-                out.push('{');
-                out.push_str(&element.local_name);
-                out.push('}');
+            match &node.kind {
+                NodeKind::Fo(element) => out.push_str(&element.qualified_name()),
+                NodeKind::Text(text) => {
+                    out.push('"');
+                    out.push_str(text.trim());
+                    out.push('"');
+                }
+                NodeKind::Foreign(element) => {
+                    out.push('{');
+                    out.push_str(&element.local_name);
+                    out.push('}');
+                }
             }
+            out.push('\n');
+            // Children are pushed in reverse so the first one is popped — and
+            // hence rendered — first, reproducing document order depth-first.
+            stack.extend(node.children.iter().rev().map(|child| (*child, depth + 1)));
         }
-        out.push('\n');
-        for child in &node.children {
-            self.write_outline(*child, depth + 1, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `outline()` used to walk the tree with one recursive call per node,
+    /// which turned a deeply nested source document into a stack overflow — an
+    /// abort that a `Result` cannot express. Build a tree far deeper than a
+    /// recursive walk could survive and confirm it still renders correctly.
+    #[test]
+    fn outline_survives_a_chain_deeper_than_a_recursive_walk_would() {
+        // The rendered outline indents every line by its depth, so the output
+        // size grows with the square of the chain length; a few thousand
+        // levels is already far beyond anything a real stylesheet produces
+        // and keeps the test itself fast.
+        const DEPTH: usize = 4_000;
+        let mut nodes = Vec::with_capacity(DEPTH);
+        let mut parent = None;
+        for index in 0..DEPTH {
+            let id = NodeId::from_index(index);
+            nodes.push(FoNode {
+                kind: NodeKind::Fo(FoElement::Block),
+                parent,
+                children: Vec::new(),
+                specified: Vec::new(),
+                foreign_attributes: Vec::new(),
+                properties: ResolvedProperties::default(),
+            });
+            if let Some(parent_id) = parent {
+                nodes[parent_id.index()].children.push(id);
+            }
+            parent = Some(id);
         }
+        let tree = FoTree {
+            nodes,
+            root: NodeId::from_index(0),
+            element_order: Vec::new(),
+        };
+
+        let outline = tree.outline();
+        assert_eq!(outline.lines().count(), DEPTH);
+        assert_eq!(outline.lines().next(), Some("fo:block"));
+        assert_eq!(
+            outline.lines().last(),
+            Some(format!("{}fo:block", "  ".repeat(DEPTH - 1)).as_str())
+        );
     }
 }

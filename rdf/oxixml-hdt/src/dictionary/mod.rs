@@ -247,14 +247,21 @@ impl FourSectionDictionary {
     ///
     /// # Errors
     ///
-    /// Returns an [`HdtError`] if the control information is malformed, declares an
-    /// unsupported mapping, or any of the four sections fail to parse.
+    /// Returns an [`HdtError`] if the control information is malformed, declares an unsupported
+    /// `format` (e.g. the alternative `dictionaryPlain` encoding, which this crate does not
+    /// implement) or mapping, or any of the four sections fail to parse.
     pub fn read(data: &[u8], pos: &mut usize) -> Result<Self> {
         let info = ControlInformation::read(data, pos, SECTION)?;
         if info.control_type != Some(ControlInfoType::Dictionary) {
             return Err(HdtError::UnexpectedControlType {
                 section: SECTION,
                 found: info.control_type.map_or(0, |type_| type_ as u8),
+            });
+        }
+        if !info.format_matches(DICTIONARY_FORMAT) {
+            return Err(HdtError::UnsupportedFormat {
+                section: SECTION,
+                found: info.format.clone(),
             });
         }
         let mapping = info.property_u64("mapping");
@@ -403,5 +410,29 @@ mod tests {
         assert_eq!(decoded.predicate_count(), 0);
         assert_eq!(decoded.object_count(), 0);
         Ok(())
+    }
+
+    /// A dictionary section whose `ControlInformation` declares a `format` this crate does not
+    /// implement (e.g. the alternative `dictionaryPlain` encoding) must be rejected with a clear
+    /// [`HdtError::UnsupportedFormat`], rather than being handed to the `PlainFrontCoding`
+    /// decoder it does not actually describe.
+    #[test]
+    fn read_rejects_an_unrecognized_format() {
+        let mut buffer = Vec::new();
+        ControlInformation::new(
+            ControlInfoType::Dictionary,
+            "<http://example.com/dictionaryPlain>",
+        )
+        .with_property("mapping", "1")
+        .write(&mut buffer);
+        let mut pos = 0;
+        let error = FourSectionDictionary::read(&buffer, &mut pos).expect_err("expected an error");
+        assert!(matches!(
+            error,
+            HdtError::UnsupportedFormat {
+                section: SECTION,
+                ..
+            }
+        ));
     }
 }

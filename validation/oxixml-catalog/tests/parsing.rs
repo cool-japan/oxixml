@@ -188,6 +188,49 @@ fn invalid_base_uri_is_an_error() {
     assert!(matches!(err, CatalogError::InvalidIri { .. }));
 }
 
+/// `depth` nested `<group>` elements around a `<system>` entry.
+fn nested_groups(depth: usize) -> String {
+    let mut xml = String::from(r#"<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">"#);
+    for _ in 0..depth {
+        xml.push_str("<group>");
+    }
+    xml.push_str(r#"<system systemId="urn:example:foo" uri="foo.dtd"/>"#);
+    for _ in 0..depth {
+        xml.push_str("</group>");
+    }
+    xml.push_str("</catalog>");
+    xml
+}
+
+#[test]
+fn deeply_nested_group_elements_are_a_clean_error_not_a_stack_overflow() {
+    // `parse_children`/`dispatch` recurse once per `group` nesting level with no depth guard of
+    // their own; nesting `group` elements deep enough used to exhaust the native call stack (a
+    // genuine, uncatchable process abort) well before any other limit in this crate kicked in.
+    let xml = nested_groups(oxixml_catalog::MAX_GROUP_DEPTH + 1);
+    let error =
+        Catalog::parse(&xml, "http://example.org/catalog.xml").expect_err("must be rejected");
+    assert!(
+        matches!(
+            error,
+            CatalogError::GroupNestingTooDeep { limit } if limit == oxixml_catalog::MAX_GROUP_DEPTH
+        ),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn nested_group_elements_at_the_depth_cap_still_parse() -> Result<(), CatalogError> {
+    // The guard must not reject a chain that lands exactly on the cap — only one deeper.
+    let xml = nested_groups(oxixml_catalog::MAX_GROUP_DEPTH);
+    let catalog = Catalog::parse(&xml, "http://example.org/catalog.xml")?;
+    assert_eq!(
+        catalog.resolve_system("urn:example:foo").as_deref(),
+        Some("http://example.org/foo.dtd")
+    );
+    Ok(())
+}
+
 #[test]
 fn unclosed_entry_element_is_an_error() {
     // A non-empty `<system>` with a nested element is unusual but must still

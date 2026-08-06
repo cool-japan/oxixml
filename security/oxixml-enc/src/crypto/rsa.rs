@@ -19,9 +19,24 @@
 //!   properly requires a constant-time bignum, which belongs in `oxixml-support` rather than
 //!   here; until it exists, this is a documented limitation rather than a hidden one.
 //!
-//! Key *generation* is out of scope entirely: it needs Miller–Rabin primality testing over
-//! random candidates, and XML Encryption never generates RSA keys — it consumes long-lived ones
-//! that a PKI produced. [`RsaPrivateKey::new`] therefore takes `(n, e, d)` directly.
+//! # Key generation, and the entropy it needs
+//!
+//! XML Encryption itself never generates an RSA key — it consumes long-lived ones a PKI
+//! produced — so [`RsaPrivateKey::new`] takes `(n, e, d)` directly and is the usual entry point.
+//! [`RsaPrivateKey::generate`] exists for the cases that have no PKI to consume: tests, tools
+//! and self-contained deployments. It follows FIPS 186-5 Appendix A.1.1 (random probable
+//! primes), with the primality machinery in [`crate::crypto::primes`].
+//!
+//! There is no random number generator anywhere in this workspace, and there is deliberately
+//! none here: generation takes a `&mut dyn RandomSource`, exactly as every other operation in
+//! this crate does, and **the caller must supply cryptographic randomness** — the operating
+//! system's, via [`SystemRandom`](crate::random::SystemRandom), or its own equivalent. Handing it
+//! [`PseudoRandom`](crate::random::PseudoRandom) produces a perfectly well-formed key that
+//! anyone who guesses the seed can reproduce.
+//!
+//! Only the plain `(n, e, d)` representation is stored, because that is all
+//! [`oxixml_support::bigint`] can exploit; the primes are used to derive `d` and then dropped,
+//! and no CRT parameters are kept.
 //!
 //! # Manger's attack
 //!
@@ -65,8 +80,36 @@ use oxixml_support::bigint::BigUint;
 use crate::crypto::ct;
 use crate::crypto::digest::Digest;
 use crate::crypto::mgf1;
+use crate::crypto::primes;
 use crate::error::{EncError, Result};
 use crate::random::RandomSource;
+
+/// The public exponent [`RsaPrivateKey::generate`] uses, `65537` (`F₄`).
+///
+/// FIPS 186-5 permits any odd `e` in `65537..2^256`, and this crate offers no choice: 65537 is
+/// what every deployment uses, it is prime — which makes the `gcd(e, p−1) = 1` condition a
+/// single divisibility test — and its two set bits make the public operation cheap. A smaller
+/// exponent invites Coppersmith and Håstad; a larger one buys nothing.
+pub const GENERATED_PUBLIC_EXPONENT: u64 = 65537;
+
+/// The narrowest modulus [`RsaPrivateKey::generate`] will produce, in bits.
+///
+/// This is the floor [`RsaPublicKey::new`] already enforces on a modulus it is *given*. It is
+/// the point below which the value cannot be a key at all, not a recommendation: 2048 bits is
+/// the minimum for anything that matters, and 512-bit RSA has been factorable since 1999.
+pub const MIN_GENERATED_MODULUS_BITS: usize = 512;
+
+/// The widest modulus [`RsaPrivateKey::generate`] will produce, in bits.
+///
+/// Two primes, each capped by [`primes::MAX_PRIME_BITS`] so that the modular arithmetic has room
+/// for its intermediate products.
+pub const MAX_GENERATED_MODULUS_BITS: usize = 2 * primes::MAX_PRIME_BITS;
+
+/// How many times generation will start over with a fresh pair of primes.
+///
+/// Each attempt fails only when `d` comes out below the FIPS 186-5 floor of `2^(nlen/2)`, which
+/// for `e = 65537` is vanishingly rare.
+const MAX_GENERATION_ATTEMPTS: usize = 16;
 
 /// The parameters of RSAES-OAEP that XML Encryption lets an `EncryptionMethod` carry.
 ///
@@ -119,6 +162,17 @@ impl OaepParams {
     }
 }
 
+/// The largest public exponent [`RsaPublicKey::new`] will accept, in bits.
+///
+/// [FIPS 186-5 Appendix A.1.1](https://doi.org/10.6028/NIST.FIPS.186-5) requires every RSA
+/// public exponent it certifies to satisfy `65537 ≤ e < 2^256`; no interoperable key uses one
+/// wider than a handful of bits. The bound is deliberately far tighter than
+/// [`BigUint::MAX_BITS`], the ceiling on the modulus, because `modpow`'s cost is *linear in the
+/// exponent's bit length* regardless of the modulus — so a modulus-only ceiling would still let
+/// a modulus and exponent both sitting at [`BigUint::MAX_BITS`] cost on the order of a minute of
+/// CPU per operation, which is not a fix for the denial of service this exists to prevent.
+pub const MAXIMUM_RSA_PUBLIC_EXPONENT_BITS: usize = 256;
+
 /// An RSA public key: the modulus `n` and the public exponent `e`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RsaPublicKey {
@@ -135,8 +189,9 @@ impl RsaPublicKey {
     ///
     /// Returns [`EncError::InvalidRsaKey`] when the modulus is shorter than 64 octets
     /// (512 bits — below any plausible key, and the smallest size for which OAEP with SHA-1 has
-    /// any capacity at all), when it is even, or when the exponent is not an odd integer of at
-    /// least three.
+    /// any capacity at all) or wider than [`BigUint::MAX_BITS`], when it is even, or when the
+    /// exponent is not an odd integer of at least three or is wider than
+    /// [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`].
     pub fn new(modulus: &[u8], exponent: &[u8]) -> Result<Self> {
         let n = BigUint::from_be_bytes(modulus);
         let e = BigUint::from_be_bytes(exponent);
@@ -145,12 +200,28 @@ impl RsaPublicKey {
         if modulus_len < 64 {
             return Err(EncError::InvalidRsaKey("the modulus is implausibly short"));
         }
+        // `<xenc:CipherData>`/`KeyInfo` key material is attacker-supplied text with no
+        // length limit of its own, and `modpow`'s cost grows with the square of the
+        // operand width — so an oversized modulus or exponent is refused here, before
+        // any exponentiation runs, rather than costing seconds of CPU per operation.
+        if n.bit_len() > BigUint::MAX_BITS {
+            return Err(EncError::InvalidRsaKey("the modulus is implausibly large"));
+        }
         // The product of two odd primes is odd; an even modulus is malformed.
         if n.to_be_bytes().last().is_some_and(|byte| byte % 2 == 0) {
             return Err(EncError::InvalidRsaKey("the modulus is even"));
         }
         if e < BigUint::from_u64(3) {
             return Err(EncError::InvalidRsaKey("the public exponent is too small"));
+        }
+        // The exponent bound is the load-bearing one: it is cheaper for an attacker to
+        // grow than the modulus, and `modpow`'s cost is linear in the exponent's bit
+        // length regardless of the modulus width — so it gets its own, much narrower
+        // ceiling rather than sharing `BigUint::MAX_BITS` with the modulus.
+        if e.bit_len() > MAXIMUM_RSA_PUBLIC_EXPONENT_BITS {
+            return Err(EncError::InvalidRsaKey(
+                "the public exponent is implausibly large",
+            ));
         }
         if e.to_be_bytes().last().is_some_and(|byte| byte % 2 == 0) {
             return Err(EncError::InvalidRsaKey("the public exponent is even"));
@@ -287,6 +358,97 @@ impl RsaPrivateKey {
         })
     }
 
+    /// Generates a fresh key pair of `modulus_bits` bits, drawing every random octet from `rng`.
+    ///
+    /// This is FIPS 186-5 Appendix A.1.1, "random probable primes":
+    ///
+    /// * `p` and `q` are random primes of half the modulus width with their **top two bits
+    ///   set**, so the product has exactly `modulus_bits` bits.
+    /// * Each is checked against [`GENERATED_PUBLIC_EXPONENT`]: `gcd(e, p−1) = gcd(e, q−1) = 1`,
+    ///   without which `e` has no inverse and the key would not be one.
+    /// * They are kept apart — `|p − q| > 2^(modulus_bits/2 − 100)` — because two primes close
+    ///   together let Fermat's method split the modulus by hand.
+    /// * `d = e⁻¹ mod λ(n)` with `λ(n) = lcm(p−1, q−1)`, and `d` is required to exceed
+    ///   `2^(modulus_bits/2)`; a `d` below that root is recoverable by Wiener's attack.
+    ///
+    /// The primes are dropped once `d` is derived. Only `(n, e, d)` is kept, so this key costs
+    /// the same to use as one read from a PKI, and no CRT parameters exist to leak.
+    ///
+    /// # The random source is the whole security of the result
+    ///
+    /// `rng` **must** be a cryptographic source — see the [module documentation](self). A key
+    /// generated from a predictable source is predictable, and nothing downstream can detect it:
+    /// the key is perfectly well-formed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EncError::InvalidRsaKey`] when `modulus_bits` is odd or outside
+    /// `MIN_GENERATED_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS`, and when the search does not
+    /// converge — which means the random source is not producing what it claims to. Returns
+    /// [`EncError::Entropy`] when the random source fails outright.
+    pub fn generate(modulus_bits: usize, rng: &mut dyn RandomSource) -> Result<Self> {
+        if modulus_bits % 2 != 0 {
+            return Err(EncError::InvalidRsaKey(
+                "the modulus width must be an even number of bits",
+            ));
+        }
+        if !(MIN_GENERATED_MODULUS_BITS..=MAX_GENERATED_MODULUS_BITS).contains(&modulus_bits) {
+            return Err(EncError::InvalidRsaKey(
+                "the requested modulus width is out of range",
+            ));
+        }
+
+        let half = modulus_bits / 2;
+        let rounds = primes::miller_rabin_rounds(half);
+        let exponent = BigUint::from_u64(GENERATED_PUBLIC_EXPONENT);
+        let one = BigUint::one();
+        let separation_bits = half.saturating_sub(100);
+
+        for _ in 0..MAX_GENERATION_ATTEMPTS {
+            let p = usable_prime(half, rounds, &exponent, None, separation_bits, rng)?;
+            let q = usable_prime(half, rounds, &exponent, Some(&p), separation_bits, rng)?;
+
+            let modulus = p
+                .checked_mul(&q)
+                .ok_or(EncError::InvalidRsaKey("the modulus overflowed"))?;
+            if modulus.bit_len() != modulus_bits {
+                continue;
+            }
+
+            // λ(n) = lcm(p−1, q−1) = (p−1)(q−1) / gcd(p−1, q−1).
+            let p_minus_one = p
+                .checked_sub(&one)
+                .ok_or(EncError::InvalidRsaKey("a prime was zero"))?;
+            let q_minus_one = q
+                .checked_sub(&one)
+                .ok_or(EncError::InvalidRsaKey("a prime was zero"))?;
+            let product = p_minus_one
+                .checked_mul(&q_minus_one)
+                .ok_or(EncError::InvalidRsaKey("the totient overflowed"))?;
+            let common = gcd(&p_minus_one, &q_minus_one)?;
+            let (lambda, _) = product.div_rem(&common).ok_or(EncError::InvalidRsaKey(
+                "computing the Carmichael function failed",
+            ))?;
+
+            let Some(private_exponent) = exponent.mod_inverse(&lambda) else {
+                continue;
+            };
+            // FIPS 186-5 A.1.1: 2^(nlen/2) < d. `d` is odd, so this comparison of bit lengths is
+            // exact.
+            if private_exponent.bit_len() <= half {
+                continue;
+            }
+
+            return Self::new(
+                &modulus.to_be_bytes(),
+                &exponent.to_be_bytes(),
+                &private_exponent.to_be_bytes(),
+            );
+        }
+
+        Err(EncError::InvalidRsaKey("key generation did not converge"))
+    }
+
     /// Returns the matching public key.
     #[must_use]
     pub fn public_key(&self) -> RsaPublicKey {
@@ -365,6 +527,66 @@ impl RsaPrivateKey {
         }
         Ok(encoded[separator_index + 1..].to_vec())
     }
+}
+
+/// The greatest common divisor of `left` and `right`, by the Euclidean algorithm.
+fn gcd(left: &BigUint, right: &BigUint) -> Result<BigUint> {
+    let mut a = left.clone();
+    let mut b = right.clone();
+    while !b.is_zero() {
+        let (_, remainder) = a
+            .div_rem(&b)
+            .ok_or(EncError::InvalidRsaKey("a division failed"))?;
+        a = b;
+        b = remainder;
+    }
+    Ok(a)
+}
+
+/// `|left − right|`.
+fn absolute_difference(left: &BigUint, right: &BigUint) -> Result<BigUint> {
+    let (larger, smaller) = if left >= right {
+        (left, right)
+    } else {
+        (right, left)
+    };
+    larger
+        .checked_sub(smaller)
+        .ok_or(EncError::InvalidRsaKey("a subtraction failed"))
+}
+
+/// Draws a prime that can actually serve as one half of an RSA modulus.
+///
+/// Beyond primality that means two things: `e` must be invertible modulo `prime − 1`, and — when
+/// the other prime is already in hand — the two must be far enough apart that Fermat
+/// factorisation cannot split their product.
+fn usable_prime(
+    bits: usize,
+    rounds: usize,
+    exponent: &BigUint,
+    other: Option<&BigUint>,
+    separation_bits: usize,
+    rng: &mut dyn RandomSource,
+) -> Result<BigUint> {
+    let one = BigUint::one();
+    for _ in 0..MAX_GENERATION_ATTEMPTS {
+        let prime = primes::generate_prime(bits, rounds, rng)?;
+        let minus_one = prime
+            .checked_sub(&one)
+            .ok_or(EncError::InvalidRsaKey("a prime was zero"))?;
+        if !gcd(exponent, &minus_one)?.is_one() {
+            continue;
+        }
+        if let Some(other) = other {
+            if absolute_difference(&prime, other)?.bit_len() <= separation_bits {
+                continue;
+            }
+        }
+        return Ok(prime);
+    }
+    Err(EncError::InvalidRsaKey(
+        "no prime usable with this public exponent was found",
+    ))
 }
 
 /// `EME-OAEP-ENCODE` of RFC 8017 §7.1.1 steps 2a–2i.
@@ -481,7 +703,7 @@ fn fill_non_zero(buffer: &mut [u8], rng: &mut dyn RandomSource) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::random::FixedRandom;
+    use crate::random::{FixedRandom, PseudoRandom};
 
     /// The 1024-bit key used throughout the unit tests; the integration tests reuse it.
     fn test_key() -> Result<RsaPrivateKey> {
@@ -668,12 +890,179 @@ mod tests {
         ));
     }
 
+    /// `xenc:CipherData`/`KeyInfo` key material is attacker-supplied text with no length
+    /// limit of its own, and `modpow`'s cost grows with the square of the operand width.
+    /// An oversized modulus or exponent must be refused here, in microseconds, rather than
+    /// reaching `modpow` and costing seconds of CPU per operation.
+    #[test]
+    fn an_oversized_modulus_is_refused_before_any_arithmetic_runs() {
+        // One bit past BigUint::MAX_BITS, odd, and otherwise shaped like a real modulus.
+        let mut modulus = vec![0x01u8; BigUint::MAX_BITS / 8 + 1];
+        if let Some(last) = modulus.last_mut() {
+            *last |= 1;
+        }
+        assert!(matches!(
+            RsaPublicKey::new(&modulus, &[0x01, 0x00, 0x01]),
+            Err(EncError::InvalidRsaKey(_))
+        ));
+    }
+
+    /// The exponent bound is the load-bearing one: it is cheaper for an attacker to grow
+    /// than the modulus, and `modpow`'s cost is linear in the exponent's bit length
+    /// regardless of the modulus width, so a modulus-only ceiling would leave this open.
+    #[test]
+    fn an_oversized_exponent_is_refused_before_any_arithmetic_runs() {
+        let modulus = [0xffu8; 128];
+        let mut exponent = vec![0x01u8; MAXIMUM_RSA_PUBLIC_EXPONENT_BITS / 8 + 1];
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        assert!(matches!(
+            RsaPublicKey::new(&modulus, &exponent),
+            Err(EncError::InvalidRsaKey(_))
+        ));
+    }
+
+    /// An exponent between [`MAXIMUM_RSA_PUBLIC_EXPONENT_BITS`] and [`BigUint::MAX_BITS`]
+    /// used to be accepted when the exponent shared the modulus's ceiling — and `modpow`'s
+    /// cost is linear in the exponent's bit length regardless of the modulus, so a modulus
+    /// and exponent both that wide cost on the order of a minute of CPU per operation. It
+    /// must be refused now.
+    #[test]
+    fn an_exponent_within_the_old_shared_ceiling_is_still_refused() {
+        let modulus = [0xffu8; 128];
+        let mut exponent = vec![0x01u8; BigUint::MAX_BITS / 8];
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        assert!(exponent.len() * 8 > MAXIMUM_RSA_PUBLIC_EXPONENT_BITS);
+        assert!(matches!(
+            RsaPublicKey::new(&modulus, &exponent),
+            Err(EncError::InvalidRsaKey(_))
+        ));
+    }
+
+    #[test]
+    fn a_modulus_exactly_at_the_ceiling_is_still_accepted() -> Result<()> {
+        let mut modulus = vec![0u8; BigUint::MAX_BITS / 8];
+        if let Some(first) = modulus.first_mut() {
+            *first = 0x80;
+        }
+        if let Some(last) = modulus.last_mut() {
+            *last |= 1;
+        }
+        let key = RsaPublicKey::new(&modulus, &[0x01, 0x00, 0x01])?;
+        assert_eq!(key.modulus_len() * 8, BigUint::MAX_BITS);
+        Ok(())
+    }
+
+    #[test]
+    fn an_exponent_exactly_at_its_own_ceiling_is_still_accepted() -> Result<()> {
+        let modulus = [0xffu8; 128];
+        let mut exponent = vec![0u8; MAXIMUM_RSA_PUBLIC_EXPONENT_BITS / 8];
+        if let Some(first) = exponent.first_mut() {
+            *first = 0x80;
+        }
+        if let Some(last) = exponent.last_mut() {
+            *last |= 1;
+        }
+        let key = RsaPublicKey::new(&modulus, &exponent)?;
+        assert_eq!(
+            key.exponent_bytes().len() * 8,
+            MAXIMUM_RSA_PUBLIC_EXPONENT_BITS
+        );
+        Ok(())
+    }
+
     #[test]
     fn debug_does_not_leak_the_private_exponent() -> Result<()> {
         let key = test_key()?;
         let rendered = format!("{key:?}");
         assert!(rendered.contains("1024"), "{rendered}");
         assert!(!rendered.contains("9680"), "{rendered}");
+        Ok(())
+    }
+
+    /// Generation is exercised at the crate's floor, 512 bits. That is not a key anyone should
+    /// use — it is a key size an attacker factors — but it is a *valid* one, and the arithmetic
+    /// it exercises is the same at every width.
+    #[test]
+    fn a_generated_key_is_a_working_key() -> Result<()> {
+        let mut rng = PseudoRandom::new(0x0117);
+        let key = RsaPrivateKey::generate(512, &mut rng)?;
+        let public = key.public_key();
+
+        assert_eq!(public.modulus_len(), 64);
+        assert_eq!(public.exponent_bytes(), vec![0x01, 0x00, 0x01]);
+        let modulus = BigUint::from_be_bytes(&public.modulus_bytes());
+        assert_eq!(
+            modulus.bit_len(),
+            512,
+            "the top two bits of each prime were set"
+        );
+        assert!(modulus.bit(0), "a product of two odd primes is odd");
+
+        // (m^e)^d ≡ m (mod n): the defining property, on a value that spans the modulus.
+        let message = BigUint::from_be_bytes(&[0x5a; 60]);
+        let ciphertext = public.rsaep(&message)?;
+        assert_eq!(BigUint::from_be_bytes(&key.rsadp(&ciphertext)?), message);
+
+        // And it works through the key-transport machinery it exists for.
+        let params = OaepParams::sha1();
+        let content_key = [0x2c; 16];
+        let wrapped = public.encrypt_oaep(&content_key, &params, &mut rng)?;
+        assert_eq!(key.decrypt_oaep(&wrapped, &params)?, content_key);
+        Ok(())
+    }
+
+    #[test]
+    fn out_of_range_modulus_widths_are_refused() {
+        let mut rng = PseudoRandom::new(1);
+        for bits in [
+            511usize,
+            MIN_GENERATED_MODULUS_BITS - 2,
+            MAX_GENERATED_MODULUS_BITS + 2,
+        ] {
+            assert!(
+                matches!(
+                    RsaPrivateKey::generate(bits, &mut rng),
+                    Err(EncError::InvalidRsaKey(_))
+                ),
+                "{bits} bits was accepted"
+            );
+        }
+    }
+
+    #[test]
+    fn the_greatest_common_divisor_is_euclid() -> Result<()> {
+        assert_eq!(
+            gcd(&BigUint::from_u64(462), &BigUint::from_u64(1071))?,
+            BigUint::from_u64(21)
+        );
+        assert_eq!(
+            gcd(&BigUint::from_u64(1071), &BigUint::from_u64(462))?,
+            BigUint::from_u64(21)
+        );
+        assert_eq!(
+            gcd(&BigUint::from_u64(17), &BigUint::zero())?,
+            BigUint::from_u64(17)
+        );
+        // 65537 is prime, so it shares a factor only with its own multiples.
+        assert!(gcd(&BigUint::from_u64(65537), &BigUint::from_u64(65536))?.is_one());
+        assert_eq!(
+            gcd(&BigUint::from_u64(65537), &BigUint::from_u64(131_074))?,
+            BigUint::from_u64(65537)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn the_absolute_difference_is_symmetric() -> Result<()> {
+        let small = BigUint::from_u64(7);
+        let large = BigUint::from_u64(19);
+        assert_eq!(absolute_difference(&small, &large)?, BigUint::from_u64(12));
+        assert_eq!(absolute_difference(&large, &small)?, BigUint::from_u64(12));
+        assert!(absolute_difference(&large, &large)?.is_zero());
         Ok(())
     }
 

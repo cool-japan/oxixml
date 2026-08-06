@@ -44,6 +44,16 @@ pub enum CatalogError {
         /// The offending value.
         value: String,
     },
+    /// `group` elements were nested deeper than
+    /// [`MAX_GROUP_DEPTH`](crate::MAX_GROUP_DEPTH).
+    ///
+    /// Nested `group` scopes are parsed with one native call frame per level, so a document
+    /// nesting them deeply enough would otherwise exhaust the call stack — a genuine, uncatchable
+    /// process abort — well before hitting any other structural limit in this crate.
+    GroupNestingTooDeep {
+        /// The depth guard that was exceeded.
+        limit: usize,
+    },
 }
 
 impl fmt::Display for CatalogError {
@@ -70,6 +80,11 @@ impl fmt::Display for CatalogError {
             Self::InvalidPreferValue { value } => write!(
                 f,
                 "invalid `prefer` value {value:?}: expected `system` or `public`"
+            ),
+            Self::GroupNestingTooDeep { limit } => write!(
+                f,
+                "`group` elements are nested more than {limit} levels deep (this limit is not \
+                 configurable)"
             ),
         }
     }

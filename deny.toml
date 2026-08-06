@@ -50,6 +50,8 @@ deny = [
     { crate = "sparesults", use-instead = "oxixml-sparql-results" },
     { crate = "spargebra", use-instead = "oxixml-sparql-syntax" },
     { crate = "sparopt", use-instead = "oxixml-sparql-syntax" },
+    { crate = "svg", use-instead = "oxixml-svg" },
+    { crate = "svgtypes", use-instead = "oxixml-svg" },
     # Common non-Pure-Rust XML stacks OxiXML replaces.
     { crate = "libxml", use-instead = "oxixml-xml" },
     { crate = "libxslt", use-instead = "oxixml-xslt" },

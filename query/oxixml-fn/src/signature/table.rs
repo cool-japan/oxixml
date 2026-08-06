@@ -45,6 +45,11 @@ const ANY_Q: ParamType = atomic(AtomicType::AnyAtomicType, Occurrence::ZeroOrOne
 const ANY_S: ParamType = atomic(AtomicType::AnyAtomicType, Occurrence::ZeroOrMore);
 const QNAME: ParamType = atomic(AtomicType::QName, Occurrence::One);
 const QNAME_Q: ParamType = atomic(AtomicType::QName, Occurrence::ZeroOrOne);
+const BOOLEAN: ParamType = atomic(AtomicType::Boolean, Occurrence::One);
+const BOOLEAN_Q: ParamType = atomic(AtomicType::Boolean, Occurrence::ZeroOrOne);
+const ANYURI: ParamType = atomic(AtomicType::AnyUri, Occurrence::One);
+const ANYURI_Q: ParamType = atomic(AtomicType::AnyUri, Occurrence::ZeroOrOne);
+const NCNAME_Q: ParamType = atomic(AtomicType::Ncname, Occurrence::ZeroOrOne);
 const DURATION_Q: ParamType = atomic(AtomicType::Duration, Occurrence::ZeroOrOne);
 const DATETIME_Q: ParamType = atomic(AtomicType::DateTime, Occurrence::ZeroOrOne);
 const DATE_Q: ParamType = atomic(AtomicType::Date, Occurrence::ZeroOrOne);
@@ -77,6 +82,101 @@ pub fn signature(namespace: &str, local: &str, arity: usize) -> Option<&'static 
         ARRAY_NAMESPACE => array_signature(local, arity),
         _ => None,
     }
+}
+
+/// The declared *result* type of `namespace:local#arity`, when this table knows it.
+///
+/// This is deliberately a separate, smaller table from [`signature`]. The parameter types are
+/// needed for the function conversion rules, which every call goes through; a result type is
+/// needed only to judge a function *item* against a `function(…) as R` item test, which is rarer
+/// and which is answered on arity alone when the result type is unknown. Answering [`None`] is
+/// therefore always safe, and the table can grow one function at a time.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_fn::signature::result_type;
+///
+/// let ns = "http://www.w3.org/2005/xpath-functions";
+/// assert!(result_type(ns, "name", 1).is_some());
+/// assert!(result_type(ns, "no-such-function", 1).is_none());
+/// ```
+#[must_use]
+pub fn result_type(namespace: &str, local: &str, arity: usize) -> Option<ParamType> {
+    if namespace != FN_NAMESPACE {
+        return None;
+    }
+    if local == "concat" {
+        return (arity >= 2).then_some(STRING);
+    }
+    Some(match (local, arity) {
+        // §5 accessors.
+        ("node-name", 1) => QNAME_Q,
+        ("nilled", 1) => BOOLEAN_Q,
+        ("base-uri" | "document-uri", 1) => ANYURI_Q,
+        ("string", 1) => STRING,
+        ("data", 1) => ANY_S,
+
+        // §4 numeric. `xs:numeric` is the union F&O §1.6.2 defines, and these functions return
+        // the very member type they were given, so the result is the union too.
+        ("abs" | "ceiling" | "floor" | "round" | "round-half-to-even", 1)
+        | ("round" | "round-half-to-even", 2) => NUMERIC_Q,
+        ("number", 1) => DOUBLE,
+        ("format-integer", 2 | 3) | ("format-number", 2 | 3) => STRING,
+
+        // §5, §6 strings and URIs.
+        ("codepoints-to-string", 1) => STRING,
+        ("string-to-codepoints", 1) => INTEGER_S,
+        ("compare", 2 | 3) => INTEGER_Q,
+        ("codepoint-equal", 2) => BOOLEAN_Q,
+        ("string-join", 1 | 2) => STRING,
+        ("substring", 2 | 3) => STRING,
+        ("string-length", 1) => INTEGER,
+        (
+            "normalize-space" | "normalize-unicode" | "upper-case" | "lower-case"
+            | "encode-for-uri" | "iri-to-uri" | "escape-html-uri",
+            1,
+        ) => STRING,
+        ("normalize-unicode", 2) => STRING,
+        ("translate", 3) => STRING,
+        ("contains" | "starts-with" | "ends-with", 2 | 3) => BOOLEAN,
+        ("substring-before" | "substring-after", 2 | 3) => STRING,
+        ("matches", 2 | 3) => BOOLEAN,
+        ("replace", 3 | 4) => STRING,
+        ("tokenize", 1..=3) => STRING_S,
+
+        // §7 booleans.
+        ("true" | "false", 0) => BOOLEAN,
+        ("boolean" | "not", 1) => BOOLEAN,
+
+        // §11 QNames.
+        ("resolve-QName", 2) => QNAME_Q,
+        ("QName", 2) => QNAME,
+        ("prefix-from-QName", 1) => NCNAME_Q,
+        ("local-name-from-QName", 1) => NCNAME_Q,
+        ("namespace-uri-from-QName", 1) => ANYURI_Q,
+        ("namespace-uri-for-prefix", 2) => ANYURI_Q,
+        ("in-scope-prefixes", 1) => STRING_S,
+
+        // §14 nodes.
+        ("name" | "local-name" | "generate-id", 1) => STRING,
+        ("namespace-uri", 1) => ANYURI,
+        ("root", 1) => NODE_Q,
+        ("has-children", 1) => BOOLEAN,
+        ("path", 1) => STRING_Q,
+        ("lang", 2) => BOOLEAN,
+        // `fn:id` and `fn:element-with-id` are declared `element()*`, which this table has no
+        // item type for; declaring the wider `node()*` would be a *wrong* signature rather than
+        // an absent one, so they are left out.
+        ("innermost" | "outermost", 1) => NODE_S,
+
+        // §14 sequences.
+        ("empty" | "exists", 1) => BOOLEAN,
+        ("count", 1) => INTEGER,
+        ("head", 1) => ITEM_Q,
+        ("reverse" | "unordered" | "tail", 1) => ITEM_S,
+        _ => return None,
+    })
 }
 
 #[allow(clippy::too_many_lines)]

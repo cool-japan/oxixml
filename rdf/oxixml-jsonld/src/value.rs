@@ -25,8 +25,11 @@ use std::io::{Read, Write};
 /// serialization) walks a [`JsonValue`] tree with one native stack frame per nesting level, so an
 /// unbounded tree turns an untrusted, modestly-sized document into a process-aborting stack
 /// overflow. The bound is deliberately far below the underlying JSON tokenizer's own
-/// container-depth cap, which is calibrated for a purely iterative consumer; it mirrors the
-/// nesting limit Turtle applies to nested blank-node structures.
+/// container-depth cap, which is calibrated for a purely iterative consumer. `oxixml-turtle`
+/// faces the same risk class from nested collections and blank-node property lists but sidesteps
+/// it differently: its parsers hold parser state in a heap-allocated stack (`Vec<N3State>` /
+/// `Vec<TriGState>`) rather than in native call frames, so it has no comparable depth to cap and
+/// accepts arbitrarily deep nesting, bounded only by available memory.
 pub const DEFAULT_MAX_NESTING_DEPTH: usize = 128;
 
 /// An in-memory JSON value: the abstract data model every JSON-LD algorithm operates on.

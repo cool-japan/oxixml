@@ -29,6 +29,16 @@
 //! Recommendation gives it and an XPath to the offending node — together with a
 //! light [PSVI](validate::Psvi).
 //!
+//! An instance may also point at the schema documents it expects to be assessed
+//! against, through the `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`
+//! of [§4.3.2](https://www.w3.org/TR/xmlschema-1/#xsi_schemaLocation). Those
+//! hints are followed only by [`Schema::validate_document_at`] and
+//! [`Schema::validate_file`], which know where the instance came from and can
+//! therefore resolve them; the components already assembled take precedence
+//! over anything a hint brings in, and nothing is ever retrieved over the
+//! network. [`Schema::validate_document`] and [`Schema::validate_str`] ignore
+//! the hints altogether and touch no files.
+//!
 //! # Datatypes
 //!
 //! The whole built-in datatype hierarchy of
@@ -87,9 +97,14 @@
 //!
 //! What is left is, in order of size:
 //!
-//! * **Restriction of `xs:all` groups under 1.1** (§3.9.6). XSD 1.1 rewrote
-//!   the particle-restriction rules around `xs:all`; this crate still applies
-//!   the 1.0 *rcase-* rules, so it rejects some legitimate 1.1 restrictions.
+//! * **Particle restriction under 1.1** (§3.9.6.2). XSD 1.1 replaced the
+//!   syntactic *rcase-* table of 1.0 with a statement about the languages the
+//!   two content models accept, which admits restrictions the table refuses.
+//!   That statement is decided exactly wherever the base particle is an
+//!   `xs:all` group, and a `choice` restricting a `choice` is no longer held
+//!   to the table's order-preservation clause — but every other shape still
+//!   goes through the 1.0 table, so a `choice` or `sequence` base whose
+//!   restriction only the language test admits is rejected.
 //! * A residue of schema representation constraints — chiefly around
 //!   `xs:openContent` and wildcards — whose only effect is to *accept* a
 //!   schema document the Recommendation rejects. The crate is occasionally

@@ -161,6 +161,68 @@ fn attribute_value_normalization() -> Result<(), EscapeError> {
     Ok(())
 }
 
+/// The white-space rule of [XML 1.0 §3.3.3] applies to two different kinds of text, and the
+/// difference is only visible on a `#xD#xA` pair.
+///
+/// The attribute's own value is end-of-line normalized first (step 1, §2.11), so a literal
+/// `#xD#xA` there is a *single* line break and contributes a single space. An entity's
+/// replacement text has been through the same normalization already, when its declaration was
+/// parsed — so a `#xD` still present in it came from a character reference, is not a line break,
+/// and contributes a space of its own. Character references written in the text that step 3
+/// visits are not white space at all: "for a character reference, append the referenced
+/// character".
+///
+/// [XML 1.0 §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
+#[test]
+fn attribute_value_normalization_of_line_breaks() -> Result<(), EscapeError> {
+    // The replacement text an entity declaration yields: `&#13;&#10;` has become a real pair of
+    // characters, while a literal line break in the declaration has become a single `#xA`.
+    let resolver = |e: &str| match e {
+        "charrefs" => Some("\r\n"),
+        "literal" => Some("\n"),
+        "quoted" => Some("&#13;"),
+        _ => resolve_xml_entity(e),
+    };
+
+    // In the attribute's own value: one line break, one space.
+    assert_eq!(
+        normalize_xml10_attribute_value("a\r\nb", 4, resolver)?,
+        "a b"
+    );
+    // In the attribute's own value: character references are appended as they stand.
+    assert_eq!(
+        normalize_xml10_attribute_value("a&#13;&#10;b", 4, resolver)?,
+        "a\r\nb"
+    );
+    // In a replacement text: two white space characters, two spaces.
+    assert_eq!(
+        normalize_xml10_attribute_value("a&charrefs;b", 4, resolver)?,
+        "a  b"
+    );
+    // In a replacement text: one white space character, one space.
+    assert_eq!(
+        normalize_xml10_attribute_value("a&literal;b", 4, resolver)?,
+        "a b"
+    );
+    // In a replacement text: a character reference is still a character reference.
+    assert_eq!(
+        normalize_xml10_attribute_value("a&quoted;b", 4, resolver)?,
+        "a\rb"
+    );
+
+    // XML 1.1 adds line breaks to the set the attribute's own value folds, and leaves the
+    // per-character rule inside a replacement text untouched.
+    assert_eq!(
+        normalize_xml11_attribute_value("a\r\u{85}b", 4, resolver)?,
+        "a b"
+    );
+    assert_eq!(
+        normalize_xml11_attribute_value("a&charrefs;b", 4, resolver)?,
+        "a  b"
+    );
+    Ok(())
+}
+
 #[test]
 fn attribute_value_nested_entities_limit() {
     let resolver = |e: &str| match e {

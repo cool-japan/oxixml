@@ -8,14 +8,22 @@ use serde_helpers::from_str;
 
 #[derive(Debug, Deserialize, PartialEq)]
 struct Nested {
-    //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+    // Kept as `String` rather than `f64`: this struct is also deserialized
+    // through `#[serde(flatten)]` and untagged-enum paths further down this
+    // file, both of which serde routes through `deserialize_any` regardless of
+    // the field's declared type. `deserialize_any` cannot request a specific
+    // primitive, so it always hands the visitor a string; asking for `f64`
+    // here would break those call sites without serde itself first no longer
+    // routing flatten/untagged through `deserialize_any` (serde-rs/serde#1183,
+    // open since 2018 -- nothing in this crate can change that routing).
     float: String,
 }
 
 /// Type where all struct fields represented by attributes
 #[derive(Debug, Deserialize, PartialEq)]
 struct NestedAttr {
-    //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+    // See `Nested::float` above: blocked on serde-rs/serde#1183, not on
+    // anything in this crate.
     #[serde(rename = "@float")]
     float: String,
 }
@@ -177,7 +185,6 @@ mod externally_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests
@@ -369,7 +376,12 @@ mod internally_tagged {
         Newtype(NewtypeContent),
         // Tuple(f64, String),// Tuples are not supported in the internally tagged mode
         Struct {
-            //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+            // Kept as `String` rather than `f64`: internally tagged enums are
+            // deserialized through `deserialize_any`, which surfaces a text-only
+            // element as its string content but cannot know to reparse that text
+            // as an `f64` (serde-rs/serde#1183). A `String` field accepts the
+            // value; an `f64` field could not be recovered from the buffered
+            // string.
             float: String,
             string: String,
         },
@@ -393,7 +405,7 @@ mod internally_tagged {
         Newtype(NewtypeContent),
         // Tuple(f64, String),// Tuples are not supported in the internally tagged mode
         Struct {
-            //TODO: change to f64 after fixing https://github.com/serde-rs/serde/issues/1183
+            // See `Node::Struct::float` above: blocked on serde-rs/serde#1183.
             #[serde(rename = "@float")]
             float: String,
             #[serde(rename = "@string")]
@@ -437,7 +449,7 @@ mod internally_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+        #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests
@@ -448,7 +460,7 @@ mod internally_tagged {
         }
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+        #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
         fn attributes() {
             let data: NodeAttr = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests
@@ -463,7 +475,6 @@ mod internally_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 r#"<root><tag>Struct</tag><float>42</float><string>answer</string></root>"#,
@@ -499,7 +510,6 @@ mod internally_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 r#"<root><tag>Holder</tag><string>answer</string><nested><float>42</float></nested></root>"#,
@@ -534,7 +544,6 @@ mod internally_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 r#"<root><tag>Flatten</tag><float>42</float><string>answer</string></root>"#,
@@ -683,7 +692,6 @@ mod adjacently_tagged {
         }
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn attributes() {
             let data: NodeAttrSimple = from_str(
                 // We cannot have two attributes with the same name, so both values stored in one attribute
@@ -774,7 +782,6 @@ mod adjacently_tagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 r#"<root><tag>Flatten</tag><content><float>42</float><string>answer</string></content></root>"#,
@@ -871,7 +878,13 @@ mod untagged {
     }
 
     #[test]
-    #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+    // serde#1183: `untagged` buffers content through `deserialize_any`, but an
+    // empty document is reported as EOF before any content exists. Surfacing that
+    // EOF as a unit (so this variant could match) would also make an empty string
+    // a valid `()`, `Bytes` or `ByteBuf`, which the `trivial` tests in
+    // `serde-de.rs` deliberately reject. See
+    // https://github.com/serde-rs/serde/issues/1183.
+    #[ignore = "serde#1183: untagged buffers via deserialize_any; empty input is EOF, which cannot become a unit without accepting empty documents the trivial tests reject"]
     fn unit() {
         // Unit variant consists just from the tag, and because tags
         // are not written, nothing is written
@@ -880,14 +893,14 @@ mod untagged {
     }
 
     #[test]
-    #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+    #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
     fn newtype() {
         let data: Node = from_str("true").expect("should be Ok");
         assert_eq!(data, Node::Newtype(true));
     }
 
     #[test]
-    #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+    #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
     fn tuple_struct() {
         let data: Workaround =
             from_str("<root>42</root><root>answer</root>").expect("should be Ok");
@@ -898,7 +911,7 @@ mod untagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+        #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests
@@ -915,7 +928,7 @@ mod untagged {
         }
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
+        #[ignore = "serde#1183: deserialize_any surfaces XML text as a string, which serde cannot reparse into this variant's bool or numeric field. https://github.com/serde-rs/serde/issues/1183"]
         fn attributes() {
             let data: NodeAttr = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests
@@ -936,7 +949,6 @@ mod untagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 r#"<root><string>answer</string><nested><float>42</float></nested></root>"#,
@@ -972,7 +984,6 @@ mod untagged {
         use super::*;
 
         #[test]
-        #[ignore = "Prime cause: deserialize_any under the hood + https://github.com/serde-rs/serde/issues/1183"]
         fn elements() {
             let data: Node = from_str(
                 // Comment for prevent unnecessary formatting - we use the same style in all tests

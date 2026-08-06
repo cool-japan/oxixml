@@ -20,6 +20,13 @@
 //!   cargo test -p oxixml-html --test html5lib -- --nocapture
 //! ```
 //!
+//! A second test in this file reuses the same corpus for a different
+//! question: `streaming_matches_one_shot_over_the_suite` feeds every one of
+//! these documents to [`oxixml_html::StreamingParser`] a few bytes at a time
+//! and requires the tree to come out identical to the one-shot parse of the
+//! same bytes. It compares the parser against itself rather than against the
+//! suite's expected trees, so it runs the `scripted/` blocks too.
+//!
 //! The harness prints a per-file pass count so that a regression is visible
 //! even when the overall assertion still passes, and prints every skipped
 //! group with the justification that permits the skip. Only the
@@ -33,7 +40,9 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oxixml_html::{Namespace, ParseOptions, dump_tree, parse_document_with, parse_fragment_with};
+use oxixml_html::{
+    Namespace, ParseOptions, StreamingParser, dump_tree, parse_document_with, parse_fragment_with,
+};
 
 /// Resolves one candidate root to the directory that actually holds the
 /// tree construction `.dat` files.
@@ -197,6 +206,26 @@ fn run_case(case: &Case) -> String {
     }
 }
 
+/// Runs one case through the chunk-fed parser, `size` bytes at a time.
+fn run_case_streamed(case: &Case, size: usize) -> String {
+    let options = ParseOptions::new().with_scripting(case.scripting.unwrap_or(false));
+    let mut parser = match &case.fragment_context {
+        None => StreamingParser::with_options(&options),
+        Some(context) => {
+            let (namespace, name) = match context.split_once(' ') {
+                Some(("svg", name)) => (Namespace::Svg, name),
+                Some(("math", name)) => (Namespace::MathMl, name),
+                _ => (Namespace::Html, context.as_str()),
+            };
+            StreamingParser::fragment(namespace, name, &options)
+        }
+    };
+    for chunk in case.data.as_bytes().chunks(size) {
+        parser.write(chunk);
+    }
+    dump_tree(&parser.finish())
+}
+
 /// A skipped group of cases, with the justification that permits the skip.
 struct Skip {
     reason: &'static str,
@@ -299,5 +328,75 @@ fn tree_construction_suite() {
     assert!(
         ratio >= 1.0,
         "html5lib tree construction pass rate dropped to {passed}/{total}"
+    );
+}
+
+/// Every document in the suite, fed to the parser in chunks, has to produce
+/// the same tree as the same document parsed in one piece.
+///
+/// The conformance test above proves the parser is right about two thousand
+/// documents; this one proves that being handed those documents a few bytes at
+/// a time changes nothing at all — which is the whole promise of
+/// [`StreamingParser`], and the only way to be sure that neither the
+/// tokenizer's resumption points nor the insertion modes' handling of a
+/// character run depend on where a chunk happens to end. The suite is the
+/// right corpus for it precisely because it is a catalogue of the constructs
+/// the two stages find hard.
+#[test]
+fn streaming_matches_one_shot_over_the_suite() {
+    let Some(dir) = suite_dir() else {
+        eprintln!(
+            "skipping: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
+             resolves to an html5lib tree construction suite"
+        );
+        return;
+    };
+
+    let files = dat_files(&dir);
+    assert!(!files.is_empty(), "no .dat files under {}", dir.display());
+
+    let mut compared = 0_usize;
+    let mut failures: Vec<String> = Vec::new();
+
+    for file in &files {
+        let Ok(text) = fs::read_to_string(file) else {
+            continue;
+        };
+        let name = file.file_name().map_or_else(
+            || file.display().to_string(),
+            |n| n.to_string_lossy().into(),
+        );
+        // Unlike the conformance walk, the `scripted/` blocks are worth
+        // running here: nothing is compared against an expected tree, only the
+        // chunked parse against the one-shot parse of the same bytes, and
+        // whatever those blocks make the parser do it has to do identically
+        // either way.
+        for case in parse_dat(&text) {
+            let expected = run_case(&case);
+            // One byte at a time is the extreme, where every character
+            // reaches tree construction in a token of its own; the others
+            // land chunk boundaries on a different offset of every construct.
+            for size in [1, 2, 3, 7] {
+                compared += 1;
+                let actual = run_case_streamed(&case, size);
+                if actual != expected && failures.len() < 20 {
+                    failures.push(format!(
+                        "{name}: {size} byte chunks diverged for {:?}\n\
+                         --- one shot ---\n{expected}--- streamed ---\n{actual}",
+                        case.data
+                    ));
+                }
+            }
+        }
+    }
+
+    eprintln!("html5lib streaming differential: {compared} chunked parses compared");
+    for failure in &failures {
+        eprintln!("{failure}");
+    }
+    assert!(
+        failures.is_empty(),
+        "{} chunked parse(s) did not match the one-shot parse",
+        failures.len()
     );
 }

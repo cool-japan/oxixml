@@ -157,6 +157,18 @@ pub enum DtdErrorKind {
     /// `<!ELEMENT e ((((…a…))))>` nested tens of thousands deep — into a clean
     /// error instead of a stack overflow.
     ContentModelDepth(usize),
+    /// A `children` content model (XML 1.0 §3.2.1 `[47]`) names more child-element
+    /// positions than the parser's cap,
+    /// [`MAX_CONTENT_MODEL_POSITIONS`](crate::MAX_CONTENT_MODEL_POSITIONS).
+    ///
+    /// Compiling a content model into the automaton of [`crate::automaton`] costs
+    /// superlinear time in the number of distinct leaf names inside one choice or sequence
+    /// group, entirely independent of parenthesis-nesting depth — a hostile
+    /// `<!ELEMENT e (e0|e1|…|e9999)+>` is one parenthesis deep but still costs seconds to
+    /// compile. This cap turns that into a clean error before the expensive automaton
+    /// construction runs at all, the same way
+    /// [`ContentModelDepth`](Self::ContentModelDepth) guards against pathological nesting.
+    ContentModelPositions(usize),
 }
 
 impl fmt::Display for DtdErrorKind {
@@ -226,6 +238,10 @@ impl fmt::Display for DtdErrorKind {
             Self::ContentModelDepth(limit) => write!(
                 f,
                 "the content model nests parenthesised groups more than {limit} levels deep"
+            ),
+            Self::ContentModelPositions(limit) => write!(
+                f,
+                "the content model names more than {limit} child-element positions"
             ),
         }
     }

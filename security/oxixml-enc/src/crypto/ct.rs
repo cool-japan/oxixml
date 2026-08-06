@@ -1,12 +1,13 @@
 //! Data-independent (“constant-time”) primitives used wherever a secret is compared or a
 //! secret-dependent choice is made.
 //!
-//! Rust gives no language-level guarantee that these compile to branch-free code, so each one is
-//! written in the shape LLVM reliably lowers to `cmov`/`and`/`or` (arithmetic on masks, never
-//! `if`), and the results are pushed through [`core::hint::black_box`] at the boundary so the
-//! optimizer cannot prove the value away and reintroduce a branch. That is the strongest
-//! guarantee obtainable without `unsafe` or inline assembly, both of which this workspace
-//! forbids; it is documented rather than claimed.
+//! Rust gives no language-level guarantee that these compile to branch-free code, so
+//! [`mask_eq`], [`mask_is_zero`], [`mask_le`] and [`select`] are written in the shape LLVM
+//! reliably lowers to `cmov`/`and`/`or` — arithmetic on masks, never `if` — which is the
+//! strongest guarantee obtainable without `unsafe` or inline assembly, both of which this
+//! workspace forbids; it is documented rather than claimed. [`eq`] delegates to the shared
+//! [`oxixml_support::bytes::ct_eq`] primitive that every crate in this workspace compares a
+//! digest, MAC or padding check against, rather than keeping a second implementation here.
 //!
 //! # Example
 //!
@@ -18,24 +19,16 @@
 //! assert!(!ct::eq(b"tag", b"tagg")); // differing lengths are never equal
 //! ```
 
-use core::hint::black_box;
-
 /// Compares two octet strings without an early exit.
 ///
 /// Slices of different lengths compare unequal, and the length check *is* observable — lengths
 /// are public in every use this crate makes of the function (an AEAD tag length, a modulus
 /// length). The contents are compared with a fold over the exclusive-or of every octet pair, so
-/// the running time depends only on the (public) length.
+/// the running time depends only on the (public) length. This is
+/// [`oxixml_support::bytes::ct_eq`] under a name local to this crate's cipher code.
 #[must_use]
 pub fn eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut difference = 0u8;
-    for (left, right) in a.iter().zip(b.iter()) {
-        difference |= left ^ right;
-    }
-    black_box(difference) == 0
+    oxixml_support::bytes::ct_eq(a, b)
 }
 
 /// Returns `0xff` when `a == b` and `0x00` otherwise, without branching.

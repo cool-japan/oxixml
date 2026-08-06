@@ -168,7 +168,9 @@ fn check_open_content_extension(
         return Ok(());
     };
     let Some(own) = derived.open_content.as_ref().filter(open_applies) else {
-        // The extension wrote none of its own, so it inherits the base's.
+        // The extension wrote none of its own, so it inherits the base's
+        // (`saxonData/Open/open027`; `open031` writes `mode="none"` and is
+        // valid too).
         return Ok(());
     };
     if theirs.interleave && !own.interleave {
@@ -353,6 +355,23 @@ fn check_attribute_uses(
                         ),
                     ));
                 }
+                // XSD 1.0 Errata E1-21 added to clause 4 what the element half
+                // of the constraint (*rcase-NSSubset.3*) already said: a
+                // restriction may not relax how the attributes the wildcard
+                // matches are assessed, so its `processContents` must be as
+                // strong as the base's or stronger — `strict` over `lax` over
+                // `skip` (`msData/errata10/errC009`).
+                if process_rank(wildcard.process_contents)
+                    < process_rank(base_wildcard.process_contents)
+                {
+                    return Err(SchemaError::new(
+                        "derivation-ok-restriction.4.3",
+                        format!(
+                            "{what}: the attribute wildcard weakens the base type's \
+                             `processContents`"
+                        ),
+                    ));
+                }
             }
             None => {
                 return Err(SchemaError::new(
@@ -375,6 +394,17 @@ fn check_content(
         // Simple content restricting anything is checked where the simple type
         // itself is derived.
         (ContentType::Simple(_), _) => Ok(()),
+        // §3.4.6 clause 5.2: an *empty* content type restricts a base whose
+        // content type is empty as well, or one that is mixed with an
+        // ·emptiable· particle. A base with **simple** content is neither: it
+        // requires a value where the restriction admits nothing at all, so a
+        // `<complexContent><restriction>` with no particle over a
+        // `<simpleContent>` base is in error however the base's simple type
+        // treats the empty string (`msData/particles/particlesZ039`).
+        (ContentType::Empty, ContentType::Simple(_)) => Err(SchemaError::new(
+            "derivation-ok-restriction.5.2.2",
+            format!("{what}: the base type has simple content, which cannot become empty"),
+        )),
         // §3.4.6 clause 5.3: an empty content type is a valid restriction of any
         // content type whose particle can match the empty sequence.
         (ContentType::Empty, _) => match base.particle() {
@@ -439,6 +469,9 @@ fn particle_valid_restriction(
         (Term::Element(r), Term::Element(b)) => {
             name_and_type_ok(schema, derived, *r, base, *b, what)
         }
+        (Term::Group(r), Term::Element(base_element)) => {
+            restrict_substitution_group(schema, derived, r, base, *base_element, what, depth)
+        }
         (_, Term::Element(_)) => Err(SchemaError::new(
             "rcase-Forbidden",
             format!("{what}: an element particle cannot be restricted by a group or wildcard"),
@@ -446,7 +479,7 @@ fn particle_valid_restriction(
         (Term::Element(element), Term::Wildcard(wildcard)) => {
             ns_compat(schema, derived, *element, base, wildcard, what)
         }
-        (Term::Wildcard(r), Term::Wildcard(b)) => ns_subset(derived, r, base, b, what),
+        (Term::Wildcard(r), Term::Wildcard(b)) => ns_subset(schema, derived, r, base, b, what),
         (Term::Group(group), Term::Wildcard(wildcard)) => {
             ns_recurse_check_cardinality(schema, derived, group, base, wildcard, what, depth)
         }
@@ -455,63 +488,236 @@ fn particle_valid_restriction(
             format!("{what}: a model group cannot be restricted by a wildcard"),
         )),
         (Term::Element(element), Term::Group(group)) => {
-            // `RecurseAsIfGroup`: treat the element as a group of the base's
-            // compositor holding just that element. The wrapper is passed
-            // straight to the group-against-group cases rather than back
-            // through this function, which would strip it off again as a
-            // pointless particle and loop.
-            //
-            // Under XSD 1.1, the occurrence ranges go on the *outer* fake
-            // group particle — derived's own, since that is what must still
-            // be checked against base's — and the *inner* one-and-only
-            // member particle is pinned to exactly one, standing for a
-            // single activation of derived's term to be matched against one
-            // of base's own particles; occurring only where a single
-            // occurrence of the whole fake group could
-            // (`Particles_w3c/particlesZ001`, where derived is a repeatable
-            // `element` (`minOccurs="0" maxOccurs="unbounded"`) restricting
-            // a repeatable `choice` of `element`/`any` — putting derived's
-            // `0..unbounded` on the *inner* particle instead, as a mere
-            // transcription of this particle's own range, compares one
-            // occurrence of derived against base's whole (`0..unbounded`)
-            // choice group and can never succeed).
-            //
-            // XSD 1.0's wording for this case was ambiguous enough that the
-            // test suite documents its own test cases by name as an
-            // "invalid restriction which becomes valid in XSD 1.1"
-            // (`particlesZ001`'s schema half, and `particlesHa161`
-            // outright): a 1.0 processor is held to the *un-clarified*
-            // reading, which is what swapping the two ranges back
-            // reproduces.
-            let (inner_occurs, outer_occurs) = if schema.version().is_1_1() {
-                (
-                    (1, MaxOccurs::Bounded(1)),
-                    (derived.min_occurs, derived.max_occurs),
-                )
-            } else {
-                (
-                    (derived.min_occurs, derived.max_occurs),
-                    (1, MaxOccurs::Bounded(1)),
-                )
-            };
-            let wrapper = ModelGroup {
-                compositor: group.compositor,
-                particles: vec![Particle {
-                    min_occurs: inner_occurs.0,
-                    max_occurs: inner_occurs.1,
-                    term: Term::Element(*element),
-                }],
-            };
-            let wrapped = Particle {
-                min_occurs: outer_occurs.0,
-                max_occurs: outer_occurs.1,
-                term: Term::Group(wrapper.clone()),
-            };
-            group_restriction(schema, &wrapped, &wrapper, base, group, what, depth)
+            recurse_as_if_group(schema, derived, *element, base, group, what, depth)
         }
         (Term::Group(r), Term::Group(b)) => {
             group_restriction(schema, derived, r, base, b, what, depth)
         }
+    }
+}
+
+/// A model group restricting an element particle whose element heads a
+/// ·substitution group·.
+///
+/// The table in §3.9.6 has no cell for a group restricting an element and calls
+/// it forbidden, which is right when the base particle can match exactly one
+/// name. A particle referring to the head of a substitution group cannot: it
+/// admits the head *and* every member, so it already denotes a choice. A
+/// restriction that offers some of those members is narrowing that choice, and
+/// accepts strictly fewer sequences than the base does
+/// (`msData/element/elemZ027a`, where a `choice` of two members restricts a
+/// particle referring to their head).
+///
+/// The base is therefore rewritten as the choice it stands for — the head
+/// first, then the members that can actually stand in for it — and the ordinary
+/// group-against-group cases decide the rest. `elemZ027c` is the control: a
+/// head part-way up its chain carries `block="substitution"`, so the member the
+/// restriction offers is not in the ·actual· substitution group, is not among
+/// the branches, and the restriction is rejected exactly as before.
+fn restrict_substitution_group(
+    schema: &Schema,
+    derived: &Particle,
+    r: &ModelGroup,
+    base: &Particle,
+    base_element: ElementId,
+    what: &str,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    let members: Vec<ElementId> = schema
+        .element_declaration(base_element)
+        .substitutable_by
+        .iter()
+        .copied()
+        .filter(|member| substitutes_for(schema, *member, base_element))
+        .collect();
+    if members.is_empty() {
+        return group_restricts_element(schema, derived, r, base, base_element, what, depth);
+    }
+    let branches = std::iter::once(base_element)
+        .chain(members)
+        .map(|id| Particle {
+            min_occurs: 1,
+            max_occurs: MaxOccurs::Bounded(1),
+            term: Term::Element(id),
+        })
+        .collect();
+    let expanded = ModelGroup {
+        compositor: Compositor::Choice,
+        particles: branches,
+    };
+    let expanded_base = Particle {
+        min_occurs: base.min_occurs,
+        max_occurs: base.max_occurs,
+        term: Term::Group(expanded.clone()),
+    };
+    group_restriction(schema, derived, r, &expanded_base, &expanded, what, depth)
+}
+
+/// A model group restricting an element particle whose element heads no
+/// ·substitution group·, under XSD 1.1's language reading of §3.9.6.
+///
+/// The base particle admits exactly one name, repeated within its occurrence
+/// range, so a group restricts it precisely when
+///
+/// * every element information item the group can produce is governed by a
+///   declaration that is itself a ·valid restriction· of the base's — which,
+///   the base admitting one name only, means every leaf of the group must be
+///   an element particle passing `NameAndTypeOK`; and
+/// * the number of items the group can produce — its ·effective total range·
+///   (§3.8.6) — lies within the base particle's occurrence range.
+///
+/// The table in §3.9.6 has no cell for this pair and calls it forbidden, which
+/// is why the suite marks `msData/particles/particlesHb011` invalid for 1.0 and
+/// valid for 1.1: there a `<sequence maxOccurs="2">` holding one
+/// `<element name="e1" maxOccurs="2"/>` restricts the base's
+/// `<element name="e1" minOccurs="0" maxOccurs="10"/>`, contributing between
+/// one and four `e1`s where the base admits up to ten.
+fn group_restricts_element(
+    schema: &Schema,
+    derived: &Particle,
+    group: &ModelGroup,
+    base: &Particle,
+    base_element: ElementId,
+    what: &str,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    let forbidden = || {
+        SchemaError::new(
+            "rcase-Forbidden",
+            format!("{what}: an element particle cannot be restricted by a group or wildcard"),
+        )
+    };
+    if !schema.version().is_1_1() {
+        return Err(forbidden());
+    }
+    let (min, max) = effective_total_range(derived, group, depth);
+    if min < base.min_occurs || !fits_within(max, base.max_occurs) {
+        return Err(SchemaError::new(
+            "rcase-Forbidden",
+            format!(
+                "{what}: the group may contribute more of `{}` than the base type admits",
+                schema.element_declaration(base_element).name
+            ),
+        ));
+    }
+    let once = |term: &Term| Particle {
+        min_occurs: 1,
+        max_occurs: MaxOccurs::Bounded(1),
+        term: term.clone(),
+    };
+    let mut leaves = Vec::new();
+    if collect_leaves(group, depth, &mut leaves).is_err() {
+        return Err(forbidden());
+    }
+    for leaf in leaves {
+        particle_valid_restriction(schema, &once(&leaf), &once(&base.term), what, depth + 1)?;
+    }
+    Ok(())
+}
+
+/// Collects the terms of every element or wildcard particle inside `group`.
+///
+/// Fails past [`DEPTH_LIMIT`] levels of nesting rather than recursing without a
+/// bound; the caller then falls back on the §3.9.6 table's own answer.
+fn collect_leaves(group: &ModelGroup, depth: usize, out: &mut Vec<Term>) -> Result<(), ()> {
+    if depth > DEPTH_LIMIT {
+        return Err(());
+    }
+    for particle in &group.particles {
+        match &particle.term {
+            Term::Group(inner) => collect_leaves(inner, depth + 1, out)?,
+            other => out.push(other.clone()),
+        }
+    }
+    Ok(())
+}
+
+/// Whether `value` is within `limit`, both being maximum occurrence counts.
+fn fits_within(value: MaxOccurs, limit: MaxOccurs) -> bool {
+    match (value, limit) {
+        (_, MaxOccurs::Unbounded) => true,
+        (MaxOccurs::Unbounded, MaxOccurs::Bounded(_)) => false,
+        (MaxOccurs::Bounded(value), MaxOccurs::Bounded(limit)) => value <= limit,
+    }
+}
+
+/// `RecurseAsIfGroup` (§3.9.6): an element particle restricting a group
+/// particle is decided by treating the element as a group of the base's own
+/// compositor holding just that element, and re-asking the group-against-group
+/// question. The wrapper is handed straight to [`group_restriction`] rather
+/// than back through [`particle_valid_restriction`], which would strip it off
+/// again as a pointless particle and loop.
+///
+/// The rule leaves *where the occurrence range goes* open, and the two readings
+/// are not equivalent:
+///
+/// * on the **inner** member, with the fake group occurring exactly once — the
+///   element's whole range matched against one of the base's particles. This is
+///   what the XSD 1.0 wording says, and a 1.0 processor is held to it:
+///   `msData/particles/particlesHa161` is marked invalid for 1.0 and valid for
+///   1.1 outright, and `particlesK006` invalid for both.
+/// * on the **outer** fake group particle, with the single member pinned to
+///   exactly one — one activation of the element matched against one of the
+///   base's own particles, the whole thing repeated as often as the element may
+///   occur. This is XSD 1.1's clarification.
+///
+/// The suite needs *both* under 1.1: `particlesHa161` and
+/// `Particles_w3c/particlesZ001` need the second, while `particlesM002`,
+/// `particlesM003`, `particlesM035`, `particlesW008`, `particlesHb010`,
+/// `particlesIb001`, `ComplexType_w3c/ctF007` and `Additional_w3c/addA005` are
+/// elements whose range exceeds the base *group*'s while fitting the base
+/// *member*'s, which only the first accepts — and every one of those is marked
+/// valid for both versions. So under 1.1 either reading suffices, which is what
+/// the rest of this module already does wherever a case is undecidable: both
+/// readings are strictly stronger than the language containment §3.9.6 is
+/// really about, so accepting under either still rejects nothing the
+/// Recommendation admits.
+fn recurse_as_if_group(
+    schema: &Schema,
+    derived: &Particle,
+    element: ElementId,
+    base: &Particle,
+    group: &ModelGroup,
+    what: &str,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    const ONCE: (u32, MaxOccurs) = (1, MaxOccurs::Bounded(1));
+    let own = (derived.min_occurs, derived.max_occurs);
+    let mut readings = vec![(own, ONCE)];
+    if schema.version().is_1_1() {
+        readings.push((ONCE, own));
+    }
+    let mut failure = None;
+    for (inner_occurs, outer_occurs) in readings {
+        let wrapper = ModelGroup {
+            compositor: group.compositor,
+            particles: vec![Particle {
+                min_occurs: inner_occurs.0,
+                max_occurs: inner_occurs.1,
+                term: Term::Element(element),
+            }],
+        };
+        let wrapped = Particle {
+            min_occurs: outer_occurs.0,
+            max_occurs: outer_occurs.1,
+            term: Term::Group(wrapper.clone()),
+        };
+        match group_restriction(schema, &wrapped, &wrapper, base, group, what, depth) {
+            Ok(()) => return Ok(()),
+            Err(error) => {
+                // The first reading's diagnostic is the one reported: it is the
+                // one the Recommendation states in its own words.
+                failure.get_or_insert(error);
+            }
+        }
+        if own == ONCE {
+            // The two readings coincide; there is nothing else to try.
+            break;
+        }
+    }
+    match failure {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
 }
 
@@ -527,19 +733,23 @@ fn group_restriction(
 ) -> Result<(), SchemaError> {
     match (r.compositor, b.compositor) {
         (Compositor::All, Compositor::All) | (Compositor::Sequence, Compositor::Sequence) => {
-            occurrence_ok(derived, base, what)?;
+            occurrence_ok(schema, derived, base, what)?;
             let r_particles = flatten(r.compositor, &r.particles);
             let b_particles = flatten(b.compositor, &b.particles);
             recurse(schema, &r_particles, &b_particles, what, depth, true)
         }
         (Compositor::Choice, Compositor::Choice) => {
-            occurrence_ok(derived, base, what)?;
+            occurrence_ok(schema, derived, base, what)?;
             let r_particles = flatten(r.compositor, &r.particles);
             let b_particles = flatten(b.compositor, &b.particles);
-            recurse(schema, &r_particles, &b_particles, what, depth, false)
+            if schema.version().is_1_1() {
+                recurse_lax_unordered(schema, &r_particles, &b_particles, what, depth)
+            } else {
+                recurse(schema, &r_particles, &b_particles, what, depth, false)
+            }
         }
         (Compositor::Sequence, Compositor::All) => {
-            occurrence_ok(derived, base, what)?;
+            occurrence_ok(schema, derived, base, what)?;
             let r_particles = flatten(r.compositor, &r.particles);
             let b_particles = flatten(b.compositor, &b.particles);
             recurse_unordered(schema, &r_particles, &b_particles, what, depth)
@@ -636,11 +846,27 @@ fn compositor_name(compositor: Compositor) -> &'static str {
 /// maxOccurs="0"/>` restricting a required, exactly-once `e1`). It occurs
 /// zero times either way, so what its own base counterpart would have
 /// otherwise demanded is moot.
-fn occurrence_ok(derived: &Particle, base: &Particle, what: &str) -> Result<(), SchemaError> {
+fn occurrence_ok(
+    schema: &Schema,
+    derived: &Particle,
+    base: &Particle,
+    what: &str,
+) -> Result<(), SchemaError> {
     if derived.min_occurs == 0 && derived.max_occurs == MaxOccurs::Bounded(0) {
         return Ok(());
     }
-    if derived.min_occurs < base.min_occurs {
+    // XSD 1.1 §3.9.6 states restriction as language containment rather than the
+    // 1.0 occurrence-range comparison. A restriction that may be absent is a
+    // valid restriction of any base particle that is itself ·emptiable·, even
+    // when the base's own `minOccurs` is positive: the base admits the empty
+    // sequence through an emptiable branch of its own, so nothing the
+    // restriction produces by occurring zero times is outside the base's
+    // language (`Additional_w3c/addB118`, whose base `choice` is required once
+    // but has an emptiable member). The 1.0 comparison below still holds a 1.0
+    // processor to the syntactic rule.
+    let base_admits_absence =
+        schema.version().is_1_1() && derived.min_occurs == 0 && base.is_emptiable();
+    if derived.min_occurs < base.min_occurs && !base_admits_absence {
         return Err(SchemaError::new(
             "rcase-Recurse.1",
             format!(
@@ -666,6 +892,38 @@ fn occurrence_ok(derived: &Particle, base: &Particle, what: &str) -> Result<(), 
     Ok(())
 }
 
+/// Whether `element` may stand in for `base` wherever a particle referring to
+/// `base` admits it — *Substitution Group OK (Transitive)* (§3.3.6.3).
+///
+/// The chain is walked declaration by declaration rather than read out of the
+/// precomputed `{substitution group}` closure, because clause 1 applies at
+/// **every** step: a head part-way up the chain that carries
+/// `block="substitution"` cannot be stood in for, so nothing below it reaches
+/// anything above it. `msData/element/elemZ027b` and `elemZ027c` are the pair
+/// that distinguishes the two readings — in the first the blocking declaration
+/// is the one doing the substituting, which is no obstacle at all; in the
+/// second it sits between the two and breaks the chain.
+fn substitutes_for(schema: &Schema, element: ElementId, base: ElementId) -> bool {
+    let mut frontier = vec![element];
+    let mut seen: Vec<ElementId> = Vec::new();
+    while let Some(current) = frontier.pop() {
+        if current == base {
+            return true;
+        }
+        if seen.contains(&current) {
+            continue;
+        }
+        seen.push(current);
+        for head in &schema.element_declaration(current).substitution_group {
+            if schema.element_declaration(*head).block.substitution {
+                continue;
+            }
+            frontier.push(*head);
+        }
+    }
+    false
+}
+
 fn name_and_type_ok(
     schema: &Schema,
     derived: &Particle,
@@ -677,12 +935,50 @@ fn name_and_type_ok(
     let r = schema.element_declaration(element);
     let b = schema.element_declaration(base_element);
     if r.name != b.name {
-        return Err(SchemaError::new(
-            "rcase-NameAndTypeOK.1",
-            format!("{what}: `{}` does not restrict `{}`", r.name, b.name),
-        ));
+        // §3.9.6 clause 1 is about the *names* only in the simple case. A
+        // particle referring to `B` admits every member of B's ·substitution
+        // group· as well, so a restriction that narrows the particle to one of
+        // those members accepts strictly fewer sequences than the base does,
+        // which is what "valid restriction" means
+        // (`msData/element/elemZ027b`, `elemZ027e`, `elemZ027f`,
+        // `msData/particles/particlesZ008`, where the base particle refers to
+        // an *abstract* head that cannot appear in an instance at all).
+        //
+        // Nothing further is compared once the names differ: the
+        // substitution-group rules of §3.3.6 have already established that the
+        // member's type derives from the head's and that the derivation is not
+        // blocked — the same reasoning `subsume::check_declaration` records for
+        // the XSD 1.1 `all`-group case.
+        if !substitutes_for(schema, element, base_element) {
+            return Err(SchemaError::new(
+                "rcase-NameAndTypeOK.1",
+                format!("{what}: `{}` does not restrict `{}`", r.name, b.name),
+            ));
+        }
+        // Clause 5.2.1 all the same: the member's type must be derived from the
+        // head's "given `{extension, list, union}`" — that is, by restriction
+        // only. A member whose type *extends* the head's accepts content the
+        // base particle would have refused, so narrowing the particle to it is
+        // not a restriction at all (`msData/particles/particlesV020`, where the
+        // member's type adds a required element to the head's).
+        if b.type_id != schema.any_type() && r.type_id != b.type_id {
+            let by_restriction = schema
+                .derivation_path(r.type_id, b.type_id)
+                .is_some_and(|used| !used.extension);
+            if !by_restriction {
+                return Err(SchemaError::new(
+                    "rcase-NameAndTypeOK.7",
+                    format!(
+                        "{what}: the type of `{}` is not derived by restriction from its \
+                         substitution group head's",
+                        r.name
+                    ),
+                ));
+            }
+        }
+        return occurrence_ok(schema, derived, base, what);
     }
-    occurrence_ok(derived, base, what)?;
+    occurrence_ok(schema, derived, base, what)?;
     if r.nillable && !b.nillable {
         return Err(SchemaError::new(
             "rcase-NameAndTypeOK.2",
@@ -732,16 +1028,141 @@ fn name_and_type_ok(
             ),
         ));
     }
-    if r.type_id != b.type_id && !schema.is_derived_from(r.type_id, b.type_id) {
-        return Err(SchemaError::new(
-            "rcase-NameAndTypeOK.7",
+    // *rcase-NameAndTypeOK.7*: `R`'s type must be validly derived from `B`'s
+    // **given `{extension, list, union}`** — that is, by restriction. A type
+    // that reaches the base by extending it accepts content the base particle
+    // would have refused, so narrowing the particle to it is not a restriction
+    // at all (`msData/particles/particlesIj008`, where the restriction gives
+    // the element a type that *extends* the one the base gives it).
+    //
+    // `list` and `union` are left out of the blocked set here because
+    // §3.14.6 clause 2.2.3 makes a list or union type validly derived from
+    // the ·simple ur-type definition· whatever the subset says, and that is
+    // the only way either method can appear on a path this check sees.
+    if r.type_id != b.type_id {
+        let by_restriction =
+            derives_without_extension(schema, r.type_id, b.type_id, schema.type_count());
+        if !by_restriction {
+            return Err(SchemaError::new(
+                "rcase-NameAndTypeOK.7",
+                format!(
+                    "{what}: the type of `{}` is not derived by restriction from its type in \
+                     the base",
+                    r.name
+                ),
+            ));
+        }
+    }
+    type_table_restricts(schema, r, b, what)
+}
+
+/// XSD 1.1 §3.9.6 (*Conditional Type Substitutable in Restriction*): when the
+/// base declaration carries a {type table}, the restricting declaration's has
+/// to select, for every element information item, a type validly derived by
+/// restriction from the one the base's would have selected.
+///
+/// The tests are XPath expressions, so which of them an item satisfies cannot
+/// be decided here. What is decidable — and what this checks — is the case
+/// where the two tables ask the same questions in the same order: the item
+/// that answers the *n*th question in the restriction is then the one that
+/// answers the *n*th in the base, so each answer has to be a restriction of
+/// the base's answer, and a table that asks different questions altogether is
+/// refused rather than guessed at. `saxonData/CTA/cta0043` is the group that
+/// pins this down: its two tables differ in one alternative, where the
+/// restriction offers `xs:dateTime` content and the base `xs:dateTimeStamp` —
+/// a widening, not a narrowing.
+fn type_table_restricts(
+    schema: &Schema,
+    r: &crate::components::ElementDeclaration,
+    b: &crate::components::ElementDeclaration,
+    what: &str,
+) -> Result<(), SchemaError> {
+    if !schema.version().is_1_1() || b.alternatives.is_empty() {
+        return Ok(());
+    }
+    let mismatch = |detail: &str| {
+        Err(SchemaError::new(
+            "rcase-NameAndTypeOK",
             format!(
-                "{what}: the type of `{}` is not derived from its type in the base",
+                "{what}: the type table of `{}` does not restrict the one the base type gives \
+                 it — {detail}",
                 r.name
             ),
-        ));
+        ))
+    };
+    if r.alternatives.len() != b.alternatives.len() {
+        return mismatch("they offer different numbers of alternatives");
+    }
+    for (own, theirs) in r.alternatives.iter().zip(&b.alternatives) {
+        let same_test = match (&own.test, &theirs.test) {
+            (Some(own), Some(theirs)) => own.test == theirs.test,
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_test {
+            return mismatch("they test different conditions");
+        }
+        if own.type_id != theirs.type_id
+            && !derives_without_extension(schema, own.type_id, theirs.type_id, schema.type_count())
+        {
+            return mismatch("an alternative widens the type the base selects");
+        }
     }
     Ok(())
+}
+
+/// Whether `candidate` is validly ·derived· from `base` given the blocking
+/// subset `{extension}` — §3.4.6 *Type Derivation OK (Complex)* clause 1 and
+/// §3.16.6.3 *Type Derivation OK (Simple)*.
+///
+/// This is [`Schema::is_derived_from`] with the one extra condition that no
+/// step of the chain is an extension, and it keeps that function's clause
+/// 2.2.4: a type derived from one *member* of an unconstrained union is
+/// derived from the union itself (`msData/additional/addB150`,
+/// `saxonData/Simple/simple010`, where a restriction narrows an element whose
+/// type in the base is a union to one of that union's members).
+fn derives_without_extension(
+    schema: &Schema,
+    candidate: TypeId,
+    base: TypeId,
+    budget: usize,
+) -> bool {
+    if candidate == base {
+        return true;
+    }
+    if budget > 0
+        && let Some(members) = schema.union_member_types(base)
+        && schema
+            .simple_type(base)
+            .is_some_and(|simple| simple.facets.is_unconstrained())
+        && members
+            .iter()
+            .any(|member| derives_without_extension(schema, candidate, *member, budget - 1))
+    {
+        return true;
+    }
+    let mut current = candidate;
+    let mut guard = 0;
+    loop {
+        if current == base {
+            return true;
+        }
+        let definition = schema.type_definition(current);
+        if definition.derivation == Derivation::Extension {
+            return false;
+        }
+        let Some(next) = definition.base else {
+            return false;
+        };
+        if next == current {
+            return false;
+        }
+        current = next;
+        guard += 1;
+        if guard > schema.type_count() {
+            return false;
+        }
+    }
 }
 
 fn ns_compat(
@@ -759,17 +1180,18 @@ fn ns_compat(
             format!("{what}: the base wildcard does not admit `{name}`"),
         ));
     }
-    occurrence_ok(derived, base, what)
+    occurrence_ok(schema, derived, base, what)
 }
 
 fn ns_subset(
+    schema: &Schema,
     derived: &Particle,
     r: &Wildcard,
     base: &Particle,
     b: &Wildcard,
     what: &str,
 ) -> Result<(), SchemaError> {
-    occurrence_ok(derived, base, what)?;
+    occurrence_ok(schema, derived, base, what)?;
     if !b.namespace.is_superset_of(&r.namespace) {
         return Err(SchemaError::new(
             "rcase-NSSubset.2",
@@ -811,7 +1233,7 @@ fn ns_recurse_check_cardinality(
         particle_valid_restriction(schema, particle, &unbounded_base, what, depth + 1)?;
     }
     // The effective total range of the group must fit inside the base's.
-    let (min, max) = effective_total_range(derived, group);
+    let (min, max) = effective_total_range(derived, group, depth);
     let bounded = match (max, base.max_occurs) {
         (_, MaxOccurs::Unbounded) => true,
         (MaxOccurs::Unbounded, MaxOccurs::Bounded(_)) => false,
@@ -827,20 +1249,35 @@ fn ns_recurse_check_cardinality(
 }
 
 /// The *effective total range* of a group particle (§3.8.6).
-fn effective_total_range(particle: &Particle, group: &ModelGroup) -> (u32, MaxOccurs) {
+///
+/// §3.8.6 states the range over "the {min occurs} of every wildcard or element
+/// declaration particle in the group's {particles} **and the minimum part of
+/// the effective total range of each of the group particles**", so a member
+/// that is itself a group contributes the range of everything inside it rather
+/// than its own occurrence range alone. A group reference is exactly such a
+/// member — the component model gives it no wrapping beyond the referenced
+/// model group — so without the recursion a restriction wrapping two group
+/// references looks as though it could match twice when it can match four
+/// times (`msData/particles/particlesQ012`).
+fn effective_total_range(
+    particle: &Particle,
+    group: &ModelGroup,
+    depth: usize,
+) -> (u32, MaxOccurs) {
+    let member = |member: &Particle| member_total_range(member, depth + 1);
     let (inner_min, inner_max) = match group.compositor {
         Compositor::Choice => {
             let min = group
                 .particles
                 .iter()
-                .map(|member| member.min_occurs)
+                .map(|part| member(part).0)
                 .min()
                 .unwrap_or(0);
             let max = group
                 .particles
                 .iter()
-                .fold(MaxOccurs::Bounded(0), |acc, member| {
-                    match (acc, member.max_occurs) {
+                .fold(MaxOccurs::Bounded(0), |acc, part| {
+                    match (acc, member(part).1) {
                         (MaxOccurs::Unbounded, _) | (_, MaxOccurs::Unbounded) => {
                             MaxOccurs::Unbounded
                         }
@@ -855,12 +1292,12 @@ fn effective_total_range(particle: &Particle, group: &ModelGroup) -> (u32, MaxOc
             let min = group
                 .particles
                 .iter()
-                .fold(0_u32, |acc, member| acc.saturating_add(member.min_occurs));
+                .fold(0_u32, |acc, part| acc.saturating_add(member(part).0));
             let max = group
                 .particles
                 .iter()
-                .fold(MaxOccurs::Bounded(0), |acc, member| {
-                    match (acc, member.max_occurs) {
+                .fold(MaxOccurs::Bounded(0), |acc, part| {
+                    match (acc, member(part).1) {
                         (MaxOccurs::Unbounded, _) | (_, MaxOccurs::Unbounded) => {
                             MaxOccurs::Unbounded
                         }
@@ -880,11 +1317,63 @@ fn effective_total_range(particle: &Particle, group: &ModelGroup) -> (u32, MaxOc
     (min, max)
 }
 
+/// One member's contribution to an [`effective_total_range`]: its own
+/// occurrence range, unless it is a group particle, whose whole effective
+/// total range counts instead.
+///
+/// The recursion is bounded by the same [`DEPTH_LIMIT`] the restriction walk
+/// uses; past it the member counts as itself, which can only make the computed
+/// range smaller and so can only *accept*.
+fn member_total_range(particle: &Particle, depth: usize) -> (u32, MaxOccurs) {
+    match &particle.term {
+        Term::Group(group) if depth <= DEPTH_LIMIT => effective_total_range(particle, group, depth),
+        _ => (particle.min_occurs, particle.max_occurs),
+    }
+}
+
 /// `Recurse` (strict) and `RecurseLax` (lenient about skipped base particles).
 ///
 /// The mapping has to preserve order but need not be greedy — `(a)` is a valid
 /// restriction of `(a?, a)` only by skipping the *first* base particle — so the
 /// search back-tracks, bounded by a step budget.
+/// *RecurseLax* without the order-preservation clause, which is how a `choice`
+/// restricting a `choice` comes out under XSD 1.1.
+///
+/// XSD 1.0 asks for a complete **order-preserving** functional mapping from the
+/// restriction's branches to the base's. A `choice` accepts the union of its
+/// branches' languages and nothing about that union depends on the order the
+/// branches are written in, so §3.9.6.2's statement about languages does not
+/// impose the clause: if every branch of the restriction is a ·valid
+/// restriction· of *some* branch of the base — whichever, in whatever order —
+/// then every sequence the restriction accepts is one the base accepts too.
+/// `Particles_w3c/particlesT002` and `particlesT009` are the pair that pins
+/// this down: their base and restriction offer the same two branches written
+/// the other way round, and the suite marks them invalid for 1.0 and valid for
+/// 1.1.
+///
+/// The mapping need not be injective — two branches of the restriction may map
+/// to one of the base's — which is why this is a plain "each of these is
+/// accepted by one of those" rather than a matching problem.
+fn recurse_lax_unordered(
+    schema: &Schema,
+    derived: &[Particle],
+    base: &[Particle],
+    what: &str,
+    depth: usize,
+) -> Result<(), SchemaError> {
+    for particle in derived {
+        if !base.iter().any(|candidate| {
+            particle_valid_restriction(schema, particle, candidate, what, depth + 1).is_ok()
+        }) {
+            return Err(SchemaError::new(
+                "rcase-RecurseLax.2",
+                format!("{what}: a branch of the choice restricts no branch of the base choice"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn recurse(
     schema: &Schema,
     derived: &[Particle],
@@ -910,12 +1399,106 @@ fn recurse(
         // The search ran out of steps: accept rather than reject a schema that
         // may well be legal.
         Ok(())
+    } else if schema.version().is_1_1()
+        && recurse_by_branches(
+            schema,
+            derived,
+            base,
+            what,
+            depth,
+            skipped_must_be_emptiable,
+        )
+    {
+        Ok(())
     } else {
         Err(SchemaError::new(
             "rcase-Recurse.2",
             format!("{what}: the content model does not map onto the base type's"),
         ))
     }
+}
+
+/// The number of one-iteration alternatives [`recurse_by_branches`] will try
+/// before giving up on the decomposition.
+const BRANCH_BUDGET: usize = 64;
+
+/// XSD 1.1's language reading of §3.9.6, for a restriction whose members
+/// include a `choice`.
+///
+/// One pass over a sequence that holds a `choice` picks exactly one of its
+/// branches, so the language of that pass is the *union* of the languages of
+/// the sequences that write one branch in the `choice`'s place. A union is
+/// contained in the base's language exactly when each part is, so the members
+/// are expanded into those alternatives and each is put through the ordinary
+/// mapping. The occurrence range of the enclosing particles is checked by the
+/// caller before this is reached, which is what makes the decomposition sound
+/// for a group that repeats: if one pass of the restriction is accepted by one
+/// pass of the base and the restriction's range is within the base's, then so
+/// is every repetition.
+///
+/// XSD 1.0 asks instead for a mapping from each member of the restriction to a
+/// member of the base, which no `choice` spanning several base members can
+/// satisfy — hence the version split the suite records for
+/// `msData/particles/particlesHb008`.
+///
+/// Only a `choice` that occurs exactly once is expanded: for any other range
+/// the alternatives interleave and their union is smaller than the language it
+/// would stand for. The expansion is abandoned past [`BRANCH_BUDGET`]
+/// alternatives, leaving the caller's original diagnostic in place.
+fn recurse_by_branches(
+    schema: &Schema,
+    derived: &[Particle],
+    base: &[Particle],
+    what: &str,
+    depth: usize,
+    skipped_must_be_emptiable: bool,
+) -> bool {
+    let mut alternatives: Vec<Vec<Particle>> = vec![Vec::new()];
+    let mut expanded = false;
+    for member in derived {
+        let branches: Vec<&Particle> = match &member.term {
+            Term::Group(group)
+                if group.compositor == Compositor::Choice
+                    && member.min_occurs == 1
+                    && member.max_occurs == MaxOccurs::Bounded(1)
+                    && !group.particles.is_empty() =>
+            {
+                expanded = true;
+                group.particles.iter().collect()
+            }
+            _ => vec![member],
+        };
+        if alternatives.len().saturating_mul(branches.len()) > BRANCH_BUDGET {
+            return false;
+        }
+        alternatives = alternatives
+            .into_iter()
+            .flat_map(|prefix| {
+                branches.iter().map(move |branch| {
+                    let mut next = prefix.clone();
+                    next.push((*branch).clone());
+                    next
+                })
+            })
+            .collect();
+    }
+    if !expanded {
+        return false;
+    }
+    alternatives.iter().all(|alternative| {
+        let mut budget = 4_000_usize;
+        recurse_from(
+            schema,
+            alternative,
+            base,
+            0,
+            0,
+            what,
+            depth,
+            skipped_must_be_emptiable,
+            &mut budget,
+        ) || budget == 0
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -942,8 +1525,8 @@ fn recurse_from(
     }
     let mut index = bi;
     while index < base.len() {
-        if particle_valid_restriction(schema, &derived[di], &base[index], what, depth + 1).is_ok()
-            && recurse_from(
+        if particle_valid_restriction(schema, &derived[di], &base[index], what, depth + 1).is_ok() {
+            if recurse_from(
                 schema,
                 derived,
                 base,
@@ -953,9 +1536,33 @@ fn recurse_from(
                 depth,
                 strict,
                 budget,
-            )
-        {
-            return true;
+            ) {
+                return true;
+            }
+            // XSD 1.1 §3.9.6: an unbounded base particle can be the image of
+            // several consecutive restriction particles. Its language is closed
+            // under concatenation, so once one restriction particle is a valid
+            // restriction of it, the next may map onto the same base particle
+            // rather than being forced past it — which is how a base that
+            // factors a repeated choice out into a group (spliced back in here by
+            // `flatten`) still admits a restriction that lists the choice's
+            // members inline (`Particles_w3c/particlesZ028`).
+            if schema.version().is_1_1()
+                && base[index].max_occurs == MaxOccurs::Unbounded
+                && recurse_from(
+                    schema,
+                    derived,
+                    base,
+                    di + 1,
+                    index,
+                    what,
+                    depth,
+                    strict,
+                    budget,
+                )
+            {
+                return true;
+            }
         }
         if strict && !base[index].is_emptiable() {
             return false;
@@ -1014,6 +1621,29 @@ fn map_and_sum(
     what: &str,
     depth: usize,
 ) -> Result<(), SchemaError> {
+    // XSD 1.1 §3.9.6 restates *Particle Valid (Restriction)* as language
+    // containment. When the base `choice` may occur exactly once — so a single
+    // one of its branches can stand for a whole occurrence of it — a restriction
+    // that is itself a ·valid restriction· of one branch accepts only sequences
+    // that branch, and therefore the choice, already accepts. This is what makes
+    // a `choice` restricting a `choice` keeping a single branch (which `simplify`
+    // rewrites as that branch, so the pair arrives here as sequence-restricts-
+    // choice) a valid restriction under 1.1, even though the 1.0 `MapAndSum` sum
+    // below rejects it (`Particles_w3c/particlesZ023`, `particlesZ024`,
+    // `Group_w3c/groupH021v`). The guard keeps this sound: were the base choice
+    // able to force two or more picks, one branch could no longer stand for the
+    // whole.
+    if schema.version().is_1_1()
+        && base.min_occurs <= 1
+        && !matches!(base.max_occurs, MaxOccurs::Bounded(0))
+    {
+        let branches = flatten(base_group.compositor, &base_group.particles);
+        if branches.iter().any(|branch| {
+            particle_valid_restriction(schema, derived, branch, what, depth + 1).is_ok()
+        }) {
+            return Ok(());
+        }
+    }
     let derived_particles = flatten(derived_group.compositor, &derived_group.particles);
     let base_particles = flatten(base_group.compositor, &base_group.particles);
     for particle in &derived_particles {
@@ -1074,9 +1704,19 @@ pub(crate) fn attribute_uses_restrict(
     what: &str,
 ) -> Result<(), SchemaError> {
     for use_ in &derived.attribute_uses {
+        // §3.6.2: an `<attribute use="prohibited">` inside an attribute group
+        // definition contributes no attribute use at all — on either side. A
+        // redefinition that prohibits what the original prohibited adds
+        // nothing and needs no counterpart (`msData/schema/schT3`), while one
+        // that *offers* an attribute the original prohibits is adding one
+        // rather than restricting it (`msData/attributeGroup/attgZ003`).
+        if use_.kind == AttributeUseKind::Prohibited {
+            continue;
+        }
         let declaration = schema.attribute_declaration(use_.attribute);
         let Some(base_use) = base.attribute_uses.iter().find(|candidate| {
-            schema.attribute_declaration(candidate.attribute).name == declaration.name
+            candidate.kind != AttributeUseKind::Prohibited
+                && schema.attribute_declaration(candidate.attribute).name == declaration.name
         }) else {
             let admitted = base
                 .attribute_wildcard
@@ -1101,6 +1741,30 @@ pub(crate) fn attribute_uses_restrict(
                     declaration.name
                 ),
             ));
+        }
+        // *src-redefine.7.2.2* points at clause 2 of *Derivation Valid
+        // (Restriction, Complex)*, whose clause 2.1.3 keeps a fixed value
+        // fixed: a redefinition may not turn the original's `fixed` into a
+        // `default`, or into no value constraint at all, because instances
+        // written against the original are entitled to rely on it
+        // (`msData/schema/schM10`).
+        let base_constraint = base_use.value_constraint.as_ref().or(schema
+            .attribute_declaration(base_use.attribute)
+            .value_constraint
+            .as_ref());
+        if let Some(base_constraint) = base_constraint
+            && base_constraint.fixed
+        {
+            let own = use_
+                .value_constraint
+                .as_ref()
+                .or(declaration.value_constraint.as_ref());
+            if !own.is_some_and(|own| own.fixed && own.value == base_constraint.value) {
+                return Err(SchemaError::new(
+                    "src-redefine.7.2.2",
+                    format!("{what}: `{}` is fixed in the original", declaration.name),
+                ));
+            }
         }
     }
     for base_use in &base.attribute_uses {

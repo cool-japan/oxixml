@@ -178,6 +178,23 @@ impl<'t> Match<'t> {
 /// input; the only error [`Matches`] can yield is
 /// [`RegexError::BudgetExceeded`], after which iteration stops (a later call
 /// to `next` returns `None`).
+///
+/// Each call to [`Matches::next`] gets a fresh budget for the one match it
+/// looks for — the same allowance a standalone call to
+/// [`Regex::find`](crate::Regex::find) gets, since `find` is defined as
+/// `find_iter(input).next()`. That budget is shared across every starting
+/// position tried *within* that one search (see `crate::backtrack::find_from`),
+/// which is what stops a single catastrophic (or merely expensive-at-many-
+/// positions) search for one match from running unbounded; it does not carry
+/// over to the *next* match `Matches` looks for. A caller iterating over a
+/// huge document expects to keep finding matches for as long as the document
+/// has more to give — that is normal, successful operation, not the runaway
+/// back-tracking this budget exists to catch, so resetting it per match
+/// avoids manufacturing a false [`RegexError::BudgetExceeded`] out of
+/// ordinary long iteration. [`Regex::replace`](crate::Regex::replace) and
+/// [`Regex::tokenize`](crate::Regex::tokenize) make the opposite choice
+/// deliberately: each is one call with a single well-defined result, so they
+/// share one budget across every match they find internally.
 #[derive(Debug, Clone)]
 pub struct Matches<'r, 't> {
     regex: &'r Regex,
@@ -245,7 +262,10 @@ impl<'r, 't> Iterator for Matches<'r, 't> {
         if self.done {
             return None;
         }
-        match self.regex.find_from(&self.chars, self.pos) {
+        // A fresh budget per match found, not one shared across the iterator's whole
+        // lifetime; see the type-level documentation above for why.
+        let mut budget = crate::backtrack::DEFAULT_BUDGET;
+        match self.regex.find_from(&self.chars, self.pos, &mut budget) {
             Ok(Some(raw)) => Some(Ok(self.convert_and_advance(raw))),
             Ok(None) => {
                 self.done = true;

@@ -105,7 +105,7 @@ mod tree;
 
 pub use array::XdmArray;
 pub use atomic::{
-    AtomicData, AtomicType, AtomicValue, CODEPOINT_COLLATION,
+    AtomicData, AtomicType, AtomicValue, BigDecimal, BigInteger, CODEPOINT_COLLATION,
     HTML_ASCII_CASE_INSENSITIVE_COLLATION, QNameValue, XSD_NAMESPACE, atomic_equal,
     atomic_equal_in_context, atomic_equal_with_collation, compare_atomic,
     compare_atomic_in_context, compare_atomic_with_collation, compare_strings, same_key,
@@ -126,7 +126,18 @@ pub use order::{
     sort_document_order,
 };
 pub use sequence::Sequence;
-pub use tree::{Annotation, ParseOptions, Tree, TreeBuilder, next_tree_id};
+/// Optional retrieval of external parsed general entities: the resolver hook
+/// [`Tree::parse_str_with_resolver`] takes, and the file-backed resolver most callers want.
+///
+/// Every item is also re-exported at the crate root, so
+/// `use oxixml_infoset::ExternalEntityResolver;` and
+/// `use oxixml_infoset::external::ExternalEntityResolver;` name the same trait.
+pub use tree::external;
+pub use tree::{
+    Annotation, DEFAULT_MAX_ENTITY_BYTES, EXTERNAL_SUBSET_NAME, ExternalEntity,
+    ExternalEntityError, ExternalEntityResolver, FileEntityResolver, Notation, ParseOptions,
+    SourcePosition, Tree, TreeBuilder, UnparsedEntity, next_tree_id,
+};
 
 /// Re-export of [`oxixml_qname::ExpandedName`], the `(namespace, local name)` pair that is a
 /// node's name and an `xs:QName`'s value.

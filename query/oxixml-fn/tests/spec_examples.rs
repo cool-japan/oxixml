@@ -684,14 +684,19 @@ fn array_functions() -> Result<(), AnyError> {
 
 #[test]
 fn parse_and_serialize_round_trip() -> Result<(), AnyError> {
-    let tree = xmlio::parse_xml(
+    let document = xmlio::parse_xml(
         "<catalog xmlns:dc='urn:dc'><book dc:id='b1'>Dune &amp; Emma</book></catalog>",
         Some("http://example.com/catalog.xml"),
     )?;
-    assert_eq!(tree.document_uri(), Some("http://example.com/catalog.xml"));
+    // F&O 3.1 §14.7.1: the base URI is the caller's, the document URI is absent.
+    assert_eq!(
+        document.base_uri().as_deref(),
+        Some("http://example.com/catalog.xml")
+    );
+    assert_eq!(document.document_uri(), None);
 
     let serialized = xmlio::serialize(
-        &Sequence::from(tree.document_element().ok_or("no root")?),
+        &Sequence::from(document.children().into_iter().next().ok_or("no root")?),
         &xmlio::SerializationParameters::default(),
     )?;
     assert_eq!(

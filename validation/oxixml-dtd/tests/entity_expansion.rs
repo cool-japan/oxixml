@@ -296,6 +296,45 @@ fn the_budget_accumulates_across_a_whole_document() {
 }
 
 #[test]
+fn expansion_in_an_attribute_default_and_expansion_in_content_share_one_budget() {
+    // The DTD-parse phase (normalizing the `<!ATTLIST>` default) and the document-content
+    // phase (expanding the reference in `<a>`'s content) each charge less than the budget on
+    // their own; only their *sum* is over it. Catching that requires the two phases to draw
+    // from one genuinely shared running total instead of each silently getting its own full
+    // allowance — which is exactly the shape of the classic split-the-attack-across-two-places
+    // dodge `Budget` exists to close off (see the crate-level module docs).
+    let default_payload = "x".repeat(30_000);
+    let content_payload = "y".repeat(30_000);
+    let xml = format!(
+        r#"<!DOCTYPE a [
+             <!ELEMENT a (#PCDATA)>
+             <!ENTITY default_bomb "{default_payload}">
+             <!ATTLIST a attr CDATA "&default_bomb;">
+             <!ENTITY content_bomb "{content_payload}">
+           ]><a>&content_bomb;</a>"#
+    );
+    let limits = ExpansionLimits {
+        max_depth: 8,
+        max_expansions: 64,
+        max_expanded_size: 40_000,
+    };
+    let error = DocumentValidator::new()
+        .with_limits(limits)
+        .validate_str(&xml)
+        .expect_err("the combined DTD-default and document-content expansion is over budget");
+    let Error::Dtd(error) = error else {
+        panic!("expected a DTD error, got {error:?}");
+    };
+    assert!(
+        matches!(
+            error.kind(),
+            DtdErrorKind::EntityExpansionLimit(ExpansionLimit::TotalSize(40_000))
+        ),
+        "{error}"
+    );
+}
+
+#[test]
 fn honest_documents_are_unaffected_by_the_guards() {
     let xml = r#"<!DOCTYPE a [
         <!ELEMENT a (#PCDATA)>

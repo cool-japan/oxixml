@@ -16,8 +16,13 @@
 //! is simply skipped, matching the fact that classic SAX2 has no callback for
 //! them either.
 
+use std::collections::HashMap;
+
+use oxixml_xml::XmlVersion;
+
 use crate::decl_handler::DeclHandler;
 use crate::dtd_handler::DtdHandler;
+use crate::entity::replacement_text;
 use crate::entity_resolver::EntityResolver;
 use crate::error::SaxError;
 
@@ -57,7 +62,9 @@ pub(crate) fn parse_doctype_header(content: &str) -> DoctypeHeader<'_> {
 }
 
 /// Scans `subset` (the text strictly between the internal subset's `[` and `]`)
-/// for markup declarations, dispatching them to `dtd`, `decl` and `resolver`.
+/// for markup declarations, dispatching them to `dtd`, `decl` and `resolver`,
+/// and recording every internal general entity in `entities` so that a `&name;`
+/// in content can be replaced by the text it stands for.
 ///
 /// Each `handle_*` helper below takes its handler(s) by value and *hands them
 /// back* in its `Ok` result, so this loop can simply reassign `dtd`/`decl`/
@@ -72,6 +79,8 @@ pub(crate) fn dispatch_internal_subset(
     mut dtd: Option<&mut dyn DtdHandler>,
     mut decl: Option<&mut dyn DeclHandler>,
     mut resolver: Option<&mut dyn EntityResolver>,
+    entities: &mut HashMap<String, String>,
+    version: XmlVersion,
 ) -> Result<(), SaxError> {
     let mut cursor = Cursor::new(subset);
     loop {
@@ -103,7 +112,8 @@ pub(crate) fn dispatch_internal_subset(
             continue;
         }
         if cursor.eat("<!ENTITY") {
-            let handed_back = handle_entity_decl(&mut cursor, decl, dtd, resolver)?;
+            let handed_back =
+                handle_entity_decl(&mut cursor, decl, dtd, resolver, entities, version)?;
             decl = handed_back.0;
             dtd = handed_back.1;
             resolver = handed_back.2;
@@ -238,13 +248,18 @@ fn handle_attlist_decl<'d>(
 }
 
 /// `[70] EntityDecl ::= GEDecl | PEDecl`. The `<!ENTITY` keyword has already been
-/// consumed. Hands `(decl, dtd, resolver)` back; see [`handle_element_decl`].
+/// consumed. An internal general entity is recorded in `entities`, keyed on its
+/// name, with the replacement text of
+/// [XML 1.0 §4.5](https://www.w3.org/TR/xml/#intern-replacement) as its value.
+/// Hands `(decl, dtd, resolver)` back; see [`handle_element_decl`].
 #[allow(clippy::type_complexity)]
 fn handle_entity_decl<'d, 't, 'r>(
     cursor: &mut Cursor<'_>,
     decl: Option<&'d mut dyn DeclHandler>,
     dtd: Option<&'t mut dyn DtdHandler>,
     resolver: Option<&'r mut dyn EntityResolver>,
+    entities: &mut HashMap<String, String>,
+    version: XmlVersion,
 ) -> Result<
     (
         Option<&'d mut dyn DeclHandler>,
@@ -272,6 +287,11 @@ fn handle_entity_decl<'d, 't, 'r>(
         // `EntityValue`: an internal general entity.
         let value = cursor.read_quoted().unwrap_or_default().to_string();
         cursor.take_until_byte(b'>');
+        // XML 1.0 §4.2: when an entity is declared more than once, the *first*
+        // declaration binds.
+        entities
+            .entry(name.clone())
+            .or_insert_with(|| replacement_text(&value, version));
         let decl = match decl {
             Some(handler) => {
                 handler.internal_entity_decl(&name, &value)?;
@@ -738,7 +758,15 @@ mod tests {
             >
         "#;
         let mut recorder = Recorder::new();
-        dispatch_internal_subset(subset, None, Some(&mut recorder), None).expect("valid subset");
+        dispatch_internal_subset(
+            subset,
+            None,
+            Some(&mut recorder),
+            None,
+            &mut HashMap::new(),
+            XmlVersion::Implicit1_0,
+        )
+        .expect("valid subset");
 
         assert_eq!(
             recorder.elements,
@@ -791,7 +819,15 @@ mod tests {
         let mut recorder = Recorder::new();
         {
             let dtd: &mut dyn DtdHandler = &mut recorder;
-            dispatch_internal_subset(subset, Some(dtd), None, None).expect("valid subset");
+            dispatch_internal_subset(
+                subset,
+                Some(dtd),
+                None,
+                None,
+                &mut HashMap::new(),
+                XmlVersion::Implicit1_0,
+            )
+            .expect("valid subset");
         }
         assert_eq!(
             recorder.unparsed_entities,
@@ -810,7 +846,15 @@ mod tests {
         let mut recorder = Recorder::new();
         {
             let decl: &mut dyn DeclHandler = &mut recorder;
-            dispatch_internal_subset(subset, None, Some(decl), None).expect("valid subset");
+            dispatch_internal_subset(
+                subset,
+                None,
+                Some(decl),
+                None,
+                &mut HashMap::new(),
+                XmlVersion::Implicit1_0,
+            )
+            .expect("valid subset");
         }
         assert_eq!(
             recorder.internal_entities,
@@ -834,7 +878,15 @@ mod tests {
             <!ELEMENT root EMPTY>
         "#;
         let mut recorder = Recorder::new();
-        dispatch_internal_subset(subset, None, Some(&mut recorder), None).expect("valid subset");
+        dispatch_internal_subset(
+            subset,
+            None,
+            Some(&mut recorder),
+            None,
+            &mut HashMap::new(),
+            XmlVersion::Implicit1_0,
+        )
+        .expect("valid subset");
         assert_eq!(
             recorder.elements,
             vec![("root".to_string(), "EMPTY".to_string())]

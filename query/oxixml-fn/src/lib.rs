@@ -39,12 +39,15 @@
 //! `fn:trace`.
 //!
 //! [`Collation`] is the pluggable string comparison every collation-sensitive function consults.
-//! Three are built in — the mandatory [`CODEPOINT_COLLATION`], the W3C
-//! [`HTML_ASCII_CASE_INSENSITIVE_COLLATION`], and a Unicode case-folding collation under
-//! [`CASELESS_COLLATION`] — and any other can be registered. The
+//! Four are built in — the mandatory [`CODEPOINT_COLLATION`], the W3C
+//! [`HTML_ASCII_CASE_INSENSITIVE_COLLATION`], and a Unicode case-folding collation under both
+//! [`CASELESS_COLLATION`] and [`CASEBLIND_COLLATION`] — and any other can be registered. The
 //! `http://www.w3.org/2013/collation/UCA` URIs of XSLT 3.0 §5.3.4 are resolved on demand by
-//! [`UcaCollation`], which implements the level structure of UTS #10 over the root ordering;
-//! language *tailoring* is the documented gap there.
+//! [`UcaCollation`], which implements the level structure of UTS #10 over a root ordering of its
+//! own, with the `lang`, `strength`, `alternate`, `maxVariable`, `backwards`, `caseLevel`,
+//! `caseFirst`, `numeric` and `fallback` parameters honoured and tailorings for German and
+//! Swedish; the repertoire that carries *explicit* weights, and the implicit weights everything
+//! else takes, are documented on the [`uca`] module.
 //!
 //! Every failure is a [`FnError`] carrying the qualified error name a conforming processor would
 //! raise, so `err:FORG0001`, `err:FOCH0002` and `err:FODF1310` mean here exactly what they mean
@@ -89,7 +92,7 @@
 //!
 //! // Nodes and sequences, over a parsed document.
 //! let document = xmlio::parse_xml("<books><book>Dune</book><book>Emma</book></books>", None)?;
-//! let root = document.document_element().expect("a document element");
+//! let root = document.children().into_iter().next().expect("a document element");
 //! assert_eq!(nodes::local_name(&root), "books");
 //! let titles = Sequence::from_iter(root.children());
 //! assert_eq!(sequences::count(&titles), 2);
@@ -140,8 +143,9 @@ pub mod uca;
 pub mod xmlio;
 
 pub use collation::{
-    CASELESS_COLLATION, CODEPOINT_COLLATION, CaselessCollation, CodepointCollation, Collation,
-    Collations, HTML_ASCII_CASE_INSENSITIVE_COLLATION, HtmlAsciiCaseInsensitiveCollation,
+    CASEBLIND_COLLATION, CASELESS_COLLATION, CODEPOINT_COLLATION, CaseblindCollation,
+    CaselessCollation, CodepointCollation, Collation, Collations,
+    HTML_ASCII_CASE_INSENSITIVE_COLLATION, HtmlAsciiCaseInsensitiveCollation,
 };
 pub use context::{CollectingTrace, FnContext, StderrTrace, TraceSink};
 pub use deep_equal::{deep_equal_with, items_equal};

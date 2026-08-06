@@ -1,6 +1,7 @@
 //! The XML Schema `decimal` datatype.
 
 use crate::{Boolean, Double, Float, Integer, TooLargeForIntegerError};
+use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
 use std::fmt::Write;
@@ -162,10 +163,75 @@ impl Decimal {
 
         // We do division + shift.
         let shift = (shift_left + shift_right).checked_sub(DECIMAL_PART_DIGITS)?;
+        if right == 0 {
+            return None;
+        }
+
+        // Both divisions below discard a remainder, and simply dropping them
+        // truncates the quotient towards zero: `830993497117024304 div
+        // -999999999999999999` would answer -0.830993497117024304 where the
+        // exact quotient is -0.830993497117024304830993..., whose eighteenth
+        // fractional digit rounds to ...305. QT3 `op/numeric-divide`
+        // `op-numeric-divideintg2args-2` asserts exactly that value (and
+        // likewise `dividedec2args-2`, `dividedec2args-4`,
+        // `dividenpi2args-4`), so the two remainders are kept and the single
+        // rounding step below applies round-half-to-even, the rule
+        // `fn:round-half-to-even` — which those cases wrap the division in —
+        // would apply at the same eighteen digits.
+        //
+        // The magnitudes are computed in `u128` because the exact quotient of
+        // `Decimal::MIN` by one is `Decimal::MIN`, whose magnitude is one past
+        // `i128::MAX`.
+        let negative = (left < 0) != (right < 0);
+        let dividend = left.unsigned_abs();
+        let divisor = right.unsigned_abs();
+        let scale = 10_u128.checked_pow(shift)?;
+        let (quotient, remainder) = (dividend / divisor, dividend % divisor);
+        let (mut magnitude, dropped) = (quotient / scale, quotient % scale);
+
+        // How the discarded tail `(dropped + remainder / divisor) / scale`
+        // compares with one half. Writing `kept` for `dropped` and `rest` for
+        // `scale - dropped`, that is `kept + 2 * remainder / divisor` against
+        // `rest`, which stays inside `u128` — `2 * dropped` and `2 * remainder`
+        // would not, since either can be as large as `u128::MAX / 2` and more.
+        let kept = dropped;
+        let rest = scale - dropped;
+        let tail = if kept > rest {
+            Ordering::Greater
+        } else if kept + 1 < rest {
+            // `2 * remainder / divisor` is under 2, so even at its largest the
+            // tail cannot reach the half.
+            Ordering::Less
+        } else if kept == rest {
+            // Exactly half of `scale` was dropped: a tie, unless the inner
+            // division left something over.
+            if remainder == 0 {
+                Ordering::Equal
+            } else {
+                Ordering::Greater
+            }
+        } else {
+            // `kept + 1 == rest` needs an odd `scale`, so `shift` is 0 and the
+            // whole tail is the inner division's own remainder.
+            remainder.cmp(&(divisor - remainder))
+        };
+        let round_away = match tail {
+            Ordering::Greater => true,
+            Ordering::Less => false,
+            // Half-to-even: a tie goes to the neighbour with an even last
+            // digit.
+            Ordering::Equal => magnitude % 2 == 1,
+        };
+        if round_away {
+            magnitude = magnitude.checked_add(1)?;
+        }
+
         Some(Self {
-            value: left
-                .checked_div(right)?
-                .checked_div(10_i128.checked_pow(shift)?)?,
+            value: if negative {
+                0_i128.checked_sub_unsigned(magnitude)?
+            } else {
+                i128::try_from(magnitude).ok()?
+            },
         })
     }
 
@@ -560,7 +626,17 @@ impl fmt::Display for Decimal {
     /// Integral values print without a decimal point (e.g. `"1"` rather than
     /// `"1.0"`); non-integral values have at least one digit before and after
     /// the point and no trailing fractional zeros (e.g. `"0.1"`).
+    ///
+    /// An explicit [`width`](fmt::Formatter::width) zero-pads the integer part (reserving
+    /// one character for the sign, if negative), like the standard numeric `Display` impls,
+    /// for any width -- including zero and values far beyond what this type can ever need.
+    /// An explicit [`precision`](fmt::Formatter::precision) rounds the fractional part to
+    /// that many digits (half rounds away from zero, propagating a carry into the integer
+    /// part if needed) instead of truncating, and omits the point entirely if that leaves
+    /// nothing to print after it (e.g. `{:.0}` on `1.99` prints `"2"`, not `"2."`).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let decimal_part_digits = usize::try_from(DECIMAL_PART_DIGITS).map_err(|_| fmt::Error)?;
+
         if self.value == 0 {
             return if let Some(width) = f.width() {
                 for _ in 0..width {
@@ -572,60 +648,78 @@ impl fmt::Display for Decimal {
             };
         }
 
-        let mut value = self.value;
         if self.value.is_negative() {
             f.write_char('-')?;
         }
 
-        let mut digits = [b'0'; 40];
-        let mut i = 0;
+        // `digits[0]` is the least significant digit (the 10⁻¹⁸ place); `digits[decimal_part_digits]`
+        // is the ones place; each following index is one power of ten more significant. Each
+        // slot holds the digit's numeric value (0..=9), not an ASCII byte.
+        let mut digits = [0_u8; 40];
+        let mut value = self.value;
+        let mut len = 0;
         while value != 0 {
-            digits[i] = b'0' + ((value % 10).unsigned_abs() as u8);
+            digits[len] = (value % 10).unsigned_abs() as u8;
             value /= 10;
-            i += 1;
+            len += 1;
         }
 
-        let last_non_zero = i - 1;
-        let first_non_zero = digits
-            .iter()
-            .copied()
-            .enumerate()
-            .find_map(|(i, v)| if v == b'0' { None } else { Some(i) })
-            .unwrap_or(40);
+        let mut last_non_zero = len - 1;
+        let mut first_non_zero = digits.iter().position(|&d| d != 0).unwrap_or(digits.len());
 
-        let decimal_part_digits = usize::try_from(DECIMAL_PART_DIGITS).map_err(|_| fmt::Error)?;
+        // Round to `precision` fractional digits -- when the value has more significant
+        // fractional digits than that -- instead of truncating.
+        if let Some(precision) = f.precision() {
+            if precision < decimal_part_digits {
+                let keep_from = decimal_part_digits - precision;
+                if keep_from > first_non_zero {
+                    if digits[keep_from - 1] >= 5 {
+                        let mut i = keep_from;
+                        loop {
+                            let Some(digit) = digits.get_mut(i) else {
+                                // Unreachable for any in-range `Decimal`: its magnitude never
+                                // needs more than 39 decimal digits, one short of `digits.len()`.
+                                return Err(fmt::Error);
+                            };
+                            if *digit == 9 {
+                                *digit = 0;
+                                i += 1;
+                            } else {
+                                *digit += 1;
+                                break;
+                            }
+                        }
+                        if i > last_non_zero {
+                            last_non_zero = i;
+                        }
+                    }
+                    // The dropped digits are no longer part of the printed value, whether or
+                    // not rounding them up carried into the digits that are kept.
+                    first_non_zero = keep_from;
+                }
+            }
+        }
+
         if last_non_zero >= decimal_part_digits {
-            let end = if let Some(mut width) = f.width() {
+            let natural_len = last_non_zero - decimal_part_digits + 1;
+            if let Some(mut width) = f.width() {
                 if self.value.is_negative() {
-                    width -= 1;
+                    width = width.saturating_sub(1);
                 }
-                if last_non_zero - decimal_part_digits + 1 < width {
-                    decimal_part_digits + width
-                } else {
-                    last_non_zero + 1
+                for _ in natural_len..width {
+                    f.write_char('0')?;
                 }
-            } else {
-                last_non_zero + 1
-            };
-            for c in digits[decimal_part_digits..end].iter().rev() {
-                f.write_char(char::from(*c))?;
+            }
+            for c in digits[decimal_part_digits..=last_non_zero].iter().rev() {
+                f.write_char(char::from(b'0' + *c))?;
             }
         } else {
             f.write_char('0')?;
         }
         if decimal_part_digits > first_non_zero {
             f.write_char('.')?;
-            let start = if let Some(precision) = f.precision() {
-                if decimal_part_digits - first_non_zero > precision {
-                    decimal_part_digits - precision
-                } else {
-                    first_non_zero
-                }
-            } else {
-                first_non_zero
-            };
-            for c in digits[start..decimal_part_digits].iter().rev() {
-                f.write_char(char::from(*c))?;
+            for c in digits[first_non_zero..decimal_part_digits].iter().rev() {
+                f.write_char(char::from(b'0' + *c))?;
             }
         }
 
@@ -765,6 +859,51 @@ mod tests {
         assert_eq!(format!("{:02}", Decimal::from(-10)), "-10");
     }
 
+    /// A width of `0` on a negative value used to underflow the `usize` subtraction that
+    /// reserves a character for the sign, and any width large enough to need more integer
+    /// digits than the internal digit buffer holds used to slice past its end. Neither may
+    /// panic: both are ordinary column-alignment widths a caller might reasonably pick
+    /// without knowing this type's internal buffer size.
+    #[test]
+    fn format_width_does_not_panic() -> Result<(), ParseDecimalError> {
+        assert_eq!(format!("{:1$}", Decimal::from_str("-5")?, 0), "-5");
+        assert_eq!(format!("{:1$}", Decimal::from(-5), 1), "-5");
+        assert_eq!(
+            format!("{:1$}", Decimal::from(1), 23),
+            format!("{}1", "0".repeat(22))
+        );
+        assert_eq!(
+            format!("{:1$}", Decimal::from(-1), 23),
+            format!("-{}1", "0".repeat(21))
+        );
+        // Even a width far beyond anything this type could ever need must not panic.
+        assert_eq!(
+            format!("{:1$}", Decimal::from(1), 40),
+            format!("{}1", "0".repeat(39))
+        );
+        Ok(())
+    }
+
+    /// An explicit precision rounds the fractional part instead of truncating it, and never
+    /// leaves a bare trailing `.` with nothing after it.
+    #[test]
+    fn format_precision_rounds_instead_of_truncating() -> Result<(), ParseDecimalError> {
+        assert_eq!(format!("{:.1}", Decimal::from_str("1.99")?), "2.0");
+        assert_eq!(format!("{:.0}", Decimal::from_str("1.99")?), "2");
+        assert_eq!(format!("{:.0}", Decimal::from_str("0.4")?), "0");
+        assert_eq!(format!("{:.0}", Decimal::from_str("0.9")?), "1");
+        // The carry can ripple all the way from the fractional part into the integer part.
+        assert_eq!(format!("{:.1}", Decimal::from_str("9.99")?), "10.0");
+        assert_eq!(format!("{:.0}", Decimal::from_str("99.5")?), "100");
+        // A precision that keeps every significant digit changes nothing.
+        assert_eq!(format!("{:.2}", Decimal::from_str("1.99")?), "1.99");
+        assert_eq!(format!("{:.5}", Decimal::from_str("1.99")?), "1.99");
+        // Negative values round the same way (half away from zero).
+        assert_eq!(format!("{:.1}", Decimal::from_str("-1.99")?), "-2.0");
+        assert_eq!(format!("{:.0}", Decimal::from_str("-0.4")?), "-0");
+        Ok(())
+    }
+
     #[test]
     fn add() {
         assert!(Decimal::MIN.checked_add(Decimal::STEP).is_some());
@@ -857,6 +996,104 @@ mod tests {
                 .checked_add(Decimal::STEP)
                 .and_then(|value| value.checked_div(-1)),
             Some(Decimal::MAX)
+        );
+        Ok(())
+    }
+
+    /// The four QT3 `op/numeric-divide` cases whose quotient does not
+    /// terminate inside eighteen fractional digits. Each wraps the division in
+    /// `fn:round-half-to-even(…, 18)` and asserts the rounded value, so the
+    /// last digit is the whole point: truncating towards zero answers
+    /// `-0.830993497117024304` for the first, one unit below what the catalog
+    /// accepts.
+    #[test]
+    fn div_rounds_half_to_even_at_the_last_representable_digit() -> Result<(), ParseDecimalError> {
+        // op-numeric-divideintg2args-2: exact quotient
+        // -0.830993497117024304830993..., tail above the half.
+        assert_eq!(
+            Decimal::from_str("830993497117024304")?
+                .checked_div(Decimal::from_str("-999999999999999999")?),
+            Some(Decimal::from_str("-0.830993497117024305")?)
+        );
+        // op-numeric-dividedec2args-2: exact quotient
+        // -0.617375191608514839617375..., which carries into the last digit.
+        assert_eq!(
+            Decimal::from_str("617375191608514839")?
+                .checked_div(Decimal::from_str("-999999999999999999")?),
+            Some(Decimal::from_str("-0.61737519160851484")?)
+        );
+        // op-numeric-dividedec2args-4.
+        assert_eq!(
+            Decimal::from_str("-999999999999999999")?
+                .checked_div(Decimal::from_str("617375191608514839")?),
+            Some(Decimal::from_str("-1.619760582531006901")?)
+        );
+        // op-numeric-dividenpi2args-4.
+        assert_eq!(
+            Decimal::from_str("-999999999999999999")?
+                .checked_div(Decimal::from_str("-475688437271870490")?),
+            Some(Decimal::from_str("2.102216328265447024")?)
+        );
+        Ok(())
+    }
+
+    /// The tie itself, which none of the QT3 cases above lands on: a quotient
+    /// exactly half a unit in the last place must go to the even neighbour,
+    /// not away from zero. `1 div 2·10¹⁸` is 5·10⁻¹⁹, half of the smallest
+    /// representable step, and rounds down to zero because zero is even;
+    /// `3 div 2·10¹⁸` is 1.5·10⁻¹⁸ and rounds *up* to 2·10⁻¹⁸ for the same
+    /// reason. Half-away-from-zero would answer 1·10⁻¹⁸ for the first.
+    #[test]
+    fn div_breaks_an_exact_tie_towards_the_even_digit() -> Result<(), ParseDecimalError> {
+        let two_e18 = Decimal::from_str("2000000000000000000")?;
+        assert_eq!(
+            Decimal::from(1).checked_div(two_e18),
+            Some(Decimal::from(0))
+        );
+        assert_eq!(
+            Decimal::from(3).checked_div(two_e18),
+            Some(Decimal::from_str("0.000000000000000002")?)
+        );
+        // Negative operands round on the magnitude, symmetrically.
+        assert_eq!(
+            Decimal::from(-1).checked_div(two_e18),
+            Some(Decimal::from(0))
+        );
+        assert_eq!(
+            Decimal::from(-3).checked_div(two_e18),
+            Some(Decimal::from_str("-0.000000000000000002")?)
+        );
+        Ok(())
+    }
+
+    /// Quotients that terminate well inside eighteen digits are unaffected by
+    /// the rounding step, and so are the exact ones at the extremes of the
+    /// representation.
+    #[test]
+    fn div_leaves_exact_quotients_alone() -> Result<(), ParseDecimalError> {
+        assert_eq!(
+            Decimal::from(1).checked_div(2),
+            Some(Decimal::from_str("0.5")?)
+        );
+        assert_eq!(
+            Decimal::from(1).checked_div(8),
+            Some(Decimal::from_str("0.125")?)
+        );
+        assert_eq!(
+            Decimal::from(-7).checked_div(2),
+            Some(Decimal::from_str("-3.5")?)
+        );
+        // 1/3 = 0.333... : the tail is below the half, so the last digit stays
+        // a 3 rather than becoming a 4.
+        assert_eq!(
+            Decimal::from(1).checked_div(3),
+            Some(Decimal::from_str("0.333333333333333333")?)
+        );
+        // 2/3 = 0.666... : the tail is above the half and the last digit
+        // carries.
+        assert_eq!(
+            Decimal::from(2).checked_div(3),
+            Some(Decimal::from_str("0.666666666666666667")?)
         );
         Ok(())
     }

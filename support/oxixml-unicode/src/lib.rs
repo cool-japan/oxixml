@@ -20,8 +20,11 @@
 //!   regular-expression forms.
 //! * [`scripts`] — the [`scripts::Script`] property and the
 //!   [`scripts::script`] lookup.
-//! * [`case`] — simple upper/lower/title mappings and Unicode case folding
-//!   ([`case::simple_fold`] and [`case::fold_str`]).
+//! * [`case`] — simple upper/lower/title mappings, the full case mappings of
+//!   `SpecialCasing.txt` ([`case::full_uppercase`], [`case::full_lowercase`],
+//!   [`case::full_titlecase`], and their [`case::CaseLocale`]-tailored
+//!   variants for Lithuanian, Turkish, and Azerbaijani), and Unicode case
+//!   folding ([`case::simple_fold`] and [`case::fold_str`]).
 //! * [`norm`] — the four Unicode normalization forms
 //!   ([`norm::nfc`], [`norm::nfd`], [`norm::nfkc`], [`norm::nfkd`]) plus the
 //!   [`norm::is_nfc`] quick check, implemented per [UAX #15][uax15].

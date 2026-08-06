@@ -16,6 +16,31 @@
 //! removed — the standard handles it state by state — and neither are
 //! noncharacters, which are only parse errors.
 //!
+//! # Resumable input
+//!
+//! [`Tokenizer::new`] is handed the whole input at once, so its state machine
+//! may treat "no more characters" as end of file. The same state machine also
+//! runs the crate's streaming parser
+//! ([`StreamingParser`](crate::StreamingParser)), where it is created by
+//! [`Tokenizer::streaming`] over an input that is *extended* between steps
+//! and only later closed by [`Tokenizer::close_input`].
+//!
+//! Until the input is closed, running out of characters means "not yet"
+//! rather than "never": [`Tokenizer::consume`] then sets the `suspended` flag
+//! instead of yielding an end-of-file decision, and the state handler returns
+//! at once, leaving the state, the position and the half-built token exactly
+//! as they were so that the very same step runs again — and this time reaches
+//! a different conclusion — once the next chunk arrives. The handful of states
+//! that decide by looking *ahead* rather than by consuming (the markup
+//! declaration `--` / `DOCTYPE` / `[CDATA[` sniff, the DOCTYPE `PUBLIC` /
+//! `SYSTEM` keywords, the named character reference table, the numeric
+//! character reference start) ask for their lookahead up front with
+//! [`Tokenizer::needs_lookahead`].
+//!
+//! A tokenizer created by [`Tokenizer::new`] is closed from the start, so none
+//! of that applies to it: it can never suspend, and the whole mechanism is
+//! inert on the one-shot path.
+//!
 //! # Example
 //!
 //! ```
@@ -198,11 +223,19 @@ enum TagKind {
 /// See the [crate documentation](crate) for the overall shape and an example.
 #[derive(Debug)]
 pub struct Tokenizer<'a> {
-    /// The preprocessed input, owned when preprocessing had to rewrite it.
+    /// The preprocessed input, owned when preprocessing had to rewrite it or
+    /// when the input arrives in chunks.
     source: Source<'a>,
-    /// The byte offset of the next character to consume.
+    /// The byte offset of the next character to consume, relative to the
+    /// start of [`Self::source`] — which is not the start of the stream once
+    /// [`Self::discard_consumed`] has thrown a consumed prefix away.
     pos: usize,
-    /// The byte offsets at which each line starts, for position reporting.
+    /// The position of the first byte still held in [`Self::source`]: the
+    /// origin every reported position is measured from. It stays at the very
+    /// start of the stream unless a consumed prefix has been discarded.
+    base: TextPosition,
+    /// The offsets, relative to [`Self::source`], at which each line *after*
+    /// the first one held in it starts, for position reporting.
     line_starts: Vec<usize>,
     state: State,
     return_state: State,
@@ -222,6 +255,18 @@ pub struct Tokenizer<'a> {
     processing_instructions: bool,
     errors: Vec<ParseError>,
     at_eof: bool,
+    /// Whether the input is complete. When it is not, running out of
+    /// characters suspends the state machine instead of ending the document;
+    /// see the module documentation.
+    closed: bool,
+    /// Set by [`Self::consume`] and [`Self::needs_lookahead`] when the state
+    /// machine wants characters the still-open input has not delivered yet.
+    /// The step is abandoned and retried from the top when it has.
+    suspended: bool,
+    /// A `CR` at the very end of a chunk, held back because the `CRLF` it may
+    /// be the first half of can only be recognised once the next chunk
+    /// arrives; see [`Self::feed`].
+    pending_cr: bool,
 }
 
 /// The preprocessed input: borrowed when newline normalisation was a no-op,
@@ -237,6 +282,20 @@ impl Source<'_> {
         match self {
             Self::Borrowed(text) => text,
             Self::Owned(text) => text.as_str(),
+        }
+    }
+
+    /// Appends more preprocessed input, taking ownership of a borrowed source
+    /// if it is still borrowed.
+    fn push_str(&mut self, text: &str) {
+        match self {
+            Self::Owned(buffer) => buffer.push_str(text),
+            Self::Borrowed(existing) => {
+                let mut buffer = String::with_capacity(existing.len() + text.len());
+                buffer.push_str(existing);
+                buffer.push_str(text);
+                *self = Self::Owned(buffer);
+            }
         }
     }
 }
@@ -262,15 +321,14 @@ fn preprocess(input: &str) -> Source<'_> {
     Source::Owned(out)
 }
 
-fn line_starts_of(text: &str) -> Vec<usize> {
-    let mut starts = vec![0];
-    starts.extend(
-        text.bytes()
-            .enumerate()
-            .filter(|&(_, byte)| byte == b'\n')
-            .map(|(index, _)| index + 1),
-    );
-    starts
+/// The offsets, relative to `text`, at which each line after the first one
+/// starts — that is, one past each `LF`. `base` shifts them, so that a slice
+/// appended to an existing buffer contributes offsets into that buffer.
+fn line_starts_of(text: &str, base: usize) -> impl Iterator<Item = usize> + '_ {
+    text.bytes()
+        .enumerate()
+        .filter(|&(_, byte)| byte == b'\n')
+        .map(move |(index, _)| base + index + 1)
 }
 
 impl<'a> Tokenizer<'a> {
@@ -279,11 +337,38 @@ impl<'a> Tokenizer<'a> {
     #[must_use]
     pub fn new(input: &'a str) -> Self {
         let source = preprocess(input);
-        let line_starts = line_starts_of(source.as_str());
+        let line_starts = line_starts_of(source.as_str(), 0).collect();
         Self {
             source,
-            pos: 0,
             line_starts,
+            closed: true,
+            ..Self::empty()
+        }
+    }
+
+    /// Creates a tokenizer whose input arrives later, in chunks, through
+    /// [`Self::feed`], and is declared complete by [`Self::close_input`].
+    ///
+    /// See the module documentation for what changes: until the input is
+    /// closed, running out of characters suspends the state machine rather
+    /// than ending the document, and [`Self::try_next_token`] reports that as
+    /// `None`.
+    pub(crate) fn streaming() -> Self {
+        Self {
+            source: Source::Owned(String::new()),
+            line_starts: Vec::new(),
+            closed: false,
+            ..Self::empty()
+        }
+    }
+
+    /// Everything that does not depend on how the input is supplied.
+    fn empty() -> Self {
+        Self {
+            source: Source::Borrowed(""),
+            pos: 0,
+            base: TextPosition::start(),
+            line_starts: Vec::new(),
             state: State::Data,
             return_state: State::Data,
             queue: VecDeque::new(),
@@ -300,7 +385,115 @@ impl<'a> Tokenizer<'a> {
             processing_instructions: false,
             errors: Vec::new(),
             at_eof: false,
+            closed: false,
+            suspended: false,
+            pending_cr: false,
         }
+    }
+
+    /// Appends another chunk of input to a tokenizer created by
+    /// [`Self::streaming`], applying the newline preprocessing of
+    /// [HTML § 13.2.3.5](https://html.spec.whatwg.org/multipage/parsing.html#preprocessing-the-input-stream)
+    /// across the chunk boundary.
+    ///
+    /// A `CR` at the very end of a chunk is held back rather than normalised
+    /// straight away: whether it is a lone `CR` (one `LF`) or the first half
+    /// of a `CRLF` (still one `LF`, but swallowing the `LF` that follows) is
+    /// not decidable until the next chunk arrives, or until
+    /// [`Self::close_input`] says there is none.
+    pub(crate) fn feed(&mut self, chunk: &str) {
+        debug_assert!(
+            !self.closed,
+            "Tokenizer::feed after Tokenizer::close_input: the state machine has already been \
+             told the input ended, so anything appended now would be tokenized after an \
+             end-of-file decision had been taken over it"
+        );
+        if chunk.is_empty() {
+            // An empty chunk is not the end of the stream, so a held-back `CR`
+            // stays held back: the `LF` that would pair with it may still be
+            // the first character of the next chunk.
+            return;
+        }
+        let mut normalised = String::with_capacity(chunk.len() + 1);
+        let mut chars = chunk.chars().peekable();
+        if std::mem::take(&mut self.pending_cr) {
+            normalised.push('\n');
+            if chars.peek() == Some(&'\n') {
+                chars.next();
+            }
+        }
+        while let Some(ch) = chars.next() {
+            if ch == '\r' {
+                match chars.peek() {
+                    Some('\n') => {
+                        chars.next();
+                        normalised.push('\n');
+                    }
+                    Some(_) => normalised.push('\n'),
+                    None => self.pending_cr = true,
+                }
+            } else {
+                normalised.push(ch);
+            }
+        }
+        self.append(&normalised);
+    }
+
+    /// Declares the input complete, so that running out of characters means
+    /// end of file again.
+    pub(crate) fn close_input(&mut self) {
+        if std::mem::take(&mut self.pending_cr) {
+            // A stream that ends on a `CR` ends on the `LF` it normalises to.
+            self.append("\n");
+        }
+        self.closed = true;
+    }
+
+    /// Appends already-preprocessed text and extends the line index over it.
+    fn append(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let base = self.source.as_str().len();
+        self.line_starts.extend(line_starts_of(text, base));
+        self.source.push_str(text);
+    }
+
+    /// Throws away the part of the buffered input the state machine has
+    /// already consumed, so that a stream fed in chunks does not retain the
+    /// whole document.
+    ///
+    /// Only safe *between* tokens: within a step the state handlers reach back
+    /// over the character they just consumed ([`Self::unconsume`]), and
+    /// [`Self::rest`] is sliced against the buffer. [`Self::position`] keeps
+    /// reporting stream-absolute line, column and offset regardless, because
+    /// the discarded prefix's own position is remembered as [`Self::base`].
+    pub(crate) fn discard_consumed(&mut self) {
+        // Nothing to do for a borrowed one-shot input: it is the caller's
+        // buffer, and the whole of it outlives the parse anyway.
+        if self.pos == 0 || !matches!(self.source, Source::Owned(_)) {
+            return;
+        }
+        self.base = self.position_at(self.pos);
+        if let Source::Owned(buffer) = &mut self.source {
+            buffer.drain(..self.pos);
+        }
+        let consumed = self.pos;
+        self.pos = 0;
+        self.line_starts
+            .retain_mut(|start| match start.checked_sub(consumed) {
+                Some(remaining) if remaining > 0 => {
+                    *start = remaining;
+                    true
+                }
+                _ => false,
+            });
+    }
+
+    /// The number of bytes of decoded input the tokenizer is still holding
+    /// on to: everything fed in but not yet consumed by the state machine.
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.source.as_str().len() - self.pos
     }
 
     /// Switches the tokenizer to a different content model.
@@ -381,14 +574,31 @@ impl<'a> Tokenizer<'a> {
     /// Once [`Token::Eof`] has been returned every further call returns
     /// [`Token::Eof`] again.
     pub fn next_token(&mut self) -> Token {
+        // `Tokenizer::new` closes the input, and only a closed tokenizer is
+        // reachable through the public API, so the state machine cannot
+        // suspend here.
+        self.try_next_token().unwrap_or(Token::Eof)
+    }
+
+    /// Runs the state machine until a token is ready, and returns it, or
+    /// returns `None` when the input ran out and has not been closed yet.
+    ///
+    /// After `None` the tokenizer is exactly where it was before the step
+    /// that ran out: call [`Self::feed`] (or [`Self::close_input`]) and then
+    /// call this again.
+    pub(crate) fn try_next_token(&mut self) -> Option<Token> {
         loop {
             if let Some(token) = self.queue.pop_front() {
-                return token;
+                return Some(token);
             }
             if self.at_eof {
-                return Token::Eof;
+                return Some(Token::Eof);
             }
+            self.suspended = false;
             self.step();
+            if self.suspended {
+                return None;
+            }
         }
     }
 
@@ -404,16 +614,26 @@ impl<'a> Tokenizer<'a> {
         &self.input()[self.pos..]
     }
 
+    /// The stream-absolute position of a buffer-relative offset.
+    ///
+    /// `line_starts` holds only the lines that start *inside* the buffer, so
+    /// an offset on the buffer's first line continues the line
+    /// [`Self::base`] was left on and has to pick up that line's column
+    /// count; every other offset starts its column count from a line start
+    /// the buffer still holds.
     fn position_at(&self, offset: usize) -> TextPosition {
-        let line_index = self.line_starts.partition_point(|&start| start <= offset) - 1;
-        let line_start = self.line_starts[line_index];
+        let lines_before = self.line_starts.partition_point(|&start| start <= offset);
         // `TextPosition` is 0-based (see `oxixml_support::pos`); the 1-based rendering is applied
         // by `Display` alone.
-        let column = self.input()[line_start..offset].chars().count();
+        let (line_start, base_column) = match lines_before.checked_sub(1) {
+            Some(index) => (self.line_starts[index], 0),
+            None => (0, self.base.column),
+        };
+        let column = base_column + self.input()[line_start..offset].chars().count() as u64;
         TextPosition {
-            line: line_index as u64,
-            column: column as u64,
-            offset: offset as u64,
+            line: self.base.line + lines_before as u64,
+            column,
+            offset: self.base.offset + offset as u64,
         }
     }
 
@@ -423,10 +643,34 @@ impl<'a> Tokenizer<'a> {
     }
 
     /// Consumes and returns the next input character, or `None` at end of file.
+    ///
+    /// On a still-open streaming input, "no next character" is not end of file
+    /// but "not yet": the `suspended` flag is raised, and the state handler
+    /// must return without taking the end-of-file branch — every `None` arm in
+    /// this module's state handlers starts by checking for that. See the
+    /// module documentation.
     fn consume(&mut self) -> Option<char> {
-        let ch = self.rest().chars().next()?;
+        let Some(ch) = self.rest().chars().next() else {
+            self.suspended = !self.closed;
+            return None;
+        };
         self.pos += ch.len_utf8();
         Some(ch)
+    }
+
+    /// Suspends the state machine when the input holds fewer than `bytes`
+    /// unconsumed bytes and more may still arrive, for the states that decide
+    /// by looking ahead rather than by consuming.
+    ///
+    /// Returns `true` when the caller must return from the step immediately;
+    /// on a closed input it is always `false`, since what is there is all
+    /// there will ever be.
+    fn needs_lookahead(&mut self, bytes: usize) -> bool {
+        if self.closed || self.rest().len() >= bytes {
+            return false;
+        }
+        self.suspended = true;
+        true
     }
 
     /// Puts back the character most recently returned by [`Self::consume`].

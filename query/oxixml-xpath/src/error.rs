@@ -71,6 +71,16 @@ error_codes! {
     /// `XPST0080` — the target of `cast` or `castable` is `xs:NOTATION`, `xs:anySimpleType` or
     /// `xs:anyAtomicType`.
     Xpst0080 => "XPST0080", static;
+    /// `XQST0070` — a name is in one of the namespaces the specification reserves.
+    Xqst0070 => "XQST0070", static;
+    /// `XQST0052` — the target of `cast` or `castable` is not a simple type in the in-scope
+    /// schema types.
+    ///
+    /// The code is spelled `XQ…` because it is XQuery's: from XQuery 3.0 onwards an unknown
+    /// cast target is `XQST0052` where XPath reports [`XPathErrorCode::Xpst0051`], and a host
+    /// says which reading applies with
+    /// [`StaticContext::with_xquery_host_language`](crate::StaticContext::with_xquery_host_language).
+    Xqst0052 => "XQST0052", static;
     /// `XPST0081` — a namespace prefix used in the expression is not bound.
     Xpst0081 => "XPST0081", static;
     /// `XQST0039` — an inline function declares the same parameter name twice.
@@ -101,6 +111,9 @@ error_codes! {
     Foar0001 => "FOAR0001", dynamic;
     /// `FOAR0002` — numeric operation overflow or underflow.
     Foar0002 => "FOAR0002", dynamic;
+    /// `FOAP0001` — the array `fn:apply` is given does not have as many members as the
+    /// function's arity, so there is no call to make.
+    Foap0001 => "FOAP0001", dynamic;
     /// `FOAY0001` — an array index is out of bounds.
     Foay0001 => "FOAY0001", dynamic;
     /// `FOCA0001` — the value being cast to `xs:decimal` is outside the range this

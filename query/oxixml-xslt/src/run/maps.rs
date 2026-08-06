@@ -48,7 +48,7 @@ impl Transformer {
         content: &[Instruction],
         context: &Context,
     ) -> XsltResult<oxixml_infoset::XdmMap> {
-        let (_, sequence) = self.run_to_sequence(content, context)?;
+        let (_, sequence) = self.run_to_sequence(content, None, context)?;
         let mut maps = Vec::with_capacity(sequence.len());
         for item in sequence.iter() {
             match item {
@@ -103,7 +103,14 @@ impl Transformer {
                 ));
             }
         };
-        let value = self.bound_value(select, content, false, context)?;
+        // XSLT 3.0 §11.10: "The associated value is the value obtained by evaluating the
+        // expression in the select attribute, or the contained sequence constructor, **with no
+        // conversion**." A sequence constructor here is therefore not building a tree the way an
+        // `xsl:variable` without `as` does: the items keep their types, so
+        // `<xsl:map-entry key="'index'"><xsl:sequence select="."/></xsl:map-entry>` files the
+        // integer and not a text node reading it (`result-document-1401`, whose expected JSON
+        // has `"index":3` and not `"index":"3"`).
+        let value = self.bound_value(select, content, true, None, context)?;
         Ok(oxixml_infoset::XdmMap::new().put(key, value.into_sequence()?))
     }
 }

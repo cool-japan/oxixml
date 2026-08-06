@@ -13,12 +13,13 @@
 //!   dateTime and implicit timezone, and the resolver that answers `fn:doc`.
 
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
+use crate::types::SequenceType;
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
 use oxixml_fn::{
     CODEPOINT_COLLATION, Collation, FN_NAMESPACE, FnContext, FunctionRegistry, builtins,
 };
-use oxixml_infoset::{ExpandedName, NodeRef, XSD_NAMESPACE};
+use oxixml_infoset::{ExpandedName, Item, NodeRef, XSD_NAMESPACE};
 use oxixml_qname::XML_NAMESPACE;
 use oxixml_xsd::{DateTime, TimezoneOffset};
 use std::collections::BTreeMap;
@@ -74,9 +75,32 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
     fn document(&self, uri: &str) -> Option<NodeRef>;
 
     /// The nodes `fn:collection(uri)` returns; `None` selects the default collection.
+    ///
+    /// This is the node-only reading of a collection, which is what a resolver over a set of
+    /// documents wants. A resolver whose collections may hold other items implements
+    /// [`DocumentResolver::collection_items`] instead — and needs no implementation of this at
+    /// all, since nothing consults it directly.
     fn collection(&self, uri: Option<&str>) -> Option<Vec<NodeRef>> {
         let _ = uri;
         None
+    }
+
+    /// The *items* `fn:collection(uri)` returns; `None` selects the default collection.
+    ///
+    /// [F&O 3.1 §14.7.3](https://www.w3.org/TR/xpath-functions-31/#func-collection) defines the
+    /// available collections as a mapping from URI to "a sequence of items", not to a sequence of
+    /// *nodes*: a collection may perfectly well be `(1, 'hello', 1e0)`. This is the method
+    /// `fn:collection` and `fn:uri-collection` consult, and the one to implement for a
+    /// collection that is not a set of documents.
+    ///
+    /// The default implementation lifts [`DocumentResolver::collection`]'s nodes into items, so a
+    /// resolver written before this method existed keeps working unchanged; overriding this one
+    /// replaces that reading entirely, and `collection` may then be left alone.
+    ///
+    /// `fn:uri-collection` answers the document URIs of whichever items are nodes, so an atomic
+    /// collection yields the empty sequence there rather than a failure.
+    fn collection_items(&self, uri: Option<&str>) -> Option<Vec<Item>> {
+        Some(self.collection(uri)?.into_iter().map(Item::Node).collect())
     }
 
     /// The text `fn:unparsed-text(uri, encoding)` returns.
@@ -176,7 +200,19 @@ pub struct StaticContext {
     default_collation: String,
     undeclared_variables: bool,
     xslt_functions: bool,
+    xquery_host_language: bool,
+    host_signatures: Option<HostSignatures>,
 }
+
+/// Supplies the signature a *host-registered* function declares.
+///
+/// A function this engine serves from [`oxixml_fn`] carries the signature F&O gives it, but one
+/// the host put into the [`FunctionRegistry`] — an XQuery `declare function`, an XSLT
+/// `xsl:function` — is an opaque closure, and a `function(…) as …` item test would have nothing
+/// to judge a reference to it by beyond its arity. A host that knows the declared types answers
+/// with them here; `None` for a name it does not know, which leaves the item unsignatured.
+pub type HostSignatures =
+    Arc<dyn Fn(&ExpandedName, usize) -> Option<(Vec<SequenceType>, SequenceType)> + Send + Sync>;
 
 impl Default for StaticContext {
     fn default() -> Self {
@@ -210,6 +246,8 @@ impl StaticContext {
             default_collation: CODEPOINT_COLLATION.to_owned(),
             undeclared_variables: false,
             xslt_functions: false,
+            xquery_host_language: false,
+            host_signatures: None,
         }
     }
 
@@ -234,6 +272,54 @@ impl StaticContext {
     #[must_use]
     pub const fn has_xslt_functions(&self) -> bool {
         self.xslt_functions
+    }
+
+    /// Declares that the expressions compiled against this context come from an XQuery module.
+    ///
+    /// XQuery embeds XPath, but the two specifications differ in two places this engine can see,
+    /// and a host that hands query text to the XPath compiler has to say which one applies:
+    ///
+    /// * a **braced URI literal** admits entity and character references. XPath 3.1 §A.2.1 gives
+    ///   `BracedURILiteral ::= "Q" "{" [^{}]* "}"`, so `Q{a&#x2e;b}c` names the namespace whose
+    ///   URI is the eight characters `a&#x2e;b`; XQuery 3.1 §A.2.1 writes the same terminal as
+    ///   `"Q" "{" (PredefinedEntityRef | CharRef | [^&{}])* "}"`, so there the URI is `a.b`. A
+    ///   reference never *ends* the literal, however it expands: `Q{&#x7D;u}c` is a URI beginning
+    ///   with `}`, not an empty one.
+    /// * the target of a **`cast as` or `castable as`** that is not a known simple type is
+    ///   `XQST0052` from XQuery 3.0 onwards, where XPath reports `XPST0051`.
+    ///
+    /// Leave the flag off for XPath.
+    #[must_use]
+    pub const fn with_xquery_host_language(mut self) -> Self {
+        self.xquery_host_language = true;
+        self
+    }
+
+    /// Whether the expressions come from an XQuery module — see
+    /// [`Self::with_xquery_host_language`].
+    #[must_use]
+    pub const fn is_xquery_host_language(&self) -> bool {
+        self.xquery_host_language
+    }
+
+    /// Installs the source of declared signatures for host-registered functions.
+    ///
+    /// See [`HostSignatures`]; without one, a named function reference to a function the host
+    /// registered is judged by its arity alone.
+    #[must_use]
+    pub fn with_host_signatures(mut self, signatures: HostSignatures) -> Self {
+        self.host_signatures = Some(signatures);
+        self
+    }
+
+    /// The signature the host declares for `name#arity`, if it declares one.
+    #[must_use]
+    pub fn host_signature(
+        &self,
+        name: &ExpandedName,
+        arity: usize,
+    ) -> Option<(Vec<SequenceType>, SequenceType)> {
+        self.host_signatures.as_ref()?(name, arity)
     }
 
     /// Binds a namespace prefix.
@@ -511,18 +597,64 @@ impl Focus {
     }
 }
 
+/// How the evaluator reached the registered function that is currently running.
+///
+/// [XPath 3.1 §3.2](https://www.w3.org/TR/xpath-31/#id-function-calls) distinguishes a *static*
+/// function call, which names the function at the call site, from a *dynamic* function call,
+/// which evaluates an expression to a function item and invokes that. F&O's own functions cannot
+/// tell the difference and have no reason to; a **host language** may have to, because it defines
+/// functions whose meaning comes from a part of the dynamic context that a function item does not
+/// capture.
+///
+/// XSLT 3.0 is the case this exists for. `fn:current-group`, `fn:current-grouping-key` and
+/// `fn:current` read the current group, the current grouping key and the outermost focus — none
+/// of which is part of the XPath dynamic context a function item closes over — so
+/// [§14.2](https://www.w3.org/TR/xslt-30/#grouping) and
+/// [§18.2](https://www.w3.org/TR/xslt-30/#function-current) make a dynamic call to any of them a
+/// dynamic error (`XTDE1061`, `XTDE1071`, `XTDE1360`) rather than letting it read whichever group
+/// happened to be current when the item was finally applied. Reading this is how such a function
+/// recognizes the case it must reject.
+/// XPath 3.1 defines exactly these two ways of calling a function, so the enumeration is closed
+/// and a host may match it exhaustively.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum InvocationKind {
+    /// A *static function call*: the function's name is written at the call site, as in
+    /// `fn:key('k', 'v')`.
+    Static,
+    /// A *dynamic function call*: the function was reached through a function item — a named
+    /// function reference (`fn:current-group#0`), a partial application, `fn:function-lookup`,
+    /// `fn:apply`, or any higher-order function that invokes its function argument.
+    Dynamic,
+}
+
+/// One registered-function call in progress.
+struct CallSite {
+    focus: Option<Focus>,
+    kind: InvocationKind,
+}
+
 thread_local! {
-    /// The focus in force at the call site of each registered function currently running,
-    /// innermost last. See [`calling_focus`].
-    static CALLING_FOCUS: std::cell::RefCell<Vec<Option<Focus>>> =
+    /// The registered-function calls currently running, innermost last. See [`calling_focus`]
+    /// and [`calling_invocation`].
+    static CALL_SITES: std::cell::RefCell<Vec<CallSite>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// Runs `body` with `focus` published as the calling focus, restoring the previous one after.
-pub(crate) fn with_calling_focus<R>(focus: Option<&Focus>, body: impl FnOnce() -> R) -> R {
-    CALLING_FOCUS.with(|stack| stack.borrow_mut().push(focus.cloned()));
+/// Runs `body` with `focus` and `kind` published as the current call site, restoring the previous
+/// one after.
+pub(crate) fn with_call_site<R>(
+    focus: Option<&Focus>,
+    kind: InvocationKind,
+    body: impl FnOnce() -> R,
+) -> R {
+    CALL_SITES.with(|stack| {
+        stack.borrow_mut().push(CallSite {
+            focus: focus.cloned(),
+            kind,
+        });
+    });
     let result = body();
-    CALLING_FOCUS.with(|stack| {
+    CALL_SITES.with(|stack| {
         stack.borrow_mut().pop();
     });
     result
@@ -541,10 +673,70 @@ pub(crate) fn with_calling_focus<R>(focus: Option<&Focus>, body: impl FnOnce() -
 /// This reports the focus the evaluator held when it entered the current registered function.
 /// It is `None` outside such a call, and `Some(None)` collapses to `None` — a call made with an
 /// absent focus is indistinguishable from no call at all, which is what a caller wanting a
-/// context item should conclude either way.
+/// context item should conclude either way. [`calling_invocation`] deliberately does *not*
+/// collapse that way: a function of arity zero called with no focus is still in a call, and its
+/// host still has to know how it was reached.
 #[must_use]
 pub fn calling_focus() -> Option<Focus> {
-    CALLING_FOCUS.with(|stack| stack.borrow().last().cloned().flatten())
+    CALL_SITES.with(|stack| stack.borrow().last().and_then(|site| site.focus.clone()))
+}
+
+/// How the registered function currently running was invoked, or `None` outside such a call.
+///
+/// The engine publishes this around every call it makes to a function
+/// [`FunctionRegistry`](oxixml_fn::FunctionRegistry) serves, so a host-language function can
+/// recognize that it was reached through a function item rather than by a call that names it —
+/// see [`InvocationKind`]. Unlike [`calling_focus`] it is reported for every call in progress,
+/// including one made with no focus at all.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_fn::{FN_NAMESPACE, FunctionRegistry};
+/// use oxixml_infoset::{AtomicValue, Sequence};
+/// use oxixml_xpath::{
+///     DynamicContext, InvocationKind, StaticContext, XPath, XPathVersion, calling_invocation,
+/// };
+/// use std::sync::Arc;
+///
+/// // A host function that reports how it was called.
+/// let mut registry = FunctionRegistry::new();
+/// registry.add(FN_NAMESPACE, "how-was-i-called", 0, |_context, _arguments| {
+///     let how = match calling_invocation() {
+///         Some(InvocationKind::Dynamic) => "dynamic",
+///         Some(InvocationKind::Static) => "static",
+///         None => "not in a call",
+///     };
+///     Ok(Sequence::from(AtomicValue::string(how)))
+/// });
+/// let static_context = Arc::new(StaticContext::new().with_functions(registry));
+/// let context = DynamicContext::new(Arc::clone(&static_context));
+///
+/// let evaluate = |expression: &str| -> Result<String, oxixml_xpath::XPathError> {
+///     XPath::compile(
+///         expression,
+///         XPathVersion::XPath31,
+///         StaticContext::clone(&static_context),
+///     )?
+///     .evaluate_to_string_in(&context)
+/// };
+/// assert_eq!(evaluate("fn:how-was-i-called()")?, "static");
+/// assert_eq!(evaluate("fn:how-was-i-called#0()")?, "dynamic");
+/// # Ok::<(), oxixml_xpath::XPathError>(())
+/// ```
+#[must_use]
+pub fn calling_invocation() -> Option<InvocationKind> {
+    CALL_SITES.with(|stack| stack.borrow().last().map(|site| site.kind))
+}
+
+/// Whether the registered function currently running was reached through a function item.
+///
+/// The shorthand for `matches!(calling_invocation(), Some(InvocationKind::Dynamic))`, which is
+/// what a host function raising the dynamic error XSLT 3.0 defines for a dynamic call needs. It
+/// is `false` outside a registered-function call, where there is nothing to reject.
+#[must_use]
+pub fn invoked_through_function_item() -> bool {
+    matches!(calling_invocation(), Some(InvocationKind::Dynamic))
 }
 
 /// A variable binding, chained so that entering a scope is O(1).
@@ -673,10 +865,19 @@ impl DynamicContext {
 
     /// Replaces the [`FnContext`] the function library evaluates against.
     ///
-    /// The static base URI is a component of the *static* context, so a supplied function
-    /// context that carries none inherits the compiled expression's — otherwise handing the
-    /// evaluator a function context in order to redirect `fn:trace` would silently make
-    /// `fn:static-base-uri()` empty and leave every relative URI unresolvable.
+    /// The static base URI and the default collation are components of the *static* context,
+    /// so a supplied function context that states neither inherits the compiled expression's —
+    /// otherwise handing the evaluator a function context in order to redirect `fn:trace` would
+    /// silently make `fn:static-base-uri()` empty, leave every relative URI unresolvable, and
+    /// drop a declared default collation back to code points, so that `fn:compare($a, $b)` and
+    /// every other collation-sensitive function would answer against the wrong ordering.
+    ///
+    /// "States neither" is read off the values themselves, because a [`FnContext`] has no way
+    /// to spell an *absent* default collation: a supplied context still naming the mandatory
+    /// code point collation — what [`FnContext::new`] leaves behind — is taken to be stating no
+    /// preference, and a context naming anything else keeps its own choice. Restating the
+    /// static context's collation on the supplied context before handing it over is therefore
+    /// always safe, and is a no-op rather than a conflict.
     #[must_use]
     pub fn with_fn_context(mut self, fn_context: FnContext) -> Self {
         let mut fn_context = fn_context;
@@ -684,6 +885,13 @@ impl DynamicContext {
             if let Some(base) = self.static_context.base_uri() {
                 fn_context = fn_context.with_static_base_uri(base);
             }
+        }
+        if fn_context.default_collation().uri() == CODEPOINT_COLLATION
+            && let Ok(updated) = fn_context
+                .clone()
+                .with_default_collation(self.static_context.default_collation())
+        {
+            fn_context = updated;
         }
         self.fn_context = Arc::new(fn_context);
         self
@@ -723,6 +931,21 @@ impl DynamicContext {
     #[must_use]
     pub fn static_context(&self) -> &Arc<StaticContext> {
         &self.static_context
+    }
+
+    /// Replaces the static context, keeping the focus, the bindings and the resolver.
+    ///
+    /// A host language whose expressions do not all share one static context needs it. XQuery is
+    /// the case in point: a namespace declaration attribute extends the statically known
+    /// namespaces "for the whole of the constructor's content"
+    /// ([XQuery 3.1 §3.9.1](https://www.w3.org/TR/xquery-31/#id-computed-namespace-constructors)),
+    /// so each enclosed expression is compiled against a context of its own, and every *runtime*
+    /// use of the statically known namespaces — resolving the prefix of a lexical `xs:QName`,
+    /// above all — has to see that context rather than the module's.
+    #[must_use]
+    pub fn with_static_context(mut self, static_context: Arc<StaticContext>) -> Self {
+        self.static_context = static_context;
+        self
     }
 
     /// The function library's context.
@@ -923,5 +1146,93 @@ mod tests {
             with_item.context_node().expect_err("not a node").code(),
             Some(XPathErrorCode::Xpty0020)
         );
+    }
+
+    /// A static context whose library holds two host functions that report how they were
+    /// invoked: one of arity zero, one of arity one (which a partial application needs).
+    fn reporting_invocation() -> Arc<StaticContext> {
+        fn how() -> oxixml_infoset::Sequence {
+            let how = match calling_invocation() {
+                Some(InvocationKind::Dynamic) => "dynamic",
+                Some(InvocationKind::Static) => "static",
+                None => "outside",
+            };
+            oxixml_infoset::Sequence::from(AtomicValue::string(how))
+        }
+
+        let mut registry = builtins();
+        registry.add(FN_NAMESPACE, "how-was-i-called", 0, |_, _| Ok(how()));
+        registry.add(FN_NAMESPACE, "how-was-i-called", 1, |_, _| Ok(how()));
+        Arc::new(StaticContext::new().with_functions(registry))
+    }
+
+    fn evaluate_with(static_context: &Arc<StaticContext>, expression: &str) -> String {
+        let compiled = crate::XPath::compile(
+            expression,
+            XPathVersion::XPath31,
+            StaticContext::clone(static_context),
+        )
+        .expect("the expression compiles");
+        let context = DynamicContext::new(Arc::clone(static_context));
+        compiled
+            .evaluate_to_string_in(&context)
+            .expect("the expression evaluates")
+    }
+
+    #[test]
+    fn a_host_function_sees_how_it_was_invoked() {
+        let static_context = reporting_invocation();
+        let evaluate = |expression: &str| evaluate_with(&static_context, expression);
+
+        // A call that names the function is static, however deeply it is nested.
+        assert_eq!(evaluate("fn:how-was-i-called()"), "static");
+        assert_eq!(evaluate("fn:how-was-i-called(1)"), "static");
+        assert_eq!(
+            evaluate("count((1 to 3)[fn:how-was-i-called() = 'static'])"),
+            "3"
+        );
+
+        // Every shape that reaches the function through a function item is dynamic: a named
+        // function reference, a partial application, `fn:function-lookup`, `fn:apply`, and a
+        // higher-order function applying the item it was handed.
+        assert_eq!(evaluate("fn:how-was-i-called#0()"), "dynamic");
+        assert_eq!(evaluate("fn:how-was-i-called(?)(1)"), "dynamic");
+        assert_eq!(
+            evaluate(
+                "fn:function-lookup(fn:QName('http://www.w3.org/2005/xpath-functions', \
+                 'how-was-i-called'), 0)()"
+            ),
+            "dynamic"
+        );
+        assert_eq!(evaluate("fn:apply(fn:how-was-i-called#0, [])"), "dynamic");
+        assert_eq!(evaluate("fn:for-each(1, fn:how-was-i-called#1)"), "dynamic");
+
+        // An inline function is a function item, but the call *inside* its body names the
+        // function, so what the callee sees is the innermost call and not the wrapper.
+        assert_eq!(
+            evaluate("(function() { fn:how-was-i-called() })()"),
+            "static"
+        );
+    }
+
+    #[test]
+    fn the_invocation_kind_is_reported_with_no_focus_and_only_inside_a_call() {
+        // `calling_focus` collapses an absent focus to `None`; `calling_invocation` must not,
+        // or an arity-zero function called with no focus would look like no call at all.
+        assert_eq!(calling_invocation(), None);
+        assert!(!invoked_through_function_item());
+        with_call_site(None, InvocationKind::Dynamic, || {
+            assert!(calling_focus().is_none());
+            assert_eq!(calling_invocation(), Some(InvocationKind::Dynamic));
+            assert!(invoked_through_function_item());
+            // The innermost call is the one reported, and the stack unwinds to the outer one.
+            with_call_site(None, InvocationKind::Static, || {
+                assert_eq!(calling_invocation(), Some(InvocationKind::Static));
+                assert!(!invoked_through_function_item());
+            });
+            assert_eq!(calling_invocation(), Some(InvocationKind::Dynamic));
+        });
+        assert_eq!(calling_invocation(), None);
+        assert!(!invoked_through_function_item());
     }
 }

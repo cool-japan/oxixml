@@ -239,4 +239,23 @@ pub mod codes {
     /// which this crate rewrote so it could live in an XML DOM. See the
     /// crate-level documentation section on XML representability.
     pub const UNREPRESENTABLE_CHARACTER_DATA: &str = "oxixml-unrepresentable-character-data";
+
+    // -------------------------------------------------------- resource limits
+    /// Not a standard code: the stack of open elements reached
+    /// [`crate::ParseOptions::max_depth`] (default
+    /// [`crate::ParseOptions::DEFAULT_MAX_DEPTH`]; raise or lower it with
+    /// [`crate::ParseOptions::with_max_depth`]).
+    ///
+    /// Several tree construction algorithms — matching an end tag against the
+    /// stack, the six element scopes, the adoption agency algorithm — walk
+    /// the stack of open elements from the top down, so its length bounds
+    /// their cost. Once the limit is reached, the tree builder keeps
+    /// consuming tokens rather than growing the stack any further: an
+    /// element created from this point on is still inserted into the
+    /// document, but is no longer tracked as open, so it becomes a child of
+    /// whichever element was current when the limit was first reached rather
+    /// than of the element that actually encloses it in the source. This
+    /// code is recorded the first time the limit is reached; it is not
+    /// repeated for every element past it.
+    pub const MAX_DEPTH_EXCEEDED: &str = "oxixml-max-depth-exceeded";
 }

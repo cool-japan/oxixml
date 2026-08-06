@@ -241,6 +241,40 @@ pub fn skip_ascii_whitespace(haystack: &[u8]) -> usize {
         .unwrap_or(haystack.len())
 }
 
+/// Compares two byte slices without letting the comparison's *duration* reveal where, or
+/// whether, they first differ.
+///
+/// Use this instead of `==` whenever one side is a secret or a value an attacker is trying to
+/// forge — a MAC tag, a digest being checked against a recomputed one, decrypted padding. The
+/// ordinary slice comparison returns as soon as it finds a mismatching byte, which lets an
+/// attacker who can time many attempts recover the expected value one byte at a time.
+///
+/// Slices of different lengths always compare unequal, and that length difference *is*
+/// observable through timing: only the contents are protected. The loop reads both slices in
+/// full and folds every byte into a single accumulator, so no branch and no early exit depends
+/// on the data.
+///
+/// # Example
+///
+/// ```
+/// use oxixml_support::bytes::ct_eq;
+///
+/// assert!(ct_eq(b"expected-tag", b"expected-tag"));
+/// assert!(!ct_eq(b"expected-tag", b"forged-tag!!"));
+/// assert!(!ct_eq(b"expected-tag", b"expected"));
+/// ```
+#[must_use]
+pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut difference = 0u8;
+    for (&left, &right) in a.iter().zip(b.iter()) {
+        difference |= left ^ right;
+    }
+    difference == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +287,23 @@ mod tests {
 
     fn naive_memrchr(needle: u8, haystack: &[u8]) -> Option<usize> {
         haystack.iter().rposition(|&b| b == needle)
+    }
+
+    #[test]
+    fn ct_eq_matches_slice_equality() {
+        let mut rng = SplitMix64::new(0x0DDB_1A5E_5BAD_5EED);
+        for len in 0..40usize {
+            let left: Vec<u8> = (0..len).map(|_| rng.next_u64() as u8).collect();
+            assert!(ct_eq(&left, &left));
+            for index in 0..len {
+                let mut right = left.clone();
+                right[index] ^= 0x80;
+                assert!(!ct_eq(&left, &right), "difference at {index} of {len}");
+                assert_eq!(ct_eq(&left, &right), left == right);
+            }
+            assert!(!ct_eq(&left, &left[..len.saturating_sub(1)]) || len == 0);
+        }
+        assert!(ct_eq(b"", b""));
     }
 
     #[test]

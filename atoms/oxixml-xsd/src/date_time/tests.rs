@@ -1,8 +1,11 @@
 //! Tests for the date/time datatypes.
 
 use super::TimezoneOffset;
-use super::{Date, DateTime, GDay, GMonth, GMonthDay, GYear, GYearMonth, ParseDateTimeError, Time};
-use crate::{DayTimeDuration, Decimal, Duration};
+use super::{
+    Date, DateTime, GDay, GMonth, GMonthDay, GYear, GYearMonth, MAX_YEAR, MIN_YEAR,
+    ParseDateTimeError, Time,
+};
+use crate::{DayTimeDuration, Decimal, Duration, YearMonthDuration};
 use std::cmp::Ordering;
 use std::collections::hash_map::DefaultHasher;
 use std::error::Error;
@@ -831,29 +834,126 @@ fn time_from_datetime() -> Result<(), ParseDateTimeError> {
 #[test]
 fn date_from_datetime() -> Result<(), Box<dyn Error>> {
     assert_eq!(
-        Date::try_from(
-            DateTime::MIN
-                .checked_add_day_time_duration(DayTimeDuration::from_str("P1D")?)
-                .expect("no overflow")
-        )?,
-        Date::MIN
+        Date::try_from(DateTime::from_str("-4294967295-01-01T00:00:00+14:00")?)?,
+        Date::from_str("-4294967295-01-01+14:00")?
     );
-    assert_eq!(Date::try_from(DateTime::MAX)?, Date::MAX);
+    assert_eq!(
+        Date::try_from(DateTime::from_str("4294967295-12-31T23:59:59-14:00")?)?,
+        Date::from_str("4294967295-12-31-14:00")?
+    );
     Ok(())
 }
 
 #[test]
-fn g_year_month_from_date() {
-    assert_eq!(GYearMonth::from(Date::MIN), GYearMonth::MIN);
+fn g_year_month_from_date() -> Result<(), ParseDateTimeError> {
+    assert_eq!(
+        GYearMonth::from(Date::from_str("-4294967295-01-01+14:00")?),
+        GYearMonth::from_str("-4294967295-01+14:00")?
+    );
+    assert_eq!(
+        GYearMonth::from(Date::from_str("4294967295-12-31-14:00")?),
+        GYearMonth::from_str("4294967295-12-14:00")?
+    );
+    Ok(())
+}
+
+/// `Date::MAX`/`Date::MIN` are the extremes of the internal timeline encoding, whose years lie
+/// far beyond [`MAX_YEAR`] and so are unreachable by parsing or by any year-taking constructor.
+/// Deriving a `gYearMonth` from one re-derives an internal "last day of the month" placeholder
+/// whose own year is equally out of range, so the conversion — whose signature mirrors upstream
+/// and returns `Self` rather than a `Result` — must saturate towards the end of the range it
+/// came from rather than panic, wrap, or flip sign.
+#[test]
+fn g_year_month_from_the_encoding_extremes_saturates() {
     assert_eq!(GYearMonth::from(Date::MAX), GYearMonth::MAX);
+    assert_eq!(GYearMonth::from(Date::MIN), GYearMonth::MIN);
 }
 
 #[test]
 fn g_year_from_g_year_month() -> Result<(), ParseDateTimeError> {
-    assert_eq!(GYear::try_from(GYearMonth::MIN)?, GYear::MIN);
     assert_eq!(
-        GYear::try_from(GYearMonth::from_str("5391559471918-12+14:00")?)?,
-        GYear::MAX
+        GYear::try_from(GYearMonth::from_str("-4294967295-01+14:00")?)?,
+        GYear::from_str("-4294967295+14:00")?
+    );
+    assert_eq!(
+        GYear::try_from(GYearMonth::from_str("4294967295-12-14:00")?)?,
+        GYear::from_str("4294967295-14:00")?
+    );
+    Ok(())
+}
+
+/// The supported year range, [`MIN_YEAR`]`..=`[`MAX_YEAR`], is enforced at the one seam every
+/// constructor passes through, so it holds for every date/time type that carries a year and for
+/// the year–month duration arithmetic that recomputes one. A year one past either end is an
+/// *overflow* of the value space (`FODT0001` downstream), never a lexical error (`FORG0001`).
+///
+/// Day–time arithmetic is deliberately *not* covered: it moves a value along the timeline
+/// without touching the year, and is bounded by the internal encoding instead — see
+/// [`MAX_YEAR`]'s own documentation.
+#[test]
+fn every_year_bearing_constructor_enforces_the_supported_range() -> Result<(), Box<dyn Error>> {
+    assert_eq!(MAX_YEAR, 4_294_967_295);
+    assert_eq!(MIN_YEAR, -4_294_967_295);
+
+    // The last supported year parses, in every type that carries one.
+    assert_eq!(
+        DateTime::from_str("4294967295-01-02T02:23:12.987")?.to_string(),
+        "4294967295-01-02T02:23:12.987"
+    );
+    assert_eq!(
+        Date::from_str("4294967295-01-02")?.to_string(),
+        "4294967295-01-02"
+    );
+    assert_eq!(GYear::from_str("-4294967295")?.to_string(), "-4294967295");
+    assert_eq!(
+        GYearMonth::from_str("4294967295-01")?.to_string(),
+        "4294967295-01"
+    );
+
+    // One past it does not, and says so as an overflow.
+    for lexical in ["4294967296-01-02", "-4294967296-01-02", "4294967297-01-02"] {
+        assert!(
+            Date::from_str(lexical)
+                .expect_err("beyond MAX_YEAR")
+                .is_overflow(),
+            "{lexical} must overflow"
+        );
+    }
+    assert!(
+        DateTime::from_str("4294967297-01-02T02:23:12.987")
+            .expect_err("beyond MAX_YEAR")
+            .is_overflow()
+    );
+    assert!(
+        DateTime::from_str("-4294967297-01-02T02:23:12.987")
+            .expect_err("beyond MAX_YEAR")
+            .is_overflow()
+    );
+    assert!(
+        GYear::from_str("4294967296")
+            .expect_err("beyond MAX_YEAR")
+            .is_overflow()
+    );
+    assert!(
+        GYearMonth::from_str("4294967296-01")
+            .expect_err("beyond MAX_YEAR")
+            .is_overflow()
+    );
+
+    // Year–month duration arithmetic recomputes a year, and is bounded by the same range: a
+    // step that stays inside it succeeds, one that leaves it reports the overflow.
+    let start = DateTime::from_str("2008-05-12T12:59:00")?;
+    assert_eq!(
+        start
+            .checked_add_year_month_duration(YearMonthDuration::from_str("P4026720960Y")?)
+            .expect("4026722968 is a supported year")
+            .to_string(),
+        "4026722968-05-12T12:59:00"
+    );
+    assert!(
+        start
+            .checked_add_year_month_duration(YearMonthDuration::from_str("P4294967295Y")?)
+            .is_none()
     );
     Ok(())
 }
@@ -926,17 +1026,16 @@ fn year_overflow_is_distinguishable_from_lexical_errors() {
             .is_overflow()
     );
 
-    // A year that fits `i64` (13 digits) but is far beyond the ~5.39e12-year range the
-    // internal `Decimal`-encoded timeline can hold is *also* an overflow -- this was already
-    // classified correctly internally, `is_overflow` just makes it observable.
+    // A year that fits `i64` (13 digits) but is beyond `MAX_YEAR` is *also* an overflow,
+    // not a lexical error.
     assert!(
         DateTime::from_str("9999999999999-01-01T00:00:00Z")
-            .expect_err("13 nines is beyond the ~5.39e12-year internal timeline range")
+            .expect_err("13 nines is beyond MAX_YEAR")
             .is_overflow()
     );
     assert!(
         DateTime::from_str("-9999999999999-01-01T00:00:00Z")
-            .expect_err("13 nines is beyond the ~5.39e12-year internal timeline range")
+            .expect_err("13 nines is beyond MAX_YEAR")
             .is_overflow()
     );
 
@@ -1093,5 +1192,285 @@ fn hour_24_requires_zero_minutes_and_seconds() -> Result<(), ParseDateTimeError>
         "2020-01-02T00:00:00Z"
     );
     assert_eq!(Time::from_str("24:00:00")?.to_string(), "00:00:00");
+    Ok(())
+}
+
+/// Appendix E's `normalizeMonth` is *floored*, and the month it is handed is
+/// routinely outside `1..=12` — a `date` in January minus one month arrives as
+/// month 0. Truncating division turned that into a well-formed February that
+/// no later normalization step could correct, so subtracting a `P1M` moved the
+/// value a month *forward*. The pairs below cover the January boundary in both
+/// directions and the multi-year carry beside it.
+#[test]
+fn subtracting_a_year_month_duration_moves_backwards() -> Result<(), Box<dyn Error>> {
+    let date = Date::from_str("1997-01-01")?;
+    let date_time = DateTime::from_str("1997-01-01T12:00:00")?;
+    for (lexical, subtracted, added) in [
+        ("P1M", "1996-12-01", "1997-02-01"),
+        ("-P1M", "1997-02-01", "1996-12-01"),
+        ("P11M", "1996-02-01", "1997-12-01"),
+        ("-P11M", "1997-12-01", "1996-02-01"),
+        ("P12M", "1996-01-01", "1998-01-01"),
+        ("P13M", "1995-12-01", "1998-02-01"),
+        ("-P13M", "1998-02-01", "1995-12-01"),
+        ("P1Y", "1996-01-01", "1998-01-01"),
+        ("-P1Y", "1998-01-01", "1996-01-01"),
+        ("P1Y1M", "1995-12-01", "1998-02-01"),
+    ] {
+        let duration = YearMonthDuration::from_str(lexical)?;
+        assert_eq!(
+            date.checked_sub_year_month_duration(duration)
+                .ok_or("no overflow")?
+                .to_string(),
+            subtracted,
+            "1997-01-01 - {lexical}"
+        );
+        assert_eq!(
+            date.checked_add_year_month_duration(duration)
+                .ok_or("no overflow")?
+                .to_string(),
+            added,
+            "1997-01-01 + {lexical}"
+        );
+        // The same two operations spelled with the general `xs:duration`,
+        // which is the route an XPath `-` takes when the operand's static type
+        // is only known to be a duration.
+        assert_eq!(
+            date.checked_sub_duration(Duration::from(duration))
+                .ok_or("no overflow")?
+                .to_string(),
+            subtracted,
+            "1997-01-01 - xs:duration({lexical})"
+        );
+        assert_eq!(
+            date_time
+                .checked_sub_year_month_duration(duration)
+                .ok_or("no overflow")?
+                .to_string(),
+            format!("{subtracted}T12:00:00"),
+            "1997-01-01T12:00:00 - {lexical}"
+        );
+        // The `xs:gYearMonth` the result reduces to. XPath defines no duration
+        // arithmetic on `gYearMonth` itself — the year and month it would name
+        // are the ones the `date` above lands on — so this pins the pair the
+        // normalization actually produces.
+        assert_eq!(
+            GYearMonth::from_str(
+                subtracted
+                    .rsplit_once('-')
+                    .ok_or("a `yyyy-mm-dd` result")?
+                    .0
+            )?
+            .to_string(),
+            subtracted
+                .rsplit_once('-')
+                .ok_or("a `yyyy-mm-dd` result")?
+                .0,
+        );
+    }
+    Ok(())
+}
+
+/// The day-of-month clamp and the day/time carry that follow the month
+/// normalization, over the same January boundary: `daysInMonth` decides the
+/// clamp *after* the month has moved, and a negative day-time component has to
+/// borrow across it.
+#[test]
+fn month_arithmetic_clamps_and_borrows_across_january() -> Result<(), Box<dyn Error>> {
+    // 31 March minus one month is 28 February, not 3 March.
+    assert_eq!(
+        Date::from_str("1997-03-31")?
+            .checked_sub_year_month_duration(YearMonthDuration::from_str("P1M")?)
+            .ok_or("no overflow")?
+            .to_string(),
+        "1997-02-28"
+    );
+    // February of a leap year keeps the 29th.
+    assert_eq!(
+        Date::from_str("1996-03-31")?
+            .checked_sub_year_month_duration(YearMonthDuration::from_str("P1M")?)
+            .ok_or("no overflow")?
+            .to_string(),
+        "1996-02-29"
+    );
+    // A duration with both components: the day-time part is negative here, so
+    // the day borrows from the month the year-month part has just moved onto.
+    for (lexical, expected) in [
+        ("P1YT1S", "1995-12-31T23:59:59"),
+        ("P1MT1S", "1996-11-30T23:59:59"),
+        ("P1MT0.5S", "1996-11-30T23:59:59.5"),
+        ("P1MT1H", "1996-11-30T23:00:00"),
+        ("P1MT1M", "1996-11-30T23:59:00"),
+        ("P1M1D", "1996-11-30T00:00:00"),
+    ] {
+        assert_eq!(
+            DateTime::from_str("1997-01-01T00:00:00")?
+                .checked_sub_duration(Duration::from_str(lexical)?)
+                .ok_or("no overflow")?
+                .to_string(),
+            expected,
+            "1997-01-01T00:00:00 - {lexical}"
+        );
+    }
+    Ok(())
+}
+
+/// The lexical spaces of `xs:date` and `xs:dateTime` reject every field that
+/// falls outside its production or its calendar: a day the month does not
+/// have, a February 29th in a year that is not a leap year under the proleptic
+/// Gregorian rule, an out-of-range minute, hour or second, and a timezone
+/// beyond `±14:00`. Together these are the rejections an XPath `xs:date()` /
+/// `xs:dateTime()` constructor turns into `FORG0001`.
+#[test]
+fn date_and_date_time_reject_out_of_range_fields() {
+    for lexical in [
+        // The day-of-month production stops at 31 …
+        "1999-01-32",
+        "1999-12-32",
+        // … and the calendar takes it further down per month.
+        "1999-04-31",
+        "1999-02-30",
+        // 100, 200 and 8100 are divisible by 4 and by 100 but not by 400.
+        "0100-02-29",
+        "0200-02-29",
+        "8100-02-29",
+        "1900-02-29",
+        // The month production stops at 12.
+        "1999-13-29",
+        "1999-00-01",
+    ] {
+        assert!(
+            Date::from_str(lexical).is_err(),
+            "{lexical} is outside the xs:date lexical space"
+        );
+        assert!(
+            DateTime::from_str(&format!("{lexical}T02:23:12.987")).is_err(),
+            "{lexical}T02:23:12.987 is outside the xs:dateTime lexical space"
+        );
+    }
+
+    // 400 and 1600 are divisible by 400, and 1996 by 4 but not by 100.
+    for lexical in ["0400-02-29", "1600-02-29", "1996-02-29", "2000-02-29"] {
+        assert!(
+            Date::from_str(lexical).is_ok(),
+            "{lexical} is a leap day of the proleptic Gregorian calendar"
+        );
+    }
+
+    for suffix in [
+        // minute, hour and second, each one past its production.
+        "02:63:12.987",
+        "24:23:12.987",
+        "02:23:74.987",
+        // No leap second is in the value space.
+        "02:23:60",
+        // The timezone offset runs from -14:00 to +14:00 inclusive.
+        "02:23:12+15:00",
+        "02:23:12-15:00",
+        "02:23:12+12:60",
+        "02:23:12+14:01",
+        "02:23:12-14:01",
+    ] {
+        assert!(
+            DateTime::from_str(&format!("1996-02-29T{suffix}")).is_err(),
+            "1996-02-29T{suffix} is outside the xs:dateTime lexical space"
+        );
+    }
+    for suffix in [
+        "02:23:12+14:00",
+        "02:23:12-14:00",
+        "02:23:12Z",
+        "02:23:59.9",
+    ] {
+        assert!(
+            DateTime::from_str(&format!("1996-02-29T{suffix}")).is_ok(),
+            "1996-02-29T{suffix} is inside the xs:dateTime lexical space"
+        );
+    }
+}
+
+/// The proleptic Gregorian calendar this crate implements is XSD 1.1's, which
+/// has a year 0 (1 BCE) and negative years below it. Year 0 is a leap year,
+/// `-0000` denotes the same year as `0000` and is written back without the
+/// sign, and `-0400` is a leap year for the same reason `0400` is. XSD 1.0's
+/// prohibition of `0000` is a property of that *version*, and is applied by
+/// the schema processor, not here.
+#[test]
+fn the_year_zero_and_negative_years_round_trip() -> Result<(), Box<dyn Error>> {
+    assert_eq!(Date::from_str("0000-02-29")?.to_string(), "0000-02-29");
+    assert_eq!(Date::from_str("-0400-02-29")?.to_string(), "-0400-02-29");
+    assert_eq!(Date::from_str("-0000-01-30")?.to_string(), "0000-01-30");
+    assert_eq!(Date::from_str("-0001-09-05")?.to_string(), "-0001-09-05");
+    assert_eq!(
+        DateTime::from_str("0000-02-29T02:23:12.987")?.to_string(),
+        "0000-02-29T02:23:12.987"
+    );
+    assert_eq!(
+        DateTime::from_str("-0400-02-29T02:23:12.987")?.to_string(),
+        "-0400-02-29T02:23:12.987"
+    );
+    assert_eq!(
+        DateTime::from_str("-0000-01-30T02:23:12.987")?.to_string(),
+        "0000-01-30T02:23:12.987"
+    );
+    assert_eq!(GYear::from_str("-0400")?.to_string(), "-0400");
+    assert_eq!(GYear::from_str("0000")?.to_string(), "0000");
+    assert_eq!(GYear::from_str("-0000")?.to_string(), "0000");
+    assert_eq!(GYearMonth::from_str("-0400-02")?.to_string(), "-0400-02");
+    assert_eq!(GYearMonth::from_str("0000-02")?.to_string(), "0000-02");
+
+    // Year 100 is not a leap year, and neither is -0100 (its own proleptic
+    // year number is divisible by 100 and not by 400).
+    assert!(Date::from_str("0100-02-29").is_err());
+    assert!(Date::from_str("-0100-02-29").is_err());
+
+    // Month arithmetic crosses year 0 without a gap: there is no year to skip.
+    let one_month = YearMonthDuration::from_str("P1M")?;
+    for (from, expected) in [
+        ("0001-01-01", "0000-12-01"),
+        ("0000-01-01", "-0001-12-01"),
+        ("-0001-01-01", "-0002-12-01"),
+    ] {
+        assert_eq!(
+            Date::from_str(from)?
+                .checked_sub_year_month_duration(one_month)
+                .ok_or("no overflow")?
+                .to_string(),
+            expected,
+            "{from} - P1M"
+        );
+    }
+    Ok(())
+}
+
+/// The counterpart of [`every_year_bearing_constructor_enforces_the_supported_range`], pinning
+/// exactly how far the range reaches. `date` arithmetic re-derives a year on the way back from
+/// the `dateTime` it borrows, so it is bounded by the range like any other constructor. A
+/// `dateTime` moved by a *day–time* duration is not: that path stays on the timeline, never
+/// recomputing a year, and is bounded by the internal encoding instead. Such a result is past
+/// the end of the lexical space, so nothing reads it back in.
+#[test]
+fn day_time_arithmetic_on_a_date_time_is_bounded_by_the_encoding() -> Result<(), Box<dyn Error>> {
+    let last = Date::from_str("4294967295-12-31")?;
+    assert!(
+        last.checked_add_day_time_duration(DayTimeDuration::from_str("P40D")?)
+            .is_none(),
+        "a date re-derives its year, so it is bounded by the supported range"
+    );
+
+    let last = DateTime::from_str("4294967295-12-31T00:00:00")?;
+    let past = last
+        .checked_add_day_time_duration(DayTimeDuration::from_str("P40D")?)
+        .expect("the timeline has room");
+    assert!(
+        past.year() > MAX_YEAR,
+        "{} is not past the range",
+        past.year()
+    );
+    assert!(
+        DateTime::from_str(&past.to_string())
+            .expect_err("beyond MAX_YEAR")
+            .is_overflow()
+    );
     Ok(())
 }

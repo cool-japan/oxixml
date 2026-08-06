@@ -318,6 +318,36 @@ fn computed_constructors() -> XQueryResult<()> {
 }
 
 #[test]
+fn a_processing_instruction_loses_only_its_separating_whitespace() -> XQueryResult<()> {
+    // `DirPIConstructor ::= "<?" PITarget (S DirPIContents)? "?>"`: the whole `S` run separates
+    // the target from the content, so `<?p  v?>` and `<?p v?>` hold the same content — and none
+    // of the white space *inside* the content goes anywhere.
+    assert_eq!(run("string(<?p   v?>)")?, "v");
+    assert_eq!(run("string(<?p\t\r\n v?>)")?, "v");
+    assert_eq!(run("string(<?p  a  b  ?>)")?, "a  b  ");
+    assert_eq!(run("string(<?p?>)")?, "");
+    assert_eq!(run("string(<?p   ?>)")?, "");
+
+    // The computed constructor removes the leading white space of its content
+    // (XQuery 3.1 §3.9.3.5), and white space there is XML's `S`.
+    assert_eq!(run("string(processing-instruction p { '   v ' })")?, "v ");
+    assert_eq!(
+        run("string(processing-instruction p { '&#x9;&#xA; v' })")?,
+        "v"
+    );
+
+    // A no-break space is a character, not white space: it is content on both routes. (A
+    // processing instruction's content is raw text, so the direct form needs the character
+    // itself — XML recognizes no reference inside one.)
+    assert_eq!(run("string(<?p \u{a0}v?>)")?, "\u{a0}v");
+    assert_eq!(
+        run("string(processing-instruction p { '&#xA0;v' })")?,
+        "\u{a0}v"
+    );
+    Ok(())
+}
+
+#[test]
 fn namespaces_are_resolved_and_fixed_up() -> XQueryResult<()> {
     assert_eq!(
         serialize("<p:a xmlns:p='urn:p'><p:b/></p:a>")?,
@@ -1597,4 +1627,55 @@ fn an_external_function_declaration_is_held_to_the_name_rules() {
         run("declare function local:f() external; 2").as_deref(),
         Ok("2")
     );
+}
+
+/// The three built-in list types are cast targets in XQuery exactly as they are in XPath: the
+/// query language scans the `SingleType` and hands the expression to the shared evaluator, so
+/// `cast as xs:NMTOKENS`, `castable as` and the constructor function all reach the same rule
+/// (XPath 3.1 §19.3.4, and QT3's `CastAs-ListType-*`).
+#[test]
+fn a_list_type_is_a_cast_target_in_xquery() -> XQueryResult<()> {
+    assert_eq!(run("'a b c' cast as xs:NMTOKENS")?, "a b c");
+    assert_eq!(run("xs:IDREFS(' aa  bb ')")?, "aa bb");
+    assert_eq!(run("'a b' castable as xs:ENTITIES")?, "true");
+    assert_eq!(run("'' castable as xs:NMTOKENS")?, "false");
+    assert_eq!(run("() castable as xs:IDREFS?")?, "true");
+    assert_eq!(
+        run("let $x as xs:NMTOKEN+ := ('a b' cast as xs:NMTOKENS) return count($x)")?,
+        "2"
+    );
+    assert_eq!(
+        error_code("'' cast as xs:IDREFS").as_deref(),
+        Some("FORG0001")
+    );
+    // XQuery 3.0 reports an unknown cast target as `XQST0052` where XPath says `XPST0051`, and
+    // a list type must not be mistaken for one of those.
+    assert_eq!(
+        error_code("'a' cast as xs:nosuchtype").as_deref(),
+        Some("XQST0052")
+    );
+    Ok(())
+}
+
+/// A FLWOR is a loop of the host language's own, so it takes the same deadline checkpoint the
+/// XPath evaluator's per-item loops do: a declaration whose instant has already passed stops the
+/// query at the next tuple instead of running it to the end.
+#[test]
+fn a_declared_deadline_stops_a_flwor() -> XQueryResult<()> {
+    use oxixml_xpath::EvaluationLimits;
+    use std::time::{Duration, Instant};
+
+    const QUERY: &str = "count(for $i in 1 to 1000 return $i * 2)";
+    assert_eq!(run(QUERY)?, "1000");
+    {
+        let _limits = EvaluationLimits::declare_deadline(Instant::now() - Duration::from_secs(1));
+        let error = run(QUERY).expect_err("the deadline has already passed");
+        assert!(
+            error.to_string().contains("deadline"),
+            "the message names the limit: {error}"
+        );
+    }
+    // The declaration is gone with the guard.
+    assert_eq!(run(QUERY)?, "1000");
+    Ok(())
 }

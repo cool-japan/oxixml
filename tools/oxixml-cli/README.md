@@ -1,7 +1,7 @@
 # oxixml-cli
 
 The `oxixml` command-line tool — a single `xmllint`/`xsltproc`/`rapper`-class binary over the
-whole [OxiXML](https://github.com/cool-japan/oxixml) workspace. It wires nine subcommands to
+whole [OxiXML](https://github.com/cool-japan/oxixml) workspace. It wires ten subcommands to
 the sibling library crates that already implement them; the CLI itself contributes no XML or
 RDF parsing logic of its own beyond command-line ergonomics — see the
 [`oxixml`](https://docs.rs/oxixml) crate for that.
@@ -52,6 +52,7 @@ assert_eq!(String::from_utf8(stdout).expect("utf8 output"), "<a>\n  <b/>\n</a>\n
 | `convert` | RDF format conversion, or SPARQL results format conversion | `oxixml-io`, `oxixml-sparql-results` |
 | `hdt` | Build, dump, or report statistics about an HDT file | `oxixml-hdt` |
 | `sparql` | Parse a SPARQL query and print its algebra (SSE) | `oxixml-sparql-syntax` |
+| `svg` | SVG-aware lint, statistics, and pretty/minified re-serialization | `oxixml-svg` |
 
 Exit codes: `0` success, `1` the command line itself was invalid, `2` the input/schema/
 stylesheet could not be read or processed, `3` the check completed and found the input invalid

@@ -9,5 +9,6 @@ pub mod serialize;
 pub use parse::{parse_xml, parse_xml_fragment};
 pub use serialize::{
     OutputMethod, SERIALIZATION_NAMESPACE, SerializationParameters, parameters_from_element,
+    parameters_from_element_in_context, parameters_from_element_with_defaults, qnames_from_option,
     serialize,
 };

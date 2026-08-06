@@ -1,9 +1,10 @@
 //! Compiling a stylesheet module tree into the executable form the engine runs.
 
-mod decl;
+pub(crate) mod decl;
 mod env;
 mod instr;
 mod ir;
+mod statics;
 
 pub(crate) use env::{Avt, AvtPart};
 pub use env::{StaticEnv, XsltVersion};
@@ -14,12 +15,125 @@ use crate::names::{XSLT_NAMESPACE, is_xslt};
 use crate::resolve::Resolver;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
-use std::collections::HashSet;
+use oxixml_xpath::SequenceType;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// A stylesheet module flattened into its top-level declarations.
 struct Module {
     declarations: Vec<(NodeRef, StaticEnv)>,
+    /// The import precedence of the lowest module in this one's import subtree, which is the
+    /// bottom of the band `xsl:apply-imports` searches — see
+    /// [`StylesheetIr::import_subtree_floors`](ir::StylesheetIr::import_subtree_floors).
+    import_subtree_floor: usize,
+}
+
+/// What the module that asked for a module does with the declarations it expands to.
+enum Fold {
+    /// The principal module, which is the result of the expansion.
+    Principal,
+    /// `xsl:import`: a separate module of lower import precedence.
+    Import,
+    /// `xsl:include`: folded into the including module at the point of inclusion.
+    Include,
+}
+
+/// One module part-way through expansion, held on the expander's own stack.
+struct Expansion {
+    /// The children still to be looked at.
+    children: std::vec::IntoIter<NodeRef>,
+    /// The environment the children are read in.
+    env: StaticEnv,
+    /// The declarations found so far, including those folded in from `xsl:include`.
+    declarations: Vec<(NodeRef, StaticEnv)>,
+    /// The URI this module was loaded from, dropped from the visited chain once it finishes.
+    loaded: Option<String>,
+    fold: Fold,
+    /// The *import group* the module's own declarations belong to — see
+    /// [`statics::StaticBindings`]. A module and everything it includes share one; an imported
+    /// module gets a fresh one, and so has a different import precedence.
+    group: usize,
+    /// How many modules were already numbered when this one started expanding. Every module
+    /// numbered from here on, until this frame finishes, is a descendant of it in the import
+    /// tree, so this is its import subtree's floor.
+    floor: usize,
+}
+
+impl Expansion {
+    /// Starts expanding `element`.
+    ///
+    /// # Errors
+    ///
+    /// Whatever the module element's own attributes raise — `XTSE0125` for an unrecognized
+    /// `default-collation`, say.
+    fn begin(
+        element: &NodeRef,
+        env: &StaticEnv,
+        loaded: Option<String>,
+        fold: Fold,
+        group: usize,
+        floor: usize,
+    ) -> XsltResult<Self> {
+        if !is_stylesheet_element(element) {
+            // A simplified stylesheet: the whole literal result element is one template, and it
+            // has no module structure to walk into.
+            return Ok(Self {
+                children: Vec::new().into_iter(),
+                env: env.clone(),
+                declarations: vec![(element.clone(), env.clone())],
+                loaded,
+                fold,
+                group,
+                floor,
+            });
+        }
+        // The module element carries the defaults its declarations are read under —
+        // `default-collation`, `xpath-default-namespace`, `expand-text`, `default-mode`,
+        // `version`. An imported or included module starts from a fresh environment, so
+        // without this its `xsl:stylesheet` attributes would reach nothing
+        // ([XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#stylesheet-element)); the suite's
+        // collations-0127 imports a module that sets `default-collation` on exactly this
+        // element.
+        let module_env = element_env(element, env)?;
+        // XSLT 3.0 §3.14.1: "If the xsl:stylesheet or xsl:transform element itself is effectively
+        // excluded, the effect is to exclude all the children of the xsl:stylesheet or
+        // xsl:transform element, but not the xsl:stylesheet or xsl:transform element or its
+        // attributes" — so the module still contributes its defaults, and declares nothing.
+        // `use-when-0116` includes a module whose element says `use-when="false()"`.
+        let children = if instr::use_when_holds(element, &module_env)? {
+            element.children()
+        } else {
+            Vec::new()
+        };
+        Ok(Self {
+            children: children.into_iter(),
+            env: module_env,
+            declarations: Vec::new(),
+            loaded,
+            fold,
+            group,
+            floor,
+        })
+    }
+}
+
+/// The highest import precedence each key was declared at.
+///
+/// Every "do the declarations that win on import precedence agree?" check needs this first, and
+/// needs it in one pass: a stylesheet can carry thousands of `xsl:output` or `xsl:decimal-format`
+/// attributes, and rescanning the whole list once per entry would make compiling one quadratic in
+/// the number of declarations.
+fn winning_precedences<K: Eq + std::hash::Hash>(
+    entries: impl Iterator<Item = (K, usize)>,
+) -> HashMap<K, usize> {
+    let mut winning: HashMap<K, usize> = HashMap::new();
+    for (key, precedence) in entries {
+        winning
+            .entry(key)
+            .and_modify(|highest| *highest = (*highest).max(precedence))
+            .or_insert(precedence);
+    }
+    winning
 }
 
 /// A `character` to `string` table declared by `xsl:character-map`.
@@ -40,6 +154,10 @@ pub(crate) struct Compiler {
     /// The template rules written with `mode="#all"`, which every mode the package uses
     /// picks up once they are all known.
     pub(crate) all_mode_rules: Vec<usize>,
+    /// Every named mode an `xsl:apply-templates` selects. A mode nothing declares and no
+    /// `xsl:template` writes is still a mode "the package uses" when an instruction names it, so
+    /// the `mode="#all"` rules belong to it too (XSLT 3.0 §6.4).
+    pub(crate) referenced_modes: Vec<ModeKey>,
     /// `(mode, import precedence)` for every `xsl:mode` declaration, so that two at the same
     /// precedence can be reported as `XTSE0545`.
     pub(crate) mode_declarations: Vec<(ModeKey, usize)>,
@@ -71,6 +189,15 @@ pub(crate) struct Compiler {
     /// `(name, as written)` for every `xsl:result-document/@format` that named no output
     /// definition yet, checked once every declaration has been compiled.
     pub(crate) result_document_formats: Vec<(ExpandedName, String)>,
+    /// `((use, as as written), import precedence)` for every `xsl:global-context-item`, so that
+    /// a second one in a module, or two modules that disagree, can be reported as `XTSE3087`.
+    pub(crate) global_context_items: Vec<((ContextItemUse, Option<String>), usize)>,
+    /// The values the caller supplied for the stylesheet's *static* parameters, from
+    /// [`StaticOptions::with_static_parameter`](crate::StaticOptions::with_static_parameter).
+    pub(crate) static_parameters: HashMap<ExpandedName, oxixml_xpath::XpathValue>,
+    /// Every static variable and parameter with the value the compilation settled on, kept for
+    /// the compiled stylesheet to bind again when it runs.
+    pub(crate) bound_statics: Vec<(ExpandedName, oxixml_xpath::XpathValue)>,
 }
 
 impl Compiler {
@@ -84,6 +211,7 @@ impl Compiler {
             pending_character_maps: Vec::new(),
             pending_character_map_uses: Vec::new(),
             all_mode_rules: Vec::new(),
+            referenced_modes: Vec::new(),
             mode_declarations: Vec::new(),
             declarations: Vec::new(),
             attribute_set_references: Vec::new(),
@@ -94,6 +222,9 @@ impl Compiler {
             backwards_compatibility: true,
             global_selects: Vec::new(),
             result_document_formats: Vec::new(),
+            global_context_items: Vec::new(),
+            static_parameters: HashMap::new(),
+            bound_statics: Vec::new(),
         }
     }
 
@@ -155,36 +286,59 @@ impl Compiler {
             ));
         }
         let mut env = StaticEnv::new(XsltVersion::V10);
+        // The static parameters the caller supplied are in force before the first declaration is
+        // read: they can decide, through `use-when` and shadow attributes, which declarations
+        // the stylesheet even has.
+        env.statics()
+            .borrow_mut()
+            .set_supplied(std::mem::take(&mut self.static_parameters));
         env.set_base_uri(base_uri.or_else(|| element.base_uri()));
+        // A static expression may call `fn:transform`, which needs the resolver and the base URI
+        // this compilation is using and has no runtime to read them from.
+        let _compiling = crate::run::functions::enter_compilation(
+            crate::run::functions::CompilationEnvironment {
+                base_uri: env.base_uri().map(str::to_owned),
+                resolver: self.resolver.clone(),
+            },
+        );
         let env = element_env(&element, &env)?;
         self.ir.version = env.version();
         self.ir.default_collation = env.default_collation().map(str::to_owned);
 
-        crate::validate::validate_module(&element, env.version())?;
+        crate::validate::validate_module(&element)?;
         self.record_module(&element);
         let mut modules = Vec::new();
         let mut visited = HashSet::new();
         let principal = self.expand(&element, &env, &mut modules, &mut visited)?;
         modules.push(principal);
+        // The import tree, in the one form `xsl:apply-imports` needs it: each stylesheet level's
+        // subtree is the band of precedences from its floor up to its own.
+        self.ir.import_subtree_floors = modules
+            .iter()
+            .map(|module| module.import_subtree_floor)
+            .collect();
 
         // A call to a stylesheet function must compile wherever it is written, so every
         // `xsl:function` is discovered before any expression is.
+        self.bound_statics = env.statics().borrow().values();
         let user_functions = Arc::new(scan_user_functions(&modules)?);
-        // `xsl:output` is compiled first, whatever order the declarations were written in, so
-        // that an `xsl:result-document` can be resolved against the named output definitions
-        // however late they were declared.
+        // `xsl:output` and `xsl:character-map` are compiled first, whatever order the
+        // declarations were written in, so that an `xsl:result-document` can be resolved
+        // against the named output definitions — character maps and all — however late they
+        // were declared.
         for (precedence, module) in modules.iter().enumerate() {
             self.precedence = precedence;
             for (node, env) in &module.declarations {
-                if xslt_local_name(node) == Some("output") {
+                if matches!(xslt_local_name(node), Some("output" | "character-map")) {
                     decl::compile_declaration(self, node, env)?;
                 }
             }
         }
+        self.resolve_character_maps()?;
         for (precedence, mut module) in modules.into_iter().enumerate() {
             self.precedence = precedence;
             for (node, env) in &mut module.declarations {
-                if xslt_local_name(node) == Some("output") {
+                if matches!(xslt_local_name(node), Some("output" | "character-map")) {
                     continue;
                 }
                 env.set_user_functions(Arc::clone(&user_functions));
@@ -197,6 +351,11 @@ impl Compiler {
 
     /// Expands one module: its imports become separate modules of lower precedence, its
     /// includes are folded into it.
+    ///
+    /// A module tree is walked with an explicit stack rather than by recursion. `xsl:include`
+    /// chains are a normal way to layer a large stylesheet, and a chain has no length a
+    /// specification bounds, so the depth of the tree must not be the depth of the native
+    /// stack: expanding a chain of any length costs the same few hundred bytes here.
     fn expand(
         &mut self,
         element: &NodeRef,
@@ -204,77 +363,117 @@ impl Compiler {
         imports: &mut Vec<Module>,
         visited: &mut HashSet<String>,
     ) -> XsltResult<Module> {
-        let mut declarations = Vec::new();
-        if !is_stylesheet_element(element) {
-            // A simplified stylesheet: the whole literal result element is one template.
-            declarations.push((element.clone(), env.clone()));
-            return Ok(Module { declarations });
-        }
-        if let Some(version) = attribute(element, "version") {
-            let mut env = env.clone();
-            env.set_version_text(&version);
-            return self.expand_children(element, &env, imports, visited, declarations);
-        }
-        self.expand_children(element, env, imports, visited, declarations)
-    }
-
-    fn expand_children(
-        &mut self,
-        element: &NodeRef,
-        env: &StaticEnv,
-        imports: &mut Vec<Module>,
-        visited: &mut HashSet<String>,
-        mut declarations: Vec<(NodeRef, StaticEnv)>,
-    ) -> XsltResult<Module> {
-        for child in element.children() {
+        let floor = imports.len();
+        let mut stack = vec![Expansion::begin(
+            element,
+            env,
+            None,
+            Fold::Principal,
+            0,
+            floor,
+        )?];
+        let mut groups = 1_usize;
+        let mut principal = Module {
+            declarations: Vec::new(),
+            import_subtree_floor: floor,
+        };
+        while !stack.is_empty() {
+            let next = stack.last_mut().and_then(|frame| frame.children.next());
+            let Some(child) = next else {
+                // The module is finished: it leaves the chain currently being expanded, and its
+                // declarations go wherever the module that asked for it puts them.
+                let Some(finished) = stack.pop() else { break };
+                if let Some(loaded) = finished.loaded {
+                    visited.remove(&loaded);
+                }
+                let module = Module {
+                    declarations: finished.declarations,
+                    import_subtree_floor: finished.floor,
+                };
+                match finished.fold {
+                    Fold::Principal => principal = module,
+                    Fold::Import => imports.push(module),
+                    Fold::Include => {
+                        if let Some(parent) = stack.last_mut() {
+                            parent.declarations.extend(module.declarations);
+                        }
+                    }
+                }
+                continue;
+            };
             if child.node_kind() != NodeKind::Element {
                 continue;
             }
-            let child_env = element_env(&child, env)?;
-            match xslt_local_name(&child) {
-                Some("import") | Some("include") => {
-                    let importing = xslt_local_name(&child) == Some("import");
-                    let Some(href) = attribute(&child, "href") else {
-                        return Err(XsltError::stat1c(
-                            "XTSE0165",
-                            "xsl:import and xsl:include require an href attribute",
-                        ));
-                    };
-                    let module = self.load_module(&href, &child_env, visited, importing)?;
-                    let Some((root, module_env)) = module else {
-                        return Err(XsltError::stat1c(
-                            "XTSE0165",
-                            format!("the stylesheet module `{href}` could not be retrieved"),
-                        ));
-                    };
-                    let Some(module_element) = document_element(&root) else {
-                        return Err(XsltError::stat1c(
-                            "XTSE0165",
-                            format!("the stylesheet module `{href}` has no document element"),
-                        ));
-                    };
-                    crate::validate::validate_module(&module_element, module_env.version())?;
-                    self.record_module(&module_element);
-                    let loaded = module_env.base_uri().map(str::to_owned);
-                    let expanded = self.expand(&module_element, &module_env, imports, visited)?;
-                    // `visited` records the chain currently being expanded, not every module
-                    // ever loaded: XSLT 3.0 §3.10 forbids a module that *contains itself*, and
-                    // says nothing against two modules that each import a third. Dropping the
-                    // entry on the way back out keeps a diamond legal while a cycle is still
-                    // caught on the way in.
-                    if let Some(loaded) = loaded {
-                        visited.remove(&loaded);
-                    }
-                    if importing {
-                        imports.push(expanded);
-                    } else {
-                        declarations.extend(expanded.declarations);
-                    }
+            let child_env = match stack.last() {
+                Some(frame) => element_env(&child, &frame.env)?,
+                None => break,
+            };
+            let local = xslt_local_name(&child);
+            if !matches!(local, Some("import") | Some("include")) {
+                let group = stack.last().map_or(0, |frame| frame.group);
+                // XSLT 3.0 §9.6 binds a static variable while the module tree is expanded, in
+                // stylesheet tree order, so that the next declaration's static expressions —
+                // and every shadow attribute after it — can already see its value. The
+                // declaration stays in the module: "static variables and parameters are global
+                // variables and can be used in the same way as other global variables", so it
+                // is compiled into the IR as well.
+                statics::collect_declaration(&child, &child_env, group)?;
+                if let Some(frame) = stack.last_mut() {
+                    frame.declarations.push((child, child_env));
                 }
-                _ => declarations.push((child, child_env)),
+                continue;
             }
+            // §3.14.1 excludes the element "together with all the nodes having that element as
+            // an ancestor", and for `xsl:include`/`xsl:import` that is the whole module it names:
+            // `use-when-0220` includes a module under `use-when="false()"` and expects none of
+            // its declarations, whatever the module's own `use-when` says.
+            if !instr::use_when_holds(&child, &child_env)? {
+                continue;
+            }
+            let importing = local == Some("import");
+            let Some(href) = child_env.shadowed_attribute(&child, "href")? else {
+                return Err(XsltError::stat1c(
+                    "XTSE0165",
+                    "xsl:import and xsl:include require an href attribute",
+                ));
+            };
+            // `visited` records the chain currently being expanded, not every module ever
+            // loaded: XSLT 3.0 §3.10 forbids a module that *contains itself*, and says nothing
+            // against two modules that each import a third. The entry is dropped when the
+            // module's own subtree finishes, which keeps a diamond legal while a cycle is still
+            // caught on the way in.
+            let module = self.load_module(&href, &child_env, visited, importing)?;
+            let Some((root, module_env)) = module else {
+                return Err(XsltError::stat1c(
+                    "XTSE0165",
+                    format!("the stylesheet module `{href}` could not be retrieved"),
+                ));
+            };
+            let Some(module_element) = document_element(&root) else {
+                return Err(XsltError::stat1c(
+                    "XTSE0165",
+                    format!("the stylesheet module `{href}` has no document element"),
+                ));
+            };
+            crate::validate::validate_module(&module_element)?;
+            self.record_module(&module_element);
+            let loaded = module_env.base_uri().map(str::to_owned);
+            let (fold, group) = if importing {
+                groups += 1;
+                (Fold::Import, groups - 1)
+            } else {
+                (Fold::Include, stack.last().map_or(0, |frame| frame.group))
+            };
+            stack.push(Expansion::begin(
+                &module_element,
+                &module_env,
+                loaded,
+                fold,
+                group,
+                imports.len(),
+            )?);
         }
-        Ok(Module { declarations })
+        Ok(principal)
     }
 
     fn load_module(
@@ -300,13 +499,75 @@ impl Compiler {
         let Some(node) = resolver.stylesheet(&resolved) else {
             return Ok(None);
         };
-        let mut module_env = StaticEnv::new(env.version());
+        let mut module_env = env.for_module(env.version());
         module_env.set_base_uri(Some(resolved));
         Ok(Some((node, module_env)))
     }
 
-    /// Applies the finishing touches: resolving character maps, sorting the template rules and
-    /// recording whether any whitespace stripping is in force.
+    /// Folds every `xsl:character-map` into the output definitions that name it.
+    ///
+    /// This runs after the `xsl:output` and `xsl:character-map` declarations of every module
+    /// have been read but *before* any instruction is compiled, because `xsl:result-document`
+    /// captures the output definition it names as it compiles: `output-0308` names a definition
+    /// whose whole contribution is the character map, and would otherwise capture the
+    /// definition a step too early.
+    ///
+    /// # Errors
+    ///
+    /// `XTSE1590` for a reference to a map that no declaration defines, and `XTSE1585` for a
+    /// cycle among the maps.
+    fn resolve_character_maps(&mut self) -> XsltResult<()> {
+        self.check_character_maps()?;
+        // A character map may itself use other character maps.
+        for (owner, used) in std::mem::take(&mut self.pending_character_map_uses) {
+            let mut merged = CharacterMap::new();
+            for name in used {
+                if let Some(map) = self.character_maps.get(&name) {
+                    merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
+                }
+            }
+            if let Some(map) = self.character_maps.get(&owner) {
+                merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
+            }
+            self.character_maps.insert(owner, merged);
+        }
+        // XSLT 3.0 §26.1 puts `use-character-maps` among the attributes whose values are
+        // *combined* rather than made to agree: the effective value of one output definition is
+        // the union of the maps every contributing `xsl:output` names. So each declaration adds
+        // to what the previous ones settled, and where two of them map the same character the
+        // later declaration wins — which is what `character-map-005` asserts of a module with
+        // two unnamed `xsl:output` elements naming two maps that disagree about `c`.
+        for (format, names) in std::mem::take(&mut self.pending_character_maps) {
+            let mut merged = match &format {
+                None => self.ir.output.character_map.clone(),
+                Some(name) => self
+                    .ir
+                    .named_outputs
+                    .get(name)
+                    .map(|properties| properties.character_map.clone())
+                    .unwrap_or_default(),
+            };
+            for name in names {
+                if let Some(map) = self.character_maps.get(&name) {
+                    merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
+                }
+            }
+            match format {
+                None => self.ir.output.character_map = merged,
+                Some(name) => {
+                    if let Some(properties) = self.ir.named_outputs.get(&name) {
+                        let mut updated = (**properties).clone();
+                        updated.character_map = merged;
+                        self.ir.named_outputs.insert(name, Arc::new(updated));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Applies the finishing touches: sorting the template rules and recording whether any
+    /// whitespace stripping is in force.
     fn finish(&mut self) -> XsltResult<()> {
         // XSLT 3.0 §4.3: two modules of one package may not disagree about whether the type
         // annotations of the source are stripped.
@@ -332,42 +593,17 @@ impl Compiler {
                 ));
             }
         }
-        self.check_character_maps()?;
-        // A character map may itself use other character maps.
-        for (owner, used) in std::mem::take(&mut self.pending_character_map_uses) {
-            let mut merged = CharacterMap::new();
-            for name in used {
-                if let Some(map) = self.character_maps.get(&name) {
-                    merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
-                }
-            }
-            if let Some(map) = self.character_maps.get(&owner) {
-                merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
-            }
-            self.character_maps.insert(owner, merged);
-        }
-        for (format, names) in std::mem::take(&mut self.pending_character_maps) {
-            let mut merged = CharacterMap::new();
-            for name in names {
-                if let Some(map) = self.character_maps.get(&name) {
-                    merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
-                }
-            }
-            match format {
-                None => self.ir.output.character_map = merged,
-                Some(name) => {
-                    if let Some(properties) = self.ir.named_outputs.get(&name) {
-                        let mut updated = (**properties).clone();
-                        updated.character_map = merged;
-                        self.ir.named_outputs.insert(name, Arc::new(updated));
-                    }
-                }
-            }
-        }
         // A rule written with `mode="#all"` belongs to every mode the package uses, which is
-        // only known once every declaration has been compiled (XSLT 3.0 §6.4).
+        // only known once every declaration has been compiled (XSLT 3.0 §6.4). A mode nothing
+        // declares and no `xsl:template` names is one of them as soon as an `xsl:apply-templates`
+        // selects it: `match-245` writes three such modes and nothing but `mode="#all"` rules.
+        // The buckets are created only when there is something to put in them, so that a mode
+        // named by an instruction and served by no rule at all stays the `XTDE0045` it was.
         if !self.all_mode_rules.is_empty() {
             self.ir.modes.entry(ModeKey::Default).or_default();
+            for key in std::mem::take(&mut self.referenced_modes) {
+                self.ir.modes.entry(key).or_default();
+            }
             let rules = std::mem::take(&mut self.all_mode_rules);
             for mode in self.ir.modes.values_mut() {
                 mode.rules.extend(rules.iter().copied());
@@ -392,6 +628,7 @@ impl Compiler {
         self.check_attribute_set_references()?;
         self.check_namespace_aliases()?;
         self.check_decimal_formats()?;
+        self.check_space_controls()?;
         self.check_output_declarations()?;
         self.check_call_template_params()?;
         self.check_global_self_reference()?;
@@ -414,33 +651,22 @@ impl Compiler {
     ///
     /// `XTSE1560`, from [XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#serialization).
     fn check_output_declarations(&self) -> XsltResult<()> {
-        for (index, (name, attribute, value, precedence)) in
-            self.output_attributes.iter().enumerate()
-        {
-            // These two accumulate rather than conflict.
-            if matches!(
-                attribute.as_str(),
-                "cdata-section-elements" | "use-character-maps"
-            ) {
+        // These two accumulate rather than conflict.
+        let conflicting =
+            |attribute: &str| !matches!(attribute, "cdata-section-elements" | "use-character-maps");
+        let winning = winning_precedences(
+            self.output_attributes
+                .iter()
+                .filter(|(_, attribute, _, _)| conflicting(attribute))
+                .map(|(name, attribute, _, precedence)| ((name, attribute.as_str()), *precedence)),
+        );
+        let mut agreed: HashMap<(&Option<ExpandedName>, &str), &String> = HashMap::new();
+        for (name, attribute, value, precedence) in &self.output_attributes {
+            let key = (name, attribute.as_str());
+            if !conflicting(attribute) || winning.get(&key) != Some(precedence) {
                 continue;
             }
-            let overridden = self.output_attributes.iter().any(
-                |(other, other_attribute, _, other_precedence)| {
-                    other == name && other_attribute == attribute && other_precedence > precedence
-                },
-            );
-            if overridden {
-                continue;
-            }
-            let conflict = self.output_attributes[..index].iter().any(
-                |(other, other_attribute, other_value, other_precedence)| {
-                    other == name
-                        && other_attribute == attribute
-                        && other_precedence == precedence
-                        && other_value != value
-                },
-            );
-            if conflict {
+            if agreed.entry(key).or_insert(value) != &value {
                 return Err(XsltError::stat1c(
                     "XTSE1560",
                     format!("two `xsl:output` declarations disagree about `{attribute}`"),
@@ -524,19 +750,40 @@ impl Compiler {
     ///
     /// `XPST0008` when a global declaration's `select` refers to the variable it declares.
     fn check_global_self_reference(&self) -> XsltResult<()> {
-        let names: Vec<ExpandedName> = self
+        let mut names: Vec<ExpandedName> = self
             .ir
             .globals
             .iter()
             .map(|global| global.name.clone())
             .collect();
+        let positions: HashMap<ExpandedName, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(index, name)| (name.clone(), index))
+            .collect();
+        // A name that no expression can mention, which stands in for the variable being checked
+        // while its own declaration is compiled. Rebuilding the visible list per declaration
+        // instead — one clone of every global name, once per global — is what made compiling a
+        // stylesheet with thousands of them quadratic.
+        let hidden = ExpandedName::new(Some("urn:x-oxixml:hidden"), "global");
         for (name, text, env) in &self.global_selects {
-            let visible: Vec<ExpandedName> = names
-                .iter()
-                .filter(|declared| *declared != name)
-                .cloned()
-                .collect();
-            let Err(error) = env.compile_expression_in_scope(text, &visible) else {
+            // Only an expression that mentions a variable at all can mention itself, and
+            // re-compiling one costs a static context holding every global name — so the ones
+            // that plainly cannot are not compiled a second time.
+            if !text.contains('$') {
+                continue;
+            }
+            let index = positions.get(name).copied();
+            let displaced = index
+                .and_then(|index| names.get_mut(index))
+                .map(|slot| std::mem::replace(slot, hidden.clone()));
+            let outcome = env.compile_expression_in_scope(text, &names);
+            if let (Some(index), Some(displaced)) = (index, displaced)
+                && let Some(slot) = names.get_mut(index)
+            {
+                *slot = displaced;
+            }
+            let Err(error) = outcome else {
                 continue;
             };
             if error.is("XPST0008") && error.message().contains(&format!("${name}")) {
@@ -581,31 +828,43 @@ impl Compiler {
                 }
             }
         }
-        fn visit(
-            compiler: &Compiler,
-            name: &ExpandedName,
-            path: &mut Vec<ExpandedName>,
-        ) -> XsltResult<()> {
-            if path.contains(name) {
+        let mut edges: HashMap<&ExpandedName, Vec<&ExpandedName>> = HashMap::new();
+        for (owner, used) in &self.pending_character_map_uses {
+            edges.entry(owner).or_default().extend(used.iter());
+        }
+        check_reference_cycles(
+            self.pending_character_map_uses
+                .iter()
+                .map(|(owner, _)| owner),
+            &edges,
+            "XTSE1600",
+            "character map",
+        )
+    }
+
+    /// Rejects a name test claimed by both `xsl:strip-space` and `xsl:preserve-space`.
+    ///
+    /// # Errors
+    ///
+    /// `XTSE0270`, which [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#strip) raises when "the
+    /// same NameTest appears in both an xsl:strip-space and an xsl:preserve-space declaration
+    /// [with] the same import precedence". Two name tests are the same when they match the same
+    /// set of names, which is what `SpaceTest` equality decides — an `ExpandedName` compares by
+    /// namespace and local name, so `b` and `Q{}b` are one test, as `strip-space-028` requires.
+    fn check_space_controls(&self) -> XsltResult<()> {
+        for (index, control) in self.ir.space_controls.iter().enumerate() {
+            let clash = self.ir.space_controls[..index].iter().find(|earlier| {
+                earlier.strip != control.strip
+                    && earlier.import_precedence == control.import_precedence
+                    && earlier.test == control.test
+            });
+            if clash.is_some() {
                 return Err(XsltError::stat1c(
-                    "XTSE1600",
-                    format!("the character map `{name}` references itself"),
+                    "XTSE0270",
+                    "one name test appears in both xsl:strip-space and xsl:preserve-space at \
+                     the same import precedence",
                 ));
             }
-            path.push(name.clone());
-            for (owner, used) in &compiler.pending_character_map_uses {
-                if owner != name {
-                    continue;
-                }
-                for next in used {
-                    visit(compiler, next, path)?;
-                }
-            }
-            path.pop();
-            Ok(())
-        }
-        for (owner, _) in &self.pending_character_map_uses {
-            visit(self, owner, &mut Vec::new())?;
         }
         Ok(())
     }
@@ -617,26 +876,18 @@ impl Compiler {
     /// `XTSE1290` when two declarations at the winning import precedence give one attribute
     /// different values, `XTSE1295` and `XTSE1300` from the format's own consistency rules.
     fn check_decimal_formats(&self) -> XsltResult<()> {
-        for (index, (name, attribute, value, precedence)) in
-            self.decimal_format_attributes.iter().enumerate()
-        {
-            let overridden = self.decimal_format_attributes.iter().any(
-                |(other, other_attribute, _, other_precedence)| {
-                    other == name && other_attribute == attribute && other_precedence > precedence
-                },
-            );
-            if overridden {
+        let winning = winning_precedences(
+            self.decimal_format_attributes
+                .iter()
+                .map(|(name, attribute, _, precedence)| ((name, attribute.as_str()), *precedence)),
+        );
+        let mut agreed: HashMap<(&Option<ExpandedName>, &str), &String> = HashMap::new();
+        for (name, attribute, value, precedence) in &self.decimal_format_attributes {
+            let key = (name, attribute.as_str());
+            if winning.get(&key) != Some(precedence) {
                 continue;
             }
-            let conflict = self.decimal_format_attributes[..index].iter().any(
-                |(other, other_attribute, other_value, other_precedence)| {
-                    other == name
-                        && other_attribute == attribute
-                        && other_precedence == precedence
-                        && other_value != value
-                },
-            );
-            if conflict {
+            if agreed.entry(key).or_insert(value) != &value {
                 return Err(XsltError::stat1c(
                     "XTSE1290",
                     format!("two `xsl:decimal-format` declarations disagree about `{attribute}`"),
@@ -657,21 +908,18 @@ impl Compiler {
     /// named template, `XTSE0770` for a stylesheet function, `XTSE1580` for a character map.
     /// A conflict at a lower precedence is resolved by the higher one and is not an error.
     fn check_unique_declarations(&self) -> XsltResult<()> {
-        let mut seen: Vec<(&str, &str, usize, usize)> = Vec::new();
+        // `(highest precedence seen, how many declarations at it)`, by kind and name. Keeping
+        // it in a map rather than a list is what stops a stylesheet with thousands of global
+        // variables from costing a scan of every earlier one per declaration.
+        let mut seen: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
         for (code, kind, key, precedence) in &self.declarations {
-            match seen
-                .iter_mut()
-                .find(|(seen_kind, seen_key, _, _)| seen_kind == kind && seen_key == key)
-            {
-                Some(entry) if entry.2 == *precedence => entry.3 += 1,
-                Some(entry) if entry.2 < *precedence => {
-                    entry.2 = *precedence;
-                    entry.3 = 1;
-                }
-                Some(_) => {}
-                None => seen.push((kind, key, *precedence, 1)),
+            let entry = seen.entry((kind, key.as_str())).or_insert((*precedence, 0));
+            match precedence.cmp(&entry.0) {
+                std::cmp::Ordering::Greater => *entry = (*precedence, 1),
+                std::cmp::Ordering::Equal => entry.1 += 1,
+                std::cmp::Ordering::Less => {}
             }
-            if let Some((_, key, _, _)) = seen.iter().find(|(_, _, _, count)| *count > 1) {
+            if entry.1 > 1 {
                 return Err(XsltError::stat1c(
                     *code,
                     format!("`{key}` is declared twice at the same import precedence"),
@@ -706,23 +954,18 @@ impl Compiler {
     ///
     /// `XTSE0810`, from [XSLT 3.0 §11.1.5](https://www.w3.org/TR/xslt-30/#literal-result-element).
     fn check_namespace_aliases(&self) -> XsltResult<()> {
-        for (index, (literal, target, precedence)) in self.ir.namespace_aliases.iter().enumerate() {
-            let overridden =
-                self.ir
-                    .namespace_aliases
-                    .iter()
-                    .any(|(other, _, other_precedence)| {
-                        other == literal && other_precedence > precedence
-                    });
-            if overridden {
+        let winning = winning_precedences(
+            self.ir
+                .namespace_aliases
+                .iter()
+                .map(|(literal, _, precedence)| (literal, *precedence)),
+        );
+        let mut agreed: HashMap<&String, &String> = HashMap::new();
+        for (literal, target, precedence) in &self.ir.namespace_aliases {
+            if winning.get(literal) != Some(precedence) {
                 continue;
             }
-            let conflict = self.ir.namespace_aliases[..index].iter().any(
-                |(other, other_target, other_precedence)| {
-                    other == literal && other_precedence == precedence && other_target != target
-                },
-            );
-            if conflict {
+            if agreed.entry(literal).or_insert(target) != &target {
                 return Err(XsltError::stat1c(
                     "XTSE0810",
                     format!("`{literal}` is aliased to two namespaces at the same precedence"),
@@ -740,19 +983,22 @@ impl Compiler {
     /// raises when the declaration that wins on import precedence is not unique. A conflict at
     /// a lower precedence is resolved by the higher one and is not an error.
     fn check_mode_declarations(&self) -> XsltResult<()> {
-        let mut seen: Vec<(ModeKey, usize, usize)> = Vec::new();
+        // As in `check_unique_declarations`: `(highest precedence seen, how many at it)`, kept
+        // by mode so that the check costs one pass rather than one scan per declaration.
+        let mut seen: HashMap<&ModeKey, (usize, usize)> = HashMap::new();
         for (mode, precedence) in &self.mode_declarations {
-            match seen.iter_mut().find(|(key, _, _)| key == mode) {
-                Some(entry) if entry.1 == *precedence => entry.2 += 1,
-                Some(entry) if entry.1 < *precedence => {
-                    entry.1 = *precedence;
-                    entry.2 = 1;
-                }
-                Some(_) => {}
-                None => seen.push((mode.clone(), *precedence, 1)),
+            let entry = seen.entry(mode).or_insert((*precedence, 0));
+            match precedence.cmp(&entry.0) {
+                std::cmp::Ordering::Greater => *entry = (*precedence, 1),
+                std::cmp::Ordering::Equal => entry.1 += 1,
+                std::cmp::Ordering::Less => {}
             }
         }
-        if seen.iter().any(|(_, _, count)| *count > 1) {
+        // The count is only conclusive once the whole pass is done: a mode may be declared more
+        // than once at a lower precedence and still be legal when a single declaration at a
+        // higher precedence resolves the conflict, and that winning declaration can appear after
+        // the duplicates in declaration order. Comparing mid-pass would reject the legal case.
+        if seen.values().any(|(_, count)| *count > 1) {
             return Err(XsltError::stat1c(
                 "XTSE0545",
                 "a mode has two `xsl:mode` declarations at the same import precedence",
@@ -768,61 +1014,149 @@ impl Compiler {
     /// `XTSE0720`, which [XSLT 3.0 §10.2](https://www.w3.org/TR/xslt-30/#attribute-sets) makes
     /// a static error.
     fn check_attribute_set_cycles(&self) -> XsltResult<()> {
-        fn visit(
-            compiler: &Compiler,
-            name: &ExpandedName,
-            path: &mut Vec<ExpandedName>,
-        ) -> XsltResult<()> {
-            if path.contains(name) {
-                return Err(XsltError::stat1c(
-                    "XTSE0720",
-                    format!("the attribute set `{name}` references itself"),
-                ));
+        let mut edges: HashMap<&ExpandedName, Vec<&ExpandedName>> = HashMap::new();
+        for (name, definitions) in &self.ir.attribute_sets {
+            let entry = edges.entry(name).or_default();
+            for definition in definitions {
+                entry.extend(definition.uses.iter());
             }
-            path.push(name.clone());
-            if let Some(definitions) = compiler.ir.attribute_sets.get(name) {
-                for definition in definitions {
-                    for used in &definition.uses {
-                        visit(compiler, used, path)?;
-                    }
-                }
-            }
-            path.pop();
-            Ok(())
         }
-        for name in self.ir.attribute_sets.keys() {
-            visit(self, name, &mut Vec::new())?;
-        }
-        Ok(())
+        check_reference_cycles(
+            self.ir.attribute_sets.keys(),
+            &edges,
+            "XTSE0720",
+            "attribute set",
+        )
     }
 }
 
+/// One step of a cycle walk: a name whose references are about to be followed, or one whose
+/// references have all been checked.
+enum Reference<'a> {
+    Enter(&'a ExpandedName),
+    Leave(&'a ExpandedName),
+}
+
+/// Rejects a cycle in a *name uses name* graph.
+///
+/// Both `use-attribute-sets` and `use-character-maps` need this, and neither may cost a native
+/// stack frame per link: nothing bounds how long a chain of sets each using the next may be, so
+/// the walk keeps its own stack. A name already proved acyclic is remembered, which is what
+/// keeps a graph where many names reach the same one from being walked once per path to it.
+///
+/// # Errors
+///
+/// `code` when a name is reached again while it is still on the path from a root to it.
+fn check_reference_cycles<'a>(
+    roots: impl IntoIterator<Item = &'a ExpandedName>,
+    edges: &HashMap<&'a ExpandedName, Vec<&'a ExpandedName>>,
+    code: &'static str,
+    what: &str,
+) -> XsltResult<()> {
+    let mut settled: HashSet<&ExpandedName> = HashSet::new();
+    let mut on_path: HashSet<&ExpandedName> = HashSet::new();
+    let mut stack: Vec<Reference<'a>> = Vec::new();
+    for root in roots {
+        stack.push(Reference::Enter(root));
+        while let Some(step) = stack.pop() {
+            match step {
+                Reference::Leave(name) => {
+                    on_path.remove(name);
+                    settled.insert(name);
+                }
+                Reference::Enter(name) => {
+                    if settled.contains(name) {
+                        continue;
+                    }
+                    if !on_path.insert(name) {
+                        return Err(XsltError::stat1c(
+                            code,
+                            format!("the {what} `{name}` references itself"),
+                        ));
+                    }
+                    stack.push(Reference::Leave(name));
+                    for next in edges.get(name).into_iter().flatten() {
+                        stack.push(Reference::Enter(next));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Collects the name and arity of every `xsl:function` the modules declare.
-fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<(ExpandedName, usize)>> {
-    let mut out = Vec::new();
+fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<FunctionSignature>> {
+    let mut out: Vec<FunctionSignature> = Vec::new();
     for module in modules {
         for (node, env) in &module.declarations {
             if xslt_local_name(node) != Some("function") {
                 continue;
             }
-            let Some(lexical) = attribute(node, "name") else {
+            // The name may be supplied by a shadow attribute — `_name="{$f}"` — which is
+            // expanded here exactly as the declaration itself expands it, so that a call
+            // written before the declaration resolves against the same name.
+            let Some(lexical) = env.shadowed_attribute(node, "name")? else {
                 continue;
             };
             let name = env.resolve_attribute_name(&lexical)?;
-            let arity = node
+            let parameters: Vec<NodeRef> = node
                 .children()
                 .into_iter()
                 .filter(|child| {
                     child.node_kind() == NodeKind::Element
                         && xslt_local_name(child) == Some("param")
                 })
-                .count();
-            if !out.iter().any(|entry| *entry == (name.clone(), arity)) {
-                out.push((name, arity));
+                .collect();
+            let arity = parameters.len();
+            if out
+                .iter()
+                .any(|entry| entry.name == name && entry.arity == arity)
+            {
+                continue;
             }
+            let declared = declared_signature(&parameters, node, env)?;
+            out.push(FunctionSignature {
+                name,
+                arity,
+                declared,
+            });
         }
     }
     Ok(out)
+}
+
+/// The parameter and result types an `xsl:function` declares, or `None` when one of them is a
+/// sequence type this processor does not recognize.
+///
+/// An absent `as` is `item()*` on both sides —
+/// [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions): "if the `as` attribute
+/// is omitted, the default is `item()*`" — so a function that declares nothing still publishes a
+/// signature, and `local:f#1 instance of function(item()*) as item()*` holds for it.
+fn declared_signature(
+    parameters: &[NodeRef],
+    function: &NodeRef,
+    env: &StaticEnv,
+) -> XsltResult<Option<(Vec<SequenceType>, SequenceType)>> {
+    let mut types = Vec::with_capacity(parameters.len());
+    for parameter in parameters {
+        match declared_type(parameter, env)? {
+            Some(declared) => types.push(declared),
+            None => return Ok(None),
+        }
+    }
+    Ok(declared_type(function, env)?.map(|result| (types, result)))
+}
+
+/// The type one `as` attribute denotes, `item()*` when there is none, and `None` when the text
+/// is a sequence type naming something unrecognized.
+fn declared_type(element: &NodeRef, env: &StaticEnv) -> XsltResult<Option<SequenceType>> {
+    let Some(text) = env.shadowed_attribute(element, "as")? else {
+        return Ok(Some(crate::typing::RequiredType::any_sequence()));
+    };
+    Ok(crate::typing::RequiredType::compile(env, &text)?
+        .sequence_type()
+        .cloned())
 }
 
 /// The document element of `root`, which may itself already be an element.
@@ -852,6 +1186,20 @@ pub(crate) fn xslt_local_name(element: &NodeRef) -> Option<&'static str> {
         return None;
     }
     crate::names::xslt_element(name.local_name())
+}
+
+/// Whether `text` is made up entirely of the characters
+/// [XML 1.0 §2.3](https://www.w3.org/TR/xml/#sec-common-syn) calls white space.
+///
+/// This is deliberately not `str::trim().is_empty()`. Rust trims the Unicode `White_Space`
+/// property, which is a strictly larger set: it counts U+00A0 NO-BREAK SPACE, the ideographic
+/// space and the whole run of typographic spaces. XML recognizes only #x20, #x9, #xD and #xA, so
+/// a stylesheet that writes `&#xa0;` as the content of an element is writing *text*, and
+/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stripping-whitespace) — which strips only
+/// "whitespace text nodes" — must keep it.
+pub(crate) fn is_xml_whitespace(text: &str) -> bool {
+    text.chars()
+        .all(|character| matches!(character, '\u{20}' | '\u{9}' | '\u{d}' | '\u{a}'))
 }
 
 /// The value of an unprefixed attribute.
@@ -891,6 +1239,14 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
             )
         })
         .collect();
+    // The namespace axis reports every binding *in scope* for the element, so a prefix the
+    // parent had and this element does not was undeclared here — `xmlns=""` for the default
+    // namespace (XML Namespaces 1.0 §6.2), `xmlns:p=""` for a prefixed one under 1.1. Removing
+    // it matters because an unprefixed `name` attribute expands against the default namespace in
+    // scope where it is written: `namespace-3109` writes `<xsl:element name="foo" xmlns=""/>`
+    // under a module whose default namespace is `http://testguys.com/` and wants `foo` in no
+    // namespace at all.
+    env.undeclare_namespaces_absent_from(bindings.iter().map(|(prefix, _)| prefix.as_deref()));
     env.declare_namespaces(
         bindings
             .iter()
@@ -899,22 +1255,44 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
     // XSLT 3.0 §3.9: the effective version comes from the `[xsl:]version` attribute, "excluding
     // the version attribute on an xsl:output element", whose value names a version of the
     // *output method* and has nothing to do with the XSLT language level.
-    if let Some(version) = attribute(element, "version")
-        .filter(|_| is_xslt(element) && xslt_local_name(element) != Some("output"))
-    {
+    //
+    // Each of the settings read here is a no-namespace attribute of an XSLT element whenever the
+    // element is one, so §3.14.2's shadow spelling reaches all of them: `shadow-003` writes
+    // `_version="{system-property('xsl:version')}"` on the module element and `shadow-006` writes
+    // `_xpath-default-namespace="{$ONE}"` on a template. The `xsl:`-prefixed spelling a *literal
+    // result element* uses is not shadowable — §3.14.2 excludes attributes in a namespace — so
+    // that one is read as written.
+    let version = match env.shadowed_attribute(element, "version")? {
+        Some(version) if is_xslt(element) && xslt_local_name(element) != Some("output") => {
+            Some(version)
+        }
+        _ => None,
+    };
+    if let Some(version) = version {
+        env::check_version_text(&version)?;
         env.set_version_text(&version);
     }
     if let Some(version) = xslt_attribute(element, "version") {
+        env::check_version_text(&version)?;
         env.set_version_text(&version);
     }
-    if let Some(uri) = attribute(element, "xpath-default-namespace")
-        .or_else(|| xslt_attribute(element, "xpath-default-namespace"))
-    {
+    // On an element that is not itself in the XSLT namespace the attribute has to be spelled
+    // `xsl:xpath-default-namespace`: an unprefixed one belongs to the literal result element and
+    // is copied to the result, saying nothing about the expressions written inside it.
+    // `xpath-default-namespace-0104` writes both spellings on two sibling result elements and
+    // expects only the second to select anything.
+    let default_namespace = match env.shadowed_attribute(element, "xpath-default-namespace")? {
+        Some(uri) if is_xslt(element) => Some(uri),
+        _ => xslt_attribute(element, "xpath-default-namespace"),
+    };
+    if let Some(uri) = default_namespace {
         env.set_default_element_namespace((!uri.is_empty()).then_some(uri));
     }
-    if let Some(collation) = attribute(element, "default-collation")
-        .or_else(|| xslt_attribute(element, "default-collation"))
-    {
+    let default_collation = match env.shadowed_attribute(element, "default-collation")? {
+        Some(collation) if is_xslt(element) => Some(collation),
+        _ => xslt_attribute(element, "default-collation"),
+    };
+    if let Some(collation) = default_collation {
         // XSLT 3.0 §5.4.4: the attribute holds a list of collation URIs and the first the
         // processor recognizes wins; it is `XTSE0125` if it recognizes none of them.
         let chosen = collation
@@ -928,16 +1306,29 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
         };
         env.set_default_collation(Some(chosen.to_owned()));
     }
-    if let Some(expand) = attribute(element, "expand-text")
-        .filter(|_| is_xslt(element))
-        .or_else(|| xslt_attribute(element, "expand-text"))
-    {
-        env.set_expand_text(matches!(expand.trim(), "yes" | "true" | "1"));
+    // The shadow spelling supplies a computed value; the plain one is read literally, because
+    // XSLT 3.0 §5.7 gives `[xsl:]expand-text` the value space of `xs:boolean` and not that of an
+    // attribute value template. `cvt-008` writes `expand-text="{$yesOrNo}"` and `cvt-009` writes
+    // `expand-text="TRUE"`, and both are `XTSE0020` rather than a silent "no".
+    let expand = match env.shadowed_attribute(element, "expand-text")? {
+        Some(expand) if is_xslt(element) => Some(expand),
+        _ => xslt_attribute(element, "expand-text"),
+    };
+    if let Some(expand) = expand {
+        let trimmed = expand.trim();
+        let Some(expands) = crate::validate::boolean_value(trimmed) else {
+            return Err(XsltError::stat1c(
+                "XTSE0020",
+                format!("`{trimmed}` is not a value for the `expand-text` attribute"),
+            ));
+        };
+        env.set_expand_text(expands);
     }
-    if let Some(mode) = attribute(element, "default-mode")
-        .filter(|_| is_xslt(element))
-        .or_else(|| xslt_attribute(element, "default-mode"))
-    {
+    let default_mode = match env.shadowed_attribute(element, "default-mode")? {
+        Some(mode) if is_xslt(element) => Some(mode),
+        _ => xslt_attribute(element, "default-mode"),
+    };
+    if let Some(mode) = default_mode {
         let trimmed = mode.trim();
         env.set_default_mode(match trimmed {
             "#unnamed" | "#default" => None,
@@ -950,7 +1341,12 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
             .then(|| attribute.string_value())
     });
     if let Some(base) = base {
-        env.set_base_uri(Some(base));
+        // XML Base §3 applies RFC 3986 §5.1.1 to the attribute itself: an `xml:base` that is a
+        // relative reference is resolved against the base URI already in scope, so
+        // `xml:base="Z/../Z"` under `.../d/e/` names `.../d/e/Z`. `resolve-uri-022` reads the
+        // result back out with `static-base-uri()`.
+        let resolved = crate::resolve::resolve_uri(&base, env.base_uri());
+        env.set_base_uri(Some(resolved));
     } else if env.base_uri().is_none()
         && let Some(uri) = element.base_uri()
     {

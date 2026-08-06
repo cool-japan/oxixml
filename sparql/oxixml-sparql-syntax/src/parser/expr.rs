@@ -36,8 +36,16 @@ impl Parser<'_> {
         e
     }
 
+    /// `ConditionalOrExpression ::= ConditionalAndExpression ( '||' ConditionalAndExpression )*`
+    ///
+    /// A flat chain of `n + 1` `||`-joined operands folds into a tree `n` levels deep (`Or(Or(Or(
+    /// a, b), c), d)`, …), so — exactly like a genuinely nested construct — each additional level
+    /// charges [`Parser::enter_recursion`] before it is parsed. See
+    /// [`Parser::leave_recursion_by`] for why the charge happens before, not after, and why it is
+    /// released once for the whole chain rather than per element.
     fn conditional_or_expression(&mut self) -> R<Expression> {
         let mut e = self.conditional_and_expression()?;
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -46,14 +54,29 @@ impl Parser<'_> {
                 break;
             }
             self.ws();
-            let r = self.conditional_and_expression()?;
-            e = Expression::Or(Box::new(e), Box::new(r));
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.conditional_and_expression() {
+                Ok(r) => e = Expression::Or(Box::new(e), Box::new(r)),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
+            }
         }
+        self.leave_recursion_by(charged);
         Ok(e)
     }
 
+    /// `ConditionalAndExpression ::= ValueLogical ( '&&' ValueLogical )*`
+    ///
+    /// See [`Parser::conditional_or_expression`]: the same left-deep fold, charged the same way.
     fn conditional_and_expression(&mut self) -> R<Expression> {
         let mut e = self.value_logical()?;
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -62,9 +85,20 @@ impl Parser<'_> {
                 break;
             }
             self.ws();
-            let r = self.value_logical()?;
-            e = Expression::And(Box::new(e), Box::new(r));
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.value_logical() {
+                Ok(r) => e = Expression::And(Box::new(e), Box::new(r)),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
+            }
         }
+        self.leave_recursion_by(charged);
         Ok(e)
     }
 
@@ -137,45 +171,75 @@ impl Parser<'_> {
         Ok(a)
     }
 
+    /// `AdditiveExpression ::= MultiplicativeExpression ( '+' MultiplicativeExpression | '-'
+    /// MultiplicativeExpression | … )*`
+    ///
+    /// See [`Parser::conditional_or_expression`]: the same left-deep fold, charged the same way.
     fn additive_expression(&mut self) -> R<Expression> {
         let mut e = self.multiplicative_expression()?;
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
-            if self.try_str("+") {
-                self.ws();
-                let r = self.multiplicative_expression()?;
-                e = Expression::FunctionCall(sparql::ADD, vec![e, r]);
+            let name = if self.try_str("+") {
+                sparql::ADD
             } else if self.try_str("-") {
-                self.ws();
-                let r = self.multiplicative_expression()?;
-                e = Expression::FunctionCall(sparql::SUBTRACT, vec![e, r]);
+                sparql::SUBTRACT
             } else {
                 self.pos = save;
                 break;
+            };
+            self.ws();
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.multiplicative_expression() {
+                Ok(r) => e = Expression::FunctionCall(name, vec![e, r]),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
             }
         }
+        self.leave_recursion_by(charged);
         Ok(e)
     }
 
+    /// `MultiplicativeExpression ::= UnaryExpression ( '*' UnaryExpression | '/'
+    /// UnaryExpression | … )*`
+    ///
+    /// See [`Parser::conditional_or_expression`]: the same left-deep fold, charged the same way.
     fn multiplicative_expression(&mut self) -> R<Expression> {
         let mut e = self.unary_expression()?;
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
-            if self.try_str("*") {
-                self.ws();
-                let r = self.unary_expression()?;
-                e = Expression::FunctionCall(sparql::MULTIPLY, vec![e, r]);
+            let name = if self.try_str("*") {
+                sparql::MULTIPLY
             } else if self.try_str("/") {
-                self.ws();
-                let r = self.unary_expression()?;
-                e = Expression::FunctionCall(sparql::DIVIDE, vec![e, r]);
+                sparql::DIVIDE
             } else {
                 self.pos = save;
                 break;
+            };
+            self.ws();
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.unary_expression() {
+                Ok(r) => e = Expression::FunctionCall(name, vec![e, r]),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
             }
         }
+        self.leave_recursion_by(charged);
         Ok(e)
     }
 

@@ -83,6 +83,13 @@ where
     #[cfg(not(feature = "overlapped-lists"))]
     pub(crate) peek: Option<DeEvent<'de>>,
 
+    /// One-event lookahead past [`Self::peek`]. Filled only by [`Self::peek_second()`]
+    /// and drained by [`Self::next()`], which shifts it into [`Self::peek`]. It stays
+    /// `None` on every code path that does not consult a second event, so ordinary
+    /// deserialization behaves exactly as if this slot did not exist.
+    #[cfg(not(feature = "overlapped-lists"))]
+    pub(crate) peek2: Option<DeEvent<'de>>,
+
     /// Buffer to store attribute name as a field name exposed to serde consumers
     pub(crate) key_buf: String,
 }
@@ -111,6 +118,8 @@ where
 
             #[cfg(not(feature = "overlapped-lists"))]
             peek: None,
+            #[cfg(not(feature = "overlapped-lists"))]
+            peek2: None,
 
             key_buf: String::new(),
         }
@@ -248,6 +257,33 @@ where
         }
     }
 
+    /// Returns the event immediately after the one reported by [`Self::peek()`],
+    /// consuming neither. Returns `None` only if the input ends before a second
+    /// event exists. Used to resolve element shapes that a single event leaves
+    /// ambiguous (a text-only `<tag>text</tag>` versus mixed or nested content).
+    #[cfg(feature = "overlapped-lists")]
+    pub(crate) fn peek_second(&mut self) -> Result<Option<&DeEvent<'de>>, DeError> {
+        while self.read.len() < 2 {
+            let event = self.reader.next()?;
+            let reached_eof = matches!(event, DeEvent::Eof);
+            self.read.push_back(event);
+            if reached_eof {
+                break;
+            }
+        }
+        Ok(self.read.get(1))
+    }
+    #[cfg(not(feature = "overlapped-lists"))]
+    pub(crate) fn peek_second(&mut self) -> Result<Option<&DeEvent<'de>>, DeError> {
+        if self.peek.is_none() {
+            self.peek = Some(self.reader.next()?);
+        }
+        if self.peek2.is_none() {
+            self.peek2 = Some(self.reader.next()?);
+        }
+        Ok(self.peek2.as_ref())
+    }
+
     #[inline]
     pub(crate) fn last_peeked(&self) -> &DeEvent<'de> {
         #[cfg(feature = "overlapped-lists")]
@@ -272,6 +308,8 @@ where
         }
         #[cfg(not(feature = "overlapped-lists"))]
         if let Some(e) = self.peek.take() {
+            // Keep the lookahead contiguous: the second slot becomes the first.
+            self.peek = self.peek2.take();
             return Ok(e);
         }
         self.reader.next()
@@ -395,9 +433,11 @@ where
     /// |Event             |XML                        |Handling
     /// |------------------|---------------------------|----------------------------------------
     /// |[`DeEvent::Start`]|`<tag>...</tag>`           |if `allow_start == true`, result determined by the second table, otherwise emits [`UnexpectedStart("tag")`](DeError::UnexpectedStart)
-    /// |[`DeEvent::End`]  |`</any-tag>`               |This is impossible situation, the method will panic if it happens
+    /// |[`DeEvent::End`]  |`</any-tag>`               |Normally impossible, the reader guarantees tags are balanced; reachable only when [`Config::allow_unmatched_ends`] is set, in which case emits [`InvalidXml`](DeError::InvalidXml) wrapping [`UnmatchedEndTag`](crate::errors::IllFormedError::UnmatchedEndTag)
     /// |[`DeEvent::Text`] |`text content` or `<![CDATA[cdata content]]>` (probably mixed)|Returns event content unchanged
     /// |[`DeEvent::Eof`]  |                           |Emits [`UnexpectedEof`](DeError::UnexpectedEof)
+    ///
+    /// [`Config::allow_unmatched_ends`]: crate::reader::Config::allow_unmatched_ends
     ///
     /// Second event, consumed if [`DeEvent::Start`] was received and `allow_start == true`:
     ///
@@ -417,11 +457,14 @@ where
             // allow one nested level
             // Reached by trivial::{...}::{field, field_nested, field_tag_after, field_tag_before, nested, tag_after, tag_before, wrapped}
             DeEvent::Start(e) if allow_start => self.read_text(e.name()),
-            // TODO: not reached by any tests
+            // Reached by `value_field_rejects_nested_element` in tests/serde-de.rs:
+            // a `$value`-typed primitive field whose position in the document holds
+            // a nested element instead of text.
             DeEvent::Start(e) => Err(DeError::UnexpectedStart(e.name().as_ref().to_owned())),
-            // SAFETY: The reader is guaranteed that we don't have unmatched tags
-            // If we here, then our deserializer has a bug
-            DeEvent::End(e) => unreachable!("{:?}", e),
+            // Only reachable when `Config::allow_unmatched_ends` lets the reader emit
+            // an `End` with no matching `Start` anywhere in the document; report it the
+            // same way the reader itself would if that option were off.
+            DeEvent::End(e) => Err(Error::unmatched_end(e.name(), self.reader.decoder()).into()),
             // Reached by trivial::{empty_doc, only_comment}
             DeEvent::Eof => Err(DeError::UnexpectedEof),
         }
@@ -740,9 +783,9 @@ where
         self.skip_whitespaces()?;
         match self.next()? {
             DeEvent::Start(e) => visitor.visit_map(ElementMapAccess::new(self, e, fields)),
-            // SAFETY: The reader is guaranteed that we don't have unmatched tags
-            // If we here, then our deserializer has a bug
-            DeEvent::End(e) => unreachable!("{:?}", e),
+            // Normally impossible, the reader guarantees tags are balanced; reachable
+            // only when `Config::allow_unmatched_ends` lets a stray closing tag through.
+            DeEvent::End(e) => Err(Error::unmatched_end(e.name(), self.reader.decoder()).into()),
             // Deserializer methods are only hints, if deserializer could not satisfy
             // request, it should return the data that it has. It is responsibility
             // of a Visitor to return an error if it does not understand the data
@@ -768,9 +811,11 @@ where
     /// |Event             |XML                        |Handling
     /// |------------------|---------------------------|-------------------------------------------
     /// |[`DeEvent::Start`]|`<tag>...</tag>`           |Calls `visitor.visit_unit()`, consumes all events up to and including corresponding `End` event
-    /// |[`DeEvent::End`]  |`</tag>`                   |This is impossible situation, the method will panic if it happens
+    /// |[`DeEvent::End`]  |`</tag>`                   |Normally impossible, the reader guarantees tags are balanced; reachable only when [`Config::allow_unmatched_ends`] is set, in which case emits [`InvalidXml`](DeError::InvalidXml) wrapping [`UnmatchedEndTag`](crate::errors::IllFormedError::UnmatchedEndTag)
     /// |[`DeEvent::Text`] |`text content` or `<![CDATA[cdata content]]>` (probably mixed)|Calls `visitor.visit_unit()`. The content is ignored
     /// |[`DeEvent::Eof`]  |                           |Emits [`UnexpectedEof`](DeError::UnexpectedEof)
+    ///
+    /// [`Config::allow_unmatched_ends`]: crate::reader::Config::allow_unmatched_ends
     fn deserialize_unit<V>(self, visitor: V) -> Result<V::Value, DeError>
     where
         V: Visitor<'de>,
@@ -781,9 +826,9 @@ where
                 visitor.visit_unit()
             }
             DeEvent::Text(_) => visitor.visit_unit(),
-            // SAFETY: The reader is guaranteed that we don't have unmatched tags
-            // If we here, then our deserializer has a bug
-            DeEvent::End(e) => unreachable!("{:?}", e),
+            // Normally impossible, the reader guarantees tags are balanced; reachable
+            // only when `Config::allow_unmatched_ends` lets a stray closing tag through.
+            DeEvent::End(e) => Err(Error::unmatched_end(e.name(), self.reader.decoder()).into()),
             DeEvent::Eof => Err(DeError::UnexpectedEof),
         }
     }

@@ -2,6 +2,8 @@
 //! and turning them into the component model.
 
 mod checks;
+mod document;
+mod licensing;
 mod particles;
 mod restriction;
 mod subsume;
@@ -70,10 +72,17 @@ pub(crate) struct Source {
 /// establishes.
 #[derive(Debug, Clone)]
 pub(crate) struct DocInfo {
+    /// Where the document sits in [`Compiler::docs`], so that a component
+    /// reached through it can record a [`Source`] pointing back at it.
+    pub index: usize,
     pub uri: String,
     pub doc: Rc<Document>,
     pub root: NodeId,
     pub target_namespace: Option<String>,
+    /// Which namespaces this document may name in a `QName` reference — see
+    /// [`licensing`]. Shared rather than copied, because [`Compiler::info`]
+    /// clones a whole `DocInfo` for every component it builds.
+    pub licence: Rc<licensing::Licence>,
     /// Set when the document was pulled in by a *chameleon* include: it has no
     /// `targetNamespace` of its own, so unqualified references inside it name
     /// components of the including namespace.
@@ -110,6 +119,11 @@ pub struct SchemaSet {
     resolver: Box<dyn SchemaResolver>,
     docs: Vec<DocInfo>,
     seen: HashSet<String>,
+    /// The text of every schema document taken in so far, paired with the
+    /// namespace a *chameleon* include would absorb it into, so that a second
+    /// `xs:import` reaching the same document under a different spelling of
+    /// its location is recognised as the document it already has.
+    contents: HashSet<(Option<String>, String)>,
     inline_count: usize,
     /// Where every `xs:include`, `xs:redefine` and `xs:override` resolved to,
     /// keyed by the document it is written in and the element itself. The
@@ -125,6 +139,43 @@ impl Default for SchemaSet {
 }
 
 impl SchemaSet {
+    /// How deeply the elements of a schema document may nest before assembly
+    /// refuses to read it.
+    ///
+    /// Everything that reads a schema document — conditional inclusion, the
+    /// schema representation constraints, the particle and type builders —
+    /// walks its element tree by recursion, so an arbitrarily deep document
+    /// would otherwise consume an arbitrary amount of stack and abort the
+    /// process. Checking the depth once, as the document is taken in, bounds
+    /// every one of those walks at the door; a document that nests deeper is
+    /// reported as a `src-max-depth` error like any other malformed one.
+    ///
+    /// The ceiling is far beyond what a schema document written by hand or by a
+    /// tool reaches — the deepest in the W3C XML Schema Test Suite nests
+    /// sixteen elements — and is deliberately the same as the one instance
+    /// assessment observes,
+    /// [`validate::MAX_DEPTH`](crate::validate::MAX_DEPTH).
+    pub const MAX_DEPTH: usize = 256;
+
+    /// How long a chain of named definitions may get before assembly refuses to
+    /// follow it.
+    ///
+    /// A type whose base is a type whose base is a type, or a model group
+    /// referring to a model group referring to a model group, is built by
+    /// recursion: one turn for each link. A *cycle* among them is already
+    /// caught — the component half-built when the chain comes back to it is
+    /// still marked as being built — but a chain is perfectly legal and as long
+    /// as the document cares to make it, and 20 000 `xs:group` definitions fit
+    /// comfortably in a megabyte.
+    ///
+    /// The ceiling is half of [`MAX_DEPTH`](Self::MAX_DEPTH) because a link
+    /// costs far more stack than an element of the document tree does: each one
+    /// carries a whole particle and the definition it is being read into, over
+    /// several frames, and an unoptimized build overflows an ordinary thread
+    /// stack somewhere under two hundred links. Schemas written to be read
+    /// nest a handful of links deep, so the ceiling is out of their way.
+    pub const MAX_DEFINITION_CHAIN: usize = Self::MAX_DEPTH / 2;
+
     /// A new, empty set targeting XML Schema 1.0 and resolving
     /// `schemaLocation`s against the file system.
     #[must_use]
@@ -134,6 +185,7 @@ impl SchemaSet {
             resolver: Box::new(FileSystemResolver::new()),
             docs: Vec::new(),
             seen: HashSet::new(),
+            contents: HashSet::new(),
             inline_count: 0,
             locations: HashMap::new(),
         }
@@ -177,7 +229,7 @@ impl SchemaSet {
                 format!("#inline{}", self.inline_count)
             }
         };
-        if let Some(index) = self.push_document(uri, text, None)? {
+        if let Some(index) = self.push_document(uri, text, None, false)? {
             self.load_references(index)?;
         }
         Ok(())
@@ -235,6 +287,7 @@ impl SchemaSet {
             element_source: HashMap::new(),
             element_state: HashMap::new(),
             attribute_source: HashMap::new(),
+            attribute_state: HashMap::new(),
             group_source: HashMap::new(),
             group_state: Vec::new(),
             attr_group_source: HashMap::new(),
@@ -246,6 +299,10 @@ impl SchemaSet {
             redefine_restrictions: Vec::new(),
             locations: self.locations,
             idc_ref_pending: Vec::new(),
+            chain_depth: 0,
+            attr_group_edges: Vec::new(),
+            current_attr_group: None,
+            pending_element_types: Vec::new(),
         };
         // The built-in components occupy the first slots of every arena and are
         // finished before assembly starts.
@@ -261,13 +318,62 @@ impl SchemaSet {
         uri: String,
         text: &str,
         chameleon_namespace: Option<String>,
+        deduplicate: bool,
     ) -> Result<Option<usize>, SchemaError> {
+        // A document reached a second time contributes nothing new, whichever
+        // of `xs:include`, `xs:import`, `xs:redefine` or `xs:override` led back
+        // to it, so the load simply stops here rather than going round again.
+        //
+        // Circularity is not by itself an error — `saxonData/Override/over023`
+        // is titled "A permissible circular `xs:override`" — and for the one
+        // shape where it might be, a circular `xs:redefine`, the test suite
+        // contradicts itself: `msData/schema/schU1` is a pair of documents that
+        // redefine each other and is expected **valid** (as a test the working
+        // group recorded as disputed, W3C bug 4135), while
+        // `ibmData/schema_invalid/S4_2_4/s4_2_4si01` is the same shape and is
+        // expected **invalid**. Closing the cycle silently answers the first
+        // and not the second; that is the trade, recorded here rather than
+        // hidden.
         if !self.seen.insert(uri.clone()) {
+            return Ok(None);
+        }
+        // §4.2.6.2: the `schemaLocation` of an `xs:import` is a *hint*, and a
+        // processor that already has the schema components the import asks for
+        // is free to ignore it. Two spellings of one location — `Schz012_b.xsd`
+        // beside `schZ012_b.xsd`, which name the same file on a case-folding
+        // file system — otherwise read the same document twice and collide with
+        // themselves over every global it declares
+        // (`msData/schema/schZ012_b`, `schZ012_c`). Identical text means
+        // identical `targetNamespace` and identical components, so the second
+        // reading contributes nothing; `xs:include`, `xs:redefine` and
+        // `xs:override` are left alone, since what they bring in depends on the
+        // document that names them rather than only on the text.
+        //
+        // The namespace a *chameleon* include would absorb the document into is
+        // part of the key, because the same text read into two namespaces is
+        // two different sets of components.
+        let known = !self
+            .contents
+            .insert((chameleon_namespace.clone(), text.to_owned()));
+        if deduplicate && known {
             return Ok(None);
         }
         let mut doc = oxixml_dom::build::parse_str(text).map_err(|error| {
             SchemaError::new("src-schema", format!("`{uri}` is not well-formed: {error}"))
         })?;
+        // The depth is checked before anything walks the tree, so that every
+        // recursion below this point is bounded by construction.
+        if let Some(root) = doc.document_element()
+            && nesting_exceeds(&doc, root, Self::MAX_DEPTH)
+        {
+            return Err(SchemaError::new(
+                "src-max-depth",
+                format!(
+                    "the elements of `{uri}` nest deeper than the maximum of {} elements",
+                    Self::MAX_DEPTH
+                ),
+            ));
+        }
         // Conditional inclusion runs before anything else looks at the
         // document: a guarded element that this version does not want must not
         // even be checked against the schema for schemas.
@@ -305,15 +411,23 @@ impl SchemaSet {
             None => DerivationSet::empty(),
         };
         crate::represent::check_document(&doc, root, self.version)?;
+        document::check(&doc, root)?;
         let element_form_qualified =
             attr_token(&doc, root, "elementFormDefault").as_deref() == Some("qualified");
         let attribute_form_qualified =
             attr_token(&doc, root, "attributeFormDefault").as_deref() == Some("qualified");
+        let licence = Rc::new(licensing::Licence::of(
+            &doc,
+            root,
+            target_namespace.as_deref(),
+        ));
         self.docs.push(DocInfo {
+            index: self.docs.len(),
             uri,
             doc: Rc::new(doc),
             root,
             target_namespace,
+            licence,
             chameleon,
             disabled,
             element_form_qualified,
@@ -375,7 +489,9 @@ impl SchemaSet {
                     self.locations
                         .insert((current, child), resolved.uri.clone());
                 }
-                if let Some(added) = self.push_document(resolved.uri, &resolved.text, chameleon)? {
+                if let Some(added) =
+                    self.push_document(resolved.uri, &resolved.text, chameleon, importing)?
+                {
                     // §4.2.3 *src-import.3.1/3.2*: what an `xs:import` finds
                     // must carry exactly the `namespace` the import names —
                     // and no `targetNamespace` at all when the import names
@@ -418,6 +534,35 @@ impl SchemaSet {
     }
 }
 
+/// The keys of a source map in identifier order — which, since identifiers are
+/// handed out as globals are registered, is document order.
+fn sorted_keys(sources: &HashMap<u32, Source>) -> Vec<u32> {
+    let mut keys: Vec<u32> = sources.keys().copied().collect();
+    keys.sort_unstable();
+    keys
+}
+
+/// Whether the element tree rooted at `root` nests deeper than `limit`.
+///
+/// Walked with an explicit stack, so that measuring a hostile document cannot
+/// itself do what the measurement is there to prevent, and stopped as soon as
+/// the answer is known rather than walking the whole tree for a depth nobody
+/// asked for.
+fn nesting_exceeds(doc: &Document, root: NodeId, limit: usize) -> bool {
+    let mut stack = vec![(root, 1usize)];
+    while let Some((node, depth)) = stack.pop() {
+        if depth > limit {
+            return true;
+        }
+        stack.extend(
+            doc.children(node)
+                .filter(|child| doc.kind(*child) == Some(oxixml_dom::NodeKind::Element))
+                .map(|child| (child, depth + 1)),
+        );
+    }
+    false
+}
+
 /// The assembly driver: owns the growing [`Schema`] and every component's
 /// source location.
 pub(crate) struct Compiler {
@@ -428,6 +573,7 @@ pub(crate) struct Compiler {
     pub element_source: HashMap<u32, Source>,
     pub element_state: HashMap<u32, BuildState>,
     pub attribute_source: HashMap<u32, Source>,
+    pub attribute_state: HashMap<u32, BuildState>,
     pub group_source: HashMap<u32, Source>,
     pub group_state: Vec<BuildState>,
     pub attr_group_source: HashMap<u32, Source>,
@@ -451,6 +597,17 @@ pub(crate) struct Compiler {
         crate::components::IdcCategory,
         String,
     )>,
+    /// How many named definitions are being built inside one another right
+    /// now — the length of the chain of `ref`s and `base`s that reached the
+    /// one currently in hand.
+    ///
+    /// A *cycle* is already caught by [`BuildState::Building`], but a chain is
+    /// perfectly legal and as long as the document cares to make it: a group
+    /// referring to a group referring to a group is built by recursion, one
+    /// turn per link, so a document holding tens of thousands of links would
+    /// exhaust the stack. The chain is therefore bounded like everything else
+    /// that reads a schema document, at [`SchemaSet::MAX_DEFINITION_CHAIN`].
+    pub chain_depth: usize,
     /// The components an `xs:override` has already replaced, as
     /// `(element type, expanded name)`.
     ///
@@ -462,6 +619,34 @@ pub(crate) struct Compiler {
     /// later one for the same component is discarded
     /// (`saxonData/Override/over009`, `over026.bad`).
     pub overridden: HashSet<(String, ExpandedName)>,
+    /// Direct references between attribute groups, as `(from, to)` pairs,
+    /// recorded while each group's definition is built. XSD 1.1 §3.6.6 permits
+    /// an attribute group to refer to itself directly or through a cycle; its
+    /// {attribute uses} are then the least fixed point over these edges, which
+    /// [`Compiler::close_attribute_group_cycles`] computes once every group has
+    /// been built, so a group reached only through the far side of a cycle still
+    /// contributes its attributes.
+    pub attr_group_edges: Vec<(AttrGroupId, AttrGroupId)>,
+    /// The attribute group whose definition is being built right now, so a
+    /// reference it makes can be recorded in [`Compiler::attr_group_edges`].
+    pub current_attr_group: Option<AttrGroupId>,
+    /// Anonymous type definitions written inside an element declaration whose
+    /// construction has been put off until every named component is built.
+    ///
+    /// An element declaration is a component in its own right: the model group
+    /// or type definition it is written inside reaches it, but what its *type*
+    /// is written in terms of belongs to the element, not to them. §3.8.6
+    /// *Model Group Correct* clause 2 forbids a group that contains itself
+    /// "within the {particles} of the group", and §3.4.6 *ct-props-correct*
+    /// clause 3 forbids a type reachable from itself by {base type
+    /// definition}s — neither of which a reference made from inside an element
+    /// declaration's own type takes part in. Building that type eagerly would
+    /// walk straight back into the definition still in hand and report a cycle
+    /// that is not there (`msData/additional/addB077`,
+    /// `msData/particles/particlesZ010`, `particlesEb041`). Naming the type
+    /// instead of writing it inline was always allowed for the same reason, so
+    /// deferring gives the inline spelling the behaviour the named one has.
+    pub pending_element_types: Vec<TypeId>,
 }
 
 impl Compiler {
@@ -469,30 +654,39 @@ impl Compiler {
         self.register_globals()?;
         self.register_redefinitions()?;
 
-        let type_ids: Vec<u32> = self.type_source.keys().copied().collect();
-        for raw in type_ids {
-            self.ensure_type(TypeId(raw))?;
-        }
-        let group_ids: Vec<u32> = self.group_source.keys().copied().collect();
-        for raw in group_ids {
-            self.ensure_group(GroupId(raw))?;
-        }
-        let attr_group_ids: Vec<u32> = self.attr_group_source.keys().copied().collect();
-        for raw in attr_group_ids {
+        // The sources are held in hash maps, whose iteration order varies from
+        // run to run. Components are built in identifier order — which is the
+        // order they were registered in, and so document order — so that a
+        // schema document with more than one thing wrong with it reports the
+        // *same* one every time. Whether assembly succeeds does not depend on
+        // the order; which of several errors it reports otherwise would.
+        // Attribute groups are built — and their XSD 1.1 reference cycles closed
+        // to a fixed point — before the complex types that reference them, so a
+        // type inlines a group's *complete* {attribute uses} rather than the
+        // partial set a group entered second in a cycle would otherwise hold.
+        // An attribute group depends only on simple types (an attribute cannot
+        // carry a complex type) and other attribute groups, so nothing it needs
+        // is left unbuilt by taking it first.
+        for raw in sorted_keys(&self.attr_group_source) {
             self.ensure_attribute_group(AttrGroupId(raw))?;
         }
-        let attribute_ids: Vec<u32> = self.attribute_source.keys().copied().collect();
-        for raw in attribute_ids {
+        self.close_attribute_group_cycles();
+        for raw in sorted_keys(&self.type_source) {
+            self.ensure_type(TypeId(raw))?;
+        }
+        for raw in sorted_keys(&self.group_source) {
+            self.ensure_group(GroupId(raw))?;
+        }
+        for raw in sorted_keys(&self.attribute_source) {
             self.build_global_attribute(AttributeId(raw))?;
         }
-        let element_ids: Vec<u32> = self.element_source.keys().copied().collect();
-        for raw in element_ids {
+        for raw in sorted_keys(&self.element_source) {
             self.build_global_element(ElementId(raw))?;
         }
-        let notation_ids: Vec<u32> = self.notation_source.keys().copied().collect();
-        for raw in notation_ids {
+        for raw in sorted_keys(&self.notation_source) {
             self.build_notation(NotationId(raw))?;
         }
+        self.build_deferred_element_types()?;
 
         self.resolve_keyrefs()?;
         self.resolve_value_constraints()?;
@@ -508,9 +702,75 @@ impl Compiler {
         self.docs[index].clone()
     }
 
+    /// Enters one more link of a chain of named definitions, refusing to go
+    /// past [`SchemaSet::MAX_DEFINITION_CHAIN`] of them.
+    ///
+    /// `what` names the kind of definition, for the message.
+    pub(crate) fn enter_definition(&mut self, what: &str) -> Result<(), SchemaError> {
+        if self.chain_depth >= SchemaSet::MAX_DEFINITION_CHAIN {
+            return Err(SchemaError::new(
+                "src-max-depth",
+                format!(
+                    "the chain of definitions reaching this {what} is longer than the maximum of \
+                     {} links",
+                    SchemaSet::MAX_DEFINITION_CHAIN
+                ),
+            ));
+        }
+        self.chain_depth += 1;
+        Ok(())
+    }
+
+    /// Leaves the link [`Compiler::enter_definition`] entered.
+    ///
+    /// Called on the way out whether the definition was built or not, so that
+    /// one failure cannot leave the count permanently raised.
+    pub(crate) fn leave_definition(&mut self) {
+        self.chain_depth = self.chain_depth.saturating_sub(1);
+    }
+
     /// Resolves a `QName` reference written at `node` in document `index`,
-    /// honouring both chameleon inclusion and a `redefine` self-reference.
+    /// honouring both chameleon inclusion and a `redefine` self-reference, and
+    /// refusing a namespace the referring document was never licensed to name.
+    ///
+    /// # Errors
+    ///
+    /// Reports `src-resolve` when the `QName` does not resolve at all, and
+    /// when it resolves into a namespace the document neither declares as its
+    /// target namespace nor imports ([`licensing`]).
     pub(crate) fn reference(
+        &self,
+        info: &DocInfo,
+        node: NodeId,
+        value: &str,
+        redefine: Option<&Redefine>,
+        kind: RedefineKind,
+    ) -> Result<ExpandedName, SchemaError> {
+        let name = self.unchecked_reference(info, node, value, redefine, kind)?;
+        // A `redefine` self-reference is remapped to a hidden name in the very
+        // same namespace, so checking the licence after the remapping asks the
+        // same question as checking it before.
+        if !info.licence.allows(name.namespace()) {
+            return Err(SchemaError::new(
+                "src-resolve",
+                licensing::message(name.namespace(), &info.uri),
+            )
+            .at(node_path(&info.doc, node)));
+        }
+        Ok(name)
+    }
+
+    /// Resolves a `QName` reference **without** the licence check.
+    ///
+    /// Two places only compare a resolved name against another rather than
+    /// looking a component up, and both belong to
+    /// `check_redefinition_shape`: the search for the self-reference that
+    /// makes a redefinition well-formed. A
+    /// name written there that no document may name is not a use of a foreign
+    /// component; it simply is not the self-reference being looked for, and
+    /// reporting it as an unlicensed reference would replace the
+    /// `src-redefine` diagnosis the reader wants with an unrelated one.
+    pub(crate) fn unchecked_reference(
         &self,
         info: &DocInfo,
         node: NodeId,
@@ -756,12 +1016,25 @@ impl Compiler {
     ) -> Result<AttrGroupId, SchemaError> {
         let doc = Rc::clone(&info.doc);
         let name = self.global_name(info, &doc, node)?;
-        if redefine.is_none() && self.schema.global_attribute_groups.contains_key(&name) {
-            return Err(SchemaError::new(
-                "sch-props-correct.2",
-                format!("the attribute group `{name}` is defined more than once"),
-            )
-            .at(node_path(&doc, node)));
+        if redefine.is_none()
+            && let Some(existing) = self.schema.global_attribute_groups.get(&name).copied()
+        {
+            // A schema may supply its own definitions for the XML namespace,
+            // whose components — `xml:lang`, `xml:space`, `xml:base`, `xml:id`
+            // and the `xml:specialAttrs` group — this crate provides out of the
+            // box so that a schema referring to them need not import anything.
+            // Those built-ins have no source document, and a real declaration
+            // replaces them rather than colliding with them
+            // (`msData/additional/addB187`, `addB188`, where the user's schema
+            // for the XML namespace adds `xml:blah` to `xml:specialAttrs`).
+            // `register_attribute` says the same thing about the attributes.
+            if self.attr_group_source.contains_key(&existing.0) {
+                return Err(SchemaError::new(
+                    "sch-props-correct.2",
+                    format!("the attribute group `{name}` is defined more than once"),
+                )
+                .at(node_path(&doc, node)));
+            }
         }
         let id = AttrGroupId(self.next_index(self.schema.attribute_groups.len())?);
         self.schema.attribute_groups.push(AttributeGroupDefinition {
@@ -814,11 +1087,76 @@ impl Compiler {
         Ok(())
     }
 
+    /// The order [`register_redefinitions`](Self::register_redefinitions)
+    /// visits the documents in.
+    ///
+    /// §4.2.2 gives an `xs:redefine` the components of *the document its
+    /// `schemaLocation` names*, so when redefinitions are chained — a document
+    /// redefining a document that itself redefines a third — each level must
+    /// see the level below it already redefined. Load order is the opposite of
+    /// that: the outermost document is read first and the document it names
+    /// second, so processing in load order would give the outer redefinition
+    /// the *original* component and the inner one the outer's replacement, and
+    /// the chain would come out inside-out
+    /// (`msData/simpleType/stZ033`, `stZ034`, where three documents redefine
+    /// one enumeration in turn).
+    ///
+    /// The visit order is therefore a topological sort over the `xs:redefine`
+    /// edges, so that a redefined document is always visited before the
+    /// document redefining it, with ties broken by load order so that
+    /// everything else is visited exactly as before. A cycle among redefines
+    /// leaves its documents unordered, and they are appended in load order
+    /// rather than dropped.
+    ///
+    /// `xs:override` is deliberately not an edge here: §F.2 clause 4.1 wants
+    /// the *outer* override applied first, which is what load order already
+    /// gives.
+    fn redefinition_order(&self) -> Vec<usize> {
+        let count = self.docs.len();
+        let mut by_uri: HashMap<&str, usize> = HashMap::new();
+        for (index, info) in self.docs.iter().enumerate() {
+            by_uri.entry(info.uri.as_str()).or_insert(index);
+        }
+        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); count];
+        let mut waiting = vec![0_usize; count];
+        for ((source, node), uri) in &self.locations {
+            let Some(&target) = by_uri.get(uri.as_str()) else {
+                continue;
+            };
+            if target == *source || *source >= count {
+                continue;
+            }
+            let info = &self.docs[*source];
+            if xsd_name(&info.doc, *node) != Some("redefine") {
+                continue;
+            }
+            successors[target].push(*source);
+            waiting[*source] += 1;
+        }
+        let mut ready: Vec<usize> = (0..count).filter(|index| waiting[*index] == 0).collect();
+        let mut order = Vec::with_capacity(count);
+        while !ready.is_empty() {
+            ready.sort_unstable();
+            let next = ready.remove(0);
+            order.push(next);
+            for successor in successors[next].clone() {
+                waiting[successor] -= 1;
+                if waiting[successor] == 0 {
+                    ready.push(successor);
+                }
+            }
+        }
+        // Whatever a cycle left behind, in load order.
+        let leftover: Vec<usize> = (0..count).filter(|index| !order.contains(index)).collect();
+        order.extend(leftover);
+        order
+    }
+
     /// Processes `xs:redefine` (and, in 1.1, `xs:override`) once every ordinary
     /// global name is registered: the original component is re-registered under
     /// a hidden name so that the redefinition can refer to it as its base.
     fn register_redefinitions(&mut self) -> Result<(), SchemaError> {
-        for index in 0..self.docs.len() {
+        for index in self.redefinition_order() {
             let info = self.info(index);
             if info.disabled {
                 continue;
@@ -1052,7 +1390,8 @@ impl Compiler {
                     .at(node_path(&doc, node)));
                 };
                 let base = attr(&doc, derivation, "base").unwrap_or_default();
-                let resolved = self.reference(info, derivation, base, None, RedefineKind::Type)?;
+                let resolved =
+                    self.unchecked_reference(info, derivation, base, None, RedefineKind::Type)?;
                 if resolved != name {
                     return Err(SchemaError::new(
                         "src-redefine.5",
@@ -1076,7 +1415,7 @@ impl Compiler {
                     let Some(text) = attr(&doc, reference, "ref") else {
                         continue;
                     };
-                    if self.reference(info, reference, text, None, kind)? != name {
+                    if self.unchecked_reference(info, reference, text, None, kind)? != name {
                         continue;
                     }
                     count += 1;
@@ -1275,6 +1614,44 @@ impl Compiler {
         });
         self.type_state.push(BuildState::Built);
         id
+    }
+
+    /// Reserves an identifier for the anonymous type written at `node` inside
+    /// an element declaration, and puts its construction off until every named
+    /// component is built — see [`Compiler::pending_element_types`].
+    ///
+    /// The identifier is usable straight away: the element declaration keeps
+    /// it as its {type definition}, and everything that looks the type up does
+    /// so once assembly is over.
+    pub(crate) fn defer_element_type(
+        &mut self,
+        info: &DocInfo,
+        node: NodeId,
+        redefine: Option<&Redefine>,
+    ) -> TypeId {
+        let id = self.push_type_stub(None);
+        self.type_state[id.index()] = BuildState::NotBuilt;
+        self.type_source.insert(
+            id.0,
+            Source {
+                doc: info.index,
+                node,
+                redefine: redefine.cloned(),
+            },
+        );
+        self.pending_element_types.push(id);
+        id
+    }
+
+    /// Builds every type [`Compiler::defer_element_type`] put off, including
+    /// the ones deferred while building them.
+    fn build_deferred_element_types(&mut self) -> Result<(), SchemaError> {
+        while !self.pending_element_types.is_empty() {
+            for id in std::mem::take(&mut self.pending_element_types) {
+                self.ensure_type(id)?;
+            }
+        }
+        Ok(())
     }
 
     fn next_index(&self, length: usize) -> Result<u32, SchemaError> {

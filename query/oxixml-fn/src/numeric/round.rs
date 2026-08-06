@@ -6,7 +6,7 @@
 //! `xs:short`), `xs:decimal` in, `xs:decimal` out, and likewise for `xs:float` and `xs:double`.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
-use oxixml_infoset::{AtomicData, AtomicType, AtomicValue};
+use oxixml_infoset::{AtomicData, AtomicType, AtomicValue, BigDecimal};
 use oxixml_xsd::{Decimal, Double, Float, Integer};
 
 /// The largest scale factor an `xs:decimal` can be shifted by in one step: the type carries
@@ -34,6 +34,8 @@ fn result_type(data: &AtomicData) -> Option<AtomicType> {
         AtomicData::Decimal(_) => AtomicType::Decimal,
         AtomicData::Float(_) => AtomicType::Float,
         AtomicData::Double(_) => AtomicType::Double,
+        _ if data.as_big_integer().is_some() => AtomicType::Integer,
+        _ if data.as_big_decimal().is_some() => AtomicType::Decimal,
         _ => return None,
     })
 }
@@ -67,7 +69,15 @@ pub fn abs(value: &AtomicValue) -> FnResult<AtomicValue> {
         }
         AtomicData::Float(number) => AtomicData::Float(number.abs()),
         AtomicData::Double(number) => AtomicData::Double(number.abs()),
-        _ => return Err(not_numeric(value, "fn:abs")),
+        other => {
+            if let Some(number) = other.as_big_integer() {
+                AtomicData::from_big_integer(number.abs())
+            } else if let Some(number) = other.as_big_decimal() {
+                AtomicData::from_big_decimal(number.abs())
+            } else {
+                return Err(not_numeric(value, "fn:abs"));
+            }
+        }
     };
     relabel(&data)
 }
@@ -98,7 +108,17 @@ pub fn ceiling(value: &AtomicValue) -> FnResult<AtomicValue> {
         ),
         AtomicData::Float(number) => AtomicData::Float(number.ceil()),
         AtomicData::Double(number) => AtomicData::Double(number.ceil()),
-        _ => return Err(not_numeric(value, "fn:ceiling")),
+        other => {
+            if let Some(number) = other.as_big_integer() {
+                AtomicData::from_big_integer(number.clone())
+            } else if let Some(number) = other.as_big_decimal() {
+                AtomicData::from_big_decimal(
+                    number.ceiling().ok_or_else(|| overflow("fn:ceiling"))?,
+                )
+            } else {
+                return Err(not_numeric(value, "fn:ceiling"));
+            }
+        }
     };
     relabel(&data)
 }
@@ -127,7 +147,15 @@ pub fn floor(value: &AtomicValue) -> FnResult<AtomicValue> {
         }
         AtomicData::Float(number) => AtomicData::Float(number.floor()),
         AtomicData::Double(number) => AtomicData::Double(number.floor()),
-        _ => return Err(not_numeric(value, "fn:floor")),
+        other => {
+            if let Some(number) = other.as_big_integer() {
+                AtomicData::from_big_integer(number.clone())
+            } else if let Some(number) = other.as_big_decimal() {
+                AtomicData::from_big_decimal(number.floor().ok_or_else(|| overflow("fn:floor"))?)
+            } else {
+                return Err(not_numeric(value, "fn:floor"));
+            }
+        }
     };
     relabel(&data)
 }
@@ -212,7 +240,24 @@ fn rounded(value: &AtomicValue, precision: i32, tie: Tie, what: &str) -> FnResul
         AtomicData::Double(number) => {
             AtomicData::Double(Double::from(round_f64(f64::from(*number), precision, tie)))
         }
-        _ => return Err(not_numeric(value, what)),
+        other => {
+            let half_to_even = matches!(tie, Tie::TowardsEven);
+            if let Some(number) = other.as_big_integer() {
+                let rounded = BigDecimal::from_big_integer(number.clone())
+                    .round(precision, half_to_even)
+                    .and_then(|value| value.truncate())
+                    .ok_or_else(|| overflow(what))?;
+                AtomicData::from_big_integer(rounded)
+            } else if let Some(number) = other.as_big_decimal() {
+                AtomicData::from_big_decimal(
+                    number
+                        .round(precision, half_to_even)
+                        .ok_or_else(|| overflow(what))?,
+                )
+            } else {
+                return Err(not_numeric(value, what));
+            }
+        }
     };
     relabel(&data)
 }
@@ -291,22 +336,142 @@ fn round_decimal_to_integer(value: Decimal, tie: Tie) -> Option<Decimal> {
     }
 }
 
+/// Rounds an `xs:double` or `xs:float` to a multiple of `10^-precision`.
+///
+/// [F&O 3.1 §4.4.5](https://www.w3.org/TR/xpath-functions-31/#func-round-half-to-even) says how,
+/// in as many words: "the argument is cast to `xs:decimal` using an implementation of
+/// `xs:decimal` that imposes no limits on the number of digits that can be represented. The
+/// function is applied to this `xs:decimal` value, and the resulting `xs:decimal` is cast back to
+/// `xs:double`". So the digits that decide the rounding are the ones the *binary* value really
+/// has, and scaling by `10^precision` in floating point cannot be used to find them: `250.025e0`
+/// is the double `250.02500000000000568…`, which is strictly above the half-way point and rounds
+/// to `250.03`, but multiplying it by `100` gives exactly `25002.5` — a tie the value never had
+/// (the XSLT 3.0 suite's `math-3303`, and the same shape with the opposite sign for `fn:round`).
+///
+/// The expansion is exact and finite: a double is `m × 2^-k`, and `2^-k` is `5^k × 10^-k`, so it
+/// has exactly `k` fractional digits once the trailing zeros of `m` are taken out.
 fn round_f64(value: f64, precision: i32, tie: Tie) -> f64 {
     if !value.is_finite() || value == 0.0 {
         return value;
     }
-    let scale = 10_f64.powi(precision);
-    let scaled = value * scale;
-    if !scaled.is_finite() {
+    let negative = value.is_sign_negative();
+    let magnitude = value.abs();
+    let exact = format!("{:.*}", exact_fraction_digits(magnitude), magnitude);
+    let Some(rounded) = round_decimal_string(&exact, precision, tie, negative) else {
         return value;
-    }
-    let rounded = round_f64_to_integer(scaled, tie);
-    let result = rounded / scale;
-    if result == 0.0 && value.is_sign_negative() {
+    };
+    let result: f64 = rounded.parse().unwrap_or(value);
+    let result = if negative { -result } else { result };
+    if result == 0.0 && negative {
         // fn:round(-0.2) is -0.0E0, not 0.0E0.
         -0.0
     } else {
         result
+    }
+}
+
+/// How many fractional digits the exact decimal expansion of the finite, positive `value` has.
+fn exact_fraction_digits(value: f64) -> usize {
+    let bits = value.to_bits();
+    let exponent = ((bits >> 52) & 0x7ff) as i32;
+    let mantissa = bits & ((1_u64 << 52) - 1);
+    // A subnormal is `mantissa × 2^-1074`; every other value is `(2^52 + mantissa) × 2^(e-1075)`.
+    let (significand, mut power) = if exponent == 0 {
+        (mantissa, -1074_i32)
+    } else {
+        ((1_u64 << 52) | mantissa, exponent - 1075)
+    };
+    if significand == 0 {
+        return 0;
+    }
+    power += significand.trailing_zeros() as i32;
+    usize::try_from(-power).unwrap_or(0)
+}
+
+/// Rounds the exact non-negative decimal expansion `lexical` to a multiple of `10^-precision`.
+///
+/// `negative` is the sign of the value the digits came from, which only the tie rule of
+/// `fn:round` reads: rounding a tie "towards positive infinity" means away from zero for a
+/// positive value and towards zero for a negative one. [`None`] when the precision is so extreme
+/// that no scaling is called for.
+fn round_decimal_string(lexical: &str, precision: i32, tie: Tie, negative: bool) -> Option<String> {
+    let (integer, fraction) = lexical.split_once('.').unwrap_or((lexical, ""));
+    // A precision at or beyond the last digit leaves the value alone.
+    if precision >= i32::try_from(fraction.len()).unwrap_or(i32::MAX) {
+        return None;
+    }
+    let digits: Vec<u8> = integer
+        .bytes()
+        .chain(fraction.bytes())
+        .map(|digit| digit - b'0')
+        .collect();
+    let keep = i32::try_from(integer.len()).ok()? + precision;
+    if keep < 0 {
+        // Every digit is dropped and the value is below half of the unit being rounded to.
+        return Some("0".to_owned());
+    }
+    let keep = usize::try_from(keep).ok()?.min(digits.len());
+    let (kept, dropped) = digits.split_at(keep);
+    let mut kept = kept.to_vec();
+    let round_up = match dropped.first() {
+        None => false,
+        Some(&first) if first > 5 => true,
+        Some(&first) if first < 5 => false,
+        // Exactly five: a tie only when nothing follows it.
+        _ if dropped[1..].iter().any(|digit| *digit != 0) => true,
+        _ => match tie {
+            Tie::TowardsPositiveInfinity => !negative,
+            Tie::TowardsEven => kept.last().is_some_and(|digit| digit % 2 == 1),
+        },
+    };
+    if round_up {
+        let mut index = kept.len();
+        loop {
+            if index == 0 {
+                kept.insert(0, 1);
+                break;
+            }
+            index -= 1;
+            if kept[index] == 9 {
+                kept[index] = 0;
+            } else {
+                kept[index] += 1;
+                break;
+            }
+        }
+    }
+    Some(scaled_lexical(&kept, precision))
+}
+
+/// Writes the digit string `digits`, whose last digit has the weight `10^-precision`, as a
+/// decimal literal.
+fn scaled_lexical(digits: &[u8], precision: i32) -> String {
+    let mut lexical: String = digits
+        .iter()
+        .map(|digit| char::from(b'0' + digit))
+        .collect();
+    if lexical.is_empty() {
+        lexical.push('0');
+    }
+    match precision.cmp(&0) {
+        std::cmp::Ordering::Equal => lexical,
+        // The digits are a multiple of `10^-precision`, so the point goes back in.
+        std::cmp::Ordering::Greater => {
+            let fraction = usize::try_from(precision).unwrap_or(0);
+            while lexical.len() <= fraction {
+                lexical.insert(0, '0');
+            }
+            let point = lexical.len() - fraction;
+            lexical.insert(point, '.');
+            lexical
+        }
+        // A negative precision rounds to a power of ten, whose zeros are written back.
+        std::cmp::Ordering::Less => {
+            for _ in 0..precision.unsigned_abs() {
+                lexical.push('0');
+            }
+            lexical
+        }
     }
 }
 
@@ -423,6 +588,93 @@ mod tests {
             round_half_to_even(&AtomicValue::double(35_612.25), -2)?.string_value(),
             "35600"
         );
+        Ok(())
+    }
+
+    /// A double is rounded on the digits it really has, not on the ones a scaling multiplication
+    /// would give it — F&O 3.1 §4.4.5 casts the argument to an unlimited `xs:decimal` first.
+    ///
+    /// The XSLT 3.0 suite's `math-3303` is the case: `250.0250e0` is the double
+    /// `250.025000000000005684…`, strictly *above* the half-way point, so it rounds to `250.03`
+    /// however the tie would have been resolved. Multiplying by `100` gives exactly `25002.5`,
+    /// a tie the value never had, and half-to-even would then answer `250.02`.
+    #[test]
+    fn a_double_is_rounded_on_its_own_digits() -> FnResult<()> {
+        let double = AtomicValue::double;
+        for (value, expected) in [
+            (180.018_0, "180.02"),
+            (150.015_0, "150.01"),
+            (250.025_0, "250.03"),
+        ] {
+            assert_eq!(
+                round_half_to_even(&double(value), 2)?.string_value(),
+                expected,
+                "round-half-to-even({value:?}, 2)"
+            );
+            assert_eq!(
+                round_half_to_even(&double(-value), 2)?.string_value(),
+                format!("-{expected}"),
+                "round-half-to-even({:?}, 2)",
+                -value
+            );
+        }
+        // `fn:round` resolves a *genuine* tie towards positive infinity, and the false tie the
+        // multiplication invented used to send `-250.025` the wrong way.
+        assert_eq!(round(&double(250.025_0), 2)?.string_value(), "250.03");
+        assert_eq!(round(&double(-250.025_0), 2)?.string_value(), "-250.03");
+        assert_eq!(round(&double(2.5), 0)?.string_value(), "3");
+        assert_eq!(round(&double(-2.5), 0)?.string_value(), "-2");
+        // The exact expansion also decides the rounding of a value whose scaled form is far from
+        // a tie, which is the ordinary case and must not move.
+        assert_eq!(round_half_to_even(&double(1.005), 2)?.string_value(), "1");
+        assert_eq!(
+            round_half_to_even(&double(0.125), 2)?.string_value(),
+            "0.12"
+        );
+        assert_eq!(
+            round_half_to_even(&double(0.375), 2)?.string_value(),
+            "0.38"
+        );
+        assert_eq!(round(&double(-0.5), 0)?.string_value(), "-0");
+        assert_eq!(
+            round_half_to_even(&double(1e300), 2)?.string_value(),
+            "1.0E300"
+        );
+        assert_eq!(round(&double(1.5e-300), 3)?.string_value(), "0");
+        assert_eq!(round(&double(f64::MIN_POSITIVE), 0)?.string_value(), "0");
+        Ok(())
+    }
+
+    /// The whole of the XSLT 3.0 suite's `math-3701`, which walks `fn:round` over doubles: the
+    /// negative counterpart of the false tie is `round(-1.365e1, 1)`, where the double is
+    /// `-13.650000000000000355…` and therefore nearer `-13.7`, while scaling by ten produces
+    /// exactly `-136.5` and sends the tie rule the other way.
+    #[test]
+    fn round_over_doubles_follows_the_suites_own_table() -> FnResult<()> {
+        let double = AtomicValue::double;
+        for (value, precision, expected) in [
+            (12.0e0, 1, "12"),
+            (1.154e1, 1, "11.5"),
+            (1.365e1, 1, "13.7"),
+            (-1.365e1, 1, "-13.7"),
+            (-2.5e0, 0, "-2"),
+            (2.5e0, 0, "3"),
+            (2.4999e2, 0, "250"),
+            (8492.15e1, -1, "84920"),
+            (8495.551e2, -1, "849560"),
+            (8496.787e2, -2, "849700"),
+            (45e100, -101, "5.0E101"),
+            (9.9e-99, 99, "1.0E-98"),
+            (0.0e0, 0, "0"),
+        ] {
+            assert_eq!(
+                round(&double(value), precision)?.string_value(),
+                expected,
+                "round({value:?}, {precision})"
+            );
+        }
+        assert!(round(&double(f64::NAN), 0)?.is_nan());
+        assert_eq!(round(&double(f64::INFINITY), 0)?.string_value(), "INF");
         Ok(())
     }
 

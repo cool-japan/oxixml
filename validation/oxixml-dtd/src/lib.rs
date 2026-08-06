@@ -121,7 +121,7 @@ pub use model::{
     ElementDecl, EntityDecl, EntityDefinition, EntityKind, ExternalId, MixedContent, NotationDecl,
     Occurrence,
 };
-pub use parser::{DtdParser, MAX_CONTENT_MODEL_DEPTH};
+pub use parser::{DtdParser, MAX_CONTENT_MODEL_DEPTH, MAX_CONTENT_MODEL_POSITIONS};
 pub use resolver::{
     DenyExternalEntities, EntityResolver, ExternalKind, FilesystemResolver, MemoryResolver,
     ResolveRequest, ResolvedEntity, ResolverError,

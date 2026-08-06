@@ -1,7 +1,7 @@
 //! Conformance tests drawn from the XSD Appendix G and the XPath/XQuery
 //! *Functions and Operators* §5.6 specifications.
 
-use oxixml_regex::{ForxCode, Regex, RegexError};
+use oxixml_regex::{ForxCode, Regex, RegexError, XsdVersion};
 
 type R<T = ()> = Result<T, RegexError>;
 
@@ -175,6 +175,90 @@ fn block_escapes() -> R {
     Ok(())
 }
 
+/// Block escapes over a Basic-Multilingual-Plane-only block are the common
+/// case, but `\p{Is...}` names supplementary-plane blocks too, and the
+/// underlying membership test (`oxixml_unicode::blocks::in_block`) has to
+/// get a code point above `U+FFFF` right, not just fold it into whatever
+/// the low 16 bits happen to be. `U+1D100` and `U+1D400` are the first code
+/// points of the Musical Symbols and Mathematical Alphanumeric Symbols
+/// blocks respectively.
+#[test]
+fn block_escape_on_a_supplementary_plane_block() -> R {
+    let musical = Regex::xsd("\\p{IsMusicalSymbols}+")?;
+    assert!(musical.is_match("\u{1D100}"));
+    assert!(!musical.is_match("a"));
+
+    let math_alnum = Regex::xsd("\\p{IsMathematicalAlphanumericSymbols}+")?;
+    assert!(math_alnum.is_match("\u{1D400}"));
+    assert!(!math_alnum.is_match("a"));
+    Ok(())
+}
+
+/// Every one of the 30 Unicode general categories, and its `\P` negation, on
+/// one representative member and one representative non-member. `Cs`
+/// (surrogate) is excluded: a Rust `char` is a Unicode scalar value, which
+/// by definition excludes surrogate code points, so there is no `char` to
+/// construct a member sample from (`surrogate_block_matches_no_char` in
+/// `src/charclass.rs` covers that category from the other direction, via a
+/// block escape that names a surrogate range).
+#[test]
+fn every_general_category_and_its_negation() -> R {
+    let cases: &[(&str, char, char)] = &[
+        ("Lu", 'A', 'a'),
+        ("Ll", 'a', 'A'),
+        ("Lt", '\u{1C5}', 'a'),  // titlecase digraph Dž
+        ("Lm", '\u{2B0}', 'a'),  // MODIFIER LETTER SMALL H
+        ("Lo", '\u{3042}', 'a'), // HIRAGANA LETTER A
+        ("Mn", '\u{301}', 'a'),  // COMBINING ACUTE ACCENT
+        ("Mc", '\u{903}', 'a'),  // DEVANAGARI SIGN VISARGA
+        ("Me", '\u{20DD}', 'a'), // COMBINING ENCLOSING CIRCLE
+        ("Nd", '5', 'a'),
+        ("Nl", '\u{2160}', '5'), // ROMAN NUMERAL ONE
+        ("No", '\u{B2}', '5'),   // SUPERSCRIPT TWO
+        ("Pc", '_', '-'),
+        ("Pd", '-', '_'),
+        ("Ps", '(', ')'),
+        ("Pe", ')', '('),
+        ("Pi", '\u{2018}', '!'), // LEFT SINGLE QUOTATION MARK
+        ("Pf", '\u{2019}', '!'), // RIGHT SINGLE QUOTATION MARK
+        ("Po", '!', 'a'),
+        ("Sm", '+', 'a'),
+        ("Sc", '$', 'a'),
+        ("Sk", '^', 'a'),
+        ("So", '\u{A9}', 'a'), // COPYRIGHT SIGN
+        ("Zs", ' ', 'a'),
+        ("Zl", '\u{2028}', 'a'),
+        ("Zp", '\u{2029}', 'a'),
+        ("Cc", '\u{0}', 'a'),
+        ("Cf", '\u{AD}', 'a'), // SOFT HYPHEN
+        ("Co", '\u{E000}', 'a'),
+        ("Cn", '\u{378}', 'a'), // reserved/unassigned in the BMP
+    ];
+    for (abbrev, member, non_member) in cases {
+        let member = member.to_string();
+        let non_member = non_member.to_string();
+        let pos = Regex::xsd(&format!("\\p{{{abbrev}}}"))?;
+        let neg = Regex::xsd(&format!("\\P{{{abbrev}}}"))?;
+        assert!(
+            pos.is_match(&member),
+            "{abbrev}: {member:?} should match \\p{{{abbrev}}}"
+        );
+        assert!(
+            !neg.is_match(&member),
+            "{abbrev}: {member:?} should not match \\P{{{abbrev}}}"
+        );
+        assert!(
+            !pos.is_match(&non_member),
+            "{abbrev}: {non_member:?} should not match \\p{{{abbrev}}}"
+        );
+        assert!(
+            neg.is_match(&non_member),
+            "{abbrev}: {non_member:?} should match \\P{{{abbrev}}}"
+        );
+    }
+    Ok(())
+}
+
 // Corrected from an earlier round: an unrecognised-but-syntactically-shaped
 // XSD block name is *not* FORX0002. XSD 1.1 changed this from XSD 1.0 (W3C
 // bug 13670; XML Schema Test Suite `msData/regex/reK88`,
@@ -200,10 +284,31 @@ fn xsd_unrecognised_block_name_matches_everything() -> R {
     Ok(())
 }
 
+/// The other half of the XSTS `reK88` split: the same `\p{IsaA0-a9}` pattern
+/// carries `<expected version="1.0" validity="invalid"/>` next to the
+/// `version="1.1" validity="valid"` that
+/// [`xsd_unrecognised_block_name_matches_everything`] pins, because the
+/// leniency quoted above is a 1.1 change. `\P{IsaA0-a9}` is the same
+/// production and is rejected too.
+#[test]
+fn xsd_1_0_unrecognised_block_name_is_invalid() {
+    for pattern in ["\\p{IsaA0-a9}", "\\P{IsaA0-a9}"] {
+        let err = Regex::xsd_versioned(pattern, XsdVersion::V1_0)
+            .expect_err("reK88: invalid under XSD 1.0");
+        assert_eq!(err.forx_code(), Some(ForxCode::Forx0002));
+    }
+    // A block name the engine *does* recognise is unaffected by the version.
+    assert!(Regex::xsd_versioned("\\p{IsGreek}+", XsdVersion::V1_0).is_ok());
+}
+
 #[test]
 fn xsd_empty_block_name_is_invalid() {
     let err = Regex::xsd("\\p{Is}").expect_err("should be an error");
     assert_eq!(err.forx_code(), Some(ForxCode::Forx0002));
+    // reK87 carries a single, unconditional `<expected validity="invalid"/>`:
+    // an empty name never satisfies `IsBlock` in either version.
+    let v1_0 = Regex::xsd_versioned("\\p{Is}", XsdVersion::V1_0).expect_err("should be an error");
+    assert_eq!(v1_0.forx_code(), Some(ForxCode::Forx0002));
 }
 
 #[test]
@@ -361,6 +466,30 @@ fn budget_cutoff_on_catastrophic_backtracking() -> R {
     assert_eq!(re.try_is_match(&input), Err(RegexError::BudgetExceeded));
     // is_match swallows the budget error as `false`.
     assert!(!re.is_match(&input));
+    Ok(())
+}
+
+#[test]
+fn budget_is_cumulative_across_every_start_position_not_reset_per_position() -> R {
+    // No single starting position here is expensive: `(z)\1` fails after a
+    // handful of steps at every position, since the input never contains a
+    // 'z' for the literal to match. The unanchored search tries a new
+    // position for every character of the input, though, and an engine that
+    // handed each position a fresh budget would let this run to completion
+    // (and report a clean `Ok(false)`) no matter how long the input is,
+    // because the *total* work is what actually grows without bound, never
+    // any single position's share of it. The budget must be spent once
+    // across the whole search, not re-granted at every position, so a long
+    // enough input still exhausts it.
+    let re = Regex::xpath("(z)\\1", "")?;
+    let short_input: String = std::iter::repeat_n('a', 1_000).collect();
+    assert_eq!(re.try_is_match(&short_input), Ok(false));
+
+    let long_input: String = std::iter::repeat_n('a', 500_000).collect();
+    assert_eq!(
+        re.try_is_match(&long_input),
+        Err(RegexError::BudgetExceeded)
+    );
     Ok(())
 }
 

@@ -33,7 +33,12 @@ impl Tokenizer<'_> {
                 self.unconsume(ch);
                 self.state = State::AfterAttributeName;
             }
-            None => self.state = State::AfterAttributeName,
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.state = State::AfterAttributeName;
+            }
             Some('=') => {
                 self.error(codes::UNEXPECTED_EQUALS_SIGN_BEFORE_ATTRIBUTE_NAME);
                 self.finish_attribute();
@@ -64,6 +69,9 @@ impl Tokenizer<'_> {
                     return;
                 }
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.state = State::AfterAttributeName;
                     return;
                 }
@@ -105,6 +113,9 @@ impl Tokenizer<'_> {
                 self.state = State::AttributeName;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_TAG);
                 self.emit_eof();
             }
@@ -127,6 +138,9 @@ impl Tokenizer<'_> {
                 self.state = State::AttributeValueUnquoted;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.state = State::AttributeValueUnquoted;
             }
         }
@@ -156,6 +170,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.attribute_value_mut().push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_TAG);
                     self.emit_eof();
                     return;
@@ -192,6 +209,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.attribute_value_mut().push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_TAG);
                     self.emit_eof();
                     return;
@@ -215,6 +235,9 @@ impl Tokenizer<'_> {
                 self.state = State::BeforeAttributeName;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_TAG);
                 self.emit_eof();
             }
@@ -235,6 +258,9 @@ impl Tokenizer<'_> {
                 self.state = State::BeforeAttributeName;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_TAG);
                 self.emit_eof();
             }

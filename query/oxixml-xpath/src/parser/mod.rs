@@ -29,11 +29,14 @@ use crate::ast::{
 };
 use crate::context::StaticContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
-use crate::lexer::{Spanned, Token, tokenize};
+use crate::lexer::{Spanned, Token, is_ncname, tokenize_with_references};
 use crate::parser::typing::CastTarget;
 use crate::types::{ItemType, Occurrence, SequenceType, SingleType};
 use crate::version::XPathVersion;
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName};
+
+/// The namespace of the `xmlns` attributes, which no name may be in.
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The sequence type `xs:numeric`, with `?` when the cast target carried one.
 fn numeric_sequence_type(optional: bool) -> SequenceType {
@@ -96,7 +99,7 @@ pub(crate) fn parse(
     version: XPathVersion,
     context: &StaticContext,
 ) -> XPathResult<Expr> {
-    let tokens = tokenize(source)?;
+    let tokens = tokenize_with_references(source, context.is_xquery_host_language())?;
     let mut parser = Parser {
         tokens,
         index: 0,
@@ -117,6 +120,36 @@ pub(crate) fn parse(
         ));
     }
     Ok(expression)
+}
+
+/// Parses a `SequenceType` on its own, for a host that declares types outside an expression.
+///
+/// # Errors
+///
+/// `XPST0003` when the text is not a sequence type or is followed by anything else, and the
+/// static errors [`parse`] lists for the names inside it.
+pub(crate) fn parse_type(source: &str, context: &StaticContext) -> XPathResult<SequenceType> {
+    let tokens = tokenize_with_references(source, context.is_xquery_host_language())?;
+    let mut parser = Parser {
+        tokens,
+        index: 0,
+        end: source.len(),
+        version: XPathVersion::XPath31,
+        context,
+        scopes: Vec::new(),
+        depth: 0,
+    };
+    let declared = parser.parse_sequence_type()?;
+    if let Some(spanned) = parser.peek_spanned() {
+        return Err(XPathError::syntax(
+            spanned.offset,
+            format!(
+                "unexpected {} after a complete sequence type",
+                spanned.token.describe()
+            ),
+        ));
+    }
+    Ok(declared)
 }
 
 /// How deeply one expression may nest inside another.
@@ -319,6 +352,17 @@ impl<'a> Parser<'a> {
             Some(Token::BracedName { uri, local }) => {
                 self.require_version(XPathVersion::XPath30, "a `Q{uri}local` name")?;
                 self.advance();
+                // XQuery 3.1 §4.1 / XPath 3.1 §2.1.1 reserve the namespace of the `xmlns`
+                // attributes: no name may be in it, however it is written. A braced URI literal
+                // is the one spelling that could name it without a namespace declaration, and
+                // whitespace normalization does not save it (`eqname-910`).
+                if uri == XMLNS_NAMESPACE {
+                    return Err(XPathError::new(
+                        XPathErrorCode::Xqst0070,
+                        format!("`{uri}` may not be used as the namespace of a name"),
+                    )
+                    .at(offset));
+                }
                 let namespace = (!uri.is_empty()).then_some(uri);
                 Ok(ExpandedName::new(namespace, local))
             }
@@ -718,6 +762,7 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok(match self.parse_cast_target()? {
                 CastTarget::Single(target) => Expr::Castable(Box::new(left), target),
+                CastTarget::List(target) => Expr::CastableList(Box::new(left), target),
                 // XPath 3.1 §19.3: a value is castable to a union type when it is already an
                 // instance of one of its member types, or castable to one of them. `xs:double`
                 // is the widest of `xs:numeric`'s three members and the one its cast produces.
@@ -745,6 +790,7 @@ impl<'a> Parser<'a> {
             self.advance();
             return Ok(match self.parse_cast_target()? {
                 CastTarget::Single(target) => Expr::Cast(Box::new(left), target),
+                CastTarget::List(target) => Expr::CastList(Box::new(left), target),
                 // Casting to the union type `xs:numeric` leaves a value that is already one of
                 // its member types — or a subtype, so `xs:short(256)` stays an `xs:short` —
                 // untouched, and otherwise casts to `xs:double`.
@@ -999,8 +1045,24 @@ impl<'a> Parser<'a> {
                 return Err(self.unexpected("an arity"));
             };
             self.advance();
+            // `NamedFunctionRef ::= EQName "#" IntegerLiteral`, and an `IntegerLiteral` is an
+            // unbounded `xs:integer`: `fn:concat#340282366920938463463374607431768211456` is
+            // *syntactically* a named function reference, not a syntax error. No function item
+            // of that arity can be built, and F&O 3.1 gives an out-of-range numeric value its
+            // own code — `FOAR0002`, which is what the suite accepts here.
             let arity: usize = text.parse().map_err(|_| {
-                XPathError::syntax(arity_offset, format!("`{text}` is not a valid arity"))
+                if text.chars().all(|digit| digit.is_ascii_digit()) {
+                    XPathError::new(
+                        XPathErrorCode::Foar0002,
+                        format!(
+                            "the arity {text} is larger than any function item this processor \
+                             can build"
+                        ),
+                    )
+                    .at(arity_offset)
+                } else {
+                    XPathError::syntax(arity_offset, format!("`{text}` is not a valid arity"))
+                }
             })?;
             self.check_function_exists(&name, arity, offset)?;
             return Ok(Expr::NamedFunctionRef { name, arity });
@@ -1059,8 +1121,18 @@ impl<'a> Parser<'a> {
 
     fn parse_key_specifier(&mut self) -> XPathResult<KeySpecifier> {
         match self.peek().cloned() {
+            // `KeySpecifier ::= NCName | IntegerLiteral | ParenthesizedExpr | "*"`: the name form
+            // is an `NCName`, so a lexical `QName` such as `?xs:integer` is a syntax error rather
+            // than a lookup of the key `xs:integer`.
             Some(Token::Name(name)) => {
+                let offset = self.offset();
                 self.advance();
+                if !is_ncname(&name) {
+                    return Err(XPathError::syntax(
+                        offset,
+                        format!("a lookup key must be an NCName, and `{name}` is not"),
+                    ));
+                }
                 Ok(KeySpecifier::Name(name))
             }
             Some(Token::Integer(text)) => {

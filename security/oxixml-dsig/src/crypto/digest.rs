@@ -1,6 +1,6 @@
 //! Digest dispatch on top of [`oxixml_support::hash`].
 
-use oxixml_support::hash;
+use oxixml_support::{bytes, hash};
 
 use crate::algorithm::DigestAlgorithm;
 
@@ -36,19 +36,12 @@ pub(crate) fn hmac(algorithm: DigestAlgorithm, key: &[u8], message: &[u8]) -> Ve
 ///
 /// Digest and MAC comparisons are the classic place where a `==` leaks the
 /// position of the first differing octet, which is enough to forge a MAC one
-/// octet at a time. The loop below always touches every octet of the longer
-/// input.
+/// octet at a time. This delegates to [`oxixml_support::bytes::ct_eq`], the one
+/// constant-time comparison every crate in this workspace checks a digest, MAC
+/// or padding against, rather than keeping a second implementation here.
 #[must_use]
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    let mut difference = u8::from(a.len() != b.len());
-    let len = a.len().min(b.len());
-    for index in 0..len {
-        // Indexing is in range by construction; `get` keeps it panic-free anyway.
-        let left = a.get(index).copied().unwrap_or(0);
-        let right = b.get(index).copied().unwrap_or(0);
-        difference |= left ^ right;
-    }
-    difference == 0
+    bytes::ct_eq(a, b)
 }
 
 #[cfg(test)]

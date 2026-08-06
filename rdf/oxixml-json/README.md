@@ -15,7 +15,7 @@ and `LowLevelJsonParser` cover `std::io::Read` sources and hand-fed buffers resp
 ## Install
 
 ```sh
-cargo add oxixml-json@0.1.0
+cargo add oxixml-json@0.1.1
 ```
 
 ## Example

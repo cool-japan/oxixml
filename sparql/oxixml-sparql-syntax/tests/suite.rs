@@ -72,23 +72,79 @@ fn skip_trivia(bytes: &[u8], mut i: usize) -> usize {
     }
 }
 
-/// Reads the token starting at `i` (a run of non-whitespace, non-`;`, non-`,` bytes).
-fn token_at(bytes: &[u8], i: usize) -> (&str, usize) {
-    let mut end = i;
-    while end < bytes.len()
-        && !bytes[end].is_ascii_whitespace()
-        && bytes[end] != b';'
-        && bytes[end] != b','
-    {
-        end += 1;
+/// Returns the index just past the end of the Turtle string literal starting at `start`
+/// (`bytes[start]` is `"` or `'`), honouring both the short and the triple-quoted long form and
+/// backslash escapes. An unterminated literal runs to the end of the buffer rather than panicking
+/// — this is a best-effort scanner, not a validator.
+fn string_literal_end(bytes: &[u8], start: usize) -> usize {
+    let quote = bytes[start];
+    let long = start + 2 < bytes.len() && bytes[start + 1] == quote && bytes[start + 2] == quote;
+    let mut i = start + if long { 3 } else { 1 };
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == quote {
+            if !long {
+                return i + 1;
+            }
+            if i + 2 < bytes.len() && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                return i + 3;
+            }
+        }
+        i += 1;
     }
+    bytes.len()
+}
+
+/// Returns the index just past the closing `>` of the IRIREF starting at `start`
+/// (`bytes[start]` is `<`). Turtle's IRIREF grammar excludes raw `<` and `>` from its body, so
+/// the first `>` found always ends it; an unterminated IRIREF runs to the end of the buffer.
+fn iri_end(bytes: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while i < bytes.len() && bytes[i] != b'>' {
+        i += 1;
+    }
+    if i < bytes.len() { i + 1 } else { i }
+}
+
+/// Reads the token starting at `i`.
+///
+/// A bare word is a run of non-whitespace, non-`;`, non-`,`, non-quote, non-`<` bytes. A quoted
+/// string literal (`"..."`, `'...'`, or their triple-quoted long forms) and an IRIREF (`<...>`)
+/// are each read as a single token spanning the whole literal, so that whitespace-separated words
+/// *inside* them — such as a bare `a` in a human-readable `rdfs:comment`/`mf:name` — are never
+/// mistaken for the `a`/`rdf:type` keyword (or any other token this scanner looks for), and a
+/// `;`/`,`/`#` inside an IRI does not truncate or comment out the rest of it.
+fn token_at(bytes: &[u8], i: usize) -> (&str, usize) {
+    if i >= bytes.len() {
+        return ("", i);
+    }
+    let end = match bytes[i] {
+        b'"' | b'\'' => string_literal_end(bytes, i),
+        b'<' => iri_end(bytes, i),
+        _ => {
+            let mut end = i;
+            while end < bytes.len()
+                && !bytes[end].is_ascii_whitespace()
+                && !matches!(bytes[end], b';' | b',' | b'"' | b'\'' | b'<')
+            {
+                end += 1;
+            }
+            end
+        }
+    };
     (std::str::from_utf8(&bytes[i..end]).unwrap_or_default(), end)
 }
 
 /// Extracts the runnable syntax-test entries of a `manifest.ttl`.
 ///
 /// This is a deliberately small, format-specific scan rather than a Turtle parser: the suite
-/// manifests always state `rdf:type <kind>` before the matching `mf:action <file>`.
+/// manifests always state `rdf:type <kind>` before the matching `mf:action <file>`. It still
+/// tokenizes string literals and IRIs as opaque units (see [`token_at`]) so that a description
+/// string carrying incidental keyword-shaped words — most commonly a bare `a` — cannot be
+/// mistaken for Turtle syntax and desynchronize the scan.
 fn parse_manifest(manifest: &Path) -> Vec<Entry> {
     let Ok(text) = read_to_string(manifest) else {
         return Vec::new();
@@ -296,4 +352,95 @@ fn sparql10_syntax_suite() {
 #[test]
 fn sparql12_syntax_suite() {
     run_suite("rdf-tests/sparql/sparql12", "SPARQL 1.2 syntax");
+}
+
+#[cfg(test)]
+mod scanner_tests {
+    use super::*;
+
+    #[test]
+    fn token_at_reads_a_short_quoted_string_as_a_single_token() {
+        let bytes = b"\"a description with a bare a inside\" tail";
+        let (token, end) = token_at(bytes, 0);
+        assert_eq!(token, "\"a description with a bare a inside\"");
+        assert_eq!(&bytes[end..], b" tail");
+    }
+
+    #[test]
+    fn token_at_reads_a_triple_quoted_string_as_a_single_token() {
+        let bytes = b"\"\"\"a triple \"quoted\" a string\"\"\" a";
+        let (token, end) = token_at(bytes, 0);
+        assert_eq!(token, "\"\"\"a triple \"quoted\" a string\"\"\"");
+        assert_eq!(&bytes[end..], b" a");
+    }
+
+    #[test]
+    fn token_at_honours_backslash_escapes_inside_a_string() {
+        let bytes = b"\"escaped \\\" quote a\" tail";
+        let (token, end) = token_at(bytes, 0);
+        assert_eq!(token, "\"escaped \\\" quote a\"");
+        assert_eq!(&bytes[end..], b" tail");
+    }
+
+    #[test]
+    fn token_at_reads_an_iriref_as_a_single_token_across_semicolons_and_hashes() {
+        let bytes = b"<http://example.com/a;b,c#frag> next";
+        let (token, end) = token_at(bytes, 0);
+        assert_eq!(token, "<http://example.com/a;b,c#frag>");
+        assert_eq!(&bytes[end..], b" next");
+    }
+
+    #[test]
+    fn token_at_still_reads_a_bare_predicate_a_as_its_own_token() {
+        let bytes = b"a mf:PositiveSyntaxTest11";
+        let (token, end) = token_at(bytes, 0);
+        assert_eq!(token, "a");
+        assert_eq!(&bytes[end..], b" mf:PositiveSyntaxTest11");
+    }
+
+    /// Regression test for the manifest-scanner bug: a bare `a` inside a quoted
+    /// `rdfs:comment`/`mf:name` used to be mistaken for the `rdf:type` predicate shorthand,
+    /// which cleared the `pending` kind before the real `mf:action` was reached and silently
+    /// dropped the entry. With the fix, the whole quoted description is one opaque token and the
+    /// entry survives.
+    #[test]
+    fn parse_manifest_keeps_entries_whose_description_contains_a_bare_a() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxixml-sparql-syntax-suite-scanner-test-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        let manifest = dir.join("manifest.ttl");
+        std::fs::write(
+            &manifest,
+            concat!(
+                "@prefix mf: <http://www.w3.org/2001/sw/DataAccess/tests/test-manifest#> .\n",
+                "@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .\n",
+                "@prefix rdf: <http://www.w3.org/1999/02/22-rdf-syntax-ns#> .\n",
+                "\n",
+                ":previously-dropped rdf:type mf:PositiveSyntaxTest11 ;\n",
+                "    mf:name \"uses a bare a mid-sentence, like a real description does\" ;\n",
+                "    rdfs:comment \"this deletes a thing using a wildcard, as a precaution\" ;\n",
+                "    mf:action <previously-dropped.rq> .\n",
+                "\n",
+                ":control a mf:NegativeSyntaxTest11 ;\n",
+                "    mf:action <control.rq> .\n",
+            ),
+        )
+        .expect("scratch manifest");
+
+        let entries = parse_manifest(&manifest);
+        assert_eq!(
+            entries.len(),
+            2,
+            "both entries must survive a description containing a bare `a`"
+        );
+        assert_eq!(entries[0].kind, Kind::PositiveQuery);
+        assert!(entries[0].path.ends_with("previously-dropped.rq"));
+        assert_eq!(entries[1].kind, Kind::NegativeQuery);
+        assert!(entries[1].path.ends_with("control.rq"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

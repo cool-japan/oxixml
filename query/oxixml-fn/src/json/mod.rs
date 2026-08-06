@@ -70,6 +70,17 @@ impl JsonFunction {
             Self::JsonToXml => !matches!(duplicates, Duplicates::UseLast),
         }
     }
+
+    /// Whether this function defines a `validate` option.
+    ///
+    /// Only `fn:json-to-xml` does — it is the only one whose result is a tree a schema could
+    /// describe. An option no function defines is ignored, which is what
+    /// [F&O 3.1 §2.1.1](https://www.w3.org/TR/xpath-functions-31/#options) prescribes for a key
+    /// the function specification does not list, so `fn:parse-json` neither type-checks the
+    /// value nor raises anything for it.
+    const fn defines_validate(self) -> bool {
+        matches!(self, Self::JsonToXml)
+    }
 }
 
 /// The namespace the XML representation of JSON lives in,
@@ -95,6 +106,16 @@ pub struct JsonOptions<'a> {
     pub fallback: Option<parser::Fallback<'a>>,
     /// Which function these options belong to, which decides the `duplicates` domain.
     pub function: JsonFunction,
+    /// How deeply arrays and objects may nest, in either direction.
+    ///
+    /// This is not one of the specification's options — it is this implementation's guard
+    /// against unbounded recursion over hostile input, which
+    /// [RFC 8259 §9](https://www.rfc-editor.org/rfc/rfc8259#section-9) expressly permits. It
+    /// bounds both the scanner ([`parse_json`], [`json_to_xml`]) and the writers
+    /// ([`xml_to_json`], [`serialize_json`]); text or a tree that nests deeper is rejected with
+    /// an error rather than overflowing the stack. The default is
+    /// [`JsonOptions::DEFAULT_MAX_DEPTH`].
+    pub max_depth: usize,
 }
 
 impl Default for JsonOptions<'_> {
@@ -106,6 +127,7 @@ impl Default for JsonOptions<'_> {
             indent: false,
             fallback: None,
             function: JsonFunction::ParseJson,
+            max_depth: Self::DEFAULT_MAX_DEPTH,
         }
     }
 }
@@ -119,11 +141,19 @@ impl std::fmt::Debug for JsonOptions<'_> {
             .field("indent", &self.indent)
             .field("fallback", &self.fallback.is_some())
             .field("function", &self.function)
+            .field("max_depth", &self.max_depth)
             .finish()
     }
 }
 
 impl<'a> JsonOptions<'a> {
+    /// The default value of [`JsonOptions::max_depth`]: 256 levels of nesting.
+    ///
+    /// Deep enough that no JSON a document interchange format realistically produces comes near
+    /// it, shallow enough that the recursive descent it bounds cannot exhaust an ordinary
+    /// thread's stack.
+    pub const DEFAULT_MAX_DEPTH: usize = 256;
+
     /// The string handling these options prescribe.
     #[must_use]
     pub fn string_policy(&self) -> StringPolicy<'a> {
@@ -142,7 +172,8 @@ impl<'a> JsonOptions<'a> {
     /// # Errors
     ///
     /// [`FnErrorCode::Fojs0005`] for an option value outside the set the specification defines,
-    /// and [`FnErrorCode::Xpty0004`] for one of the wrong type.
+    /// [`FnErrorCode::Xpty0004`] for one of the wrong type, and [`FnErrorCode::Fojs0004`] when
+    /// `fn:json-to-xml` is asked to validate its result.
     pub fn from_map(map: &XdmMap, mut defaults: Self) -> FnResult<Self> {
         let mut escape_given = false;
         for (key, value) in map.entries() {
@@ -154,6 +185,9 @@ impl<'a> JsonOptions<'a> {
                     escape_given = true;
                 }
                 "indent" => defaults.indent = boolean_option(&name, value)?,
+                "validate" if defaults.function.defines_validate() => {
+                    validate_option(&name, value)?;
+                }
                 "duplicates" => {
                     let duplicates = Duplicates::parse(&string_option(&name, value)?)?;
                     if !defaults.function.accepts(duplicates) {
@@ -244,6 +278,26 @@ fn is_untyped(atomic: &AtomicValue) -> bool {
     atomic.atomic_type() == AtomicType::UntypedAtomic
 }
 
+/// Reads `fn:json-to-xml`'s `validate` option, which this processor can honour in one direction
+/// only.
+///
+/// [F&O 3.1 §17.5.3](https://www.w3.org/TR/xpath-functions-31/#func-json-to-xml) has `validate`
+/// ask for the result to be validated against the schema for the XML representation of JSON,
+/// "and it is a dynamic error [err:FOJS0004] if the processor is not schema-aware". This one is
+/// not: it has no schema processor to hand and no way to attach the type annotations a validated
+/// tree would carry, so the honest answer is the error rather than a tree that only looks
+/// validated. `validate=false` asks for nothing and is accepted.
+fn validate_option(name: &str, value: &Sequence) -> FnResult<()> {
+    if boolean_option(name, value)? {
+        return Err(FnError::new(
+            FnErrorCode::Fojs0004,
+            "the `validate` option asks for schema validation, which this processor is not \
+             schema-aware enough to perform",
+        ));
+    }
+    Ok(())
+}
+
 fn boolean_option(name: &str, value: &Sequence) -> FnResult<bool> {
     let atomic = single_atomic(name, value)?;
     if let Some(flag) = atomic.as_bool() {
@@ -290,8 +344,9 @@ fn single_atomic(name: &str, value: &Sequence) -> FnResult<AtomicValue> {
 ///
 /// # Errors
 ///
-/// [`FnErrorCode::Fojs0001`] for a syntax error, [`FnErrorCode::Fojs0003`] for a duplicate key
-/// under `duplicates=reject`, and [`FnErrorCode::Fojs0005`] when `duplicates=retain`, which only
+/// [`FnErrorCode::Fojs0001`] for a syntax error — including a text nesting deeper than
+/// [`JsonOptions::max_depth`] — [`FnErrorCode::Fojs0003`] for a duplicate key under
+/// `duplicates=reject`, and [`FnErrorCode::Fojs0005`] when `duplicates=retain`, which only
 /// `fn:json-to-xml` can honour.
 ///
 /// # Examples
@@ -311,7 +366,12 @@ pub fn parse_json(json: &str, options: &JsonOptions<'_>) -> FnResult<Sequence> {
             "`duplicates=retain` is only defined for fn:json-to-xml",
         ));
     }
-    let value = parser::parse(json, options.duplicates, &options.string_policy())?;
+    let value = parser::parse(
+        json,
+        options.duplicates,
+        &options.string_policy(),
+        options.max_depth,
+    )?;
     Ok(to_sequence(&value))
 }
 
@@ -369,6 +429,23 @@ pub struct JsonOutputOptions<'a> {
     /// Whether a character outside the target encoding's repertoire must be written as a
     /// `\uXXXX` escape (a surrogate *pair* above the BMP). See [`escapes_non_ascii`].
     pub escape_beyond: Option<u32>,
+    /// How deeply maps and arrays may nest in the value being written.
+    ///
+    /// The writer descends one native stack frame per level, and the value comes from the
+    /// caller, so a value nested past this ceiling is reported as [`FnErrorCode::Sere0023`]
+    /// rather than allowed to overflow the stack. The default is
+    /// [`JsonOptions::DEFAULT_MAX_DEPTH`].
+    pub max_depth: usize,
+    /// The `use-character-maps` parameter: one entry per mapped character, in the order the
+    /// output definition settled on.
+    ///
+    /// A character with an entry is replaced by its string **verbatim**, in place of every
+    /// escape this method would otherwise apply — XSLT 3.0 §25.1: "If a character is mapped,
+    /// then it is not subjected to XML or HTML escaping", and the same holds of JSON's own
+    /// escaping (the XSLT 3.0 suite's `output-0708` maps `/` to `/` precisely to suppress the
+    /// `\/` this method writes). It applies to the characters of the *value*: to a string, to
+    /// a map's keys, and not to the punctuation the writer generates around them.
+    pub character_map: &'a [(char, String)],
 }
 
 impl JsonOutputOptions<'_> {
@@ -380,6 +457,8 @@ impl JsonOutputOptions<'_> {
             allow_duplicate_names: false,
             node_serializer: None,
             escape_beyond: None,
+            max_depth: JsonOptions::DEFAULT_MAX_DEPTH,
+            character_map: &[],
         }
     }
 }
@@ -404,8 +483,9 @@ pub fn escapes_non_ascii(encoding: &str) -> Option<u32> {
 ///
 /// # Errors
 ///
-/// As [`serialize_json`], plus [`FnErrorCode::Sere0022`] for a duplicate key and
-/// [`FnErrorCode::Sere0020`] for `NaN` or an infinity.
+/// As [`serialize_json`], plus [`FnErrorCode::Sere0022`] for a duplicate key,
+/// [`FnErrorCode::Sere0020`] for `NaN` or an infinity, and [`FnErrorCode::Sere0023`] for a value
+/// nested deeper than [`JsonOutputOptions::max_depth`].
 pub fn serialize_json_with(value: &Sequence, options: &JsonOutputOptions) -> FnResult<String> {
     let mut out = String::new();
     match value.as_slice() {
@@ -422,12 +502,25 @@ pub fn serialize_json_with(value: &Sequence, options: &JsonOutputOptions) -> FnR
     Ok(out)
 }
 
+/// Writes one item, `depth` maps and arrays deep inside the value.
+///
+/// The descent is recursive and the value is the caller's, so the ceiling is checked here: a
+/// map or array nested past it is an error rather than an exhausted stack.
 fn write_json_item(
     out: &mut String,
     item: &Item,
     options: &JsonOutputOptions,
     depth: usize,
 ) -> FnResult<()> {
+    if depth > options.max_depth {
+        return Err(FnError::new(
+            FnErrorCode::Sere0023,
+            format!(
+                "the value nests more than {} levels deep, which is this serializer's configurable limit",
+                options.max_depth
+            ),
+        ));
+    }
     let indent = options.indent;
     match item {
         Item::Atomic(atomic) => out.push_str(&json_output_atomic(atomic, options)?),
@@ -478,7 +571,10 @@ fn write_json_item(
                 ));
             };
             let text = serializer(node)?;
-            out.push_str(&json_output_string(&text, options));
+            // The nested serialization ran with the same parameters, so the `xml` writer has
+            // already applied the character map to the node's own characters; mapping the
+            // result again would replace what a mapping produced.
+            out.push_str(&json_string_literal(&text, options, &[]));
         }
     }
     Ok(())
@@ -524,13 +620,30 @@ fn json_output_atomic(value: &AtomicValue, options: &JsonOutputOptions) -> FnRes
     Ok(json_output_string(&value.string_value(), options))
 }
 
-/// A JSON string literal as the `json` output method writes it: the solidus is escaped, and a
-/// character the target encoding cannot carry becomes a `\uXXXX` escape — a surrogate pair above
-/// the BMP, since JSON's escape is a UTF-16 code unit.
+/// A JSON string literal as the `json` output method writes it: the character map is applied
+/// first, the solidus is escaped, and a character the target encoding cannot carry becomes a
+/// `\uXXXX` escape — a surrogate pair above the BMP, since JSON's escape is a UTF-16 code unit.
 fn json_output_string(text: &str, options: &JsonOutputOptions) -> String {
+    json_string_literal(text, options, options.character_map)
+}
+
+/// [`json_output_string`] with the character map given explicitly, so that text which has
+/// *already* been through it — the lexical XML of a nested node, written by the
+/// `json-node-output-method` with the same parameter set — is not mapped a second time.
+fn json_string_literal(
+    text: &str,
+    options: &JsonOutputOptions,
+    character_map: &[(char, String)],
+) -> String {
     let mut out = String::with_capacity(text.len() + 2);
     out.push('"');
     for character in text.chars() {
+        // A mapped character is replaced by its string as it stands, in place of every escape
+        // below: that is what makes a map able to suppress one.
+        if let Some((_, replacement)) = character_map.iter().find(|(from, _)| *from == character) {
+            out.push_str(replacement);
+            continue;
+        }
         let code = character as u32;
         match character {
             '"' => out.push_str("\\\""),
@@ -595,6 +708,50 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// The `json` output method honours `use-character-maps`, and a mapped character is written
+    /// as its replacement in place of the escape this method would otherwise apply.
+    ///
+    /// The XSLT 3.0 suite's `output-0708` maps the solidus to itself for exactly that reason:
+    /// `{"a":"http://www.w3.org/2001/XMLSchema"}` where the unmapped writer gives
+    /// `{"a":"http:\/\/www.w3.org\/2001\/XMLSchema"}`.
+    #[test]
+    fn a_character_map_suppresses_this_methods_own_escaping() -> FnResult<()> {
+        let map = XdmMap::new().put(
+            AtomicValue::string("a"),
+            Sequence::from(AtomicValue::string("http://www.w3.org/2001/XMLSchema")),
+        );
+        let value = Sequence::singleton(Item::from(map));
+        assert_eq!(
+            serialize_json_with(&value, &JsonOutputOptions::new(false))?,
+            r#"{"a":"http:\/\/www.w3.org\/2001\/XMLSchema"}"#
+        );
+        let mapping = [('/', "/".to_owned())];
+        let mapped = JsonOutputOptions {
+            character_map: &mapping,
+            ..JsonOutputOptions::new(false)
+        };
+        assert_eq!(
+            serialize_json_with(&value, &mapped)?,
+            r#"{"a":"http://www.w3.org/2001/XMLSchema"}"#
+        );
+        // The map reaches a *key* as readily as a value, and its replacement is written as it
+        // stands rather than escaped in turn.
+        let keys = XdmMap::new().put(
+            AtomicValue::string("a/b"),
+            Sequence::from(AtomicValue::string("v")),
+        );
+        let quoting = [('/', "\\\"".to_owned())];
+        let mapped = JsonOutputOptions {
+            character_map: &quoting,
+            ..JsonOutputOptions::new(false)
+        };
+        assert_eq!(
+            serialize_json_with(&Sequence::singleton(Item::from(keys)), &mapped)?,
+            r#"{"a\"b":"v"}"#
+        );
+        Ok(())
+    }
+
     #[test]
     fn scalars_map_onto_the_data_model() -> FnResult<()> {
         let options = JsonOptions::default();
@@ -641,6 +798,66 @@ mod tests {
         assert_eq!(options.duplicates, Duplicates::UseFirst);
     }
 
+    /// The options `fn:json-to-xml` is given when the registry calls it.
+    fn json_to_xml_options() -> JsonOptions<'static> {
+        JsonOptions {
+            duplicates: Duplicates::Retain,
+            function: JsonFunction::JsonToXml,
+            ..JsonOptions::default()
+        }
+    }
+
+    /// F&O 3.1 §17.5.3: `validate=true` is `FOJS0004` on a processor that is not schema-aware,
+    /// which this one is not.
+    #[test]
+    fn asking_json_to_xml_to_validate_is_an_error() {
+        let error = JsonOptions::from_map(
+            &option("validate", AtomicValue::boolean(true)),
+            json_to_xml_options(),
+        )
+        .expect_err("this processor cannot validate");
+        assert!(error.is(FnErrorCode::Fojs0004));
+
+        // `validate=false` asks for nothing.
+        let options = JsonOptions::from_map(
+            &option("validate", AtomicValue::boolean(false)),
+            json_to_xml_options(),
+        )
+        .expect("validate=false asks for no validation");
+        assert_eq!(options.function, JsonFunction::JsonToXml);
+    }
+
+    /// The option's value is an `xs:boolean`, so anything else is a type error — including the
+    /// empty sequence and a two-item one, neither of which is a single boolean.
+    #[test]
+    fn an_ill_typed_validate_option_is_a_type_error() {
+        for value in [
+            Sequence::empty(),
+            Sequence::from(AtomicValue::string("ECMA-262")),
+            Sequence::from_iter([AtomicValue::boolean(true), AtomicValue::boolean(true)]),
+        ] {
+            let map = XdmMap::new().put(AtomicValue::string("validate"), value);
+            let error = JsonOptions::from_map(&map, json_to_xml_options())
+                .expect_err("the value is not a single xs:boolean");
+            assert!(error.is(FnErrorCode::Xpty0004), "{error}");
+        }
+    }
+
+    /// `validate` is not one of `fn:parse-json`'s options, and F&O 3.1 §2.1.1 ignores an option
+    /// the function does not define — value and all.
+    #[test]
+    fn parse_json_ignores_the_validate_option() -> FnResult<()> {
+        for value in [
+            Sequence::from(AtomicValue::boolean(true)),
+            Sequence::from(AtomicValue::string("not even a boolean")),
+        ] {
+            let map = XdmMap::new().put(AtomicValue::string("validate"), value);
+            let options = JsonOptions::from_map(&map, JsonOptions::default())?;
+            assert_eq!(options.function, JsonFunction::ParseJson);
+        }
+        Ok(())
+    }
+
     #[test]
     fn an_ill_typed_fallback_is_a_type_error() {
         let error = fallback_is_supplied(&option("fallback", AtomicValue::string("dummy")))
@@ -685,5 +902,68 @@ mod tests {
             .expect("the root element");
         assert_eq!(xml_to_json(&root, &options)?, "{\"a\":[1,\"x\",true,null]}");
         Ok(())
+    }
+
+    /// Both directions used to recurse once per level of nesting with nothing to stop them.
+    #[test]
+    fn deeply_nested_text_is_rejected_by_both_directions() {
+        let deep = format!("{}{}", "[".repeat(50_000), "]".repeat(50_000));
+        let options = JsonOptions::default();
+        assert!(
+            parse_json(&deep, &options)
+                .expect_err("past the nesting ceiling")
+                .is(FnErrorCode::Fojs0001)
+        );
+        assert!(
+            json_to_xml(&deep, &options)
+                .expect_err("past the nesting ceiling")
+                .is(FnErrorCode::Fojs0001)
+        );
+    }
+
+    /// `fn:xml-to-json` walks a tree the caller supplies, so its own ceiling has to hold even
+    /// when the tree did not come from [`json_to_xml`].
+    #[test]
+    fn xml_to_json_stops_at_its_ceiling() -> FnResult<()> {
+        let shallow = JsonOptions {
+            max_depth: 3,
+            ..JsonOptions::default()
+        };
+        let default = JsonOptions::default();
+        let document = json_to_xml("[[[1]]]", &default)?;
+        let root = document
+            .children()
+            .into_iter()
+            .next()
+            .expect("the root element");
+        assert_eq!(xml_to_json(&root, &shallow)?, "[[[1]]]");
+
+        let deeper = json_to_xml("[[[[1]]]]", &default)?;
+        let root = deeper
+            .children()
+            .into_iter()
+            .next()
+            .expect("the root element");
+        let error = xml_to_json(&root, &shallow).expect_err("past the ceiling");
+        assert!(error.is(FnErrorCode::Fojs0006));
+        assert!(error.to_string().contains('3'));
+        Ok(())
+    }
+
+    /// The `json` output method descends the value it is handed, which an evaluator can nest
+    /// arbitrarily deep through higher-order functions.
+    #[test]
+    fn the_json_output_method_stops_at_its_ceiling() {
+        let mut nested = Sequence::from(AtomicValue::integer(1_i64));
+        for _ in 0..1_000 {
+            nested = Sequence::from(Item::Array(XdmArray::from_members([nested])));
+        }
+        let error = serialize_json(&nested, false).expect_err("past the ceiling");
+        assert!(error.is(FnErrorCode::Sere0023));
+        assert!(
+            error
+                .to_string()
+                .contains(&JsonOptions::DEFAULT_MAX_DEPTH.to_string())
+        );
     }
 }

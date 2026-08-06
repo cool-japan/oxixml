@@ -10,9 +10,15 @@
 //!   back-references (`\1`) exist only in XPath.
 //! * XPath honours the `s`, `m`, `i`, `x`, and `q` [`Flags`].
 //!
+//! The XSD dialect is itself split by [`XsdVersion`]: XSD 1.1's Appendix G
+//! accepts two character-class shapes that XSD 1.0's Appendix F rejects (a bare
+//! `-` chained between ranges, and an unrecognised `\p{Is…}` block name). Every
+//! other rule is shared by both versions.
+//!
 //! [xsd]: https://www.w3.org/TR/xmlschema-2/#regexs
 //! [fo]: https://www.w3.org/TR/xpath-functions-31/#regex-syntax
 
+use crate::XsdVersion;
 use crate::ast::Ast;
 use crate::charclass::{
     ClassExpr, ClassItem, PropName, Shorthand, category_from_abbreviation, resolve_block_name,
@@ -75,8 +81,19 @@ pub(crate) struct Parsed {
     pub group_count: usize,
 }
 
-/// Parses `pattern` in the given `dialect` with the given `flags`.
-pub(crate) fn parse(pattern: &str, dialect: Dialect, flags: Flags) -> Result<Parsed, RegexError> {
+/// Parses `pattern` in the given `dialect` and XSD `version` with the given
+/// `flags`.
+///
+/// `version` governs the character-class rules in *both* dialects: F&O 3.1
+/// §5.6.1 defines the XPath syntax by reference to the XML Schema grammar, so
+/// which of the two Appendices applies is the XSD version the processor
+/// implements rather than a property of the call. See [`XsdVersion`].
+pub(crate) fn parse(
+    pattern: &str,
+    dialect: Dialect,
+    version: XsdVersion,
+    flags: Flags,
+) -> Result<Parsed, RegexError> {
     // The `q` flag short-circuits all metacharacter handling.
     if flags.literal {
         let ast = Ast::Concat(pattern.chars().map(Ast::Literal).collect());
@@ -98,6 +115,7 @@ pub(crate) fn parse(pattern: &str, dialect: Dialect, flags: Flags) -> Result<Par
         chars: source,
         pos: 0,
         dialect,
+        version,
         flags,
         next_group: 1,
         total_groups,
@@ -196,6 +214,10 @@ struct Parser {
     chars: Vec<char>,
     pos: usize,
     dialect: Dialect,
+    /// Which XSD grammar the pattern is read against — see
+    /// [`Parser::is_xsd_1_0`] for the one rule it decides, and
+    /// [`interpret_property_name`] for the one it does not.
+    version: XsdVersion,
     flags: Flags,
     next_group: usize,
     total_groups: usize,
@@ -252,6 +274,23 @@ impl Parser {
 
     fn is_xpath(&self) -> bool {
         self.dialect == Dialect::Xpath
+    }
+
+    /// Whether the strict XSD 1.0 character-class rules apply.
+    ///
+    /// Both dialects consult the version. F&O 3.1 §5.6.1 defines the XPath
+    /// syntax by reference to the XML Schema grammar, and both W3C suites
+    /// write the two readings as *pairs over the same pattern*, keyed on the
+    /// XSD version the processor implements rather than on the dialect: QT3
+    /// `fn-matches.re` `re00056` carries `<dependency type="xsd-version"
+    /// value="1.0"/>` and expects `FORX0002` where `re00056a` carries
+    /// `value="1.1"` and expects a match, and the XSLT 3.0 catalogue's
+    /// `regex-syntax-0056` carries `<feature value="XSD_1.1"
+    /// satisfied="false"/>` against `-0056a`'s `satisfied="true"`. A
+    /// processor answers for exactly one version, so `Regex::xpath` names the
+    /// one it implements and `Regex::xpath_versioned` names another.
+    fn is_xsd_1_0(&self) -> bool {
+        self.version == XsdVersion::V1_0
     }
 
     /// `alternation ::= sequence ('|' sequence)*`
@@ -649,7 +688,7 @@ impl Parser {
                 }
             }
         }
-        let prop = interpret_property_name(&name, self.dialect)?;
+        let prop = interpret_property_name(&name, self.dialect, self.version)?;
         Ok((prop, negated))
     }
 
@@ -805,6 +844,9 @@ impl Parser {
                                 }
                                 items.push(ClassItem::Range(c, end));
                             } else {
+                                if c_is_raw_hyphen && self.is_xsd_1_0() {
+                                    self.check_hyphen_member_position_1_0(&items)?;
+                                }
                                 items.push(ClassItem::Single(c));
                             }
                         }
@@ -823,6 +865,60 @@ impl Parser {
             items,
             subtract,
         })
+    }
+
+    /// Enforces the XSD 1.0 restriction on where a raw, unescaped `-` may
+    /// stand as a member of its own inside a character class.
+    ///
+    /// Both grammars derive a bare hyphen through the same production
+    /// (`XmlCharIncDash`, XSD 1.0 Appendix F rule 19 / XSD 1.1's
+    /// `SingleCharNoEsc`), but XSD 1.0 confines it to the first or the last
+    /// member of the positive character group it belongs to, so a hyphen may
+    /// separate a group's members from its `]` or from a class subtraction but
+    /// never sit *between* two other members. XSD 1.1 dropped that restriction:
+    /// a hyphen that cannot attach to a range simply becomes an ordinary
+    /// member wherever it stands.
+    ///
+    /// The three shapes this rejects are exactly the ones the two W3C suites
+    /// split by version, in matched pairs that pin both directions:
+    ///
+    /// * `[^a-d-b-c]` — XML Schema Test Suite `msData/regex/reF20`-`reF23`,
+    ///   each `<expected version="1.0" validity="invalid"/>` plus `<expected
+    ///   version="1.1" validity="valid"/>`; QT3 `fn-matches.re` `re00056`
+    ///   (`<dependency type="xsd-version" value="1.0"/>`, `FORX0002`) against
+    ///   `re00056a` (`value="1.1"`, succeeds).
+    /// * `[a-c-1-4x-z-7-9]*` — `reG26`-`reG33`; QT3 `re00086`/`re00086a`.
+    /// * `[a-a-x-x]+` — `reH19`-`reH21`; QT3 `re00102a`/`re00102`.
+    ///
+    /// Both suites record the same cause: QT3's `<modified … change="split
+    /// into XSD 1.0 and XSD 1.1 tests as per bug 21425"/>`.
+    ///
+    /// The hyphens that stay legal in *both* versions are the ones at an end
+    /// of the group: `[-]`, `[-a]+`, `[a-]*` (`reH16`/`reH17`/`reH18`),
+    /// `[^-z]+` (`reF14`), `[-e-g]+` (`RegexTest_466`), and — the case that
+    /// makes "last member" mean "last before the subtraction operator", not
+    /// just "last before `]`" — `[a-z--[b-z]]` (`reF56`), where the group is
+    /// `a-z` plus a literal `-`, and the *second* hyphen opens the
+    /// subtraction. All of those carry a single, unconditional `<expected
+    /// validity="valid"/>`.
+    fn check_hyphen_member_position_1_0(&self, items: &[ClassItem]) -> Result<(), RegexError> {
+        // First member of the (positive) character group: nothing has been
+        // parsed yet, whether or not the group opened with `^`.
+        if items.is_empty() {
+            return Ok(());
+        }
+        // Last member: the group ends here, either at its own `]` or at the
+        // `-[` that starts a class subtraction.
+        let ends_group =
+            self.peek() == Some(']') || (self.peek() == Some('-') && self.peek_at(1) == Some('['));
+        if ends_group {
+            return Ok(());
+        }
+        Err(RegexError::InvalidPattern(
+            "an unescaped '-' may only be the first or the last member of a character group \
+             under XSD 1.0; write \\- for a literal hyphen elsewhere"
+                .to_owned(),
+        ))
     }
 
     /// Parses one member inside a character class.
@@ -899,8 +995,12 @@ fn shorthand_escape(n: char) -> Option<Shorthand> {
 }
 
 /// Interprets the text inside a `\p{...}` escape as a group, category, or
-/// block, for the given `dialect`.
-fn interpret_property_name(name: &str, dialect: Dialect) -> Result<PropName, RegexError> {
+/// block, for the given `dialect` and XSD `version`.
+fn interpret_property_name(
+    name: &str,
+    dialect: Dialect,
+    version: XsdVersion,
+) -> Result<PropName, RegexError> {
     if name.is_empty() {
         return Err(RegexError::InvalidPattern(
             "empty \\p{} property name".to_owned(),
@@ -925,12 +1025,14 @@ fn interpret_property_name(name: &str, dialect: Dialect) -> Result<PropName, Reg
         // pattern is no longer a schema error, it matches every character
         // ("most of these strings ... will not denote any Unicode block ...
         // Processors may at user option treat unrecognized block names as
-        // errors" — W3C bug 13670; XML Schema Test Suite
-        // `msData/regex/reK88`, `\p{IsaA0-a9}`, `valid` under XSD 1.1). The
-        // XPath/F&O grammar does not carry this leniency: QT3
-        // `fn-matches.re` `re00216` (the very same `\p{IsaA0-a9}` pattern)
-        // still expects `FORX0002` there.
-        if dialect == Dialect::Xsd {
+        // errors" — W3C bug 13670). XSD 1.0 keeps the older, strict reading,
+        // and the XML Schema Test Suite pins both directions on one pattern:
+        // `msData/regex/reK88` (`\p{IsaA0-a9}`) carries `<expected
+        // version="1.0" validity="invalid"/>` alongside `<expected
+        // version="1.1" validity="valid"/>`. The XPath/F&O grammar does not
+        // carry the 1.1 leniency at all: QT3 `fn-matches.re` `re00216` (the
+        // very same pattern) expects `FORX0002` there unconditionally.
+        if dialect == Dialect::Xsd && version == XsdVersion::V1_1 {
             return Ok(PropName::UnknownBlock);
         }
         return Err(RegexError::InvalidPattern(format!(
@@ -996,7 +1098,7 @@ mod tests {
         for dialect in [Dialect::Xsd, Dialect::Xpath] {
             let depth = 100_000;
             let pattern = format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
-            let Err(error) = parse(&pattern, dialect, Flags::default()) else {
+            let Err(error) = parse(&pattern, dialect, XsdVersion::V1_1, Flags::default()) else {
                 panic!("{dialect:?}: a 100000-deep pattern must be rejected");
             };
             assert!(
@@ -1012,7 +1114,7 @@ mod tests {
     fn deeply_nested_class_subtractions_are_rejected_not_overflowed() {
         let depth = 50_000;
         let pattern = format!("{}a{}", "[a-".repeat(depth), "]".repeat(depth));
-        let Err(error) = parse(&pattern, Dialect::Xsd, Flags::default()) else {
+        let Err(error) = parse(&pattern, Dialect::Xsd, XsdVersion::V1_1, Flags::default()) else {
             panic!("a 50000-deep class subtraction must be rejected");
         };
         assert!(
@@ -1028,12 +1130,20 @@ mod tests {
     fn nesting_below_the_ceiling_still_parses() {
         let depth = usize::try_from(MAX_NESTING_DEPTH).unwrap_or(usize::MAX);
         let nested = format!("{}a{}", "(".repeat(depth), ")".repeat(depth));
-        assert!(parse(&nested, Dialect::Xpath, Flags::default()).is_ok());
+        assert!(parse(&nested, Dialect::Xpath, XsdVersion::V1_1, Flags::default()).is_ok());
 
         // Depth is per-branch, not cumulative: 10000 sibling groups nest only
         // one level deep and must still be accepted.
         let siblings = "(a)".repeat(10_000);
-        assert!(parse(&siblings, Dialect::Xpath, Flags::default()).is_ok());
+        assert!(
+            parse(
+                &siblings,
+                Dialect::Xpath,
+                XsdVersion::V1_1,
+                Flags::default()
+            )
+            .is_ok()
+        );
     }
 
     #[test]

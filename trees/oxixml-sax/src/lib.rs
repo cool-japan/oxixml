@@ -86,6 +86,7 @@ mod content_handler;
 mod decl_handler;
 mod dtd_handler;
 mod dtd_subset;
+mod entity;
 mod entity_resolver;
 mod error;
 mod error_handler;

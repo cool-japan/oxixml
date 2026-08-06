@@ -404,6 +404,7 @@ pub struct SliceSolutionsParser<'a> {
     solutions: SliceSolutionsParserKind<'a>,
 }
 
+#[allow(clippy::large_enum_variant)]
 enum SliceSolutionsParserKind<'a> {
     Xml(SliceXmlSolutionsParser<'a>),
     Json(SliceJsonSolutionsParser<'a>),

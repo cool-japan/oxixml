@@ -2,6 +2,7 @@
 
 use crate::node::{NodeRef, XdmNode};
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 /// Compares two nodes in [document order](https://www.w3.org/TR/xpath-datamodel-31/#document-order).
 ///
@@ -59,6 +60,10 @@ pub fn sort_document_order(nodes: &mut Vec<NodeRef>) {
 /// Use this when a reverse-order axis result must keep its order; use
 /// [`sort_document_order`] when the result must end up in document order.
 ///
+/// Runs in time linear in the length of `nodes`: node identity is a hash key
+/// ([`NodeRef`] is `Hash + Eq`), so a large node-set — the reverse-axis results this exists for
+/// are routinely document-sized — never degrades into a quadratic scan.
+///
 /// # Examples
 ///
 /// ```
@@ -73,15 +78,8 @@ pub fn sort_document_order(nodes: &mut Vec<NodeRef>) {
 /// # Ok::<(), oxixml_infoset::XdmError>(())
 /// ```
 pub fn deduplicate_nodes(nodes: &mut Vec<NodeRef>) {
-    let mut seen = Vec::with_capacity(nodes.len());
-    nodes.retain(|node| {
-        if seen.contains(node) {
-            false
-        } else {
-            seen.push(node.clone());
-            true
-        }
-    });
+    let mut seen: HashSet<NodeRef> = HashSet::with_capacity(nodes.len());
+    nodes.retain(|node| seen.insert(node.clone()));
 }
 
 /// Whether `ancestor` is on `node`'s `ancestor` axis.
@@ -122,4 +120,71 @@ pub fn is_ancestor_of(ancestor: &NodeRef, node: &NodeRef) -> bool {
 #[must_use]
 pub fn is_descendant_of(descendant: &NodeRef, node: &NodeRef) -> bool {
     is_ancestor_of(node, descendant)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tree::Tree;
+
+    /// Enough nodes that a de-duplication which compared every candidate against every node it
+    /// had already kept would take minutes rather than milliseconds.
+    const MANY: usize = 20_000;
+
+    fn wide_tree() -> Tree {
+        let mut xml = String::from("<root>");
+        for _ in 0..MANY {
+            xml.push_str("<c/>");
+        }
+        xml.push_str("</root>");
+        Tree::parse_str(&xml).expect("a well-formed document")
+    }
+
+    #[test]
+    fn duplicates_are_dropped_without_reordering() {
+        let tree = Tree::parse_str("<a><b/><c/><d/></a>").expect("a well-formed document");
+        let children = tree
+            .document_element()
+            .expect("a document element")
+            .children();
+
+        let mut nodes = vec![
+            children[2].clone(),
+            children[0].clone(),
+            children[2].clone(),
+            children[1].clone(),
+            children[0].clone(),
+        ];
+        deduplicate_nodes(&mut nodes);
+        assert_eq!(
+            nodes,
+            vec![
+                children[2].clone(),
+                children[0].clone(),
+                children[1].clone()
+            ]
+        );
+    }
+
+    #[test]
+    fn a_large_node_set_is_deduplicated_in_linear_time() {
+        let tree = wide_tree();
+        let children = tree
+            .document_element()
+            .expect("a document element")
+            .children();
+        assert_eq!(children.len(), MANY);
+
+        // Every node distinct: the worst case for a scan of what has been kept so far.
+        let mut nodes = children.clone();
+        deduplicate_nodes(&mut nodes);
+        assert_eq!(nodes, children);
+
+        // Every node twice, in a reverse-axis order that must be preserved.
+        let mut nodes: Vec<NodeRef> = children.iter().rev().cloned().collect();
+        nodes.extend(children.iter().rev().cloned());
+        deduplicate_nodes(&mut nodes);
+        assert_eq!(nodes.len(), MANY);
+        assert_eq!(nodes.first(), children.last());
+    }
 }

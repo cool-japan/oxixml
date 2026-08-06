@@ -6,8 +6,8 @@
 //!
 //! # Prefixes and declarations
 //!
-//! Three namespaces can appear: `xenc`, `xenc11` and `ds`. Working out in advance which ones a
-//! given model will actually need would mean a pre-pass that has to stay in sync with the
+//! Four namespaces can appear: `xenc`, `xenc11`, `ds` and `dsig11`. Working out in advance which
+//! ones a given model will actually need would mean a pre-pass that has to stay in sync with the
 //! emitter forever, so instead every element declares the prefix it uses on itself and a single
 //! sweep afterwards — [`crate::fragment::drop_redundant_namespace_declarations`] — removes the
 //! ones an ancestor already provides. The result is the minimal, conventional shape: `xenc` on
@@ -16,8 +16,9 @@
 
 use oxixml_dom::{Document, NodeId, build};
 
-use crate::algorithm::{XMLDSIG_NS, XMLENC_NS, XMLENC11_NS};
+use crate::algorithm::{XMLDSIG_NS, XMLDSIG11_NS, XMLENC_NS, XMLENC11_NS};
 use crate::error::Result;
+use crate::model::agreement::{AgreementMethod, DhKeyValue, EcKeyValue, KeyDerivationMethod};
 use crate::model::cipher::{CipherData, CipherReference, Transform, XmlFragment};
 use crate::model::encrypted::{EncryptedData, EncryptedKey, EncryptedType};
 use crate::model::keyinfo::{KeyInfo, KeyInfoItem, ReferenceList};
@@ -29,6 +30,8 @@ pub const XENC_PREFIX: &str = "xenc";
 pub const XENC11_PREFIX: &str = "xenc11";
 /// The prefix this crate uses for the XML Signature namespace.
 pub const DS_PREFIX: &str = "ds";
+/// The prefix this crate uses for the XML Signature 1.1 namespace.
+pub const DSIG11_PREFIX: &str = "dsig11";
 
 /// Creates a namespace-qualified element and declares its prefix on itself.
 fn element(doc: &mut Document, namespace: &str, prefix: &str, local: &str) -> Result<NodeId> {
@@ -177,6 +180,17 @@ fn write_transform(doc: &mut Document, transform: &Transform) -> Result<NodeId> 
 /// Builds a `ds:KeyInfo` element.
 fn write_key_info(doc: &mut Document, key_info: &KeyInfo) -> Result<NodeId> {
     let node = element(doc, XMLDSIG_NS, DS_PREFIX, "KeyInfo")?;
+    fill_key_info(doc, node, key_info)?;
+    Ok(node)
+}
+
+/// Fills `node` — already created, of whatever name and namespace — with `key_info`'s `Id`
+/// attribute and children.
+///
+/// `OriginatorKeyInfo` and `RecipientKeyInfo` are `ds:KeyInfoType` themselves, just under a
+/// different element name in the `xenc` namespace, so they share this with `write_key_info`
+/// rather than duplicating the child-writing match.
+fn fill_key_info(doc: &mut Document, node: NodeId, key_info: &KeyInfo) -> Result<()> {
     if let Some(id) = &key_info.id {
         doc.set_attribute(node, "Id", id.clone())?;
     }
@@ -199,10 +213,146 @@ fn write_key_info(doc: &mut Document, key_info: &KeyInfo) -> Result<NodeId> {
                 let child = write_encrypted_key(doc, key)?;
                 doc.append_child(node, child)?;
             }
+            KeyInfoItem::AgreementMethod(method) => {
+                let child = write_agreement_method(doc, method)?;
+                doc.append_child(node, child)?;
+            }
+            KeyInfoItem::EcKeyValue(value) => {
+                let outer = element(doc, XMLDSIG_NS, DS_PREFIX, "KeyValue")?;
+                let inner = write_ec_key_value(doc, value)?;
+                doc.append_child(outer, inner)?;
+                doc.append_child(node, outer)?;
+            }
+            KeyInfoItem::DhKeyValue(value) => {
+                let outer = element(doc, XMLDSIG_NS, DS_PREFIX, "KeyValue")?;
+                let inner = write_dh_key_value(doc, value)?;
+                doc.append_child(outer, inner)?;
+                doc.append_child(node, outer)?;
+            }
             KeyInfoItem::Other(fragment) => {
                 fragments(doc, node, std::slice::from_ref(fragment))?;
             }
         }
+    }
+    Ok(())
+}
+
+/// Builds a `dsig11:ECKeyValue` element: the canonical form of [`EcKeyValue`], with
+/// `NamedCurve/@URI`.
+///
+/// This is the one combination of namespace and `NamedCurve` shape this crate has verified
+/// against the XML Signature 1.1 schema itself (`dsig11:ECKeyValueType` is a `choice` of
+/// `ECParameters`/`NamedCurve` followed by `PublicKey`, and `dsig11:NamedCurveType` has a
+/// required `URI` attribute and no text content). The `xenc11:ECKeyValue` spelling some
+/// implementations use is accepted on parse for interoperability — see [`EcKeyValue`] — but is
+/// not what this crate writes, since mixing that namespace with an attribute-carrying
+/// `NamedCurve` would combine two shapes never confirmed to appear together.
+fn write_ec_key_value(doc: &mut Document, value: &EcKeyValue) -> Result<NodeId> {
+    let node = element(doc, XMLDSIG11_NS, DSIG11_PREFIX, "ECKeyValue")?;
+    if let Some(id) = &value.id {
+        doc.set_attribute(node, "Id", id.clone())?;
+    }
+    let named_curve = element(doc, XMLDSIG11_NS, DSIG11_PREFIX, "NamedCurve")?;
+    doc.set_attribute(named_curve, "URI", value.named_curve.clone())?;
+    doc.append_child(node, named_curve)?;
+    let public_key = element(doc, XMLDSIG11_NS, DSIG11_PREFIX, "PublicKey")?;
+    base64_text(doc, public_key, &value.public_key)?;
+    doc.append_child(node, public_key)?;
+    Ok(node)
+}
+
+/// Builds a `xenc:DHKeyValue` element, in the schema's `P`, `Q?`, `Generator`, `Public`, `seed?`
+/// order.
+fn write_dh_key_value(doc: &mut Document, value: &DhKeyValue) -> Result<NodeId> {
+    let node = xenc(doc, "DHKeyValue")?;
+    let p = xenc(doc, "P")?;
+    base64_text(doc, p, &value.p)?;
+    doc.append_child(node, p)?;
+    if let Some(q) = &value.q {
+        let child = xenc(doc, "Q")?;
+        base64_text(doc, child, q)?;
+        doc.append_child(node, child)?;
+    }
+    let generator = xenc(doc, "Generator")?;
+    base64_text(doc, generator, &value.generator)?;
+    doc.append_child(node, generator)?;
+    let public = xenc(doc, "Public")?;
+    base64_text(doc, public, &value.public)?;
+    doc.append_child(node, public)?;
+    if let Some(seed) = &value.seed {
+        let child = xenc(doc, "seed")?;
+        base64_text(doc, child, seed)?;
+        doc.append_child(node, child)?;
+    }
+    Ok(node)
+}
+
+/// Builds a `xenc11:KeyDerivationMethod` element, with a `ConcatKDFParams` child when the method
+/// carries the fields for one.
+fn write_key_derivation_method(doc: &mut Document, method: &KeyDerivationMethod) -> Result<NodeId> {
+    let node = element(doc, XMLENC11_NS, XENC11_PREFIX, "KeyDerivationMethod")?;
+    doc.set_attribute(node, "Algorithm", method.algorithm.clone())?;
+    if method.digest_method.is_some() {
+        let params = write_concat_kdf_params(doc, method)?;
+        doc.append_child(node, params)?;
+    }
+    fragments(doc, node, &method.other)?;
+    Ok(node)
+}
+
+/// Builds a `xenc11:ConcatKDFParams` element from the flattened fields of `method`. An empty
+/// octet field is omitted, which is the schema's own default for it.
+fn write_concat_kdf_params(doc: &mut Document, method: &KeyDerivationMethod) -> Result<NodeId> {
+    let node = element(doc, XMLENC11_NS, XENC11_PREFIX, "ConcatKDFParams")?;
+    for (name, octets) in [
+        ("AlgorithmID", &method.algorithm_id),
+        ("PartyUInfo", &method.party_u_info),
+        ("PartyVInfo", &method.party_v_info),
+        ("SuppPubInfo", &method.supp_pub_info),
+        ("SuppPrivInfo", &method.supp_priv_info),
+    ] {
+        if !octets.is_empty() {
+            doc.set_attribute(node, name, crate::crypto::kdf::encode_kdf_bitstring(octets))?;
+        }
+    }
+    if let Some(uri) = &method.digest_method {
+        let child = element(doc, XMLDSIG_NS, DS_PREFIX, "DigestMethod")?;
+        doc.set_attribute(child, "Algorithm", uri.clone())?;
+        doc.append_child(node, child)?;
+    }
+    Ok(node)
+}
+
+/// Builds a `xenc:AgreementMethod` element in schema order: `KA-Nonce?`, then the recognized
+/// `##other` children (`ds:DigestMethod`, `xenc11:KeyDerivationMethod`) and any unrecognized
+/// ones, then `OriginatorKeyInfo?`, then `RecipientKeyInfo?`.
+fn write_agreement_method(doc: &mut Document, method: &AgreementMethod) -> Result<NodeId> {
+    let node = xenc(doc, "AgreementMethod")?;
+    doc.set_attribute(node, "Algorithm", method.algorithm.clone())?;
+    if let Some(nonce) = &method.ka_nonce {
+        let child = xenc(doc, "KA-Nonce")?;
+        base64_text(doc, child, nonce)?;
+        doc.append_child(node, child)?;
+    }
+    if let Some(uri) = &method.digest_method {
+        let child = element(doc, XMLDSIG_NS, DS_PREFIX, "DigestMethod")?;
+        doc.set_attribute(child, "Algorithm", uri.clone())?;
+        doc.append_child(node, child)?;
+    }
+    if let Some(derivation) = &method.key_derivation_method {
+        let child = write_key_derivation_method(doc, derivation)?;
+        doc.append_child(node, child)?;
+    }
+    fragments(doc, node, &method.other)?;
+    if let Some(info) = &method.originator_key_info {
+        let child = xenc(doc, "OriginatorKeyInfo")?;
+        fill_key_info(doc, child, info)?;
+        doc.append_child(node, child)?;
+    }
+    if let Some(info) = &method.recipient_key_info {
+        let child = xenc(doc, "RecipientKeyInfo")?;
+        fill_key_info(doc, child, info)?;
+        doc.append_child(node, child)?;
     }
     Ok(node)
 }

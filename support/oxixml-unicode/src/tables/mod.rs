@@ -8,6 +8,7 @@
 //! implementation details of the crate and are not part of the public API.
 
 pub(crate) mod blocks;
+pub(crate) mod case_props;
 pub(crate) mod category;
 pub(crate) mod combining;
 pub(crate) mod composition;
@@ -16,3 +17,4 @@ pub(crate) mod folding;
 pub(crate) mod quickcheck;
 pub(crate) mod scripts;
 pub(crate) mod simple_case;
+pub(crate) mod special_case;

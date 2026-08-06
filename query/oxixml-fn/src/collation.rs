@@ -45,6 +45,17 @@ pub const HTML_ASCII_CASE_INSENSITIVE_COLLATION: &str =
 pub const CASELESS_COLLATION: &str =
     "http://www.w3.org/2013/collation/UCA?fallback=yes;strength=secondary";
 
+/// The case-blind collation named by the W3C conformance catalogue for XQuery and XPath,
+/// `http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind`.
+///
+/// [F&O 3.1 §5.3](https://www.w3.org/TR/xpath-functions-31/#collations) lets a processor offer
+/// implementation-defined collations alongside the mandatory code point one. This URI is the
+/// established spelling for "compare without regard to case", and a query that names it expects
+/// exactly the case folding [`CaselessCollation`] performs, so the library supplies it as a
+/// built-in rather than leaving every host to install it.
+pub const CASEBLIND_COLLATION: &str =
+    "http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind";
+
 /// A URI-named string comparison.
 ///
 /// Implement this to plug a locale-sensitive collation into the library; register it with
@@ -178,12 +189,35 @@ impl Collation for CaselessCollation {
     }
 }
 
+/// The case-blind collation of [`CASEBLIND_COLLATION`].
+///
+/// It compares exactly as [`CaselessCollation`] does — Unicode simple case folding, one
+/// character in and one character out — and differs only in the URI it answers to, so that a
+/// query naming either spelling gets the same ordering and the same substring matching.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct CaseblindCollation;
+
+impl Collation for CaseblindCollation {
+    fn uri(&self) -> &str {
+        CASEBLIND_COLLATION
+    }
+
+    fn compare(&self, left: &str, right: &str) -> Ordering {
+        CaselessCollation.compare(left, right)
+    }
+
+    fn collation_units(&self, value: &str) -> Option<Vec<char>> {
+        CaselessCollation.collation_units(value)
+    }
+}
+
 /// The set of collations a [`FnContext`](crate::FnContext) can resolve.
 ///
-/// The three built-ins — [`CodepointCollation`], [`HtmlAsciiCaseInsensitiveCollation`] and
-/// [`CaselessCollation`] — are always present. The relative URI `` (the empty string) and the
-/// legacy relative form `http://www.w3.org/2005/xpath-functions/collation/codepoint` both
-/// resolve to the code point collation.
+/// The four built-ins — [`CodepointCollation`], [`HtmlAsciiCaseInsensitiveCollation`],
+/// [`CaselessCollation`] and [`CaseblindCollation`] — are always present. The relative URI ``
+/// (the empty string) and the legacy relative form
+/// `http://www.w3.org/2005/xpath-functions/collation/codepoint` both resolve to the code point
+/// collation.
 ///
 /// # Examples
 ///
@@ -208,7 +242,7 @@ impl Default for Collations {
 }
 
 impl Collations {
-    /// A registry holding the three built-in collations.
+    /// A registry holding the four built-in collations.
     #[must_use]
     pub fn new() -> Self {
         let mut by_uri: HashMap<String, Arc<dyn Collation>> = HashMap::new();
@@ -216,6 +250,7 @@ impl Collations {
             Arc::new(CodepointCollation) as Arc<dyn Collation>,
             Arc::new(HtmlAsciiCaseInsensitiveCollation),
             Arc::new(CaselessCollation),
+            Arc::new(CaseblindCollation),
         ] {
             by_uri.insert(collation.uri().to_owned(), collation);
         }
@@ -499,6 +534,27 @@ mod tests {
         let collation = ByLength;
         let error = collation_contains(&collation, "a", "b").expect_err("no collation units");
         assert!(error.is(FnErrorCode::Foch0004));
+    }
+
+    #[test]
+    fn the_caseblind_collation_is_built_in_and_answers_to_its_own_uri() -> FnResult<()> {
+        let collations = Collations::new();
+        let collation = collations.resolve(CASEBLIND_COLLATION)?;
+        assert_eq!(collation.uri(), CASEBLIND_COLLATION);
+        assert!(collation.equal("Red", "rED"));
+        assert_eq!(collation.compare("green", "ORanGE"), Ordering::Less);
+        assert_eq!(collation.compare("PINK", "ORanGE"), Ordering::Greater);
+        Ok(())
+    }
+
+    /// The ordering `fn-sort-collation-*` and `array-sort-collation-*` expect of the case-blind
+    /// collation: `blUE`, `green`, `ORanGE`, `PINK`, `Red`.
+    #[test]
+    fn the_caseblind_collation_orders_mixed_case_words_by_letter() {
+        let collation = CaseblindCollation;
+        let mut words = ["Red", "green", "blUE", "PINK", "ORanGE"];
+        words.sort_by(|left, right| collation.compare(left, right));
+        assert_eq!(words, ["blUE", "green", "ORanGE", "PINK", "Red"]);
     }
 
     #[test]

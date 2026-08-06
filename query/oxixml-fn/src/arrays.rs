@@ -358,19 +358,11 @@ fn require_arity(function: &FunctionItem, arity: usize, what: &str) -> FnResult<
     }
 }
 
+/// `array:filter`'s `$f` is declared `function(item()*) as xs:boolean`, so its result is put
+/// through the function conversion rules exactly as `fn:filter`'s is: atomized, and an
+/// `xs:untypedAtomic` cast to `xs:boolean`.
 fn boolean_result(result: &Sequence, what: &str) -> FnResult<bool> {
-    match result.as_slice() {
-        [Item::Atomic(value)] => value.as_bool().ok_or_else(|| {
-            FnError::new(
-                FnErrorCode::Xpty0004,
-                format!("{what} expects its predicate to return one xs:boolean"),
-            )
-        }),
-        _ => Err(FnError::new(
-            FnErrorCode::Xpty0004,
-            format!("{what} expects its predicate to return one xs:boolean"),
-        )),
-    }
+    crate::higher_order::require_boolean(result, what)
 }
 
 /// Extracts the array an argument declared as `array(*)` must be.
@@ -579,6 +571,28 @@ mod tests {
         assert_eq!(
             rendered(&sort(&context, &array, None, Some(&negated))?),
             "3,2,1"
+        );
+        Ok(())
+    }
+
+    /// `array-sort-collation-4`/`-5` and `fn-function-lookup-800` sort mixed-case words under
+    /// the case-blind collation named by an explicit `$collation` argument.
+    #[test]
+    fn sort_honours_an_explicit_caseblind_collation() -> FnResult<()> {
+        let context = FnContext::new();
+        let array = XdmArray::from_iter(
+            ["Red", "green", "blUE", "PINK", "ORanGE"]
+                .into_iter()
+                .map(AtomicValue::string),
+        );
+        assert_eq!(
+            rendered(&sort(
+                &context,
+                &array,
+                Some(crate::collation::CASEBLIND_COLLATION),
+                None
+            )?),
+            "blUE,green,ORanGE,PINK,Red"
         );
         Ok(())
     }

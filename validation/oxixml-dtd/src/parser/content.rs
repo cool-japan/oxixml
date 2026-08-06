@@ -17,6 +17,31 @@ use crate::parser::subset::SubsetParser;
 /// which any supported platform's stack runs out, in debug builds included.
 pub const MAX_CONTENT_MODEL_DEPTH: usize = 256;
 
+/// The greatest number of child-element positions (leaf particles) a `children` content
+/// model may name before [`DtdErrorKind::ContentModelPositions`] is raised.
+///
+/// [`MAX_CONTENT_MODEL_DEPTH`] only bounds parenthesis-*nesting* depth, which guards the
+/// recursive-descent parser's own call stack; it does nothing for a single, flat, repeatable
+/// group naming thousands of distinct children (`(a|b|…|z9999)+`), which sits at nesting depth
+/// one. That shape turns out to be cubic — not merely superlinear — in leaf count to compile:
+/// every leaf's `follow` set ends up containing every other leaf (from the repetition), so
+/// subsequently determinizing the automaton (`PositionAutomaton::determinize` in
+/// [`crate::automaton`]) creates one DFA state per leaf and does a linear scan of a
+/// linear-sized follow set for each of a linear number of candidate symbols at every one of
+/// those states. Measured directly against this exact worst-case shape (a debug build, on a
+/// machine shared with concurrent builds, so the numbers themselves are illustrative rather
+/// than a precise guarantee — but the cubic growth is reproducible): a choice group this wide
+/// took on the order of a hundred milliseconds to compile, twice as wide took roughly ten
+/// times as long, and four times as wide took roughly eighty times as long, one single
+/// ordinary-looking declaration each time. The DFA-state cap of the internal subset
+/// construction does not help here: this shape never creates more states than it has leaves,
+/// far below that cap, so the full cubic cost is paid before it could ever trigger. No
+/// legitimate content model comes close to this limit — the widest choice group in the W3C XML
+/// conformance test suite names seven alternatives — so this cap keeps an ordinary DTD entirely
+/// unaffected while keeping the cost of one hostile declaration to, worst case, low double-digit
+/// milliseconds even in an unoptimized build.
+pub const MAX_CONTENT_MODEL_POSITIONS: usize = 128;
+
 impl SubsetParser<'_> {
     /// Parses the remainder of a `Mixed` content model, after `'(' S? '#PCDATA'`.
     ///

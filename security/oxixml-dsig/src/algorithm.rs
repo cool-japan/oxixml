@@ -41,6 +41,12 @@ pub const DSIG11_NAMESPACE: &str = "http://www.w3.org/2009/xmldsig11#";
 pub const FILTER2_NAMESPACE: &str = "http://www.w3.org/2002/06/xmldsig-filter2";
 /// The `http://www.w3.org/2001/10/xml-exc-c14n#` namespace, home of `InclusiveNamespaces`.
 pub const EXC_C14N_NAMESPACE: &str = "http://www.w3.org/2001/10/xml-exc-c14n#";
+/// The `http://www.w3.org/2007/05/xmldsig-more#` namespace of
+/// [RFC 9231](https://www.rfc-editor.org/rfc/rfc9231), home of `RSAPSSParams`.
+pub const XMLDSIG_MORE_NAMESPACE: &str = "http://www.w3.org/2007/05/xmldsig-more#";
+/// `http://www.w3.org/2007/05/xmldsig-more#MGF1` — the only mask generation
+/// function [RFC 8017](https://www.rfc-editor.org/rfc/rfc8017) defines.
+pub const MGF1_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#MGF1";
 
 /// The `Type` a `Reference` uses for a `<ds:Object>`.
 pub const OBJECT_TYPE: &str = "http://www.w3.org/2000/09/xmldsig#Object";
@@ -179,21 +185,21 @@ pub const RSA_SHA384_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha
 /// `http://www.w3.org/2001/04/xmldsig-more#rsa-sha512`
 pub const RSA_SHA512_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512";
 
-/// `http://www.w3.org/2000/09/xmldsig#dsa-sha1` — recognised, not implemented.
+/// `http://www.w3.org/2000/09/xmldsig#dsa-sha1`
 pub const DSA_SHA1_URI: &str = "http://www.w3.org/2000/09/xmldsig#dsa-sha1";
-/// `http://www.w3.org/2009/xmldsig11#dsa-sha256` — recognised, not implemented.
+/// `http://www.w3.org/2009/xmldsig11#dsa-sha256`
 pub const DSA_SHA256_URI: &str = "http://www.w3.org/2009/xmldsig11#dsa-sha256";
-/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1` — recognised, not implemented.
+/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1`
 pub const ECDSA_SHA1_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha1";
-/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224` — recognised, not implemented.
+/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224`
 pub const ECDSA_SHA224_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha224";
-/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256` — recognised, not implemented.
+/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256`
 pub const ECDSA_SHA256_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256";
-/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384` — recognised, not implemented.
+/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384`
 pub const ECDSA_SHA384_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384";
-/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512` — recognised, not implemented.
+/// `http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512`
 pub const ECDSA_SHA512_URI: &str = "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512";
-/// `http://www.w3.org/2007/05/xmldsig-more#rsa-pss` — recognised, not implemented.
+/// `http://www.w3.org/2007/05/xmldsig-more#rsa-pss`
 pub const RSA_PSS_URI: &str = "http://www.w3.org/2007/05/xmldsig-more#rsa-pss";
 
 /// The family a [`SignatureAlgorithm`] belongs to.
@@ -205,20 +211,18 @@ pub enum SignatureFamily {
     Hmac,
     /// RSASSA-PKCS1-v1_5, [RFC 8017 §8.2](https://www.rfc-editor.org/rfc/rfc8017#section-8.2).
     RsaPkcs1V15,
-    /// RSASSA-PSS. Recognised, never implemented — see [the gap list](crate#gaps).
+    /// RSASSA-PSS, [RFC 8017 §8.1](https://www.rfc-editor.org/rfc/rfc8017#section-8.1),
+    /// parameterised as [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9)
+    /// describes.
     RsaPss,
-    /// DSA. Recognised, never implemented — see [the gap list](crate#gaps).
+    /// DSA, [FIPS 186-4 §4](https://doi.org/10.6028/NIST.FIPS.186-4).
     Dsa,
-    /// ECDSA. Recognised, never implemented — see [the gap list](crate#gaps).
+    /// ECDSA over P-256 or P-384,
+    /// [FIPS 186-4 §6](https://doi.org/10.6028/NIST.FIPS.186-4).
     Ecdsa,
 }
 
 /// A signature or MAC algorithm, as named by `<ds:SignatureMethod Algorithm="…">`.
-///
-/// Variants whose [`family`](SignatureAlgorithm::family) is [`SignatureFamily::Dsa`],
-/// [`SignatureFamily::Ecdsa`] or [`SignatureFamily::RsaPss`] parse successfully —
-/// so that a caller can report *which* algorithm it could not handle — but every
-/// attempt to use them fails with [`DsigError::UnsupportedAlgorithm`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 #[non_exhaustive]
 pub enum SignatureAlgorithm {
@@ -242,21 +246,23 @@ pub enum SignatureAlgorithm {
     RsaSha384,
     /// RSASSA-PKCS1-v1_5 over SHA-512 — [`RSA_SHA512_URI`].
     RsaSha512,
-    /// RSASSA-PSS — [`RSA_PSS_URI`]. Recognised only.
+    /// RSASSA-PSS — [`RSA_PSS_URI`]. The digest and the other parameters come
+    /// from the method's `<pss:RSAPSSParams>` child, not from the identifier;
+    /// see [`PssParameters`](crate::PssParameters).
     RsaPss,
-    /// DSA over SHA-1 — [`DSA_SHA1_URI`]. Recognised only.
+    /// DSA over SHA-1 — [`DSA_SHA1_URI`].
     DsaSha1,
-    /// DSA over SHA-256 — [`DSA_SHA256_URI`]. Recognised only.
+    /// DSA over SHA-256 — [`DSA_SHA256_URI`].
     DsaSha256,
-    /// ECDSA over SHA-1 — [`ECDSA_SHA1_URI`]. Recognised only.
+    /// ECDSA over SHA-1 — [`ECDSA_SHA1_URI`].
     EcdsaSha1,
-    /// ECDSA over SHA-224 — [`ECDSA_SHA224_URI`]. Recognised only.
+    /// ECDSA over SHA-224 — [`ECDSA_SHA224_URI`].
     EcdsaSha224,
-    /// ECDSA over SHA-256 — [`ECDSA_SHA256_URI`]. Recognised only.
+    /// ECDSA over SHA-256 — [`ECDSA_SHA256_URI`].
     EcdsaSha256,
-    /// ECDSA over SHA-384 — [`ECDSA_SHA384_URI`]. Recognised only.
+    /// ECDSA over SHA-384 — [`ECDSA_SHA384_URI`].
     EcdsaSha384,
-    /// ECDSA over SHA-512 — [`ECDSA_SHA512_URI`]. Recognised only.
+    /// ECDSA over SHA-512 — [`ECDSA_SHA512_URI`].
     EcdsaSha512,
 }
 
@@ -320,8 +326,12 @@ impl SignatureAlgorithm {
     /// The digest the method hashes the canonical `SignedInfo` with.
     ///
     /// [`SignatureAlgorithm::RsaPss`] has no digest baked into its identifier —
-    /// the `DigestMethod` child of the `SignatureMethod` carries it — so
-    /// SHA-256, the default the RSA-PSS specification names, is reported.
+    /// the `<ds:DigestMethod>` inside the method's `<pss:RSAPSSParams>` carries
+    /// it — so SHA-256, the default
+    /// [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9)
+    /// names, is reported. Read
+    /// [`SignatureMethod::effective_pss_parameters`](crate::SignatureMethod::effective_pss_parameters)
+    /// for the digest a particular signature actually declared.
     #[must_use]
     pub const fn digest(self) -> DigestAlgorithm {
         match self {
@@ -375,13 +385,42 @@ impl SignatureAlgorithm {
         matches!(self.family(), SignatureFamily::RsaPkcs1V15)
     }
 
-    /// Whether this crate can actually compute and check the method.
+    /// Whether this crate can compute and check the method.
+    ///
+    /// True for every identifier this enum has, since XML Signature 1.1's whole
+    /// algorithm set is implemented. It stays on the public API because support
+    /// is not only a property of the *method*: an ECDSA method still needs a key
+    /// on P-256 or P-384, and a DSA method a key whose subgroup order fits the
+    /// signature width — both of which are decided when the key is read.
     #[must_use]
     pub const fn is_supported(self) -> bool {
         matches!(
             self.family(),
-            SignatureFamily::Hmac | SignatureFamily::RsaPkcs1V15
+            SignatureFamily::Hmac
+                | SignatureFamily::RsaPkcs1V15
+                | SignatureFamily::RsaPss
+                | SignatureFamily::Dsa
+                | SignatureFamily::Ecdsa
         )
+    }
+
+    /// The octet width of each half of a DSA `SignatureValue`.
+    ///
+    /// [XML Signature §6.4.1](https://www.w3.org/TR/xmldsig-core1/#sec-DSA)
+    /// fixes `r` and `s` at 20 octets each for `#dsa-sha1`, and
+    /// [§6.4.2](https://www.w3.org/TR/xmldsig-core1/#sec-DSAwithSHA256) at 32
+    /// for `xmldsig11#dsa-sha256` — a property of the *identifier*, not of the
+    /// key, so a key with a narrower `q` is left-padded into it.
+    ///
+    /// Returns [`None`] for methods that are not DSA. ECDSA takes its width from
+    /// the curve instead; see [XML Signature §6.4.3](https://www.w3.org/TR/xmldsig-core1/#sec-ECDSA).
+    #[must_use]
+    pub const fn dsa_signature_half_width(self) -> Option<usize> {
+        match self {
+            Self::DsaSha1 => Some(20),
+            Self::DsaSha256 => Some(32),
+            _ => None,
+        }
     }
 
     /// The smallest `HMACOutputLength`, in bits, that
@@ -541,12 +580,43 @@ mod tests {
     }
 
     #[test]
-    fn recognised_but_unsupported_algorithms_parse() -> DsigResult<()> {
-        let ecdsa = SignatureAlgorithm::from_uri(ECDSA_SHA256_URI)?;
-        assert_eq!(ecdsa.family(), SignatureFamily::Ecdsa);
-        assert!(!ecdsa.is_supported());
-        assert!(TransformAlgorithm::from_uri(XSLT_TRANSFORM_URI).is_ok());
+    fn every_signature_method_is_implemented() -> DsigResult<()> {
+        for uri in [
+            HMAC_SHA1_URI,
+            RSA_SHA256_URI,
+            RSA_PSS_URI,
+            DSA_SHA1_URI,
+            DSA_SHA256_URI,
+            ECDSA_SHA1_URI,
+            ECDSA_SHA224_URI,
+            ECDSA_SHA256_URI,
+            ECDSA_SHA384_URI,
+            ECDSA_SHA512_URI,
+        ] {
+            let algorithm = SignatureAlgorithm::from_uri(uri)?;
+            assert!(algorithm.is_supported(), "{uri}");
+            assert_eq!(algorithm.uri(), uri);
+        }
+        // The XSLT transform, by contrast, is recognised and refused.
+        let xslt = TransformAlgorithm::from_uri(XSLT_TRANSFORM_URI)?;
+        assert!(!xslt.is_supported());
         Ok(())
+    }
+
+    #[test]
+    fn the_dsa_signature_width_comes_from_the_identifier() {
+        assert_eq!(
+            SignatureAlgorithm::DsaSha1.dsa_signature_half_width(),
+            Some(20)
+        );
+        assert_eq!(
+            SignatureAlgorithm::DsaSha256.dsa_signature_half_width(),
+            Some(32)
+        );
+        assert_eq!(
+            SignatureAlgorithm::EcdsaSha256.dsa_signature_half_width(),
+            None
+        );
     }
 
     #[test]

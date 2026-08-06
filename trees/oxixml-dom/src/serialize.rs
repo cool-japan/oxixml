@@ -12,6 +12,8 @@
 use std::fmt;
 use std::io;
 
+use oxixml_xml::XmlVersion;
+
 use crate::document::Document;
 use crate::error::SerializeError;
 use crate::names::XMLNS_NAMESPACE;
@@ -302,7 +304,15 @@ impl Serializer<'_> {
     }
 
     fn run<S: Sink>(&mut self, root: NodeId, sink: &mut S) -> Result<(), SerializeError> {
-        if self.options.declaration == XmlDeclaration::Include && root == self.doc.root() {
+        // [XML 1.1 §2.8](https://www.w3.org/TR/xml11/#sec-prolog-dtd) requires a
+        // 1.1 document to *begin* with a declaration naming the version. It is
+        // therefore not optional here: without it the output would re-parse as
+        // XML 1.0, where the character references this serializer writes for the
+        // restricted characters are not references at all.
+        let required = matches!(self.doc.char_version(), XmlVersion::Explicit1_1);
+        if root == self.doc.root()
+            && (required || self.options.declaration == XmlDeclaration::Include)
+        {
             self.write_declaration(sink)?;
         }
 
@@ -342,7 +352,14 @@ impl Serializer<'_> {
 
     fn write_declaration<S: Sink>(&mut self, sink: &mut S) -> Result<(), SerializeError> {
         sink.push("<?xml version=\"")?;
-        sink.push(self.doc.xml_version().unwrap_or("1.0"))?;
+        sink.push(
+            self.doc
+                .xml_version()
+                .unwrap_or(match self.doc.char_version() {
+                    XmlVersion::Explicit1_1 => "1.1",
+                    _ => "1.0",
+                }),
+        )?;
         sink.push("\"")?;
         if let Some(encoding) = self.doc.encoding() {
             sink.push(" encoding=\"")?;
@@ -404,7 +421,7 @@ impl Serializer<'_> {
                 return Ok(());
             }
             NodeContent::Text(text) => {
-                write_escaped_text(sink, text)?;
+                write_escaped_text(sink, text, self.doc.char_version())?;
             }
             NodeContent::CdataSection(text) => {
                 sink.push("<![CDATA[")?;
@@ -466,7 +483,7 @@ impl Serializer<'_> {
                 if let Some(data) = self.doc.attr(id) {
                     sink.push(&data.qualified_name())?;
                     sink.push("=\"")?;
-                    write_escaped_attribute(sink, data.value())?;
+                    write_escaped_attribute(sink, data.value(), self.doc.char_version())?;
                     sink.push("\"")?;
                 }
             }
@@ -590,14 +607,14 @@ impl Serializer<'_> {
                 None => sink.push("xmlns")?,
             }
             sink.push("=\"")?;
-            write_escaped_attribute(sink, namespace)?;
+            write_escaped_attribute(sink, namespace, self.doc.char_version())?;
             sink.push("\"")?;
         }
         for (name, value) in &attributes {
             sink.push(" ")?;
             sink.push(name)?;
             sink.push("=\"")?;
-            write_escaped_attribute(sink, value)?;
+            write_escaped_attribute(sink, value, self.doc.char_version())?;
             sink.push("\"")?;
         }
 
@@ -714,7 +731,11 @@ impl NamespaceScopes {
     }
 }
 
-fn write_escaped_text<S: Sink>(sink: &mut S, text: &str) -> Result<(), SerializeError> {
+fn write_escaped_text<S: Sink>(
+    sink: &mut S,
+    text: &str,
+    version: XmlVersion,
+) -> Result<(), SerializeError> {
     let mut last = 0;
     for (index, ch) in text.char_indices() {
         let replacement = match ch {
@@ -722,6 +743,12 @@ fn write_escaped_text<S: Sink>(sink: &mut S, text: &str) -> Result<(), Serialize
             '<' => "&lt;",
             '>' => "&gt;",
             '\r' => "&#13;",
+            _ if needs_numeric_reference(ch, version) => {
+                sink.push(&text[last..index])?;
+                write_numeric_reference(sink, ch)?;
+                last = index + ch.len_utf8();
+                continue;
+            }
             _ => continue,
         };
         sink.push(&text[last..index])?;
@@ -731,7 +758,11 @@ fn write_escaped_text<S: Sink>(sink: &mut S, text: &str) -> Result<(), Serialize
     sink.push(&text[last..])
 }
 
-fn write_escaped_attribute<S: Sink>(sink: &mut S, value: &str) -> Result<(), SerializeError> {
+fn write_escaped_attribute<S: Sink>(
+    sink: &mut S,
+    value: &str,
+    version: XmlVersion,
+) -> Result<(), SerializeError> {
     let mut last = 0;
     for (index, ch) in value.char_indices() {
         let replacement = match ch {
@@ -742,6 +773,12 @@ fn write_escaped_attribute<S: Sink>(sink: &mut S, value: &str) -> Result<(), Ser
             '\t' => "&#9;",
             '\n' => "&#10;",
             '\r' => "&#13;",
+            _ if needs_numeric_reference(ch, version) => {
+                sink.push(&value[last..index])?;
+                write_numeric_reference(sink, ch)?;
+                last = index + ch.len_utf8();
+                continue;
+            }
             _ => continue,
         };
         sink.push(&value[last..index])?;
@@ -749,4 +786,22 @@ fn write_escaped_attribute<S: Sink>(sink: &mut S, value: &str) -> Result<(), Ser
         last = index + ch.len_utf8();
     }
     sink.push(&value[last..])
+}
+
+/// Whether `ch` has to be written as a numeric character reference for the
+/// result to be a well-formed document of `version`.
+///
+/// Under XML 1.0 nothing beyond the delimiters and `#xD` needs one. Under XML
+/// 1.1 the `RestrictedChar`s do — writing one literally is a fatal error — and
+/// so do `#x85` and `#x2028`, which are not restricted but *are* line ends:
+/// left literal they would come back from a re-parse as `#xA`.
+const fn needs_numeric_reference(ch: char, version: XmlVersion) -> bool {
+    matches!(version, XmlVersion::Explicit1_1)
+        && (crate::names::is_xml11_restricted_char(ch) || matches!(ch, '\u{85}' | '\u{2028}'))
+}
+
+fn write_numeric_reference<S: Sink>(sink: &mut S, ch: char) -> Result<(), SerializeError> {
+    sink.push("&#x")?;
+    sink.push(&format!("{:X}", u32::from(ch)))?;
+    sink.push(";")
 }

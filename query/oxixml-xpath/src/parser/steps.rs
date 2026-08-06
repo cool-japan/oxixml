@@ -7,7 +7,7 @@
 use super::Parser;
 use crate::ast::{AxisStep, Expr, NodeTest};
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
-use crate::lexer::Token;
+use crate::lexer::{Token, is_ncname};
 use crate::types::{KindTest, NameTest};
 use crate::version::XPathVersion;
 use oxixml_infoset::{AtomicType, Axis, ExpandedName, NodeKind, XSD_NAMESPACE};
@@ -171,14 +171,26 @@ impl Parser<'_> {
         }
         // XPath 3.1 §3.3.2.1, `AbbrevForwardStep ::= "@"? NodeTest`: "if the NodeTest in an
         // AbbrevForwardStep is an AttributeTest or a SchemaAttributeTest, then the default axis
-        // is attribute". Every other abbreviated step defaults to the child axis.
+        // is attribute; if it is a NamespaceNodeTest, the default axis is namespace". Every
+        // other abbreviated step defaults to the child axis. The namespace case is what makes
+        // `/*/namespace-node()` select the element's namespace nodes (`Axes113`) rather than the
+        // children it has none of — and, in XQuery, what makes the same step `XQST0134`.
         let axis = if self.starts_attribute_kind_test() {
             Axis::Attribute
+        } else if self.starts_namespace_kind_test() {
+            Axis::Namespace
         } else {
             Axis::Child
         };
         let test = self.parse_node_test(axis)?;
         Ok((axis, test))
+    }
+
+    /// Whether the next tokens are a `NamespaceNodeTest`.
+    fn starts_namespace_kind_test(&self) -> bool {
+        self.version.at_least(XPathVersion::XPath30)
+            && matches!(self.peek(), Some(Token::Name(name)) if name == "namespace-node"
+                && matches!(self.peek_at(1), Some(Token::LeftParen)))
     }
 
     /// Whether the next tokens are an `AttributeTest` or a `SchemaAttributeTest`.
@@ -293,9 +305,25 @@ impl Parser<'_> {
                     self.advance();
                     KindTest::ProcessingInstruction(Some(target))
                 }
+                // XPath 3.1 §2.5.5.4: in the string-literal form the literal "must have the form
+                // of an NCName, after leading and trailing whitespace has been stripped, or a
+                // type error [err:XPTY0004] is raised". So `processing-instruction("b ")` names
+                // the target `b`, while `("123ncname")` and `("prefix:b")` are type errors —
+                // *errors*, not tests that select nothing.
                 Some(Token::Str(target)) => {
                     self.advance();
-                    KindTest::ProcessingInstruction(Some(target))
+                    let trimmed = target.trim();
+                    if !is_ncname(trimmed) {
+                        return Err(XPathError::new(
+                            XPathErrorCode::Xpty0004,
+                            format!(
+                                "`processing-instruction(\"{target}\")` needs an NCName as its \
+                                 target"
+                            ),
+                        )
+                        .at(offset));
+                    }
+                    KindTest::ProcessingInstruction(Some(trimmed.to_owned()))
                 }
                 _ => KindTest::ProcessingInstruction(None),
             },
@@ -303,13 +331,21 @@ impl Parser<'_> {
                 if self.peek() == Some(&Token::RightParen) {
                     KindTest::Document(None)
                 } else {
-                    let inner = self.parse_kind_test()?;
-                    if !matches!(inner, KindTest::Element { .. } | KindTest::SchemaElement(_)) {
+                    // Only `element()` or `schema-element()` may constrain a `document-node()`
+                    // test. This is checked on the inner test's *name*, before parsing it, so
+                    // that e.g. `schema-attribute()`'s own `XPST0008` cannot pre-empt the syntax
+                    // error `document-node(schema-attribute(…))` is required to raise.
+                    let inner_is_element = matches!(
+                        self.peek(),
+                        Some(Token::Name(inner)) if matches!(inner.as_str(), "element" | "schema-element")
+                    );
+                    if !inner_is_element {
                         return Err(XPathError::syntax(
                             offset,
                             "`document-node()` accepts only an element test",
                         ));
                     }
+                    let inner = self.parse_kind_test()?;
                     KindTest::Document(Some(Box::new(inner)))
                 }
             }

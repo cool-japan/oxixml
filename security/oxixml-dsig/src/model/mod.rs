@@ -205,12 +205,102 @@ impl CanonicalizationMethod {
     }
 }
 
+/// The parameters of an RSASSA-PSS `<ds:SignatureMethod>`.
+///
+/// [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9) makes
+/// the digest, the mask generation function, the salt length and the trailer
+/// field explicit parameters, carried in a `<pss:RSAPSSParams>` child of the
+/// `<ds:SignatureMethod>`, and gives every one of them a default:
+///
+/// | parameter | default |
+/// |---|---|
+/// | `ds:DigestMethod` | SHA-256 — *not* RFC 8017's SHA-1 |
+/// | `MaskGenerationFunction` | MGF1 over the same hash as the digest method |
+/// | `SaltLength` | the digest's output length in octets |
+/// | `TrailerField` | 1, the only value RFC 8017 defines |
+///
+/// [`PssParameters::default`] is exactly that set, which the RFC notes is
+/// equivalent to the parameterless `#sha256-rsa-MGF1` identifier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PssParameters {
+    pub(crate) digest: DigestAlgorithm,
+    pub(crate) mask_generation_digest: DigestAlgorithm,
+    pub(crate) salt_length: usize,
+    pub(crate) trailer_field: u32,
+}
+
+impl PssParameters {
+    /// The only trailer field RFC 8017 defines, encoded as the octet `0xbc`.
+    pub const DEFAULT_TRAILER_FIELD: u32 = 1;
+
+    /// The parameter set RFC 9231 implies for a digest: MGF1 over the same
+    /// hash, a salt as long as the digest, and trailer field 1.
+    #[must_use]
+    pub const fn new(digest: DigestAlgorithm) -> Self {
+        Self {
+            digest,
+            mask_generation_digest: digest,
+            salt_length: digest.output_length(),
+            trailer_field: Self::DEFAULT_TRAILER_FIELD,
+        }
+    }
+
+    /// Uses a different hash inside MGF1 than for the message digest, which
+    /// RFC 8017 permits and RFC 9231 carries as
+    /// `<MaskGenerationFunction><ds:DigestMethod/></MaskGenerationFunction>`.
+    #[must_use]
+    pub const fn mask_generation_digest(mut self, digest: DigestAlgorithm) -> Self {
+        self.mask_generation_digest = digest;
+        self
+    }
+
+    /// Sets the salt length in octets.
+    #[must_use]
+    pub const fn salt_length(mut self, octets: usize) -> Self {
+        self.salt_length = octets;
+        self
+    }
+
+    /// The digest the message is hashed with.
+    #[must_use]
+    pub const fn digest(self) -> DigestAlgorithm {
+        self.digest
+    }
+
+    /// The hash MGF1 is built on.
+    #[must_use]
+    pub const fn mask_digest(self) -> DigestAlgorithm {
+        self.mask_generation_digest
+    }
+
+    /// The salt length in octets.
+    #[must_use]
+    pub const fn salt_octets(self) -> usize {
+        self.salt_length
+    }
+
+    /// The trailer field. Anything other than
+    /// [`DEFAULT_TRAILER_FIELD`](PssParameters::DEFAULT_TRAILER_FIELD) makes the
+    /// signature unverifiable, because RFC 8017 defines no other value.
+    #[must_use]
+    pub const fn trailer_field(self) -> u32 {
+        self.trailer_field
+    }
+}
+
+impl Default for PssParameters {
+    fn default() -> Self {
+        Self::new(DigestAlgorithm::Sha256)
+    }
+}
+
 /// A parsed `<ds:SignatureMethod>`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SignatureMethod {
     pub(crate) node: NodeId,
     pub(crate) algorithm: SignatureAlgorithm,
     pub(crate) hmac_output_length: Option<usize>,
+    pub(crate) pss_parameters: Option<PssParameters>,
 }
 
 impl SignatureMethod {
@@ -235,6 +325,23 @@ impl SignatureMethod {
     #[must_use]
     pub const fn hmac_output_length(&self) -> Option<usize> {
         self.hmac_output_length
+    }
+
+    /// The `<pss:RSAPSSParams>` child, if the method declared one.
+    ///
+    /// Only RSASSA-PSS uses it; [`effective_pss_parameters`](SignatureMethod::effective_pss_parameters)
+    /// is what the verifier actually applies, since every parameter has a
+    /// default.
+    #[must_use]
+    pub const fn pss_parameters(&self) -> Option<&PssParameters> {
+        self.pss_parameters.as_ref()
+    }
+
+    /// The RSASSA-PSS parameters to apply: the declared ones, or the defaults of
+    /// [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9).
+    #[must_use]
+    pub fn effective_pss_parameters(&self) -> PssParameters {
+        self.pss_parameters.unwrap_or_default()
     }
 }
 

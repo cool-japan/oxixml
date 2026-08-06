@@ -429,6 +429,13 @@ impl<B: Deref<Target = [u8]>, R: TokenRecognizer> Lexer<B, R> {
         let mut i = self.position.buffer_offset;
         while let Some(c) = self.data.get(i) {
             match c {
+                // A run of plain spaces/tabs is handled one byte at a time here, unlike the
+                // memchr2-based scans elsewhere in this module (`find_number_of_line_jumps...`,
+                // `memchr2_iter`): most Turtle-family documents have short runs of horizontal
+                // whitespace between tokens, so a vectorized scan for the *end* of the run would
+                // trade a fixed setup cost for savings that rarely materialize. Revisit if
+                // profiling ever shows this loop dominating on documents with unusually long
+                // runs of horizontal whitespace (wide indentation, columnar data).
                 b' ' | b'\t' => {
                     self.position.buffer_offset += 1;
                     self.position.global_offset += 1;
@@ -459,7 +466,6 @@ impl<B: Deref<Target = [u8]>, R: TokenRecognizer> Lexer<B, R> {
                 _ => return Some(false),
             }
             i += 1;
-            // TODO: SIMD
         }
         self.is_ending.then_some(false) // We return None if there is not enough data
     }

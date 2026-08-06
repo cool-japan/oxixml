@@ -13,7 +13,7 @@ use super::{Frame, apply_type_check, as_comparable, evaluate};
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
 use oxixml_fn::Collation;
 use oxixml_infoset::{AtomicData, AtomicValue, ExpandedName, compare_atomic_in_context};
-use oxixml_xpath::{XpathItem, XpathValue};
+use oxixml_xpath::{EvaluationLimits, XpathItem, XpathValue};
 use oxixml_xsd::TimezoneOffset;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -29,6 +29,9 @@ pub(crate) fn evaluate_flwor(flwor: &CompiledFlwor, frame: &Frame) -> XQueryResu
     }
     let mut out = Vec::new();
     for tuple in tuples {
+        // The `return` clause runs once per surviving tuple, so this is the FLWOR's own
+        // per-item loop and takes the same checkpoint the evaluator's do.
+        EvaluationLimits::check_deadline()?;
         let inner = extend(frame, &tuple);
         out.extend(evaluate(&flwor.result, &inner)?.into_items());
     }
@@ -130,6 +133,7 @@ fn expand_for(
         return expand_for(bindings, index + 1, extended, frame, out);
     }
     for (position, item) in items.into_iter().enumerate() {
+        EvaluationLimits::check_deadline()?;
         let mut value = XpathValue::singleton(item);
         if let Some(check) = &binding.check {
             value = apply_type_check(check, value, &inner)?;

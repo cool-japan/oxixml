@@ -9,7 +9,8 @@
 //! (subtly differently) in a dozen parsers:
 //!
 //! * [`bytes`] — `memchr`-class byte scanning using safe word-at-a-time (SWAR) techniques,
-//!   with no `unsafe` and no external crates.
+//!   with no `unsafe` and no external crates, plus [`ct_eq`](bytes::ct_eq) for comparing a
+//!   secret or forgeable value without leaking where it differs.
 //! * [`pos`] — line/column/offset bookkeeping ([`TextPosition`](pos::TextPosition) and
 //!   [`LineColTracker`](pos::LineColTracker)) that understands `LF`, `CRLF` and lone `CR`
 //!   line breaks.
@@ -21,6 +22,9 @@
 //!   NIST and RFC test vectors.
 //! * [`bigint`] — a minimal arbitrary-precision **unsigned** integer that exists to back RSA
 //!   signature verification in `oxixml-dsig`.
+//! * [`ec`] — arithmetic on the NIST prime curves P-256 and P-384 ([`Curve`](ec::Curve),
+//!   [`AffinePoint`](ec::AffinePoint) and the SEC 1 point encoding), the foundation the
+//!   elliptic-curve signature and key-agreement algorithms are built on.
 //!
 //! # Example
 //!
@@ -52,6 +56,7 @@
 
 pub mod bigint;
 pub mod bytes;
+pub mod ec;
 pub mod hash;
 pub mod pos;
 pub mod rng;

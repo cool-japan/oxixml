@@ -12,6 +12,7 @@ use crate::model::{
     EntityDefinition, EntityKind, ExternalId, NotationDecl,
 };
 use crate::names::{is_name_char, is_name_start_char, is_pubid_char, is_whitespace};
+use crate::parser::content::MAX_CONTENT_MODEL_POSITIONS;
 use crate::parser::scanner::Scanner;
 use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest, ResolverError};
 
@@ -729,7 +730,18 @@ impl SubsetParser<'_> {
         if self.scanner.try_consume("#PCDATA") {
             return self.parse_mixed_tail(open_frame);
         }
-        Ok(ContentSpec::Children(self.parse_group_tail(open_frame, 0)?))
+        let particle = self.parse_group_tail(open_frame, 0)?;
+        // The parenthesis-nesting cap above guards the parser's own call stack, but a single
+        // flat, repeatable group of many distinct child names (`(a|b|…|z9999)+`) sits at
+        // nesting depth 1 and is unbounded by it — yet compiling *that* shape into the
+        // automaton of `crate::automaton` is superlinear in the leaf count. Reject an
+        // oversized model here, before `Dtd::add_element` ever compiles it.
+        if particle.leaf_count() > MAX_CONTENT_MODEL_POSITIONS {
+            return Err(self.error(DtdErrorKind::ContentModelPositions(
+                MAX_CONTENT_MODEL_POSITIONS,
+            )));
+        }
+        Ok(ContentSpec::Children(particle))
     }
 
     /// Parses an `AttType` (XML 1.0 §3.3.1 `[54]`).

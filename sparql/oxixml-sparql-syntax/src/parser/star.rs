@@ -61,7 +61,21 @@ impl Parser<'_> {
     // --- triple terms -------------------------------------------------------
 
     /// `TripleTerm ::= '<<(' TripleTermSubject Verb TripleTermObject ')>>'`
+    ///
+    /// A triple term nested in subject or object position (`<<( ... <<( ... )>> ... )>>`)
+    /// recurses back into this same production through
+    /// [`Parser::triple_term_subject_or_object`], so — exactly like a parenthesized expression or
+    /// a nested group graph pattern — the depth must be bounded to keep this parser's own call
+    /// stack (and the native `Display`/`Drop` glue that later walks the resulting, just as deeply
+    /// nested, [`TriplePattern`]) within a safe depth.
     pub(crate) fn triple_term(&mut self) -> R<TriplePattern> {
+        self.enter_recursion()?;
+        let result = self.triple_term_body();
+        self.leave_recursion();
+        result
+    }
+
+    fn triple_term_body(&mut self) -> R<TriplePattern> {
         self.eat("<<(")?;
         self.ws();
         let subject = self.triple_term_subject_or_object()?;
@@ -91,7 +105,17 @@ impl Parser<'_> {
     /// `TripleTermData ::= '<<(' TripleTermDataSubject ( iri | 'a' ) TripleTermDataObject ')>>'`
     ///
     /// Used by `VALUES`, `INSERT DATA` and `DELETE DATA`, where no variable may appear.
+    ///
+    /// See [`Parser::triple_term`]: [`Parser::triple_term_data_object`] recurses back into this
+    /// same production for a nested triple term, so the depth is bounded the same way.
     pub(crate) fn triple_term_data(&mut self) -> R<GroundTriple> {
+        self.enter_recursion()?;
+        let result = self.triple_term_data_body();
+        self.leave_recursion();
+        result
+    }
+
+    fn triple_term_data_body(&mut self) -> R<GroundTriple> {
         self.eat("<<(")?;
         self.ws();
         let subject = self.iri()?;
@@ -123,7 +147,19 @@ impl Parser<'_> {
     /// `ExprTripleTerm ::= '<<(' ExprTripleTermSubject Verb ExprTripleTermObject ')>>'`
     ///
     /// It translates to a call of the `TRIPLE` built-in, matching `spargebra`.
+    ///
+    /// See [`Parser::triple_term`]: [`Parser::expr_triple_term_object`] recurses back into this
+    /// same production for a nested triple term, so the depth is bounded the same way — bounding
+    /// in turn the depth of the `TRIPLE(…, …, TRIPLE(…))` [`Expression::FunctionCall`] chain this
+    /// builds, which is walked just as natively by `Display`/`fmt_sse`/`Drop`.
     pub(crate) fn expr_triple_term(&mut self) -> R<Expression> {
+        self.enter_recursion()?;
+        let result = self.expr_triple_term_body();
+        self.leave_recursion();
+        result
+    }
+
+    fn expr_triple_term_body(&mut self) -> R<Expression> {
         self.eat("<<(")?;
         self.ws();
         let subject = alt!(
@@ -162,7 +198,18 @@ impl Parser<'_> {
     ///
     /// Returns the reifier term, which stands for the reified triple in the enclosing pattern,
     /// and pushes `reifier rdf:reifies <<( subject predicate object )>>`.
+    ///
+    /// See [`Parser::triple_term`]: [`Parser::reified_triple_subject_or_object`] recurses back
+    /// into this same production for a reified triple nested in subject or object position
+    /// (`<< << … >> p o >>`), so the depth is bounded the same way.
     pub(crate) fn reified_triple(&mut self, patterns: &mut Vec<TriplePattern>) -> R<TermPattern> {
+        self.enter_recursion()?;
+        let result = self.reified_triple_body(patterns);
+        self.leave_recursion();
+        result
+    }
+
+    fn reified_triple_body(&mut self, patterns: &mut Vec<TriplePattern>) -> R<TermPattern> {
         self.eat("<<")?;
         // `<<(` opens a triple term, never a reified triple.
         if self.peek_char() == Some('(') {
@@ -306,6 +353,13 @@ impl Parser<'_> {
     // --- annotations --------------------------------------------------------
 
     /// `Annotation ::= ( Reifier | AnnotationBlock )*`, in a plain (path-free) triples block.
+    ///
+    /// An annotation block nested inside another (`{| ... {| ... |} ... |}`) recurses back into
+    /// this same production through [`Parser::property_list_not_empty`]'s own object list, so —
+    /// exactly like [`Parser::triple_term`] and the other self-recursive `sparql-12` productions
+    /// — the depth must be bounded. Unlike those, an `Annotation` is not itself recursive (the
+    /// loop above walks a flat, same-level run of reifiers and blocks); only entering a block's
+    /// own body is, so only that one call is guarded below.
     pub(crate) fn annotation(
         &mut self,
         subject: &TermPattern,
@@ -331,7 +385,10 @@ impl Parser<'_> {
                         None => self.fresh_bnode().into(),
                     };
                     self.ws();
-                    self.property_list_not_empty(&reifier, patterns)?;
+                    self.enter_recursion()?;
+                    let result = self.property_list_not_empty(&reifier, patterns);
+                    self.leave_recursion();
+                    result?;
                     self.ws();
                     self.eat("|}")?;
                     Some(reifier)
@@ -348,6 +405,9 @@ impl Parser<'_> {
     }
 
     /// `AnnotationPath ::= ( Reifier | AnnotationBlockPath )*`, in a property-path triples block.
+    ///
+    /// See [`Parser::annotation`]: the same recursion, through
+    /// [`Parser::property_list_path_not_empty`] here, guarded the same way.
     pub(crate) fn annotation_path(
         &mut self,
         subject: &TermPattern,
@@ -388,7 +448,10 @@ impl Parser<'_> {
                         None => self.fresh_bnode().into(),
                     };
                     self.ws();
-                    self.property_list_path_not_empty(&reifier, patterns)?;
+                    self.enter_recursion()?;
+                    let result = self.property_list_path_not_empty(&reifier, patterns);
+                    self.leave_recursion();
+                    result?;
                     self.ws();
                     self.eat("|}")?;
                     Some(reifier)

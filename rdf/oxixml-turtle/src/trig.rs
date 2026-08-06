@@ -1351,9 +1351,27 @@ fn is_turtle_double(value: &str) -> bool {
     (with_before || with_after) && !value.is_empty() && value.iter().all(u8::is_ascii_digit)
 }
 
+/// Turns an IRI's local part into a `PN_LOCAL`, or returns `None` if it cannot be represented as
+/// one at all (the caller then falls back to writing the full `<IRI>` instead of a prefixed
+/// name, which is always correct, just less compact).
+///
+/// ```text
+/// [168s]  PN_LOCAL  ::=  (PN_CHARS_U | ':' | [0-9] | PLX) ((PN_CHARS | '.' | ':' | PLX)* (PN_CHARS | ':' | PLX))?
+/// ```
+///
+/// `PLX` is `PERCENT | PN_LOCAL_ESC`; only the `PN_LOCAL_ESC` half is implemented below (via
+/// [`can_be_escaped_in_local_name`] and a leading backslash) -- deliberately, not as a missing
+/// feature. Every character `PN_LOCAL_ESC` allows escaping (including a literal `%`: it is in
+/// `can_be_escaped_in_local_name`'s set) round-trips correctly through a backslash escape, since
+/// unescaping a prefixed name only ever drops the backslash and keeps the character, so there is
+/// no character this function fails to place *correctly* -- only some it cannot compact at all,
+/// which is what the `None` return communicates. The unimplemented `PERCENT` alternative
+/// (`'%' HEX HEX`, passed through unescaped rather than backslash-escaped) would only ever apply
+/// to a byte that is neither `PN_CHARS`-valid nor in `PN_LOCAL_ESC`'s set -- already forced
+/// through the safe `None` fallback above -- or to prettying up a local part that already
+/// contains a percent-encoded triplet copied verbatim from the source IRI (`ex:foo%20bar`
+/// instead of the equally correct `ex:foo\%20bar` this function produces today).
 fn escape_local_name(value: &str) -> Option<String> {
-    // TODO: PLX
-    // [168s] 	PN_LOCAL 	::= 	(PN_CHARS_U | ':' | [0-9] | PLX) ((PN_CHARS | '.' | ':' | PLX)* (PN_CHARS | ':' | PLX))?
     let mut output = String::with_capacity(value.len());
     let mut chars = value.chars();
     let first = chars.next()?;
@@ -1411,6 +1429,7 @@ fn can_be_escaped_in_local_name(c: char) -> bool {
 mod tests {
     use super::*;
     use oxixml_model::BlankNode;
+    use std::error::Error;
 
     #[test]
     fn test_write() -> io::Result<()> {
@@ -1473,5 +1492,188 @@ mod tests {
             "@prefix exl: <http://example.com/p/> .\n@prefix ex: <http://example.com/> .\nex:g {\n\tex:s ex:p exl:o\\. , <http://example.com/o{o}> , ex: , \"foo\" ;\n\t\tex:p2 \"foo\"@en .\n\t_:b ex:p2 _:b2 .\n}\n_:b ex:p2 true .\nex:g2 {\n\t_:b <http://example.org/p2> false .\n}\n"
         );
         Ok(())
+    }
+
+    /// Regression test: an error recovered from *inside* a `GRAPH { ... }` block used to
+    /// unconditionally resynchronize all the way back to the document's top level, forgetting
+    /// that the block was still open. The very next (valid) triple inside the same block was
+    /// then misparsed as top-level input, and the block's own closing `}` arrived unexpectedly --
+    /// turning one genuine error into a cascade of several. Recovery must now stay inside the
+    /// block: exactly one error, and every well-formed triple around the bad one -- inside the
+    /// block, after it, and after the block itself -- still comes out.
+    #[test]
+    fn error_inside_a_graph_block_recovers_without_a_spurious_cascade() {
+        let input = r#"<http://example.com/g> {
+            <http://example.com/s1> <http://example.com/p1> GRAPH .
+            <http://example.com/s2> <http://example.com/p2> <http://example.com/o2> .
+        }
+        <http://example.com/s3> <http://example.com/p3> <http://example.com/o3> ."#;
+        let mut quads = Vec::new();
+        let mut error_count = 0;
+        for item in TriGParser::new().for_slice(input) {
+            match item {
+                Ok(quad) => quads.push(quad),
+                Err(_) => error_count += 1,
+            }
+        }
+        assert_eq!(
+            error_count, 1,
+            "expected exactly one error, got {error_count}"
+        );
+        assert_eq!(
+            quads,
+            vec![
+                Quad::new(
+                    NamedNode::new_unchecked("http://example.com/s2"),
+                    NamedNode::new_unchecked("http://example.com/p2"),
+                    NamedNode::new_unchecked("http://example.com/o2"),
+                    NamedNode::new_unchecked("http://example.com/g"),
+                ),
+                Quad::new(
+                    NamedNode::new_unchecked("http://example.com/s3"),
+                    NamedNode::new_unchecked("http://example.com/p3"),
+                    NamedNode::new_unchecked("http://example.com/o3"),
+                    GraphName::DefaultGraph,
+                ),
+            ],
+            "{quads:?}"
+        );
+    }
+
+    /// Regression test: the edge case right next to
+    /// [`error_inside_a_graph_block_recovers_without_a_spurious_cascade`] -- recovery resuming
+    /// *immediately* into the block's closing `}`, with no well-formed triple in between it and
+    /// the `.` that resynchronized on. `Triples` already treats a `}` as "early end" (the same
+    /// path an ordinary empty `GRAPH { }` block takes), so this must still produce exactly the
+    /// one, original error -- not a second one from misparsing the `}`.
+    #[test]
+    fn error_immediately_followed_by_the_graph_blocks_closing_brace_is_not_a_cascade() {
+        let input = r#"<http://example.com/g> {
+            <http://example.com/s1> <http://example.com/p1> GRAPH .
+        }
+        <http://example.com/s2> <http://example.com/p2> <http://example.com/o2> ."#;
+        let mut quads = Vec::new();
+        let mut error_count = 0;
+        for item in TriGParser::new().for_slice(input) {
+            match item {
+                Ok(quad) => quads.push(quad),
+                Err(_) => error_count += 1,
+            }
+        }
+        assert_eq!(
+            error_count, 1,
+            "expected exactly one error, got {error_count}"
+        );
+        assert_eq!(
+            quads,
+            vec![Quad::new(
+                NamedNode::new_unchecked("http://example.com/s2"),
+                NamedNode::new_unchecked("http://example.com/p2"),
+                NamedNode::new_unchecked("http://example.com/o2"),
+                GraphName::DefaultGraph,
+            )],
+            "{quads:?}"
+        );
+    }
+
+    /// Regression test: a `GRAPH { ... }` block that errors, resynchronizes on the trailing `.`,
+    /// and then the document simply ends without ever supplying the block's closing `}`. This is
+    /// a second, independent problem -- the earlier bad token, and a block that (separately) was
+    /// truly never closed -- so both must now be reported, since recovery correctly remembers it
+    /// is still inside the block. Silently accepting the truncation, as the pre-fix code did, was
+    /// itself a symptom of the same lost-track-of-the-block defect
+    /// [`error_inside_a_graph_block_recovers_without_a_spurious_cascade`] regression-tests, not a
+    /// deliberate leniency worth preserving.
+    #[test]
+    fn error_then_truncation_inside_a_graph_block_reports_both_problems() {
+        let input = "<http://example.com/g> {
+            <http://example.com/s1> <http://example.com/p1> GRAPH .
+        ";
+        let errors: Vec<_> = TriGParser::new()
+            .for_slice(input)
+            .filter_map(Result::err)
+            .collect();
+        assert_eq!(errors.len(), 2, "{errors:?}");
+        assert!(
+            errors[1].to_string().contains("unexpected end of file"),
+            "{errors:?}"
+        );
+    }
+
+    /// Regression test: `escape_local_name` backslash-escapes a literal `%` in a local part
+    /// (rather than passing through the equally valid, unescaped `PERCENT` form); this checks
+    /// that choice really does round-trip, for both a percent that is part of what looks like an
+    /// already-percent-encoded triplet and one that is not.
+    #[test]
+    fn prefixed_name_with_a_percent_in_the_local_part_round_trips() -> Result<(), Box<dyn Error>> {
+        let write = |iri: NamedNode| -> io::Result<String> {
+            let mut serializer = TriGSerializer::new()
+                .with_prefix("ex", "http://example.com/")
+                .map_err(io::Error::other)?
+                .for_writer(Vec::new());
+            serializer.serialize_quad(&Quad::new(
+                iri,
+                NamedNode::new_unchecked("http://example.com/p"),
+                NamedNode::new_unchecked("http://example.com/o"),
+                GraphName::DefaultGraph,
+            ))?;
+            Ok(String::from_utf8(serializer.finish()?).expect("utf-8"))
+        };
+
+        // A validly-constructed IRI with a genuine percent-encoded triplet: the local part must
+        // be written with the `%` backslash-escaped (`ex:foo\%20bar`), and re-parsing that must
+        // yield the identical IRI back.
+        let iri = NamedNode::new("http://example.com/foo%20bar")?;
+        let text = write(iri.clone())?;
+        assert!(text.contains(r"ex:foo\%20bar"), "{text}");
+        let quads: Vec<_> = TriGParser::new()
+            .for_slice(&text)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_eq!(quads[0].subject, NamedOrBlankNode::from(iri));
+
+        // A `%` that is not part of a percent-encoded triplet is not a legal IRI byte at all, so
+        // this needs `new_unchecked` -- and can never round-trip through re-parsing regardless of
+        // how the serializer escapes it, since "100%off" was never a valid IRI to begin with. It
+        // still must not corrupt the value at the Turtle-syntax level: written as `ex:100\%off`,
+        // not the syntax error `ex:100%off` (a bare, unescaped `%` not followed by two hex
+        // digits) would be.
+        let text = write(NamedNode::new_unchecked("http://example.com/100%off"))?;
+        assert!(text.contains(r"ex:100\%off"), "{text}");
+        Ok(())
+    }
+
+    /// Regression test: truncated input used to be rejected with the same uninformative
+    /// "Unexpected end" message no matter what the parser was in the middle of. Correctness on
+    /// invalid input is unchanged (still exactly one error, never a hang or a panic); what
+    /// changes is that the message now says what was actually expected.
+    #[test]
+    fn truncated_input_names_what_was_expected() {
+        let cases = [
+            ("<http://example.com/s> <http://example.com/p>", "object"),
+            (
+                "<http://example.com/s> <http://example.com/p> (",
+                "collection",
+            ),
+            (
+                "<http://example.com/s> <http://example.com/p> [",
+                "property list",
+            ),
+        ];
+        for (input, expected_substring) in cases {
+            let errors: Vec<_> = TriGParser::new()
+                .for_slice(input)
+                .filter_map(Result::err)
+                .collect();
+            assert_eq!(errors.len(), 1, "{input:?} -> {errors:?}");
+            let message = errors[0].to_string();
+            assert!(
+                message.contains(expected_substring),
+                "{input:?} -> {message:?}, expected it to contain {expected_substring:?}"
+            );
+            assert!(
+                !message.contains("Unexpected end"),
+                "{input:?} -> {message:?} still uses the generic message"
+            );
+        }
     }
 }

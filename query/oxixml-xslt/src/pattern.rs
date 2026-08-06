@@ -80,6 +80,11 @@ enum PatternAxis {
 #[derive(Debug)]
 struct PatternStep {
     axis: PatternAxis,
+    /// Whether the axis was *written*, rather than left abbreviated. The two differ for one
+    /// test: `document-node()` written on its own matches a document node, while
+    /// `child::document-node()` asks for a document node that is the child of something, which
+    /// no node is — `match-048` writes it and expects the rule never to fire.
+    written_axis: bool,
     test: PatternTest,
     predicates: Vec<CompiledXPath>,
     /// How this step connects to whatever is on its left.
@@ -120,6 +125,16 @@ struct Alternative {
 pub struct Pattern {
     source: String,
     alternatives: Vec<Alternative>,
+    /// Whether the alternatives are one template rule rather than several.
+    ///
+    /// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict) splits a union pattern into one
+    /// template rule per alternative so that each can carry its own default priority — and notes
+    /// that "the splitting of a template rule into multiple rules occurs only if there is no
+    /// explicit `priority` attribute". A declared priority governs the whole pattern, so the
+    /// rule stays single: the alternatives are then tried together, and an `xsl:next-match`
+    /// written inside the template moves on to another template rather than back into the same
+    /// one through a second alternative.
+    single_rule: bool,
 }
 
 impl Pattern {
@@ -136,7 +151,7 @@ impl Pattern {
         // `XPST0017` instead would hide it.
         check_pattern_functions(source)?;
         let mut alternatives = Vec::new();
-        for text in split_alternatives(source) {
+        for text in pattern_alternatives(source) {
             let trimmed = text.trim();
             if trimmed.is_empty() {
                 return Err(XsltError::stat1c(
@@ -144,6 +159,7 @@ impl Pattern {
                     format!("`{source}` has an empty alternative"),
                 ));
             }
+            check_id_key_pattern(trimmed)?;
             match compile_alternative(trimmed, env) {
                 Ok(mut alternative) => {
                     apply_predicate_pattern(&mut alternative, trimmed, env);
@@ -170,7 +186,15 @@ impl Pattern {
         Ok(Self {
             source: source.to_owned(),
             alternatives,
+            single_rule: false,
         })
+    }
+
+    /// Makes the pattern one template rule over all its alternatives, as §6.5 requires when the
+    /// `xsl:template` declares a `priority` of its own.
+    pub(crate) fn into_single_rule(mut self) -> Self {
+        self.single_rule = true;
+        self
     }
 
     /// The pattern's source text.
@@ -189,8 +213,12 @@ impl Pattern {
     }
 
     /// The default priority of each alternative, in order — a union pattern behaves as several
-    /// templates, one per alternative.
+    /// templates, one per alternative — or one entry when a declared priority keeps the rule
+    /// single.
     pub(crate) fn alternative_priorities(&self) -> Vec<f64> {
+        if self.single_rule {
+            return vec![self.default_priority()];
+        }
         self.alternatives
             .iter()
             .map(|alternative| alternative.priority)
@@ -212,6 +240,7 @@ impl Pattern {
     /// Any `XT…` dynamic error a predicate raises.
     pub(crate) fn matches(&self, node: &NodeRef, context: &DynamicContext) -> XsltResult<bool> {
         let _current = CurrentNode::push(node);
+        let _output_uri = crate::run::ClearedOutputUri::enter();
         for alternative in &self.alternatives {
             match match_alternative(alternative, node, context) {
                 Ok(true) => return Ok(true),
@@ -228,10 +257,50 @@ impl Pattern {
     /// # Errors
     ///
     /// Any dynamic error a predicate raises.
-    pub(crate) fn matches_atomic_alternative(
+    pub(crate) fn matches_item_alternative(
         &self,
         index: usize,
-        value: &oxixml_infoset::AtomicValue,
+        item: &oxixml_infoset::Item,
+        context: &DynamicContext,
+    ) -> XsltResult<bool> {
+        // A rule a declared priority keeps single is matched against every alternative at once,
+        // whichever of them the caller happens to name.
+        if self.single_rule {
+            return self.matches_item(item, context);
+        }
+        self.item_alternative_matches(index, item, context)
+    }
+
+    /// Whether an item that is not a node matches any alternative — the XSLT 3.0 pattern forms
+    /// such as `.[. instance of xs:string]` or `.[. instance of map(*)]` that match items rather
+    /// than nodes.
+    ///
+    /// # Errors
+    ///
+    /// Any dynamic error a predicate raises.
+    pub(crate) fn matches_item(
+        &self,
+        item: &oxixml_infoset::Item,
+        context: &DynamicContext,
+    ) -> XsltResult<bool> {
+        for index in 0..self.alternatives.len() {
+            if self.item_alternative_matches(index, item, context)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Whether the alternative at `index` matches an item that is not a node, taking no notice of
+    /// whether the alternatives are one rule or several.
+    ///
+    /// Only a *predicate pattern* can match such an item, and the predicates are evaluated with
+    /// the item itself as the context item — which is as true of a map, an array or any other
+    /// function item as it is of an atomic value.
+    fn item_alternative_matches(
+        &self,
+        index: usize,
+        item: &oxixml_infoset::Item,
         context: &DynamicContext,
     ) -> XsltResult<bool> {
         let Some(alternative) = self.alternatives.get(index) else {
@@ -240,32 +309,12 @@ impl Pattern {
         let Some(expression) = &alternative.predicate_expression else {
             return Ok(false);
         };
-        let focus = context
-            .clone()
-            .with_context_item(oxixml_infoset::Item::Atomic(value.clone()));
+        let _output_uri = crate::run::ClearedOutputUri::enter();
+        let focus = context.clone().with_context_item(item.clone());
         match expression.evaluate_in(&focus) {
             Ok(sequence) => Ok(!sequence.is_empty()),
             Err(_) => Ok(false),
         }
-    }
-
-    /// Whether an atomic value matches any alternative — the XSLT 3.0 pattern forms such as
-    /// `.[. instance of xs:string]` that match items rather than nodes.
-    ///
-    /// # Errors
-    ///
-    /// Any dynamic error a predicate raises.
-    pub(crate) fn matches_atomic(
-        &self,
-        value: &oxixml_infoset::AtomicValue,
-        context: &DynamicContext,
-    ) -> XsltResult<bool> {
-        for index in 0..self.alternatives.len() {
-            if self.matches_atomic_alternative(index, value, context)? {
-                return Ok(true);
-            }
-        }
-        Ok(false)
     }
 
     /// Whether `node` matches the alternative at `index`.
@@ -279,7 +328,11 @@ impl Pattern {
         node: &NodeRef,
         context: &DynamicContext,
     ) -> XsltResult<bool> {
+        if self.single_rule {
+            return self.matches(node, context);
+        }
         let _current = CurrentNode::push(node);
+        let _output_uri = crate::run::ClearedOutputUri::enter();
         match self.alternatives.get(index) {
             // See [`Pattern::matches`] for why a value error is a non-match.
             Some(alternative) => match match_alternative(alternative, node, context) {
@@ -448,7 +501,7 @@ fn axis_and_test_match(step: &PatternStep, node: &NodeRef) -> bool {
     // which is never a child of anything.
     let document_test = matches!(step.test, PatternTest::DocumentNode(_));
     let axis_fits = match step.axis {
-        PatternAxis::Child if document_test => kind == NodeKind::Document,
+        PatternAxis::Child if document_test => !step.written_axis && kind == NodeKind::Document,
         PatternAxis::Child => !matches!(
             kind,
             NodeKind::Attribute | NodeKind::Namespace | NodeKind::Document
@@ -477,7 +530,11 @@ fn test_matches(test: &PatternTest, node: &NodeRef, principal: NodeKind) -> bool
             kind == principal
                 && node
                     .node_name()
-                    .is_some_and(|name| name.namespace() == Some(namespace.as_str()))
+                    .is_some_and(|name| match namespace.is_empty() {
+                        // `Q{}*` names the elements in no namespace, which no prefix can be bound to.
+                        true => name.namespace().is_none(),
+                        false => name.namespace() == Some(namespace.as_str()),
+                    })
         }
         PatternTest::AnyNamespace(local) => {
             kind == principal
@@ -530,13 +587,19 @@ fn predicates_match(
     node: &NodeRef,
     context: &DynamicContext,
 ) -> XsltResult<bool> {
-    let Some(parent) = node.parent() else {
-        return Ok(false);
-    };
-    let candidates: Vec<NodeRef> = match step.axis {
-        PatternAxis::Attribute => parent.attributes(),
-        PatternAxis::Namespace => parent.namespaces(),
-        PatternAxis::Child | PatternAxis::Current => parent.children(),
+    let candidates: Vec<NodeRef> = match node.parent() {
+        Some(parent) => match step.axis {
+            PatternAxis::Attribute => parent.attributes(),
+            PatternAxis::Namespace => parent.namespaces(),
+            PatternAxis::Child | PatternAxis::Current => parent.children(),
+        },
+        // A parentless node is the whole of its own candidate sequence. XSLT 3.0 §5.5.3 defines
+        // the match by asking whether the node is a member of the sequence the equivalent path
+        // selects "from any possible node"; with no parent to select from, only the node itself
+        // remains, so a positional predicate sees `position()` = `last()` = 1. A variable
+        // declared `as="element(…)"` holds exactly such a node, and returning "no match" here
+        // used to make every predicate pattern miss it.
+        None => vec![node.clone()],
     };
     let mut current: Vec<NodeRef> = candidates
         .into_iter()
@@ -604,7 +667,12 @@ fn compile_alternative(source: &str, env: &StaticEnv) -> XsltResult<Alternative>
             return Ok(Alternative {
                 steps: Vec::new(),
                 anchor,
-                priority: 0.5,
+                // "If the pattern is a PathExprP taking the form `/`, then the priority is
+                // −0.5" ([XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict)): the lone
+                // slash matches one node per document and is the least selective pattern there
+                // is, not the most. `conflict-resolution-1601` writes three rules for `/` and
+                // expects the one declaring −0.4 to outrank the one taking the default.
+                priority: -0.5,
                 expression: None,
                 top_expression: None,
                 predicate_expression: None,
@@ -731,24 +799,210 @@ fn check_pattern_functions(source: &str) -> XsltResult<()> {
     Ok(())
 }
 
-/// Marks an alternative that is a *predicate pattern* — `.` followed by predicates — with the
-/// expression that matches an atomic value against it, and with the priority
-/// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict) gives it: half a point per
-/// predicate.
+/// Checks the arguments an `id()` or `key()` call takes at the head of a pattern.
+///
+/// The pattern grammar of [XSLT 3.0
+/// §5.5.2](https://www.w3.org/TR/xslt-30/#pattern-syntax) admits only fixed values there:
+///
+/// ```text
+/// IdKeyPattern ::= "id" "(" IdValue ("," (VarRef | "(" ")"))? ")"
+///                | "key" "(" StringLiteral "," KeyValue ("," (VarRef | "(" ")"))? ")"
+/// IdValue      ::= StringLiteral | VarRef
+/// KeyValue     ::= Literal | VarRef
+/// ```
+///
+/// A pattern is matched against a node without a focus of its own, so an argument that would
+/// have to be *evaluated* against one cannot be allowed: `key('k', 40+2)` is `XTSE0340` even
+/// though the identical call is an ordinary expression anywhere else (match-079).
+///
+/// The check runs before the alternative is compiled, so that the fallback which retries a
+/// rejected alternative as a plain expression cannot paper over it.
+///
+/// # Errors
+///
+/// `XTSE0340` when an argument is outside the grammar.
+fn check_id_key_pattern(source: &str) -> XsltResult<()> {
+    let stripped = strip_xpath_comments(source);
+    let text = stripped.trim_start();
+    let (name, rest) = if let Some(rest) = call_head(text, "key") {
+        ("key", rest)
+    } else if let Some(rest) = call_head(text, "id") {
+        ("id", rest)
+    } else {
+        return Ok(());
+    };
+    let Some(arguments) = parenthesized(rest) else {
+        return Ok(());
+    };
+    let arguments: Vec<String> = split_top_level(&arguments, ',')
+        .into_iter()
+        .map(|argument| argument.trim().to_owned())
+        .collect();
+    let reject = |what: &str| {
+        Err(XsltError::stat1c(
+            "XTSE0340",
+            format!("`{name}()` at the head of a pattern {what}"),
+        ))
+    };
+    // The trailing argument both calls may take names the document to search, and the grammar
+    // restricts it to a variable reference or the empty sequence.
+    let (leading, trailing): (&[String], Option<&String>) = match (name, arguments.len()) {
+        ("id", 1) => (&arguments[..], None),
+        ("id", 2) => (&arguments[..1], arguments.get(1)),
+        ("key", 2) => (&arguments[..], None),
+        ("key", 3) => (&arguments[..2], arguments.get(2)),
+        _ => return reject("does not have the number of arguments the grammar allows"),
+    };
+    if let Some(last) = trailing
+        && !is_variable_reference(last)
+        && last.replace(char::is_whitespace, "") != "()"
+    {
+        return reject("may only name the document to search with a variable reference or `()`");
+    }
+    for (position, argument) in leading.iter().enumerate() {
+        let admitted = if name == "key" && position == 0 {
+            is_string_literal(argument)
+        } else if name == "id" {
+            is_string_literal(argument) || is_variable_reference(argument)
+        } else {
+            is_literal(argument) || is_variable_reference(argument)
+        };
+        if !admitted {
+            return reject("may only be given a literal or a variable reference");
+        }
+    }
+    Ok(())
+}
+
+/// The text after a function name at the start of `text`, when the name is followed by its
+/// argument list rather than being the start of a longer name.
+fn call_head<'a>(text: &'a str, name: &str) -> Option<&'a str> {
+    let rest = text.strip_prefix(name)?.trim_start();
+    rest.starts_with('(').then_some(rest)
+}
+
+/// The interior of the balanced parenthesized run at the start of `text`.
+fn parenthesized(text: &str) -> Option<String> {
+    let mut characters = text.chars();
+    if characters.next()? != '(' {
+        return None;
+    }
+    let mut depth = 1_usize;
+    let mut quote: Option<char> = None;
+    let mut inside = String::new();
+    for character in characters {
+        match quote {
+            Some(open) => {
+                inside.push(character);
+                if character == open {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '\'' | '"' => {
+                    quote = Some(character);
+                    inside.push(character);
+                }
+                '(' | '[' => {
+                    depth += 1;
+                    inside.push(character);
+                }
+                ')' | ']' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Some(inside);
+                    }
+                    inside.push(character);
+                }
+                other => inside.push(other),
+            },
+        }
+    }
+    None
+}
+
+/// Whether `text` is a single string literal.
+fn is_string_literal(text: &str) -> bool {
+    let mut characters = text.chars();
+    let Some(open @ ('\'' | '"')) = characters.next() else {
+        return false;
+    };
+    let mut closed = false;
+    for character in characters {
+        if closed {
+            // A doubled quotation mark escapes itself and the literal carries on.
+            if character != open {
+                return false;
+            }
+            closed = false;
+            continue;
+        }
+        if character == open {
+            closed = true;
+        }
+    }
+    closed
+}
+
+/// Whether `text` is a string or numeric literal — XPath's `Literal` production.
+fn is_literal(text: &str) -> bool {
+    if is_string_literal(text) {
+        return true;
+    }
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    !digits.is_empty()
+        && digits.chars().any(|character| character.is_ascii_digit())
+        && digits.parse::<f64>().is_ok()
+}
+
+/// Whether `text` is a variable reference — `$` followed by a name and nothing else.
+fn is_variable_reference(text: &str) -> bool {
+    let Some(name) = text.strip_prefix('$') else {
+        return false;
+    };
+    let name = name.trim_start();
+    !name.is_empty()
+        && name.chars().all(|character| {
+            character.is_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
+        })
+}
+
+/// Marks an alternative that is a *predicate pattern* — `.` followed by zero or more predicates,
+/// which is the one pattern form that can match an item that is not a node — with the expression
+/// that matches such an item against it.
+///
+/// A pattern that carries at least one predicate also takes the priority
+/// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict) gives it: half a point per predicate.
+/// A bare `.` keeps the priority the node-test rules already gave it, `-0.5`. It matches every
+/// item there is, so it is the least selective pattern the language has, and the specification's
+/// own reference implementation of `fn:snapshot` — the `snapshot-equivalent.xsl` stylesheet the
+/// W3C suite carries — turns on that: it dispatches nodes with `match="node()"`, `match="@*"` and
+/// `match="namespace-node()"` and keeps `match="."` for "atomic values and function items", which
+/// only holds when `.` does not outrank a kind test.
 fn apply_predicate_pattern(alternative: &mut Alternative, source: &str, env: &StaticEnv) {
     let Some(predicates) = predicate_pattern_arity(source) else {
         return;
     };
-    alternative.priority = 0.5 * predicates as f64;
+    if predicates > 0 {
+        alternative.priority = 0.5 * predicates as f64;
+    }
     alternative.predicate_expression = env.compile_expression(source).ok();
 }
 
 /// The number of predicates in a pattern of the form `.[…][…]`, or `None` when the pattern is
 /// not of that form.
+///
+/// [XSLT 3.0 §5.5.2](https://www.w3.org/TR/xslt-30/#pattern-syntax) spells the production as
+/// `PredicatePattern ::= "." PredicateList` with `PredicateList ::= Predicate*`, so a bare `.` is
+/// a predicate pattern of arity zero — one that every item matches — rather than no predicate
+/// pattern at all.
 fn predicate_pattern_arity(source: &str) -> Option<usize> {
     let stripped = strip_xpath_comments(source);
     let rest = stripped.trim().strip_prefix('.')?;
     let rest = rest.trim_start();
+    if rest.is_empty() {
+        return Some(0);
+    }
     if !rest.starts_with('[') {
         return None;
     }
@@ -843,6 +1097,57 @@ fn default_priority(steps: &[PatternStep], rooted: bool, anchor: &Anchor) -> f64
     }
 }
 
+/// The alternatives a pattern is treated as, which each become a template rule of their own.
+///
+/// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict) begins its default-priority rules
+/// with the parentheses: "If the top-level pattern is a ParenthesizedExprP then the outer
+/// parentheses are effectively stripped; these rules are applied recursively to the UnionExprP
+/// contained in the ParenthesizedExprP." So `(doc|cod)` is two rules of priority 0, exactly as
+/// `doc|cod` is, and not one rule of the 0.5 that everything else takes — which is what
+/// `match-082a` and `-082c` are written to catch.
+fn pattern_alternatives(source: &str) -> Vec<String> {
+    let trimmed = source.trim();
+    if let Some(inner) = strip_outer_parentheses(trimmed) {
+        return pattern_alternatives(inner);
+    }
+    let parts = split_alternatives(trimmed);
+    match parts.len() {
+        0 | 1 => vec![trimmed.to_owned()],
+        _ => parts
+            .iter()
+            .flat_map(|part| pattern_alternatives(part))
+            .collect(),
+    }
+}
+
+/// The text inside `source`'s outer parentheses, when a single pair encloses the whole of it.
+fn strip_outer_parentheses(source: &str) -> Option<&str> {
+    let inner = source.strip_prefix('(')?.strip_suffix(')')?;
+    // Only a pair that encloses everything may go: in `(a|b)/c` and `(a)|(b)` the outer
+    // characters are parentheses too, and neither is a parenthesized pattern.
+    let mut depth = 0_usize;
+    let mut quote: Option<char> = None;
+    for character in inner.chars() {
+        match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+            }
+            None => match character {
+                '\'' | '"' => quote = Some(character),
+                '(' | '[' => depth += 1,
+                ')' | ']' => match depth {
+                    0 => return None,
+                    _ => depth -= 1,
+                },
+                _ => {}
+            },
+        }
+    }
+    Some(inner)
+}
+
 /// Splits a pattern into its alternatives, which may be separated by `|` or by the `union`
 /// keyword.
 fn split_alternatives(source: &str) -> Vec<String> {
@@ -889,7 +1194,16 @@ fn split_keyword(source: &str, keyword: &str) -> Vec<String> {
                 let end = index + wanted.len();
                 let boundary_after = end >= characters.len()
                     || characters.get(end).is_some_and(|c| c.is_whitespace());
+                // A keyword operator following a lone `/` is not an operator at all: the
+                // *leading-lone-slash* rule of [XPath 3.1 §3.3.1](https://www.w3.org/TR/xpath-31/#id-path-operator)
+                // reads `/` as a complete expression only when what follows cannot begin a
+                // relative path, and a name can. So `match="/ union /*"` is the path
+                // `/union/*` — an element `*` whose parent is a `union` element at the top of
+                // the tree — and not the union of `/` and `/*`, which is what `match-038` is
+                // written to catch.
+                let lone_slash = matches!(current.trim(), "/" | "//");
                 if depth == 0
+                    && !lone_slash
                     && boundary_before
                     && boundary_after
                     && characters[index..].starts_with(&wanted[..])
@@ -967,10 +1281,47 @@ impl Scanner {
         self.characters.get(self.position).copied()
     }
 
+    /// Skips whitespace, and the XPath comments that may stand wherever whitespace may.
+    ///
+    /// [XPath 3.1 §2.6](https://www.w3.org/TR/xpath-31/#comments) writes a comment as
+    /// `(: … :)` and nests them, and a pattern is XPath text: `match-215` opens two of its rules
+    /// with one. Without this the pattern reads as a parenthesized expression and falls back to
+    /// being matched as an expression, which answers differently for a parentless node.
     fn skip_whitespace(&mut self) {
-        while self.peek().is_some_and(char::is_whitespace) {
-            self.position += 1;
+        loop {
+            while self.peek().is_some_and(char::is_whitespace) {
+                self.position += 1;
+            }
+            if !self.skip_comment() {
+                return;
+            }
         }
+    }
+
+    /// Consumes one nested `(: … :)` comment, reporting whether there was one.
+    ///
+    /// An unterminated comment is left where it stands rather than swallowing the rest of the
+    /// pattern: the text is not a pattern at all, and the caller's own diagnosis names it.
+    fn skip_comment(&mut self) -> bool {
+        let start = self.position;
+        if !self.eat("(:") {
+            return false;
+        }
+        let mut depth = 1_usize;
+        while depth > 0 {
+            if self.at_end() {
+                self.position = start;
+                return false;
+            }
+            if self.eat("(:") {
+                depth += 1;
+            } else if self.eat(":)") {
+                depth -= 1;
+            } else {
+                self.position += 1;
+            }
+        }
+        true
     }
 
     fn eat(&mut self, text: &str) -> bool {
@@ -1049,6 +1400,18 @@ impl Scanner {
 
     fn name(&mut self) -> String {
         let start = self.position;
+        // `EQName` also has the braced form `Q{uri}local` (XPath 3.1 §2.5.5), whose URI may hold
+        // any character but a brace — colons and slashes among them, which is why it is consumed
+        // whole here rather than left to the name characters below.
+        if self.peek() == Some('Q') && self.characters.get(self.position + 1) == Some(&'{') {
+            self.position += 2;
+            while let Some(character) = self.peek() {
+                self.position += 1;
+                if character == '}' {
+                    break;
+                }
+            }
+        }
         while let Some(character) = self.peek() {
             if character.is_alphanumeric()
                 || matches!(character, '_' | '-' | '.' | ':')
@@ -1067,11 +1430,13 @@ impl Scanner {
             self.position += 1;
             return Ok(PatternStep {
                 axis: PatternAxis::Current,
+                written_axis: false,
                 test: PatternTest::AnyNode,
                 predicates: self.predicates(env)?,
                 connector,
             });
         }
+        let mut written = true;
         let axis = if self.eat("@") {
             PatternAxis::Attribute
         } else if self.eat("self::") {
@@ -1083,13 +1448,28 @@ impl Scanner {
         } else if self.eat("namespace::") {
             PatternAxis::Namespace
         } else {
+            written = false;
             PatternAxis::Child
         };
         self.skip_whitespace();
         let test = self.node_test(env, axis)?;
+        // [XPath 3.1 §3.3.2.1](https://www.w3.org/TR/xpath-31/#abbrev): the axis an abbreviated
+        // step takes is `child`, "unless the NodeTest is an AttributeTest or
+        // SchemaAttributeTest, in which case it is attribute", and likewise the namespace axis
+        // for a NamespaceNodeTest. So an unprefixed `attribute()` step selects attributes and an
+        // unprefixed `namespace-node()` step selects namespace nodes — on the child axis neither
+        // could ever match anything. XSLT 3.0 §5.5.3 relies on the implicit form: its rewriting
+        // of a pattern's first step speaks of a step that "uses the namespace axis (explicitly or
+        // implicitly)". `key-087` writes `match="namespace-node()"` and expects it to match.
+        let axis = match (written, &test) {
+            (false, PatternTest::Attribute(_)) => PatternAxis::Attribute,
+            (false, PatternTest::Namespace) => PatternAxis::Namespace,
+            _ => axis,
+        };
         let predicates = self.predicates(env)?;
         Ok(PatternStep {
             axis,
+            written_axis: written,
             test,
             predicates,
             connector,
@@ -1138,6 +1518,18 @@ impl Scanner {
             return kind_test(&name, inner.trim(), env);
         }
         self.position = saved;
+        // `Q{uri}*` is the braced spelling of `prefix:*`, and carries the same default priority
+        // of -0.25 — which is the whole of `match-261`.
+        if let Some(rest) = name.strip_prefix("Q{")
+            && let Some((namespace, local)) = rest.split_once('}')
+        {
+            if local.is_empty() && self.eat("*") {
+                return Ok(PatternTest::AnyLocal(namespace.trim().to_owned()));
+            }
+            if local == "*" {
+                return Ok(PatternTest::AnyLocal(namespace.trim().to_owned()));
+            }
+        }
         if let Some(prefix) = name.strip_suffix(":*") {
             let namespace = env.resolve_prefix(prefix)?;
             return Ok(PatternTest::AnyLocal(namespace));
@@ -1232,6 +1624,19 @@ mod tests {
         assert_eq!(split_top_level("a|b", '|'), ["a", "b"]);
         assert_eq!(split_top_level("a[b|c]|d", '|'), ["a[b|c]", "d"]);
         assert_eq!(split_top_level("'a|b'", '|'), ["'a|b'"]);
+    }
+
+    #[test]
+    fn a_bare_dot_is_a_predicate_pattern_of_arity_zero() {
+        assert_eq!(predicate_pattern_arity("."), Some(0));
+        assert_eq!(predicate_pattern_arity("  .  "), Some(0));
+        assert_eq!(predicate_pattern_arity(". (: comment :)"), Some(0));
+        assert_eq!(predicate_pattern_arity(".[a]"), Some(1));
+        assert_eq!(predicate_pattern_arity(".[a][b]"), Some(2));
+        // A dot that only *starts* a path is not a predicate pattern.
+        assert_eq!(predicate_pattern_arity(".."), None);
+        assert_eq!(predicate_pattern_arity("./a"), None);
+        assert_eq!(predicate_pattern_arity("a"), None);
     }
 
     #[test]

@@ -22,7 +22,10 @@ use std::cell::RefCell;
 /// Whether this module handles the function, in which case it is dispatched here rather than to
 /// the library registry.
 pub(crate) fn supports(local: &str, arity: usize) -> bool {
-    matches!((local, arity), ("parse-json", 2) | ("json-to-xml", 2))
+    // `fn:json-to-xml#1` has no option map to read, but its result is a document node whose
+    // base URI is the static base URI (F&O 3.1 §17.5.5), and only an evaluator knows that — so
+    // both arities are served here.
+    matches!((local, arity), ("parse-json", 2) | ("json-to-xml", 1 | 2))
 }
 
 /// Invokes `fn:parse-json#2` or `fn:json-to-xml#2`.

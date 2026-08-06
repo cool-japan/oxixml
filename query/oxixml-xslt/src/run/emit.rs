@@ -41,6 +41,14 @@ pub(crate) struct Emitter {
     /// Whether the previous thing written at the current level was an atomic value, which
     /// decides whether the next one is preceded by a space.
     previous_was_atomic: Vec<bool>,
+    /// The `item-separator` serialization parameter, when the destination declares one, with a
+    /// count of the top-level items written so far.
+    ///
+    /// [Serialization 3.1 §2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam)
+    /// makes the parameter part of *sequence normalization*: with it declared, every adjacent
+    /// pair of items in the sequence being serialized is separated by it, not only the adjacent
+    /// atomic values that §5.7.1 would otherwise join with a space.
+    item_separator: Option<(String, usize)>,
 }
 
 impl Emitter {
@@ -52,6 +60,7 @@ impl Emitter {
             sequence_mode: false,
             final_result: false,
             previous_was_atomic: vec![false],
+            item_separator: None,
         }
     }
 
@@ -73,12 +82,62 @@ impl Emitter {
             sequence_mode: true,
             final_result: false,
             previous_was_atomic: vec![false],
+            item_separator: None,
         }
+    }
+
+    /// Declares the `item-separator` the destination serializes under.
+    pub(crate) fn set_item_separator(&mut self, separator: Option<&str>) {
+        self.item_separator = separator.map(|text| (text.to_owned(), 0));
+    }
+
+    /// Writes the `item-separator` before every top-level item but the first, and counts the
+    /// item that is about to be written.
+    ///
+    /// A no-op unless the destination declared one, which is what keeps the ordinary path — and
+    /// the single space [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content)
+    /// puts between adjacent atomic values — exactly as it was.
+    fn separate_item(&mut self) {
+        if self.nested() {
+            return;
+        }
+        let Some((separator, written)) = &mut self.item_separator else {
+            return;
+        };
+        let separator = (*written > 0).then(|| separator.clone());
+        *written += 1;
+        if let Some(separator) = separator {
+            self.builder.text(&separator, false);
+        }
+    }
+
+    /// Whether a separator has been declared, which suppresses the single space adjacent atomic
+    /// values are otherwise joined with.
+    fn separates_items(&self) -> bool {
+        self.item_separator.is_some()
     }
 
     /// Sets the document URI of the tree being built.
     pub(crate) fn set_document_uri(&mut self, uri: Option<String>) {
         self.builder.set_document_uri(uri);
+    }
+
+    /// Sets the base URI the tree being built is constructed under — see
+    /// [`ResultBuilder::set_base_uri`].
+    pub(crate) fn set_base_uri(&mut self, uri: Option<String>) {
+        self.builder.set_base_uri(uri);
+    }
+
+    /// Carries onto the document node being built the properties a *copy* of `source` keeps.
+    ///
+    /// [XSLT 3.0 §11.9.1](https://www.w3.org/TR/xslt-30/#element-copy) copies the base URI and
+    /// the document URI of a document node onto the copy, and [XDM 3.1 §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode)
+    /// makes `[unparsed entities]` and `[notations]` properties of that node too — so
+    /// `fn:unparsed-entity-uri` has to answer the same for the copy as for the original.
+    pub(crate) fn carry_document_properties(&mut self, source: &NodeRef) {
+        self.builder.set_document_uri(source.document_uri());
+        self.builder.set_base_uri(source.base_uri());
+        self.builder.carry_declarations(source);
     }
 
     /// Whether output is currently going inside a constructed element.
@@ -98,14 +157,37 @@ impl Emitter {
         }
     }
 
-    /// Opens a constructed element.
+    /// Opens a constructed element whose content inherits its namespaces.
     pub(crate) fn start_element(&mut self, name: ExpandedName, prefix: Option<String>) {
+        self.start_element_with(name, prefix, true);
+    }
+
+    /// Records, on the element that is open, the base URI of the node it is a *shallow copy* of.
+    ///
+    /// The deep-copy path sets it itself, node by node; a shallow copy is opened with
+    /// [`Emitter::start_element`] or [`Emitter::start_element_with`] and fills its own content,
+    /// so the instruction that opened it says what it copied. See
+    /// [`crate::tree::ResultBuilder::note_copied_base_uri`].
+    pub(crate) fn note_copied_base_uri(&mut self, uri: Option<String>) {
+        self.builder.note_copied_base_uri(uri);
+    }
+
+    /// Opens a constructed element, saying whether the elements built inside its content
+    /// inherit its namespaces — `inherit-namespaces`
+    /// ([XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces)).
+    pub(crate) fn start_element_with(
+        &mut self,
+        name: ExpandedName,
+        prefix: Option<String>,
+        inherit: bool,
+    ) {
+        self.separate_item();
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
         self.note_non_atomic();
-        self.builder.start_element(name, prefix);
+        self.builder.start_element_with(name, prefix, inherit);
         self.previous_was_atomic.push(false);
     }
 
@@ -147,41 +229,61 @@ impl Emitter {
     ///
     /// `XTDE0410` when no element is open or the element already has content.
     pub(crate) fn namespace(&mut self, prefix: Option<String>, uri: &str) -> XsltResult<()> {
+        if !self.nested() && self.sequence_mode {
+            // A sequence constructor may build a parentless namespace node, exactly as it may
+            // build a parentless attribute node above: what §5.7.1 forbids is putting one in the
+            // *content of a document node*, not constructing one.
+            self.entries
+                .push(Entry::Constructed(self.builder.root_child_count()));
+            self.builder.detached_namespace(prefix, uri);
+            return Ok(());
+        }
         self.builder.namespace(prefix, uri)
     }
 
-    /// Writes character data.
+    /// Writes the text node an instruction constructs.
+    ///
+    /// Every instruction that reaches here builds a text node rather than merely contributing
+    /// characters: `xsl:text` (with or without an expanded body), `xsl:value-of`, `xsl:number`,
+    /// and the text-only-copy built-in template rule.
+    /// [XSLT 3.0 §11.4.2](https://www.w3.org/TR/xslt-30/#value-of) makes that true even when
+    /// the string is zero-length, so such a node is a real item of a sequence — `seqtor-041`
+    /// binds three of them to an `as="text()*"` variable and asserts `count()` is 3.
+    ///
+    /// Inside constructed content the zero-length node is discarded instead, but not before it
+    /// has *parted* the atomic values on either side of it. The steps of
+    /// [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content) run in
+    /// order: adjacent atomic values are joined with a single space *first*, and only then are
+    /// zero-length text nodes discarded and the surviving text nodes merged. So the two values
+    /// in `<xsl:sequence select="'a'"/><xsl:text/><xsl:sequence select="'b'"/>` are not
+    /// adjacent, and the content they build is `ab`, not `a b`.
     pub(crate) fn text(&mut self, content: &str, unescaped: bool) {
+        self.note_non_atomic();
         if content.is_empty() {
+            if self.sequence_mode && !self.nested() {
+                self.entries
+                    .push(Entry::Constructed(self.builder.root_child_count()));
+                self.builder.empty_text();
+            }
             return;
         }
+        self.separate_item();
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
-        self.note_non_atomic();
         self.builder.text(content, unescaped);
     }
 
-    /// Writes the text node an `xsl:text` or `xsl:value-of` constructs.
-    ///
-    /// [XSLT 3.0 §11.4.2](https://www.w3.org/TR/xslt-30/#value-of) makes those two
-    /// instructions construct a text node even when the string is zero-length; such a node is
-    /// a real item of a sequence, and is ignored only when it forms the content of a node.
+    /// [`Emitter::text`] under the name an instruction that thinks in nodes rather than in
+    /// characters calls it by.
     pub(crate) fn text_node(&mut self, content: &str, unescaped: bool) {
-        if !content.is_empty() {
-            self.text(content, unescaped);
-            return;
-        }
-        if self.sequence_mode && !self.nested() {
-            self.entries
-                .push(Entry::Constructed(self.builder.root_child_count()));
-            self.builder.empty_text();
-        }
+        self.text(content, unescaped);
     }
 
     /// Writes a comment.
     pub(crate) fn comment(&mut self, content: &str) {
+        self.separate_item();
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
@@ -196,6 +298,7 @@ impl Emitter {
     ///
     /// `XTDE0890` when the target is not an `NCName`.
     pub(crate) fn processing_instruction(&mut self, target: &str, content: &str) -> XsltResult<()> {
+        self.separate_item();
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
@@ -211,11 +314,16 @@ impl Emitter {
             self.entries.push(Entry::Atomic(value));
             return Ok(());
         }
-        let separated = self.previous_was_atomic.last().copied().unwrap_or(false);
+        // `item-separator` belongs to *sequence normalization*, which acts on the top level of
+        // the sequence being serialized; inside constructed element content the single space of
+        // XSLT 3.0 §5.7.1 still parts adjacent atomic values, whatever the destination declares.
+        let separated = (self.nested() || !self.separates_items())
+            && self.previous_was_atomic.last().copied().unwrap_or(false);
         let text = value.string_value();
         if separated {
             self.builder.text(" ", false);
         }
+        self.separate_item();
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
@@ -269,6 +377,12 @@ impl Emitter {
         // top level of a sequence: inside constructed content it is replaced by its children.
         if self.wants_document_item() && node.node_kind() == NodeKind::Document {
             let mut builder = ResultBuilder::new();
+            // A copy of a document node is a document node with the same properties, the DTD's
+            // unparsed entities and notations among them — the suite's unparsed-entity-05 and
+            // -07 read them back out of the copy.
+            builder.set_document_uri(node.document_uri());
+            builder.set_base_uri(node.base_uri());
+            builder.carry_declarations(node);
             for child in node.children() {
                 builder.copy_of_with(&child, copy_namespaces)?;
             }
@@ -276,14 +390,31 @@ impl Emitter {
             self.entries.push(Entry::Existing(tree.root()));
             return Ok(());
         }
-        if self.sequence_mode && !self.nested() && node.node_kind() == NodeKind::Attribute {
-            let name = node
-                .node_name()
-                .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
-            return self.attribute(name, None, node.string_value());
+        if self.sequence_mode && !self.nested() {
+            // A copy taken at the top level of a *sequence* keeps the kind it had, parentless:
+            // an attribute or namespace node there is an item of the sequence rather than
+            // something being attached to a node under construction (`snapshot-0103` copies both
+            // out of a `node()*` variable).
+            match node.node_kind() {
+                NodeKind::Attribute => {
+                    let name = node
+                        .node_name()
+                        .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
+                    return self.attribute(name, None, node.string_value());
+                }
+                NodeKind::Namespace => {
+                    let prefix = node
+                        .node_name()
+                        .map(|name| name.local_name().to_owned())
+                        .filter(|prefix| !prefix.is_empty());
+                    return self.namespace(prefix, &node.string_value());
+                }
+                _ => {}
+            }
         }
         if !self.nested() && !matches!(node.node_kind(), NodeKind::Attribute | NodeKind::Namespace)
         {
+            self.separate_item();
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
@@ -323,6 +454,20 @@ impl Emitter {
             Item::Map(_) | Item::Array(_) | Item::Function(_) => {
                 if self.sequence_mode && !self.nested() {
                     self.entries.push(Entry::Function(item.clone()));
+                    return Ok(());
+                }
+                // An *array* is the one function item complex content admits: §5.7.1 replaces
+                // it with its members before it looks for an invalid item, so
+                // `<out><xsl:sequence select="[1, 2, 3]"/></out>` is the text `1 2 3` rather
+                // than a type error (the suite's arrays-304/-305, which pin the same answer for
+                // an array of arrays). A map is not — `maps-006` and `lre-025` both make one
+                // `XTDE0450` — and neither is any other function item (`lre-026`).
+                if let Item::Array(array) = item {
+                    for member in array.members() {
+                        for member_item in member.iter() {
+                            self.item(member_item)?;
+                        }
+                    }
                     return Ok(());
                 }
                 if self.final_result && !self.nested() {
@@ -414,6 +559,60 @@ mod tests {
         assert!(emitter.is_empty());
         emitter.text("x", false);
         assert!(!emitter.is_empty());
+        Ok(())
+    }
+
+    /// `seqtor-023`: a zero-length text node between two atomic values keeps them apart, so no
+    /// separator is inserted and the surviving text merges to `--`.
+    #[test]
+    fn a_zero_length_text_node_parts_adjacent_atomics() -> XsltResult<()> {
+        let mut emitter = Emitter::tree();
+        emitter.atomic(AtomicValue::string("-"))?;
+        emitter.text_node("", false);
+        emitter.atomic(AtomicValue::string("-"))?;
+        let (tree, _) = emitter.finish()?;
+        assert_eq!(tree.root().string_value(), "--");
+        Ok(())
+    }
+
+    /// The negative control: without the intervening text node the two values *are* adjacent
+    /// and take the single-space separator §5.7.1 prescribes.
+    #[test]
+    fn adjacent_atomics_are_still_separated_by_one_space() -> XsltResult<()> {
+        let mut emitter = Emitter::tree();
+        emitter.atomic(AtomicValue::string("-"))?;
+        emitter.atomic(AtomicValue::string("-"))?;
+        let (tree, _) = emitter.finish()?;
+        assert_eq!(tree.root().string_value(), "- -");
+        Ok(())
+    }
+
+    /// `seqtor-011`: the parting works inside a constructed element too, where the emitter
+    /// tracks the atomic run per open element.
+    #[test]
+    fn a_zero_length_text_node_parts_atomics_inside_an_element() -> XsltResult<()> {
+        let mut emitter = Emitter::tree();
+        emitter.start_element(ExpandedName::new(None::<&str>, "e"), None);
+        emitter.atomic(AtomicValue::integer(1_i64))?;
+        emitter.text_node("", false);
+        emitter.atomic(AtomicValue::integer(2_i64))?;
+        emitter.end_element()?;
+        let (tree, _) = emitter.finish()?;
+        let element = tree.root().children().first().cloned().expect("element");
+        assert_eq!(element.string_value(), "12");
+        Ok(())
+    }
+
+    /// `seqtor-041`: three zero-length `xsl:text` results are three items of a sequence, not
+    /// one — the emitter must not coalesce them.
+    #[test]
+    fn three_zero_length_text_nodes_are_three_sequence_items() -> XsltResult<()> {
+        let mut emitter = Emitter::sequence();
+        emitter.text_node("", false);
+        emitter.text_node("", false);
+        emitter.text_node("", false);
+        let (_, items) = emitter.finish()?;
+        assert_eq!(items.len(), 3);
         Ok(())
     }
 }

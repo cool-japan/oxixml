@@ -20,6 +20,20 @@ use crate::tree::{Attribute, Child, Context, Element, NamespaceMap, RNG_NS, trim
 /// The XML namespace name, used to spot `xml:base`.
 const XML_NS: &str = "http://www.w3.org/XML/1998/namespace";
 
+/// The greatest depth of nested elements [`convert`] will follow before reporting a
+/// [`SchemaError`] instead of exhausting the native call stack.
+///
+/// The XML reader underlying [`parse_str`] already bounds raw element nesting on its own — but
+/// at a considerably larger depth chosen for plain DOM trees generally, and `convert` pays
+/// several stack frames of its own per level (a cloned namespace map, an attribute list, an
+/// owned name) for every level of RELAX NG pattern nesting, which costs measurably more native
+/// stack per level than the reader's own tree walk. A schema nested deep enough to still pass
+/// the reader's cap (thousands of `zeroOrMore` elements each wrapping the next, say) would
+/// otherwise still exhaust the stack here, well short of the reader's own limit. This mirrors
+/// [`crate::compact::parse`]'s `MAX_PARSE_NESTING_DEPTH`, chosen for the same reason and given
+/// the same value so that neither syntax is more exploitable than the other.
+const MAX_ELEMENT_DEPTH: usize = 64;
+
 /// Parses a well-formed XML document into the RELAX NG data model.
 ///
 /// `base` is the base URI of the document itself; `xml:base` attributes refine it
@@ -35,7 +49,7 @@ pub(crate) fn parse_document(
         base.map(Rc::from),
         Rc::new(document_namespace_map(document, root)),
     );
-    convert(document, root, &context)?.ok_or_else(|| {
+    convert(document, root, &context, 0)?.ok_or_else(|| {
         grammar("the document element of a schema must be in the RELAX NG namespace")
     })
 }
@@ -77,11 +91,21 @@ fn apply_declarations(document: &Document, element: NodeId, map: &mut NamespaceM
 
 /// Converts one DOM element (and its subtree) into the data model, or returns
 /// `Ok(None)` when the element is foreign and rule 4.1 removes it.
+///
+/// `depth` is how many elements this call is nested inside, checked against
+/// [`MAX_ELEMENT_DEPTH`] before doing anything else, so that a schema nested deep enough to
+/// exhaust the native call stack is rejected with a clean [`SchemaError`] before it can.
 fn convert(
     document: &Document,
     node: NodeId,
     parent_context: &Context,
+    depth: usize,
 ) -> Result<Option<Element>, SchemaError> {
+    if depth > MAX_ELEMENT_DEPTH {
+        return Err(syntax(format!(
+            "the schema nests elements more than {MAX_ELEMENT_DEPTH} levels deep"
+        )));
+    }
     let Some(data) = document.element(node) else {
         return Ok(None);
     };
@@ -159,7 +183,7 @@ fn convert(
                     )));
                 }
                 flush_text(&mut element, &mut pending, keeps_whitespace);
-                if let Some(child) = convert(document, child, &context)? {
+                if let Some(child) = convert(document, child, &context, depth + 1)? {
                     element.children.push(Child::Element(child));
                 }
             }

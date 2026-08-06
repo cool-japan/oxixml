@@ -1,11 +1,21 @@
 //! The XDM view an XSD 1.1 assertion is evaluated against.
 //!
 //! [XSD 1.1 Part 1 §3.13.4.2][xdm] fabricates a *new* XDM instance for every
-//! assertion: a document node whose only element child is (a copy of) the
-//! element being validated, so that the expression can see neither the
-//! element's ancestors nor any sibling. Within that copy the nodes carry the
-//! type annotations and typed values the post-schema-validation infoset has
-//! given them, and everything else is `xs:untypedAtomic`.
+//! assertion: a copy of the element being validated, **as the root of the
+//! tree**, so that the expression can see neither the element's ancestors nor
+//! any sibling. Within that copy the nodes carry the type annotations and typed
+//! values the post-schema-validation infoset has given them, and everything
+//! else is `xs:untypedAtomic`.
+//!
+//! The root being an *element* rather than a document node is not an
+//! incidental detail — it is how the Recommendation stops an assertion from
+//! reaching outside the subtree it is written about. XPath's `/` and `//` both
+//! begin with `fn:root(.) treat as document-node()`, which raises
+//! `err:XPDY0050` on a tree rooted at an element; [`crate::assertion`] turns
+//! that dynamic error into an unsatisfied assertion, which is what
+//! `ibmData/instance_invalid/D4_3_15/d4_3_15ii31` (`count(//ele1) eq 1`) and
+//! `d4_3_15ii32` (`count(//@attr1) eq 1`) — both expected **invalid** under
+//! the suite's `Assertions-StayInSubtree` category — are testing.
 //!
 //! Two shapes are built here.
 //!
@@ -23,13 +33,14 @@ use std::collections::{HashMap, HashSet};
 
 use oxixml_dom::{Document, NodeId, NodeKind};
 use oxixml_infoset::{
-    Annotation, AtomicType, AtomicValue, ExpandedName, Sequence, Tree, TreeBuilder, XdmError,
+    Annotation, AtomicType, AtomicValue, ExpandedName, QNameValue, Sequence, Tree, TreeBuilder,
+    XdmError,
 };
 
 use crate::components::{TypeId, Variety};
 use crate::names::{XML_NS, XSD_NS};
 use crate::schema::Schema;
-use crate::validate::{AttributePsvi, ElementPsvi};
+use crate::validate::{AttributePsvi, ElementPsvi, MAX_DEPTH};
 
 /// Which of the two XDM views §3.13.4.2 asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,26 +63,60 @@ pub(crate) struct XdmView<'a> {
     pub attributes: &'a HashMap<NodeId, AttributePsvi>,
 }
 
+/// Why a fabricated instance could not be written.
+///
+/// The two cases are kept apart for the reader rather than for the caller —
+/// [`XdmView::build`] answers [`None`] either way — because they say different
+/// things about the document: one is a shape the data model does not admit, the
+/// other a subtree this view declines to copy.
+enum BuildFailure {
+    /// The tree builder refused something the document contains.
+    Xdm,
+    /// The subtree nests deeper than [`MAX_DEPTH`]. The copy is written by
+    /// recursion, so an unbounded one would consume unbounded stack; refusing
+    /// to build the view leaves the assertion unsatisfied, which is the same
+    /// outcome as any other view the document does not admit.
+    TooDeep,
+}
+
+impl From<XdmError> for BuildFailure {
+    fn from(_: XdmError) -> Self {
+        Self::Xdm
+    }
+}
+
 impl XdmView<'_> {
     /// Builds the fabricated instance rooted at `node`.
     ///
-    /// Returns [`None`] when the tree cannot be built at all, which can only
-    /// happen for a document the DOM would not have produced; the caller then
-    /// reports the assertion as unsatisfied rather than panicking.
+    /// Returns [`None`] when the tree cannot be built at all — for a document
+    /// the DOM would not have produced, or for a subtree nesting deeper than
+    /// [`MAX_DEPTH`]; the caller then reports the assertion as unsatisfied
+    /// rather than panicking.
     pub(crate) fn build(&self, node: NodeId, shape: Shape) -> Option<Tree> {
-        let mut builder = TreeBuilder::new();
-        self.write_element(&mut builder, node, shape, true).ok()?;
+        let mut builder = TreeBuilder::new_element_rooted();
+        self.write_element(&mut builder, node, shape, true, 0)
+            .ok()?;
         builder.build().ok()
     }
 
     /// Writes one element and, unless the shape forbids it, its content.
+    ///
+    /// `depth` counts how many elements of the copy are already open, so the
+    /// recursion stops at [`MAX_DEPTH`] however deep the instance goes. An
+    /// assertion is evaluated at *every* level, so this bound is needed
+    /// independently of the one assessment itself observes: a deep subtree is
+    /// copied afresh for each of the assertions above it.
     fn write_element(
         &self,
         builder: &mut TreeBuilder,
         node: NodeId,
         shape: Shape,
         root: bool,
-    ) -> Result<(), XdmError> {
+        depth: usize,
+    ) -> Result<(), BuildFailure> {
+        if depth >= MAX_DEPTH {
+            return Err(BuildFailure::TooDeep);
+        }
         let element = match self.doc.element(node) {
             Some(element) => element,
             None => return Ok(()),
@@ -116,7 +161,7 @@ impl XdmView<'_> {
             let attribute_name = ExpandedName::new(data.namespace_uri(), data.local_name());
             local_names.insert(attribute_name.clone());
             let annotation = if shape == Shape::Assertion {
-                self.attribute_annotation(*attribute)
+                self.attribute_annotation(node, *attribute)
             } else {
                 Annotation::default()
             };
@@ -133,7 +178,7 @@ impl XdmView<'_> {
                 continue;
             };
             let annotation = if shape == Shape::Assertion {
-                self.attribute_annotation(attribute)
+                self.attribute_annotation(node, attribute)
             } else {
                 Annotation::default()
             };
@@ -144,7 +189,7 @@ impl XdmView<'_> {
             for child in self.doc.children(node) {
                 match self.doc.kind(child) {
                     Some(NodeKind::Element) => {
-                        self.write_element(builder, child, shape, false)?;
+                        self.write_element(builder, child, shape, false, depth + 1)?;
                     }
                     Some(NodeKind::Text | NodeKind::CdataSection) => {
                         if let Some(text) = self.doc.character_data(child) {
@@ -269,10 +314,10 @@ impl XdmView<'_> {
         let Some(type_id) = psvi.type_definition else {
             return Annotation::default();
         };
-        let typed_value = psvi
-            .normalized_value
-            .as_deref()
-            .and_then(|lexical| typed_value(self.schema, type_id, lexical));
+        let typed_value = psvi.normalized_value.as_deref().and_then(|lexical| {
+            self.qualified_name_value(node, type_id, lexical)
+                .or_else(|| typed_value(self.schema, type_id, lexical))
+        });
         Annotation {
             type_name: self.type_annotation_name(type_id),
             typed_value,
@@ -283,17 +328,17 @@ impl XdmView<'_> {
     }
 
     /// The type annotation and typed value of an assessed attribute.
-    fn attribute_annotation(&self, node: NodeId) -> Annotation {
+    fn attribute_annotation(&self, owner: NodeId, node: NodeId) -> Annotation {
         let Some(psvi) = self.attributes.get(&node) else {
             return Annotation::default();
         };
         let Some(type_id) = psvi.type_definition else {
             return Annotation::default();
         };
-        let typed_value = psvi
-            .normalized_value
-            .as_deref()
-            .and_then(|lexical| typed_value(self.schema, type_id, lexical));
+        let typed_value = psvi.normalized_value.as_deref().and_then(|lexical| {
+            self.qualified_name_value(owner, type_id, lexical)
+                .or_else(|| typed_value(self.schema, type_id, lexical))
+        });
         Annotation {
             type_name: self.type_annotation_name(type_id),
             typed_value,
@@ -301,6 +346,58 @@ impl XdmView<'_> {
             is_idref: false,
             nilled: None,
         }
+    }
+
+    /// The typed value of a node whose type is `xs:QName` or `xs:NOTATION`.
+    ///
+    /// [`typed_value`] cannot compute one on its own: the ·value· of a
+    /// `QName` is a namespace name together with a local name, and turning a
+    /// lexical form into them takes the namespace bindings in force where the
+    /// value was *written* (Datatypes §3.2.18). Those are known here, so the
+    /// prefix is resolved against the bindings of `owner` — the element the
+    /// value sits on, or that carries the attribute it sits on. Returning
+    /// [`None`] leaves the caller with the untyped fallback, which is what an
+    /// unresolvable prefix deserves (the facet checks have already reported
+    /// it).
+    ///
+    /// `saxonData/Assert/assert024` is the group this exists for: its
+    /// assertion compares an attribute of type `xs:QName` against the value
+    /// the `xs:QName` constructor builds, which no comparison of strings can
+    /// answer.
+    fn qualified_name_value(
+        &self,
+        owner: NodeId,
+        type_id: TypeId,
+        lexical: &str,
+    ) -> Option<Sequence> {
+        if !matches!(
+            atomic_type(self.schema, type_id),
+            Some(AtomicType::QName | AtomicType::Notation)
+        ) {
+            return None;
+        }
+        let lexical = lexical.trim();
+        let (prefix, local) = match lexical.split_once(':') {
+            Some((prefix, local)) => (Some(prefix), local),
+            None => (None, lexical),
+        };
+        let namespace = match prefix {
+            Some("xml") => Some(XML_NS.to_owned()),
+            Some(prefix) => Some(
+                self.in_scope_namespaces(owner, true)
+                    .into_iter()
+                    .find(|(seen, _)| seen.as_deref() == Some(prefix))
+                    .map(|(_, namespace)| namespace)?,
+            ),
+            None => self
+                .in_scope_namespaces(owner, true)
+                .into_iter()
+                .find(|(seen, _)| seen.is_none())
+                .map(|(_, namespace)| namespace),
+        };
+        Some(Sequence::from(AtomicValue::qname(QNameValue::new(
+            prefix, namespace, local,
+        ))))
     }
 
     /// The name to put on the node, which is the type's own name when it has
@@ -312,7 +409,11 @@ impl XdmView<'_> {
             if let Some(name) = &definition.name {
                 return Some(ExpandedName::new(name.namespace(), name.local_name()));
             }
-            current = definition.base;
+            // A type that is its own base ends the walk rather than repeating
+            // it, exactly as `Schema::derivation_path` does. Assembly rejects
+            // such a definition (`src-type-cycle`), so this is a guard against
+            // a schema that was never built rather than a case that arises.
+            current = definition.base.filter(|base| *base != id);
         }
         None
     }
@@ -363,7 +464,9 @@ fn atomic_type(schema: &Schema, type_id: TypeId) -> Option<AtomicType> {
         {
             return Some(atomic_type);
         }
-        current = definition.base;
+        // As in `XdmView::type_annotation_name`: a type that is its own base
+        // ends the walk instead of repeating it forever.
+        current = definition.base.filter(|base| *base != id);
     }
     None
 }
@@ -417,3 +520,35 @@ pub(crate) fn facet_instance(
 
 /// The name of the element fabricated by [`facet_instance`].
 const FACET_ELEMENT: &str = "value";
+
+#[cfg(test)]
+mod tests {
+    use oxixml_infoset::{NodeKind as XdmNodeKind, XdmNode};
+
+    use super::*;
+
+    /// [`crate::assertion::evaluate`] takes the context item an assertion is
+    /// evaluated against from [`Tree::document_element`]. A tree with no
+    /// document node still has to answer it with the root element, or every
+    /// assertion would silently become unsatisfied rather than only the ones
+    /// that reach for the root.
+    #[test]
+    fn an_element_rooted_tree_still_names_its_root_element() {
+        let mut builder = TreeBuilder::new_element_rooted();
+        builder
+            .start_element(ExpandedName::new(None::<&str>, "e"))
+            .expect("an element-rooted builder accepts its root element");
+        builder
+            .end_element()
+            .expect("the root element closes cleanly");
+        let tree = builder.build().expect("one root element is a whole tree");
+        let root = tree
+            .document_element()
+            .expect("the root element is the document element");
+        assert_eq!(root.node_kind(), XdmNodeKind::Element);
+        assert_eq!(
+            root.node_name().as_ref().map(ExpandedName::local_name),
+            Some("e")
+        );
+    }
+}

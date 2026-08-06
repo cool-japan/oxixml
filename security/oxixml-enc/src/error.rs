@@ -17,6 +17,7 @@ use std::io;
 use std::string::FromUtf8Error;
 
 use oxixml_dom::{BuildError, DomError, SerializeError};
+use oxixml_support::ec::EcError;
 use oxixml_text::base64::Base64Error;
 
 /// The result type used throughout `oxixml-enc`.
@@ -76,6 +77,18 @@ pub enum EncError {
     /// The payload is a short static reason; it never depends on secret data.
     InvalidRsaKey(&'static str),
 
+    /// A key-agreement public value, private value or domain parameter was rejected.
+    ///
+    /// The payload is a short static reason. It never depends on secret data: every check that
+    /// produces this variant runs on values the document already published, before the private
+    /// key is used, so reporting the reason tells an attacker nothing they did not send.
+    InvalidAgreementKey(&'static str),
+
+    /// A key-derivation function was asked for something it will not do.
+    ///
+    /// The payload is a short static reason; it never depends on secret data.
+    InvalidKeyDerivation(&'static str),
+
     /// The message handed to a public-key primitive was too long for the modulus.
     MessageTooLong {
         /// The number of octets that were supplied.
@@ -121,6 +134,10 @@ impl fmt::Display for EncError {
             }
             Self::KeyNotFound(what) => write!(f, "no key available for {what}"),
             Self::InvalidRsaKey(reason) => write!(f, "invalid RSA key: {reason}"),
+            Self::InvalidAgreementKey(reason) => {
+                write!(f, "invalid key-agreement value: {reason}")
+            }
+            Self::InvalidKeyDerivation(reason) => write!(f, "key derivation failed: {reason}"),
             Self::MessageTooLong { length, maximum } => write!(
                 f,
                 "message of {length} octets exceeds the {maximum}-octet capacity"
@@ -146,6 +163,34 @@ impl std::error::Error for EncError {
             Self::Serialize(error) => Some(error),
             _ => None,
         }
+    }
+}
+
+/// Every elliptic-curve rejection folds into [`EncError::InvalidAgreementKey`].
+///
+/// Nothing is lost by flattening: an [`EcError`] only ever describes a value the *sender* chose
+/// and published, so its detail is already known to whoever sent it. The reason is kept as a
+/// short static string so that it can never carry a secret.
+impl From<EcError> for EncError {
+    fn from(error: EcError) -> Self {
+        Self::InvalidAgreementKey(match error {
+            EcError::InvalidPointLength { .. } => {
+                "the encoded curve point does not have the curve's length"
+            }
+            EcError::UnsupportedPointEncoding(_) => {
+                "only uncompressed curve points (04 ‖ X ‖ Y) are supported"
+            }
+            EcError::CoordinateOutOfRange => {
+                "a curve point coordinate is not a canonical field element"
+            }
+            EcError::NotOnCurve => "the curve point does not satisfy the curve equation",
+            EcError::IdentityPoint => "the point at infinity is not a valid public key",
+            EcError::InvalidScalarLength { .. } => {
+                "the scalar does not have the curve's scalar width"
+            }
+            EcError::ScalarOutOfRange => "the scalar is zero or not less than the group order",
+            _ => "the elliptic-curve value was rejected",
+        })
     }
 }
 

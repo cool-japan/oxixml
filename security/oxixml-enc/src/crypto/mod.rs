@@ -13,7 +13,11 @@
 //! | [`keywrap`] | RFC 3394 and RFC 5649 |
 //! | [`digest`] | FIPS 180-4, via [`oxixml_support::hash`] |
 //! | [`mgf1`] | RFC 8017 Appendix B.2.1 |
-//! | [`rsa`] | RFC 8017 §5, §7.1 and §7.2 |
+//! | [`rsa`] | RFC 8017 §5, §7.1, §7.2 and, for key generation, FIPS 186-5 Appendix A.1.1 |
+//! | [`primes`] | FIPS 186-5 Appendix B.3, the Miller–Rabin test and prime generation |
+//! | [`kdf`] | NIST SP 800-56A §5.8.1 and the XMLEnc 1.0 digest construction |
+//! | [`ecdh`] | NIST SP 800-56A §5.7.1.2, elliptic-curve Diffie–Hellman |
+//! | [`dh`] | NIST SP 800-56A §5.7.1.1, finite-field Diffie–Hellman |
 //! | [`ct`] | data-independent comparison and selection |
 //!
 //! # Reading the security notes
@@ -27,8 +31,12 @@ pub mod aes;
 pub mod cbc;
 pub mod ct;
 pub mod ctr;
+pub mod dh;
 pub mod digest;
+pub mod ecdh;
 pub mod gcm;
+pub mod kdf;
 pub mod keywrap;
 pub mod mgf1;
+pub mod primes;
 pub mod rsa;

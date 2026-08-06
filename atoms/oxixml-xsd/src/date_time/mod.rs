@@ -24,6 +24,60 @@ mod tests;
 pub use self::gregorian::{GDay, GMonth, GMonthDay, GYear, GYearMonth};
 pub use self::main_types::{Date, DateTime, Time};
 
+/// The largest year this implementation admits in a date, `dateTime`, `gYear` or
+/// `gYearMonth` value: `4294967295`, the magnitude an unsigned 32-bit integer can hold.
+///
+/// XML Schema itself sets no upper bound. [Production `yearFrag`](https://www.w3.org/TR/xmlschema11-2/#dt-yearFrag)
+/// is "four digits *at least*", and [XSD 1.1 Part 2 §3.3.7](https://www.w3.org/TR/xmlschema11-2/#dateTime)
+/// says of the `dateTime` value space that "the year is an unbounded integer", while
+/// [F&O 3.1 §18.3](https://www.w3.org/TR/xpath-functions-31/#casting-to-datetimes) requires
+/// only that an implementation support years `1` through `9999` and leaves everything past
+/// that *implementation-defined*. This is that definition: every year whose magnitude fits
+/// [`u32`] is supported, and reaching past it is an **overflow** —
+/// [`ParseDateTimeError::is_overflow`] answers `true`, which an XPath layer reports as
+/// [`FODT0001`](https://www.w3.org/TR/xpath-functions-31/#ERRFODT0001) rather than as the
+/// lexical `FORG0001`.
+///
+/// # Where the range is enforced
+///
+/// Wherever a year *component* is supplied or recomputed: every lexical form, every
+/// year-taking constructor, the year–month duration arithmetic of [Appendix
+/// E](https://www.w3.org/TR/xmlschema11-2/#vp-dt-arithmetic) — which derives a new year from an
+/// old one — and every operation on a [`Date`], [`GYear`] or [`GYearMonth`], each of which
+/// rebuilds itself from its year on the way back from the [`DateTime`] it borrows.
+///
+/// One path is deliberately outside it: a [`DateTime`] moved by a *day–time* duration stays on
+/// the timeline and never recomputes a year, so it is bounded by the internal encoding — a
+/// [`Decimal`] count of seconds, reaching some three orders of magnitude further — rather than
+/// by this range. A large enough `xs:dayTimeDuration` can therefore carry a `dateTime` a little
+/// past the boundary instead of overflowing at it. Nothing *reads* such a value back in: it is
+/// past the end of the lexical space, and no constructor will accept it again.
+///
+/// ```
+/// use oxixml_xsd::{Date, MAX_YEAR};
+/// use std::str::FromStr;
+///
+/// assert_eq!(MAX_YEAR, 4_294_967_295);
+/// assert!(Date::from_str("4294967295-01-02").is_ok());
+///
+/// let past_the_end = Date::from_str("4294967296-01-02").unwrap_err();
+/// assert!(past_the_end.is_overflow());
+/// ```
+pub const MAX_YEAR: i64 = u32::MAX as i64;
+
+/// The smallest year this implementation admits, `-4294967295` — the negation of
+/// [`MAX_YEAR`]; see it for the reasoning and for what "unsupported" means.
+///
+/// The range is symmetric because XSD 1.1 admits the year zero (XSD 1.0 did not), so the
+/// negative years are the mirror image of the positive ones rather than being shifted by one.
+pub const MIN_YEAR: i64 = -MAX_YEAR;
+
+/// Whether `year` lies within the supported range, [`MIN_YEAR`]`..=`[`MAX_YEAR`].
+#[inline]
+const fn year_is_supported(year: i64) -> bool {
+    MIN_YEAR <= year && year <= MAX_YEAR
+}
+
 /// A timezone offset with respect to UTC.
 ///
 /// It is encoded as a number of minutes between -PT14H and PT14H.
@@ -205,8 +259,16 @@ impl Timestamp {
         timezone_offset: Some(TimezoneOffset::MIN),
     };
 
+    /// The single seam every date/time constructor passes through, and therefore the one
+    /// place [`MAX_YEAR`] is enforced: a year outside the supported range is an overflow of
+    /// the value space, not a lexical error, so it reaches an XPath caller as `FODT0001`.
     #[inline]
     fn new(props: &DateTimeSevenPropertyModel) -> Result<Self, DateTimeOverflowError> {
+        if let Some(year) = props.year
+            && !year_is_supported(year)
+        {
+            return Err(DateTimeOverflowError);
+        }
         Ok(Self {
             timezone_offset: props.timezone_offset,
             value: time_on_timeline(props).ok_or(DateTimeOverflowError)?,
@@ -721,23 +783,27 @@ fn platform_since_unix_epoch() -> Option<StdDuration> {
 const NO_CLOCK: &str = "No clock is available on this target: register one with oxixml_xsd::set_now_provider(), \
      or use the checked_now() constructors";
 
-/// The [normalizeMonth](https://www.w3.org/TR/xmlschema11-2/#f-dt-normMo) function.
+/// The [normalizeMonth](https://www.w3.org/TR/xmlschema11-2/#f-dt-normMo) function:
+/// `yr := yr + fQuotient(mo, 1, 13)` and `mo := modulo(mo, 1, 13)`.
+///
+/// The two auxiliary functions of [Appendix E](https://www.w3.org/TR/xmlschema11-2/#adding-durations-to-dateTimes)
+/// are *floored*: `fQuotient(a, b)` is `floor(a div b)` and `modulo(a, b)` is
+/// `a - fQuotient(a, b) * b`, which for a positive `b` never goes negative.
+/// Rust's `/` and `%` truncate towards zero instead, and the two disagree for
+/// every `mo` outside `1..=12` — the range the caller *reaches* whenever a
+/// duration carries a negative month count. `mo = 0`, January minus one month,
+/// is the case that hides best: truncation answers `(yr, 2)`, a perfectly
+/// well-formed February that no later normalization step has any reason to
+/// correct, which would make `xs:date("1997-01-01") -
+/// xs:yearMonthDuration("P1M")` yield `1997-02-01` rather than `1996-12-01`.
+/// `div_euclid`/`rem_euclid` are exactly the floored pair for a positive
+/// divisor, and agree with `/` and `%` over `1..=12`, so nothing inside the
+/// ordinary range moves.
 fn normalize_month(yr: i64, mo: i64) -> Option<(i64, u8)> {
-    if mo >= 0 {
-        let yr = yr.checked_add(mo.checked_sub(1)?.checked_div(12)?)?;
-        let mo = u8::try_from(mo.checked_sub(1)?.checked_rem(12)?.abs().checked_add(1)?).ok()?;
-        Some((yr, mo))
-    } else {
-        // Needed to make it work with negative durations.
-        let yr = yr.checked_add(mo.checked_sub(1)?.checked_div(12)?.checked_sub(1)?)?;
-        let mo = u8::try_from(
-            12_i64
-                .checked_add(mo.checked_sub(1)?.checked_rem(12)?)?
-                .checked_add(1)?,
-        )
-        .ok()?;
-        Some((yr, mo))
-    }
+    let shifted = mo.checked_sub(1)?;
+    let yr = yr.checked_add(shifted.checked_div_euclid(12)?)?;
+    let mo = u8::try_from(shifted.checked_rem_euclid(12)?.checked_add(1)?).ok()?;
+    Some((yr, mo))
 }
 
 /// The [normalizeDa](https://www.w3.org/TR/xmlschema11-2/#f-dt-normDa) function.
@@ -761,16 +827,27 @@ fn normalize_day(yr: i64, mo: i64, mut da: i64) -> Option<(i64, u8, u8)> {
 }
 
 /// The [normalizeMinute](https://www.w3.org/TR/xmlschema11-2/#f-dt-normMi) function.
+///
+/// Floored throughout, for the reason given on [`normalize_month`]: a negative
+/// day-time component would otherwise leave a negative hour or minute behind,
+/// which the closing `u8::try_from` could only report as an overflow.
 fn normalize_minute(yr: i64, mo: i64, da: i64, hr: i64, mi: i64) -> Option<(i64, u8, u8, u8, u8)> {
-    let hr = hr.checked_add(mi.checked_div(60)?)?;
-    let mi = mi.checked_rem(60)?;
-    let da = da.checked_add(hr.checked_div(24)?)?;
-    let hr = hr.checked_rem(24)?;
+    let hr = hr.checked_add(mi.checked_div_euclid(60)?)?;
+    let mi = mi.checked_rem_euclid(60)?;
+    let da = da.checked_add(hr.checked_div_euclid(24)?)?;
+    let hr = hr.checked_rem_euclid(24)?;
     let (yr, mo, da) = normalize_day(yr, mo, da)?;
     Some((yr, mo, da, u8::try_from(hr).ok()?, u8::try_from(mi).ok()?))
 }
 
 /// The [normalizeSecond](https://www.w3.org/TR/xmlschema11-2/#f-dt-normSe) function.
+///
+/// The seconds carry a fraction, so the floored quotient and remainder are
+/// taken over the *integral* part and the fraction is added back afterwards:
+/// with `se = whole + frac` and `0 <= frac < 1`, `whole mod 60` is at most 59,
+/// so `whole mod 60 + frac` stays below 60 and the two agree with
+/// `fQuotient(se, 60)` and `modulo(se, 60)` exactly. Dividing the `Decimal`
+/// itself would instead round at its last representable fractional digit.
 fn normalize_second(
     yr: i64,
     mo: i64,
@@ -779,8 +856,13 @@ fn normalize_second(
     mi: i64,
     se: Decimal,
 ) -> Option<(i64, u8, u8, u8, u8, Decimal)> {
-    let mi = mi.checked_add(i64::try_from(se.as_i128().checked_div(60)?).ok()?)?;
-    let se = se.checked_rem(60)?;
+    let whole = se.checked_floor()?;
+    let fraction = se.checked_sub(whole)?;
+    let whole = whole.as_i128();
+    let mi = mi.checked_add(i64::try_from(whole.checked_div_euclid(60)?).ok()?)?;
+    let se = Decimal::try_from(whole.checked_rem_euclid(60)?)
+        .ok()?
+        .checked_add(fraction)?;
     let (yr, mo, da, hr, mi) = normalize_minute(yr, mo, da, hr, mi)?;
     Some((yr, mo, da, hr, mi, se))
 }
@@ -925,12 +1007,11 @@ impl Error for ParseDateTimeError {
 }
 
 impl ParseDateTimeError {
-    /// Returns `true` if this error is an **overflow** of the internal
-    /// date/time representation — for example a syntactically well-formed
-    /// year (production `yearFrag` places no limit on the digit count) that
-    /// is too large to represent, either because it does not fit an
-    /// [`i64`] or because it is beyond what the internal timeline
-    /// representation can encode — as opposed to a **lexical** (grammar)
+    /// Returns `true` if this error is an **overflow** of the date/time value
+    /// space — for example a syntactically well-formed year (production
+    /// `yearFrag` places no limit on the digit count) that this implementation
+    /// does not support, because it is outside [`MIN_YEAR`]`..=`[`MAX_YEAR`]
+    /// or does not even fit an [`i64`] — as opposed to a **lexical** (grammar)
     /// error such as a missing separator or an out-of-range month.
     ///
     /// This lets callers distinguish the two failure modes additively,
@@ -952,10 +1033,10 @@ impl ParseDateTimeError {
     ///     .unwrap_err();
     /// assert!(huge_year.is_overflow());
     ///
-    /// // A year that fits `i64` but is beyond the internal timeline's range is
-    /// // still an overflow, not a lexical error.
-    /// let beyond_timeline = DateTime::from_str("9999999999999-01-01T00:00:00Z").unwrap_err();
-    /// assert!(beyond_timeline.is_overflow());
+    /// // A year that fits `i64` but is past `MAX_YEAR` is still an overflow,
+    /// // not a lexical error.
+    /// let unsupported = DateTime::from_str("9999999999999-01-01T00:00:00Z").unwrap_err();
+    /// assert!(unsupported.is_overflow());
     ///
     /// // A genuinely malformed lexical form is not an overflow.
     /// let garbage = DateTime::from_str("not-a-date").unwrap_err();

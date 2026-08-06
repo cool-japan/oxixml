@@ -659,6 +659,7 @@ impl XmlInnerQueryResultsParser {
                                 object_stack: Vec::new(),
                                 text_buffer: String::new(),
                                 xml_version: self.xml_version,
+                                result_had_error: false,
                             },
                         }))
                     } else if event.local_name().as_ref() != b"link"
@@ -754,6 +755,11 @@ enum State {
     Subject,
     Predicate,
     Object,
+    /// An element rejected while parsing the currently open `<result>` (see
+    /// [`XmlInnerSolutionsParser::skip_rejected_element`]): its own end tag has not been read
+    /// yet, and it may hold further nested elements of its own, so its whole subtree is
+    /// discarded one end tag at a time rather than interpreted.
+    Skip,
 }
 
 struct XmlInnerSolutionsParser {
@@ -772,9 +778,77 @@ struct XmlInnerSolutionsParser {
     object_stack: Vec<Term>,
     text_buffer: String,
     xml_version: XmlVersion,
+    /// Set when something inside the currently open `<result>` was rejected: a `<binding>` with
+    /// a missing `name` attribute or an undeclared variable, a second value for one binding, an
+    /// unexpected child element, or an invalid attribute on one of `<literal>`'s own.
+    ///
+    /// A rejected element reports its own error immediately, but the surrounding `<result>`
+    /// element itself is still open on `state_stack` and its closing tag has not been read yet:
+    /// without this flag, that `</result>` would later close normally and hand back whatever
+    /// `new_bindings` happens to hold (a spurious, incomplete solution) instead of the caller
+    /// ever getting a chance to see this `<result>` as the failure it was. Checked and cleared by
+    /// `</result>`'s own handling, so it never leaks into the next, unrelated `<result>`.
+    result_had_error: bool,
 }
 
 impl XmlInnerSolutionsParser {
+    /// Reports `self.result_had_error` and pushes [`State::Skip`] in place of whatever frame the
+    /// element being rejected would otherwise have gotten.
+    ///
+    /// Call this immediately before failing on an `Event::Start` from within the currently open
+    /// `<result>`: the rejected element's `Event::Start` has already been consumed by the
+    /// underlying XML reader, and it still has its own matching end tag later in the stream (and
+    /// possibly further nested elements of its own) — without a frame of its own, `state_stack`
+    /// would fall one frame short of the real element nesting, and every end tag from there on
+    /// would pop the *wrong* frame instead of the one it actually closes.
+    fn skip_rejected_element(&mut self) {
+        self.result_had_error = true;
+        self.state_stack.push(State::Skip);
+    }
+
+    /// Parses a `<literal>` start tag's `xml:lang`, `datatype` and (`rdf-12` only) `its:dir`
+    /// attributes into `self.lang`/`self.datatype`/`self.direction`.
+    ///
+    /// Pulled out of [`Self::read_event`] so that every attribute-level failure (malformed
+    /// attribute syntax, an invalid `datatype` IRI, an `its:dir` value that is neither `ltr` nor
+    /// `rtl`, …) is caught by the *same* caller-side check, rather than needing
+    /// [`Self::skip_rejected_element`] repeated at each one: the caller already pushes
+    /// [`State::Literal`] before calling this, so all this needs to report on failure is the
+    /// error itself.
+    fn parse_literal_attributes(
+        &mut self,
+        event: &BytesStart<'_>,
+    ) -> Result<(), QueryResultsParseError> {
+        for attr in event.attributes() {
+            let attr = attr.map_err(Error::from)?;
+            if attr.key.as_ref() == b"xml:lang" {
+                self.lang = Some(OxString::new_owned(
+                    &attr.decoded_and_normalized_value(self.xml_version, self.decoder)?,
+                ));
+            } else if attr.key.local_name().as_ref() == b"datatype" {
+                let iri = attr.decoded_and_normalized_value(self.xml_version, self.decoder)?;
+                self.datatype = Some(NamedNode::new(OxString::new_owned(&iri)).map_err(|e| {
+                    QueryResultsSyntaxError::msg(format!("Invalid datatype IRI '{iri}': {e}"))
+                })?);
+            }
+            #[cfg(feature = "rdf-12")]
+            if attr.key.as_ref() == b"its:dir" {
+                let value = attr.decoded_and_normalized_value(self.xml_version, self.decoder)?;
+                self.direction = Some(match value.as_ref() {
+                    "ltr" => BaseDirection::Ltr,
+                    "rtl" => BaseDirection::Rtl,
+                    _ => {
+                        return Err(QueryResultsSyntaxError::msg(format!(
+                            "Invalid its:dir value '{value}', expecting 'ltr' or 'rtl'"
+                        ))
+                        .into());
+                    }
+                });
+            }
+        }
+        Ok(())
+    }
+
     fn read_event(
         &mut self,
         event: Event<'_>,
@@ -803,6 +877,7 @@ impl XmlInnerSolutionsParser {
                             .filter_map(Result::ok)
                             .find(|attr| attr.key.local_name().as_ref() == b"name")
                         else {
+                            self.skip_rejected_element();
                             return Err(QueryResultsSyntaxError::msg(
                                 "No name attribute found for the <binding> tag",
                             )
@@ -814,6 +889,7 @@ impl XmlInnerSolutionsParser {
                         self.state_stack.push(State::Binding);
                         Ok(None)
                     } else {
+                        self.skip_rejected_element();
                         Err(QueryResultsSyntaxError::msg(format!(
                             "Expecting <binding>, found <{}>",
                             self.decoder.decode(event.name().as_ref())?
@@ -823,6 +899,7 @@ impl XmlInnerSolutionsParser {
                 }
                 State::Binding | State::Subject | State::Predicate | State::Object => {
                     if self.term.is_some() {
+                        self.skip_rejected_element();
                         return Err(QueryResultsSyntaxError::msg(
                             "There is already a value for the current binding",
                         )
@@ -835,47 +912,22 @@ impl XmlInnerSolutionsParser {
                         self.state_stack.push(State::BNode);
                         Ok(None)
                     } else if event.local_name().as_ref() == b"literal" {
-                        for attr in event.attributes() {
-                            let attr = attr.map_err(Error::from)?;
-                            if attr.key.as_ref() == b"xml:lang" {
-                                self.lang =
-                                    Some(OxString::new_owned(&attr.decoded_and_normalized_value(
-                                        self.xml_version,
-                                        self.decoder,
-                                    )?));
-                            } else if attr.key.local_name().as_ref() == b"datatype" {
-                                let iri = attr
-                                    .decoded_and_normalized_value(self.xml_version, self.decoder)?;
-                                self.datatype = Some(
-                                    NamedNode::new(OxString::new_owned(&iri)).map_err(|e| {
-                                        QueryResultsSyntaxError::msg(format!(
-                                            "Invalid datatype IRI '{iri}': {e}"
-                                        ))
-                                    })?,
-                                );
-                            }
-                            #[cfg(feature = "rdf-12")]
-                            if attr.key.as_ref() == b"its:dir" {
-                                let value = attr
-                                    .decoded_and_normalized_value(self.xml_version, self.decoder)?;
-                                self.direction = Some(match value.as_ref() {
-                                    "ltr" => BaseDirection::Ltr,
-                                    "rtl" => BaseDirection::Rtl,
-                                    _ => {
-                                        return Err(QueryResultsSyntaxError::msg(format!(
-                                            "Invalid its:dir value '{value}', expecting 'ltr' or 'rtl'"
-                                        ))
-                                        .into());
-                                    }
-                                });
-                            }
-                        }
+                        // Pushed unconditionally, *before* the fallible attribute parsing below:
+                        // `<literal>`'s own end tag is coming regardless of whether its attributes
+                        // turn out to be well-formed, so `state_stack` needs a frame for it either
+                        // way. `result_had_error` (set on the error path below) makes sure the
+                        // enclosing `<result>` still gets discarded if they are not.
                         self.state_stack.push(State::Literal);
+                        if let Err(e) = self.parse_literal_attributes(&event) {
+                            self.result_had_error = true;
+                            return Err(e);
+                        }
                         Ok(None)
                     } else if event.local_name().as_ref() == b"triple" {
                         self.state_stack.push(State::Triple);
                         Ok(None)
                     } else {
+                        self.skip_rejected_element();
                         Err(QueryResultsSyntaxError::msg(format!(
                             "Expecting <uri>, <bnode> or <literal> found <{}>",
                             self.decoder.decode(event.name().as_ref())?
@@ -894,6 +946,7 @@ impl XmlInnerSolutionsParser {
                         self.state_stack.push(State::Object);
                         Ok(None)
                     } else {
+                        self.skip_rejected_element();
                         Err(QueryResultsSyntaxError::msg(format!(
                             "Expecting <subject>, <predicate> or <object> found <{}>",
                             self.decoder.decode(event.name().as_ref())?
@@ -901,21 +954,37 @@ impl XmlInnerSolutionsParser {
                         .into())
                     }
                 }
-                State::Uri => Err(QueryResultsSyntaxError::msg(format!(
-                    "<uri> must only contain a string, found <{}>",
-                    self.decoder.decode(event.name().as_ref())?
-                ))
-                .into()),
-                State::BNode => Err(QueryResultsSyntaxError::msg(format!(
-                    "<bnode> must only contain a string, found <{}>",
-                    self.decoder.decode(event.name().as_ref())?
-                ))
-                .into()),
-                State::Literal => Err(QueryResultsSyntaxError::msg(format!(
-                    "<literal> must only contain a string, found <{}>",
-                    self.decoder.decode(event.name().as_ref())?
-                ))
-                .into()),
+                State::Uri => {
+                    self.skip_rejected_element();
+                    Err(QueryResultsSyntaxError::msg(format!(
+                        "<uri> must only contain a string, found <{}>",
+                        self.decoder.decode(event.name().as_ref())?
+                    ))
+                    .into())
+                }
+                State::BNode => {
+                    self.skip_rejected_element();
+                    Err(QueryResultsSyntaxError::msg(format!(
+                        "<bnode> must only contain a string, found <{}>",
+                        self.decoder.decode(event.name().as_ref())?
+                    ))
+                    .into())
+                }
+                State::Literal => {
+                    self.skip_rejected_element();
+                    Err(QueryResultsSyntaxError::msg(format!(
+                        "<literal> must only contain a string, found <{}>",
+                        self.decoder.decode(event.name().as_ref())?
+                    ))
+                    .into())
+                }
+                State::Skip => {
+                    // Already discarding a rejected element's content: whatever nested element
+                    // appears next is part of what is being thrown away, so it gets a skip frame
+                    // of its own instead of being checked against any expected tag name.
+                    self.state_stack.push(State::Skip);
+                    Ok(None)
+                }
             },
             Event::Text(event) => {
                 self.text_buffer
@@ -933,23 +1002,44 @@ impl XmlInnerSolutionsParser {
                     )
                 })? {
                     State::Start => Ok(None),
-                    State::Result => Ok(Some(take(&mut self.new_bindings))),
-                    State::Binding => {
-                        if let Some(var) = &self.current_var {
-                            if let Some(var) = self.mapping.get(var.as_str()) {
-                                self.new_bindings[*var] = self.term.take();
-                            } else {
-                                return Err(QueryResultsSyntaxError::msg(format!(
-                                    "The variable '{var}' is used in a binding but not declared in the variables list"
-                                ))
-                                .into());
-                            }
+                    State::Result => {
+                        if take(&mut self.result_had_error) {
+                            // This `<result>` already reported its own error, at the malformed
+                            // `<binding>` itself: closing it normally here would otherwise hand
+                            // back whatever partial `new_bindings` it built up as if it were a
+                            // genuine (if unusually sparse) solution. `new_bindings` is
+                            // reinitialized from scratch the next time a `<result>` opens (see
+                            // `State::Start` above), so there is nothing to clean up here beyond
+                            // not returning it.
+                            Ok(None)
                         } else {
+                            Ok(Some(take(&mut self.new_bindings)))
+                        }
+                    }
+                    State::Binding => {
+                        let Some(var) = &self.current_var else {
+                            // Clear the scratch fields a nested `<uri>`/`<bnode>`/`<literal>`/
+                            // `<triple>` may have already populated: leaving them set would make
+                            // the very next binding's opening check (`self.term.is_some()`) find
+                            // this discarded value and spuriously reject an otherwise well-formed
+                            // `<result>`.
+                            self.clear_binding_scratch();
+                            self.result_had_error = true;
                             return Err(QueryResultsSyntaxError::msg(
                                 "No name found for <binding> tag",
                             )
                             .into());
-                        }
+                        };
+                        let Some(index) = self.mapping.get(var.as_str()) else {
+                            let var = var.clone();
+                            self.clear_binding_scratch();
+                            self.result_had_error = true;
+                            return Err(QueryResultsSyntaxError::msg(format!(
+                                "The variable '{var}' is used in a binding but not declared in the variables list"
+                            ))
+                            .into());
+                        };
+                        self.new_bindings[*index] = self.term.take();
                         Ok(None)
                     }
                     State::Subject => {
@@ -970,46 +1060,60 @@ impl XmlInnerSolutionsParser {
                         }
                         Ok(None)
                     }
-                    State::Uri => {
-                        self.term = Some(
-                            NamedNode::new(value.clone())
-                                .map_err(|e| {
-                                    QueryResultsSyntaxError::msg(format!(
-                                        "Invalid IRI value '{value}': {e}"
-                                    ))
-                                })?
-                                .into(),
-                        );
-                        Ok(None)
-                    }
+                    State::Uri => match NamedNode::new(value.clone()) {
+                        Ok(node) => {
+                            self.term = Some(node.into());
+                            Ok(None)
+                        }
+                        Err(e) => {
+                            // Unlike an `Event::Start` rejection, `state_stack` is already back in
+                            // sync (the pop above already happened unconditionally): the *only*
+                            // thing left to signal is that the enclosing `<result>` must not hand
+                            // back `new_bindings` as if this value had parsed, once its own
+                            // `</result>` is reached.
+                            self.result_had_error = true;
+                            Err(QueryResultsSyntaxError::msg(format!(
+                                "Invalid IRI value '{value}': {e}"
+                            ))
+                            .into())
+                        }
+                    },
                     State::BNode => {
-                        self.term = Some(
-                            if value.as_str().is_empty() {
-                                BlankNode::default()
-                            } else {
-                                BlankNode::new(value.clone()).map_err(|e| {
-                                    QueryResultsSyntaxError::msg(format!(
-                                        "Invalid blank node value '{value}': {e}"
-                                    ))
-                                })?
+                        let bnode = if value.as_str().is_empty() {
+                            Ok(BlankNode::default())
+                        } else {
+                            BlankNode::new(value.clone())
+                        };
+                        match bnode {
+                            Ok(bnode) => {
+                                self.term = Some(bnode.into());
+                                Ok(None)
                             }
-                            .into(),
-                        );
-                        Ok(None)
+                            Err(e) => {
+                                self.result_had_error = true;
+                                Err(QueryResultsSyntaxError::msg(format!(
+                                    "Invalid blank node value '{value}': {e}"
+                                ))
+                                .into())
+                            }
+                        }
                     }
-                    State::Literal => {
-                        self.term = Some(
-                            build_literal(
-                                value,
-                                self.lang.take(),
-                                #[cfg(feature = "rdf-12")]
-                                self.direction.take(),
-                                self.datatype.take(),
-                            )?
-                            .into(),
-                        );
-                        Ok(None)
-                    }
+                    State::Literal => match build_literal(
+                        value,
+                        self.lang.take(),
+                        #[cfg(feature = "rdf-12")]
+                        self.direction.take(),
+                        self.datatype.take(),
+                    ) {
+                        Ok(literal) => {
+                            self.term = Some(literal.into());
+                            Ok(None)
+                        }
+                        Err(e) => {
+                            self.result_had_error = true;
+                            Err(e.into())
+                        }
+                    },
                     State::Triple => {
                         #[cfg(feature = "rdf-12")]
                         {
@@ -1028,12 +1132,14 @@ impl XmlInnerSolutionsParser {
                                                 NamedOrBlankNode::from(subject)
                                             }
                                             Term::Triple(_) => {
+                                                self.result_had_error = true;
                                                 return Err(QueryResultsSyntaxError::msg(
                                                     "The <subject> value cannot be a <triple>",
                                                 )
                                                 .into());
                                             }
                                             Term::Literal(_) => {
+                                                self.result_had_error = true;
                                                 return Err(QueryResultsSyntaxError::msg(
                                                     "The <subject> value cannot be a <literal>",
                                                 )
@@ -1043,6 +1149,7 @@ impl XmlInnerSolutionsParser {
                                         if let Term::NamedNode(predicate) = predicate {
                                             predicate
                                         } else {
+                                            self.result_had_error = true;
                                             return Err(QueryResultsSyntaxError::msg(
                                                 "The <predicate> value must be an <uri>",
                                             )
@@ -1054,6 +1161,7 @@ impl XmlInnerSolutionsParser {
                                 );
                                 Ok(None)
                             } else {
+                                self.result_had_error = true;
                                 Err(QueryResultsSyntaxError::msg(
                                     "A <triple> must contain a <subject>, a <predicate> and an <object>",
                                 )
@@ -1062,12 +1170,14 @@ impl XmlInnerSolutionsParser {
                         }
                         #[cfg(not(feature = "rdf-12"))]
                         {
+                            self.result_had_error = true;
                             Err(QueryResultsSyntaxError::msg(
                                 "The <triple> tag is only supported when the `rdf-12` feature is enabled",
                             )
                             .into())
                         }
                     }
+                    State::Skip => Ok(None),
                 }
             }
             Event::Decl(event) => {
@@ -1085,6 +1195,24 @@ impl XmlInnerSolutionsParser {
             )
             .into()),
         }
+    }
+
+    /// Resets the per-binding scratch fields to their initial, empty state.
+    ///
+    /// Called when a `<binding>` element is rejected (an undeclared variable, or a missing
+    /// `name` attribute) after a nested `<uri>`/`<bnode>`/`<literal>`/`<triple>` value may
+    /// already have been parsed into them: the `state_stack` pop that already happened keeps the
+    /// element nesting itself in sync with the real XML, but without this reset the discarded
+    /// value would leak into the next `<result>` and make its own, otherwise well-formed,
+    /// bindings spuriously fail the `self.term.is_some()` check.
+    fn clear_binding_scratch(&mut self) {
+        self.term = None;
+        self.lang = None;
+        #[cfg(feature = "rdf-12")]
+        {
+            self.direction = None;
+        }
+        self.datatype = None;
     }
 }
 
@@ -1189,4 +1317,144 @@ fn decode_xml_entity(
     };
     buffer.push_str(value);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::format::QueryResultsFormat;
+    use crate::parser::{
+        QueryResultsParser, ReaderQueryResultsParserOutput, SliceQueryResultsParserOutput,
+    };
+
+    /// One malformed `<binding>` in a streamed `<result>` must not silently discard every
+    /// solution after it: before this fix, the undeclared-variable error path left `self.term`
+    /// set, so the *next*, otherwise well-formed `<result>`'s opening check
+    /// (`self.term.is_some()`) spuriously rejected it with "There is already a value for the
+    /// current binding" instead of ever getting a chance to parse — and the stream never
+    /// recovered from there (see the finding this regression test is for).
+    fn assert_bad_binding_does_not_poison_later_results(
+        xml: &str,
+        bad_binding_error_substring: &str,
+    ) {
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Xml)
+                .for_reader(xml.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        let first = solutions.next().expect("a first item");
+        assert!(first.is_ok(), "the first, well-formed solution: {first:?}");
+        let second = solutions.next().expect("a second item");
+        let message = second
+            .expect_err("the malformed binding must fail")
+            .to_string();
+        assert!(
+            message.contains(bad_binding_error_substring),
+            "must fail because of the malformed binding itself, not stale scratch state: {message}"
+        );
+        let third = solutions.next().expect("a third item");
+        assert!(
+            third.is_ok(),
+            "the third, well-formed solution must still parse: {third:?}"
+        );
+        assert!(solutions.next().is_none(), "exactly three results");
+
+        // The slice-based reader must behave identically.
+        let SliceQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Xml)
+                .for_slice(xml.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        assert!(solutions.next().expect("a first item").is_ok());
+        assert!(solutions.next().expect("a second item").is_err());
+        assert!(
+            solutions.next().expect("a third item").is_ok(),
+            "the third, well-formed solution must still parse (slice)"
+        );
+    }
+
+    #[test]
+    fn undeclared_variable_binding_does_not_poison_the_next_result() {
+        assert_bad_binding_does_not_poison_later_results(
+            r#"<?xml version="1.0"?>
+            <sparql><head><variable name="x"/></head><results>
+            <result><binding name="x"><uri>http://example.com/1</uri></binding></result>
+            <result><binding name="y"><uri>http://example.com/bad</uri></binding></result>
+            <result><binding name="x"><uri>http://example.com/2</uri></binding></result>
+            </results></sparql>"#,
+            "not declared",
+        );
+    }
+
+    /// The sibling of `undeclared_variable_binding_does_not_poison_the_next_result` above: a
+    /// `<binding>` missing its `name` attribute entirely is rejected at the *opening* tag, before
+    /// `state_stack` would otherwise gain a frame for it. Without pushing a frame for it anyway,
+    /// `state_stack` falls one frame short of the real element nesting for the rest of the
+    /// document, so the next `</...>` end tag pops the *wrong* frame — not a panic, but every
+    /// element from there on is checked against the wrong expected tag name.
+    #[test]
+    fn missing_name_attribute_binding_does_not_poison_the_next_result() {
+        assert_bad_binding_does_not_poison_later_results(
+            r#"<?xml version="1.0"?>
+            <sparql><head><variable name="x"/></head><results>
+            <result><binding name="x"><uri>http://example.com/1</uri></binding></result>
+            <result><binding><uri>http://example.com/bad</uri></binding></result>
+            <result><binding name="x"><uri>http://example.com/2</uri></binding></result>
+            </results></sparql>"#,
+            "No name attribute",
+        );
+    }
+
+    /// A different failure shape than the two tests above: `state_stack` is never at risk here
+    /// (the pop for `</uri>` already happened unconditionally before this arm runs), but before
+    /// this fix the failure did not set `result_had_error`, so the enclosing `</result>` — unaware
+    /// anything had gone wrong — handed back `new_bindings` as if this (silently unbound) value had
+    /// parsed, in addition to the `Err` already reported for the bad IRI itself.
+    #[test]
+    fn invalid_uri_value_does_not_poison_the_next_result() {
+        assert_bad_binding_does_not_poison_later_results(
+            r#"<?xml version="1.0"?>
+            <sparql><head><variable name="x"/></head><results>
+            <result><binding name="x"><uri>http://example.com/1</uri></binding></result>
+            <result><binding name="x"><uri>bad uri with spaces</uri></binding></result>
+            <result><binding name="x"><uri>http://example.com/2</uri></binding></result>
+            </results></sparql>"#,
+            "Invalid IRI value",
+        );
+    }
+
+    /// The same class as [`invalid_uri_value_does_not_poison_the_next_result`], for
+    /// [`XmlInnerSolutionsParser::parse_literal_attributes`]'s own error path (an invalid
+    /// `datatype` IRI attribute on a `<literal>` tag) rather than [`State::Uri`]'s.
+    #[test]
+    fn invalid_literal_datatype_does_not_poison_the_next_result() {
+        assert_bad_binding_does_not_poison_later_results(
+            r#"<?xml version="1.0"?>
+            <sparql><head><variable name="x"/></head><results>
+            <result><binding name="x"><literal>ok</literal></binding></result>
+            <result><binding name="x"><literal datatype="not a uri">bad</literal></binding></result>
+            <result><binding name="x"><literal>ok again</literal></binding></result>
+            </results></sparql>"#,
+            "Invalid datatype IRI",
+        );
+    }
+
+    /// A second value nested inside one binding: `state_stack` desyncs the same way a missing
+    /// `name` attribute does (this rejection also happens on an `Event::Start`, before any frame
+    /// is pushed for the second, unwanted value), just one production over.
+    #[test]
+    fn second_value_in_a_binding_does_not_poison_the_next_result() {
+        assert_bad_binding_does_not_poison_later_results(
+            r#"<?xml version="1.0"?>
+            <sparql><head><variable name="x"/></head><results>
+            <result><binding name="x"><uri>http://example.com/1</uri></binding></result>
+            <result><binding name="x"><uri>http://example.com/bad1</uri><uri>http://example.com/bad2</uri></binding></result>
+            <result><binding name="x"><uri>http://example.com/2</uri></binding></result>
+            </results></sparql>"#,
+            "already a value",
+        );
+    }
 }

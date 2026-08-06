@@ -8,7 +8,8 @@
 use super::{Context, Transformer};
 use crate::compile::SortKey;
 use crate::error::XsltResult;
-use oxixml_infoset::{AtomicValue, Item, Sequence, XdmNode, compare_atomic_in_context};
+use oxixml_infoset::{AtomicValue, Item, Sequence, compare_atomic_in_context};
+use oxixml_xpath::XpathValue;
 use oxixml_xsd::TimezoneOffset;
 use std::cmp::Ordering;
 
@@ -59,6 +60,8 @@ impl KeyValue {
 struct KeySpec {
     descending: bool,
     numeric: bool,
+    /// `data-type="text"`, which makes the key a string however the atomized value is typed.
+    textual: bool,
     /// `Some(lower_first)` when the `case-order` attribute was written, `None` when it was not.
     case_order: Option<bool>,
     stable: bool,
@@ -142,7 +145,7 @@ impl Transformer {
             self.runtime
                 .groups
                 .borrow_mut()
-                .push((members.clone(), key.clone()));
+                .push((members.clone(), Some(key.clone())));
             let scoped = match focus {
                 Some(item) => context.with_focus(item, offset + 1, size),
                 None => context.clone(),
@@ -174,12 +177,17 @@ impl Transformer {
         let mut specs = Vec::with_capacity(keys.len());
         for key in keys {
             let order = self.evaluate_avt(&key.order, context)?;
-            let data_type = self.evaluate_avt(&key.data_type, context)?;
+            let data_type = match &key.data_type {
+                Some(avt) => Some(self.evaluate_avt(avt, context)?),
+                None => None,
+            };
+            let data_type = data_type.as_deref().map(str::trim);
             let case_order = match &key.case_order {
                 Some(avt) => Some(self.evaluate_avt(avt, context)?.trim() == "lower-first"),
                 None => None,
             };
             let mut explicit = false;
+            let mut case_order_in_collation = false;
             let collation = match (&key.collation, &key.language) {
                 (Some(avt), _) => {
                     explicit = true;
@@ -195,17 +203,40 @@ impl Transformer {
                             format!("`{language}` is not a value for the `lang` attribute"),
                         ));
                     }
-                    (!language.is_empty())
-                        .then(|| format!("http://www.w3.org/2013/collation/UCA?lang={language}"))
+                    (!language.is_empty()).then(|| {
+                        let mut uri =
+                            format!("http://www.w3.org/2013/collation/UCA?lang={language}");
+                        // The language-sensitive collation orders case itself, and `caseFirst`
+                        // is the parameter that says which way round. Leaving `case-order` as a
+                        // tie-break instead would make it dead: a tertiary-strength UCA
+                        // collation never calls `b` and `B` equal, so the tie never arises
+                        // (`sort-018`).
+                        if let Some(lower_first) = case_order {
+                            case_order_in_collation = true;
+                            uri.push_str(if lower_first {
+                                ";caseFirst=lower"
+                            } else {
+                                ";caseFirst=upper"
+                            });
+                        }
+                        uri
+                    })
                 }
-                (None, None) => None,
+                // XSLT 3.0 §13.1: with neither attribute written the default collation applies,
+                // and §5.4.4 makes that the one in force where the `xsl:sort` stands.
+                (None, None) => key.default_collation.clone(),
             };
             // XSLT 3.0 §13.1: a `collation` this processor does not recognize is `XTDE1035`.
             // A collation derived from `lang` is a hint rather than a request, so an
             // unrecognized language falls back to the default collation instead.
             let collation = match self.runtime.fn_context.collation(collation.as_deref()) {
                 Ok(found) => found,
-                Err(_) if !explicit => self.runtime.fn_context.default_collation().clone(),
+                Err(_) if !explicit => {
+                    // The language-derived collation was refused, so the case ordering that was
+                    // folded into it is not in force after all and the tie-break has to stand.
+                    case_order_in_collation = false;
+                    self.runtime.fn_context.default_collation().clone()
+                }
                 Err(_) => {
                     return Err(crate::error::XsltError::dynamic(
                         "XTDE1035",
@@ -218,8 +249,20 @@ impl Transformer {
             };
             specs.push(KeySpec {
                 descending: order.trim() == "descending",
-                numeric: data_type.trim() == "number",
-                case_order,
+                numeric: data_type == Some("number"),
+                // XSLT 3.0 §13.1.2 keeps `data-type` "for backwards compatibility with XSLT
+                // 1.0", where every sort key was a string: written out, `text` means the key is
+                // compared as a string whatever its type, so a numeric `select` sorts
+                // `12, 15, 18, 20, 21, 24, 8` (`sort-026`). Leaving the attribute out is a
+                // different instruction, and one only XSLT 1.0 spells `text`.
+                textual: data_type == Some("text"),
+                // XSLT 3.0 §13.1.3: `case-order` is ignored when the sort names a `collation`,
+                // whose ordering is then the whole answer — `sort-067` writes both and expects
+                // plain code-point order — and it is equally spent once it has been folded into
+                // a language-derived collation as `caseFirst`.
+                case_order: (!explicit && !case_order_in_collation)
+                    .then_some(case_order)
+                    .flatten(),
                 stable: key.stable,
                 collation,
                 implicit_timezone: self.runtime.fn_context.implicit_timezone(),
@@ -234,10 +277,21 @@ impl Transformer {
         spec: &KeySpec,
         context: &Context,
     ) -> XsltResult<KeyValue> {
+        // XSLT 3.0 §13.1: the sort key value is the *atomized* result of the `select`
+        // expression or, where the element carries one instead, of its sequence constructor.
+        // The constructor's result is a value like any other, not a string: `sort-051` builds
+        // its key with `<xsl:sequence select="round(.)"/>` and asks for the rounded numbers in
+        // numeric order, which the string form `803.23 < 99` does not give.
+        let value = match &key.select {
+            Some(select) => Some(self.evaluate(select, context)?),
+            None if key.content.is_empty() => None,
+            None => Some(XpathValue::from(
+                self.run_to_sequence(&key.content, None, context)?.1,
+            )),
+        };
         let mut typed: Option<oxixml_infoset::AtomicValue> = None;
-        let text = match &key.select {
-            Some(select) => {
-                let value = self.evaluate(select, context)?;
+        let text = match value {
+            Some(value) => {
                 if value.is_empty() {
                     return Ok(KeyValue::Empty);
                 }
@@ -260,19 +314,18 @@ impl Transformer {
                 }
                 parts.join(" ")
             }
-            None if key.content.is_empty() => context
+            None => context
                 .item
                 .as_ref()
                 .map(oxixml_infoset::Item::string_value)
                 .transpose()?
                 .unwrap_or_default(),
-            None => self
-                .run_to_tree(&key.content, context)?
-                .root()
-                .string_value(),
         };
         if spec.numeric {
             return Ok(KeyValue::Number(parse_number(&text)));
+        }
+        if spec.textual {
+            return Ok(KeyValue::Text(text));
         }
         Ok(match typed {
             // XSLT 3.0 §13.1: with no `data-type`, the atomized sort key keeps its own type and
@@ -302,6 +355,18 @@ impl Transformer {
 fn check_comparable_refs(values: &[&KeyValue]) -> XsltResult<()> {
     let mut seen: Option<&str> = None;
     for value in values {
+        // Sharing a type is not enough: F&O 3.1 defines `lt` only for the types it orders, and
+        // for the rest — `xs:duration`, whose months and seconds are incommensurable
+        // (`date-053` sorts `P1Y` against `P365D`), the Gregorian types, the binary types and
+        // `xs:QName` — comparing two values of the very same type is still an error.
+        if let KeyValue::Other(atomic, name) = value
+            && !is_ordered(atomic.atomic_type())
+        {
+            return Err(crate::error::XsltError::dynamic(
+                "XTDE1030",
+                format!("sort key values of type {name} cannot be compared with `lt`"),
+            ));
+        }
         let Some(class) = value.class() else { continue };
         match seen {
             Some(found) if found != class => {
@@ -316,6 +381,30 @@ fn check_comparable_refs(values: &[&KeyValue]) -> XsltResult<()> {
         }
     }
     Ok(())
+}
+
+/// Whether F&O 3.1 gives `type` a `lt` operator.
+///
+/// [F&O 3.1 §8.3](https://www.w3.org/TR/xpath-functions-31/#comparison-ops-on-durations) orders
+/// `xs:yearMonthDuration` and `xs:dayTimeDuration` but not their common ancestor `xs:duration`,
+/// and [§9.4](https://www.w3.org/TR/xpath-functions-31/#comp.datetime) leaves the Gregorian
+/// types, the binary types and `xs:QName` with equality alone. Sorting on such a key is
+/// `XTDE1030` however uniform the values are.
+fn is_ordered(atomic_type: oxixml_infoset::AtomicType) -> bool {
+    use oxixml_infoset::AtomicType;
+    !matches!(
+        atomic_type,
+        AtomicType::Duration
+            | AtomicType::GYearMonth
+            | AtomicType::GYear
+            | AtomicType::GMonthDay
+            | AtomicType::GMonth
+            | AtomicType::GDay
+            | AtomicType::HexBinary
+            | AtomicType::Base64Binary
+            | AtomicType::QName
+            | AtomicType::Notation
+    )
 }
 
 fn parse_number(text: &str) -> f64 {
@@ -369,8 +458,14 @@ fn compare_one(left: &KeyValue, right: &KeyValue, spec: &KeySpec) -> Ordering {
             if ordering != Ordering::Equal {
                 return ordering;
             }
-            // Case order only decides between strings the collation calls equal.
-            case_order(left, right, spec.case_order.unwrap_or(false))
+            // Case order only decides between strings the collation calls equal, and only when
+            // the stylesheet asked for it. With the attribute absent nothing may break the tie:
+            // XSLT 3.0 §13.1 makes the sort stable by default, so two spellings of one word that
+            // a case-blind collation calls equal keep the order the population had.
+            match spec.case_order {
+                Some(lower_first) => case_order(left, right, lower_first),
+                None => Ordering::Equal,
+            }
         }
         (KeyValue::Boolean(left), KeyValue::Boolean(right)) => left.cmp(right),
         // F&O 3.1 §10.4.4: a date/time value with no timezone of its own is read in the dynamic

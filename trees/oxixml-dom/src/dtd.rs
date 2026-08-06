@@ -14,6 +14,10 @@
 //! the scanner does not understand is skipped, and the internal subset is kept
 //! verbatim so that serializing the document reproduces it exactly.
 
+use oxixml_xml::XmlVersion;
+
+use crate::entity::replacement_text;
+
 /// What the scanner extracted from a `<!DOCTYPE …>` declaration.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) struct Doctype {
@@ -69,9 +73,23 @@ pub(crate) enum Declaration {
     Entity {
         /// The entity name.
         name: String,
-        /// The literal replacement text, with character and general entity
-        /// references left untouched.
+        /// The *replacement text* of
+        /// [XML 1.0 §4.5](https://www.w3.org/TR/xml/#intern-replacement): the
+        /// literal entity value with its character references replaced by the
+        /// characters they denote, and its general entity references left as
+        /// written, to be resolved wherever the entity is used.
         value: String,
+    },
+    /// `<!ENTITY name SYSTEM "…">` or `<!ENTITY name PUBLIC "…" "…">` — an
+    /// external *parsed* general entity, whose replacement text lives somewhere
+    /// else and is only retrieved when the caller supplies a resolver.
+    ExternalEntity {
+        /// The entity name.
+        name: String,
+        /// The public identifier, when the declaration used `PUBLIC`.
+        public_id: Option<String>,
+        /// The system identifier.
+        system_id: String,
     },
     /// `<!ATTLIST element attribute ID …>` — an attribute of type `ID`.
     IdAttribute {
@@ -83,7 +101,10 @@ pub(crate) enum Declaration {
 }
 
 /// Scans an internal subset for the declarations the builder cares about.
-pub(crate) fn scan_internal_subset(subset: &str) -> Vec<Declaration> {
+///
+/// `version` selects the `Char` production applied to the character references
+/// inside an entity's literal value.
+pub(crate) fn scan_internal_subset(subset: &str, version: XmlVersion) -> Vec<Declaration> {
     let mut out = Vec::new();
     let bytes = subset.as_bytes();
     let mut cursor = 0;
@@ -103,7 +124,7 @@ pub(crate) fn scan_internal_subset(subset: &str) -> Vec<Declaration> {
         }
         if subset[cursor..].starts_with("<!ENTITY") {
             let (body, next) = read_declaration(subset, cursor + "<!ENTITY".len());
-            if let Some(entity) = parse_entity(&body) {
+            if let Some(entity) = parse_entity(&body, version) {
                 out.push(entity);
             }
             cursor = next;
@@ -146,7 +167,7 @@ fn read_declaration(text: &str, start: usize) -> (String, usize) {
     (text[start..].to_owned(), bytes.len())
 }
 
-fn parse_entity(body: &str) -> Option<Declaration> {
+fn parse_entity(body: &str, version: XmlVersion) -> Option<Declaration> {
     let tokens = tokenize(body);
     let mut iter = tokens.iter();
     let first = iter.next()?;
@@ -158,9 +179,9 @@ fn parse_entity(body: &str) -> Option<Declaration> {
     let name = first.text.clone();
     let value = iter.next()?;
     if !value.quoted {
-        // `SYSTEM` / `PUBLIC`: an external entity, whose replacement text this
-        // crate never retrieves.
-        return None;
+        // `SYSTEM` / `PUBLIC`: an external entity. Its replacement text lives
+        // elsewhere, so only its identifiers are recorded here.
+        return parse_external_entity(name, value, iter);
     }
     // An unparsed entity (`… NDATA name`) has no replacement text either.
     if iter.next().is_some() {
@@ -168,7 +189,40 @@ fn parse_entity(body: &str) -> Option<Declaration> {
     }
     Some(Declaration::Entity {
         name,
-        value: value.text.clone(),
+        value: replacement_text(&value.text, version),
+    })
+}
+
+/// Completes an `<!ENTITY name SYSTEM …>` / `<!ENTITY name PUBLIC …>`
+/// declaration, whose keyword the caller has already read.
+///
+/// An *unparsed* entity — one with an `NDATA` notation — is deliberately not
+/// reported: it can only be the value of an `ENTITY` attribute, never the target
+/// of a reference, so nothing would ever retrieve it.
+fn parse_external_entity<'t>(
+    name: String,
+    keyword: &Token,
+    mut rest: impl Iterator<Item = &'t Token>,
+) -> Option<Declaration> {
+    let (public_id, system_id) = match keyword.text.as_str() {
+        "SYSTEM" => (None, rest.next()?),
+        "PUBLIC" => {
+            let public = rest.next()?;
+            (Some(public.text.clone()), rest.next()?)
+        }
+        _ => return None,
+    };
+    if !system_id.quoted {
+        return None;
+    }
+    if rest.next().is_some() {
+        // `NDATA name`: an unparsed entity.
+        return None;
+    }
+    Some(Declaration::ExternalEntity {
+        name,
+        public_id,
+        system_id: system_id.text.clone(),
     })
 }
 

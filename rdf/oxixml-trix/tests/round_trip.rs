@@ -108,6 +108,155 @@ fn round_trip_unicode_literal() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// Regression test: an embedded `\r` in TriX text content used to be written as a raw,
+/// unescaped byte. XML mandates that a conformant parser silently rewrite that to `\n` on
+/// re-parse (end-of-line handling, XML 1.0 §2.11), so the value did not round-trip. The fix
+/// applies to all three kinds of text content TriX writes through `write_text_element` (`<uri>`,
+/// `<id>`, and literal values), exercised here together; only a *literal* value has no
+/// additional value-level grammar to violate, so only [`round_trip_carriage_return_in_literal`]
+/// checks a full round trip. A `\r` is not a legal `NCName` or IRI character to begin with, so a
+/// `<uri>`/`<id>` carrying one is correctly rejected by `NCName`/IRI validation on re-parse no
+/// matter how well the XML layer preserved it -- `new_unchecked` is used precisely to get such a
+/// value past construction and prove the *serializer* still escapes it correctly at the XML
+/// level (checked here as literal `&#13;` bytes in the output).
+#[test]
+fn carriage_return_in_uri_id_and_literal_is_escaped() -> Result<(), Box<dyn std::error::Error>> {
+    let quad = Quad::new(
+        BlankNode::new_unchecked("b\r1"),
+        NamedNode::new_unchecked("http://example.com/p\r1"),
+        Literal::new_simple_literal("val\rue"),
+        GraphName::DefaultGraph,
+    );
+    let mut serializer = TriXSerializer::new().for_writer(Vec::new());
+    serializer
+        .serialize_quad(&quad)
+        .expect("a carriage return must be escaped, not rejected");
+    let bytes = serializer.finish().expect("finish must not fail");
+    let text = String::from_utf8_lossy(&bytes);
+    // All three element kinds preserve the carriage return as a character reference rather than
+    // a raw byte that end-of-line handling would silently turn into `\n`.
+    assert_eq!(text.matches("&#13;").count(), 3, "{text}");
+    Ok(())
+}
+
+/// Same defect as above, for a literal value in isolation: unlike a `<uri>`/`<id>`, whose value
+/// is independently constrained by IRI/`NCName` grammar, a literal's value has no grammar of its
+/// own, so (unlike [`carriage_return_in_uri_id_and_literal_is_escaped`]) a full
+/// write-then-reparse round trip is the right check here.
+#[test]
+fn round_trip_carriage_return_in_literal() -> Result<(), Box<dyn std::error::Error>> {
+    let quads = vec![Quad::new(
+        NamedNode::new("http://example.com/s")?,
+        NamedNode::new("http://example.com/p")?,
+        Literal::new_simple_literal("val\rue"),
+        GraphName::DefaultGraph,
+    )];
+    let (parsed, bytes) = round_trip(&quads);
+    assert_eq!(
+        parsed,
+        quads,
+        "serialized document was:\n{}",
+        String::from_utf8_lossy(&bytes)
+    );
+    Ok(())
+}
+
+/// Regression test: code points the XML `Char` production forbids (here, NUL) must be rejected
+/// rather than written as non-well-formed XML, for every one of the three kinds of text content
+/// TriX writes (`<uri>`, `<id>`, and literal values).
+#[test]
+fn serialize_rejects_illegal_xml_char() -> Result<(), Box<dyn std::error::Error>> {
+    let bad_uri = Quad::new(
+        NamedNode::new_unchecked("http://example.com/s\u{0}"),
+        NamedNode::new("http://example.com/p")?,
+        NamedNode::new("http://example.com/o")?,
+        GraphName::DefaultGraph,
+    );
+    let bad_id = Quad::new(
+        BlankNode::new_unchecked("b\u{0}"),
+        NamedNode::new("http://example.com/p")?,
+        NamedNode::new("http://example.com/o")?,
+        GraphName::DefaultGraph,
+    );
+    let bad_literal = Quad::new(
+        NamedNode::new("http://example.com/s")?,
+        NamedNode::new("http://example.com/p")?,
+        Literal::new_simple_literal("\u{0}"),
+        GraphName::DefaultGraph,
+    );
+    for quad in [bad_uri, bad_id, bad_literal] {
+        let mut serializer = oxixml_trix::TriXSerializer::new().for_writer(Vec::new());
+        serializer
+            .serialize_quad(&quad)
+            .expect_err("NUL must be rejected");
+    }
+    Ok(())
+}
+
+/// Same defect as [`carriage_return_in_uri_id_and_literal_is_escaped`], for the two *attribute*
+/// values `write_text_element` writes rather than its element text: a `<plainLiteral>`'s
+/// `xml:lang` and a `<typedLiteral>`'s `datatype`. These used to go through `oxixml_xml`'s own
+/// attribute escaping, which (like element text through `BytesText::new`) never escapes
+/// tab/CR/LF. As with `<uri>`/`<id>`, a bare `\r` is not a legal BCP 47 language tag or IRI
+/// character to begin with, so `_unchecked` constructors are needed to get one past
+/// construction, and a full round trip is not the right check; this asserts the byte-level fix
+/// instead.
+#[test]
+fn carriage_return_in_lang_tag_and_datatype_is_escaped() -> Result<(), Box<dyn std::error::Error>> {
+    let mut serializer = TriXSerializer::new().for_writer(Vec::new());
+    serializer.serialize_quad(&Quad::new(
+        NamedNode::new("http://example.com/s")?,
+        NamedNode::new("http://example.com/p")?,
+        Literal::new_language_tagged_literal_unchecked("hello", "en\r"),
+        GraphName::DefaultGraph,
+    ))?;
+    serializer.serialize_quad(&Quad::new(
+        NamedNode::new("http://example.com/s2")?,
+        NamedNode::new("http://example.com/p2")?,
+        Literal::new_typed_literal("1", NamedNode::new_unchecked("http://example.com/dt\r")),
+        GraphName::DefaultGraph,
+    ))?;
+    let bytes = serializer.finish()?;
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(
+        !text.contains('\r'),
+        "a raw carriage return leaked through: {text}"
+    );
+    assert_eq!(
+        text.matches("&#13;").count(),
+        2,
+        "expected one escaped carriage return per attribute: {text}"
+    );
+    Ok(())
+}
+
+/// Regression test: code points the XML `Char` production forbids (here, NUL) must be rejected
+/// for a `<plainLiteral>`'s `xml:lang` and a `<typedLiteral>`'s `datatype` too, the same as for
+/// `<uri>`/`<id>`/literal text in [`serialize_rejects_illegal_xml_char`].
+#[test]
+fn serialize_rejects_illegal_xml_char_in_lang_tag_and_datatype()
+-> Result<(), Box<dyn std::error::Error>> {
+    let bad_lang = Quad::new(
+        NamedNode::new("http://example.com/s")?,
+        NamedNode::new("http://example.com/p")?,
+        Literal::new_language_tagged_literal_unchecked("hello", "e\u{0}n"),
+        GraphName::DefaultGraph,
+    );
+    let bad_datatype = Quad::new(
+        NamedNode::new("http://example.com/s")?,
+        NamedNode::new("http://example.com/p")?,
+        Literal::new_typed_literal("1", NamedNode::new_unchecked("http://example.com/dt\u{0}")),
+        GraphName::DefaultGraph,
+    );
+    for quad in [bad_lang, bad_datatype] {
+        let mut serializer = TriXSerializer::new().for_writer(Vec::new());
+        serializer
+            .serialize_quad(&quad)
+            .expect_err("NUL must be rejected");
+    }
+    Ok(())
+}
+
 #[test]
 fn round_trip_empty_string_values() -> Result<(), Box<dyn std::error::Error>> {
     let quads = vec![Quad::new(

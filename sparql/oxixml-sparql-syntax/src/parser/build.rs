@@ -1,5 +1,6 @@
 //! Shared helper types and free functions for algebra construction during parsing.
 
+use super::{Parser, R};
 use crate::algebra::{Expression, GraphPattern, PropertyPathExpression};
 use crate::term::{TermPattern, TriplePattern, Variable};
 use std::collections::HashSet;
@@ -117,7 +118,17 @@ pub(crate) fn new_join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
 }
 
 /// Builds a graph pattern from a `TriplesBlock`, splitting property paths from basic graph patterns.
-pub(crate) fn build_bgp(patterns: Vec<TripleOrPathPattern>) -> GraphPattern {
+///
+/// A `TriplesBlock` alternating triple patterns and property paths (`?s <p> ?o . ?s2 <a>/<b> ?o2 .
+/// ...`) splits into one `GraphPattern` element per run, which are then joined into a left-deep
+/// `Join` tree one level per extra element — exactly like the other flat-chain productions, this
+/// charges [`Parser::enter_recursion`] once per join level before it is built, so a very long
+/// alternating block is rejected instead of producing a tree deep enough to overflow the stack
+/// when it is later displayed, compared, or dropped.
+pub(crate) fn build_bgp(
+    parser: &mut Parser<'_>,
+    patterns: Vec<TripleOrPathPattern>,
+) -> R<GraphPattern> {
     let mut bgp = Vec::new();
     let mut elements = Vec::with_capacity(patterns.len());
     for pattern in patterns {
@@ -144,7 +155,31 @@ pub(crate) fn build_bgp(patterns: Vec<TripleOrPathPattern>) -> GraphPattern {
     if !bgp.is_empty() {
         elements.push(GraphPattern::Bgp { patterns: bgp });
     }
-    elements.into_iter().reduce(new_join).unwrap_or_default()
+    fold_graph_patterns(parser, elements)
+}
+
+/// Folds a non-empty `Vec` of graph patterns into a left-deep `Join` tree, charging
+/// [`Parser::enter_recursion`] once per extra element before it is joined in.
+///
+/// Used both by [`build_bgp`] (a `TriplesBlock`'s split elements) and by `DELETE WHERE`'s quad
+/// patterns grouped by graph, which fold the very same way. An empty list yields the default
+/// (empty) [`GraphPattern`], matching `elements.into_iter().reduce(new_join).unwrap_or_default()`.
+pub(crate) fn fold_graph_patterns(
+    parser: &mut Parser<'_>,
+    elements: impl IntoIterator<Item = GraphPattern>,
+) -> R<GraphPattern> {
+    let mut iter = elements.into_iter();
+    let Some(mut acc) = iter.next() else {
+        return Ok(GraphPattern::default());
+    };
+    let mut charged = 0_u32;
+    for next in iter {
+        parser.enter_recursion()?;
+        charged += 1;
+        acc = new_join(acc, next);
+    }
+    parser.leave_recursion_by(charged);
+    Ok(acc)
 }
 
 /// Folds a non-empty iterator, returning an error message if it is empty.

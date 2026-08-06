@@ -34,7 +34,7 @@
 
 mod table;
 
-pub use table::signature;
+pub use table::{result_type, signature};
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence};

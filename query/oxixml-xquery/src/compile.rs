@@ -36,7 +36,7 @@ use crate::eval::program::{
     TypeCheck, UserFunction,
 };
 use oxixml_infoset::ExpandedName;
-use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+use oxixml_xpath::{SequenceType, StaticContext, XPath, XPathVersion};
 use std::collections::BTreeMap;
 
 /// The variable a type check binds its operand to.
@@ -176,6 +176,30 @@ impl<'a> Compiler<'a> {
         })
     }
 
+    /// Reads a function's declared parameter and result types as sequence types.
+    ///
+    /// XQuery 3.1 §2.5.5.5 judges a function item against a `function(…) as …` test by its
+    /// declared signature, with the parameters contravariant and the result covariant, so a
+    /// function item built for a declared or inline function has to carry the types rather than
+    /// only the conversions that enforce them. An omitted type is `item()*`, as the grammar
+    /// says. A type this engine cannot read back gives `None`, and the test then compares
+    /// arities alone rather than deciding wrongly.
+    pub(crate) fn declared_signature(
+        &self,
+        parameters: &[Option<String>],
+        result: Option<&str>,
+    ) -> Option<(Vec<SequenceType>, SequenceType)> {
+        let read = |declared: Option<&str>| match declared {
+            Some(declared) => SequenceType::parse(declared, &self.statik).ok(),
+            None => Some(SequenceType::any()),
+        };
+        let mut types = Vec::with_capacity(parameters.len());
+        for declared in parameters {
+            types.push(read(declared.as_deref())?);
+        }
+        Some((types, read(result)?))
+    }
+
     /// Compiles `$v instance of T`, which is how `typeswitch` decides a case.
     fn compile_instance_of(&self, declared: &str) -> XQueryResult<oxixml_xpath::CompiledXPath> {
         let source = format!("${TYPED_VALUE} instance of {declared}");
@@ -264,6 +288,7 @@ impl<'a> Compiler<'a> {
                     steps.push(CompiledStep {
                         descendant: step.descendant,
                         simple_map: step.simple_map,
+                        reverse: step.reverse,
                         base: self.compile(&step.base)?,
                         predicates,
                     });
@@ -298,12 +323,21 @@ impl<'a> Compiler<'a> {
                     Some(declared) => Some(self.compile_type_check(declared)?),
                     None => None,
                 };
+                let declared_signature = self.declared_signature(
+                    &inline
+                        .parameters
+                        .iter()
+                        .map(|(_, declared)| declared.clone())
+                        .collect::<Vec<_>>(),
+                    inline.result_type.as_deref(),
+                );
                 Ok(Program::Inline(std::sync::Arc::new(UserFunction {
                     name: None,
                     options: std::sync::Arc::clone(&self.options),
                     parameters,
                     parameter_types: checks,
                     result_type: result,
+                    declared_signature,
                     body: self.compile(&inline.body)?,
                 })))
             }
@@ -861,7 +895,9 @@ fn derive_static_context(
     namespaces: &BTreeMap<String, String>,
     default_element_namespace: Option<&str>,
 ) -> StaticContext {
-    let mut statik = base.clone();
+    // XQuery's braced URI literal admits entity and character references where XPath's does not,
+    // and the expressions handed to the XPath engine are ranges of *query* text.
+    let mut statik = base.clone().with_xquery_host_language();
     for prefix in statik
         .namespaces()
         .map(|(prefix, _)| prefix.to_owned())

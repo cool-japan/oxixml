@@ -11,4 +11,5 @@ mod builder;
 mod store;
 
 pub(crate) use builder::ResultBuilder;
+pub(crate) use store::ResultNode;
 pub use store::ResultTree;

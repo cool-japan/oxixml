@@ -235,7 +235,16 @@ where
     /// Skips whitespaces when they are not preserved
     #[inline]
     fn skip_whitespaces(&mut self) -> Result<(), DeError> {
-        // TODO: respect the `xml:space` attribute and probably some deserialized type sign
+        // Unconditionally skips blank text regardless of an enclosing
+        // `xml:space="preserve"` declaration. `xml:space` is inherited down
+        // the element stack unless overridden (XML 1.0 section 2.10), so
+        // honoring it here would mean tracking that inherited state across
+        // every nesting level this accessor is created at, not just reading
+        // one attribute off `self.start`. Neither the reader nor `Config`
+        // currently tracks `xml:space` at all, so this is a feature gap
+        // inherited from quick-xml rather than a regression: no caller can
+        // observe today's blanket trimming behavior change out from under
+        // them, and no test in this crate exercises `xml:space` yet.
         self.de.skip_whitespaces()
     }
 }
@@ -268,8 +277,14 @@ where
             let (key, value) = a.into();
             self.source = ValueSource::Attribute(value.unwrap_or_default());
 
-            // Attributes in mapping starts from @ prefix
-            // TODO: Customization point - may customize prefix
+            // Attributes in mapping starts from @ prefix. This is a fixed part
+            // of the serde mapping contract (alongside the `$text`/`$value`
+            // keys, see `TEXT_KEY`/`VALUE_KEY`), not a per-call setting: making
+            // it configurable would need a new `Config`/`Deserializer` field
+            // threaded through every call site that builds or matches a key,
+            // and every downstream `#[serde(rename = "@...")]` attribute would
+            // have to move in lockstep with it. No consumer in this workspace
+            // needs a different prefix, so this stays fixed.
             self.de.key_buf.clear();
             self.de.key_buf.push('@');
 
@@ -311,8 +326,14 @@ where
                 //     #[serde(rename = "$value")]
                 //     items: Vec<Enum>,
                 // }
-                // TODO: This should be handled by #[serde(flatten)]
-                // See https://github.com/serde-rs/serde/issues/1905
+                //
+                // The dedicated `$value` key below is a workaround: the natural
+                // way to express "the remaining elements form a sequence" is
+                // `#[serde(flatten)]` on a `Vec<Enum>` field, but serde does not
+                // support `#[serde(flatten)]` on sequence fields at all
+                // (serde-rs/serde#1905, open since 2020) -- there is no
+                // serde-side hook this crate could call into even if it wanted
+                // to stop special-casing `$value` for this shape.
                 DeEvent::Start(e) if self.has_value_field && not_in(self.fields, e)? => {
                     self.source = ValueSource::Content;
 
@@ -325,11 +346,11 @@ where
                     let de = QNameDeserializer::from_elem(e)?;
                     seed.deserialize(de).map(Some)
                 }
-                // Stop iteration after reaching a closing tag
-                // The matching tag name is guaranteed by the reader if our
-                // deserializer implementation is correct
-                DeEvent::End(e) => {
-                    debug_assert_eq!(self.start.name(), e.name());
+                // Stop iteration after reaching a closing tag. The end name is
+                // guaranteed to match the open one when `Config::check_end_names`
+                // is on; when it is off, any `End` here still terminates this map,
+                // which is exactly what that option promises to permit.
+                DeEvent::End(_) => {
                     // Consume End
                     self.de.next()?;
                     Ok(None)
@@ -545,11 +566,22 @@ where
     /// Returns a next string as concatenated content of consequent [`Text`] and
     /// [`CData`] events, used inside [`deserialize_primitives!()`].
     ///
+    /// A `<tag>` whose content mixes text with one or more nested elements,
+    /// e.g. `<tag>before<nested>x</nested>after</tag>`, is not read as the
+    /// combined string `"beforeafter"`: `read_string_impl`/`read_text` only
+    /// merge a single run of consecutive `Text`/`CData` events immediately
+    /// followed by `End`, and return `UnexpectedStart` the moment a nested
+    /// element interrupts that run. Generalizing this would mean rewriting how
+    /// primitive fields consume events (looping over interleaved `Start`
+    /// subtrees and `Text` runs and concatenating across them, discarding or
+    /// otherwise accounting for the nested elements' own content) rather than
+    /// changing one call site, and the real upstream `quick-xml` 0.41.0 crate
+    /// has the identical gap -- there is no narrower fix available here.
+    ///
     /// [`Text`]: crate::events::Event::Text
     /// [`CData`]: crate::events::Event::CData
     #[inline]
     fn read_string(&mut self) -> Result<Cow<'de, str>, DeError> {
-        // TODO: Read the whole content to fix https://github.com/tafia/quick-xml/issues/483
         self.map.de.read_string_impl(self.fixed_name)
     }
 }
@@ -616,8 +648,13 @@ where
     {
         let filter = if self.fixed_name {
             match self.map.de.peek()? {
-                // Clone is cheap if event borrows from the input
-                DeEvent::Start(e) => TagFilter::Include(e.clone()),
+                // Only the name is kept (not the whole tag with its
+                // attributes); the clone is cheap if the event borrows from
+                // the input, an allocation of the (short) name only otherwise.
+                DeEvent::Start(e) => TagFilter::Include(match &e.buf {
+                    Cow::Borrowed(buf) => Cow::Borrowed(&buf[..e.name_len]),
+                    Cow::Owned(buf) => Cow::Owned(buf[..e.name_len].to_vec()),
+                }),
                 // SAFETY: we use that deserializer with `fixed_name == true`
                 // only from the `ElementMapAccess::next_value_seed` and only when we
                 // peeked `Start` event
@@ -680,12 +717,69 @@ where
         }
     }
 
+    /// Deserializes a map value whose target Rust type is not statically known.
+    ///
+    /// `serde`'s derived `Deserialize` routes `#[serde(flatten)]` and the
+    /// internally-, adjacently- and untagged-enum representations through
+    /// `deserialize_any` (serde-rs/serde#1183). In those paths serde first
+    /// *buffers* every value into an in-memory `Content` and only later
+    /// interprets it against the concrete field type. A leaf element such as
+    /// `<float>42</float>` must therefore be surfaced as the string `"42"` so
+    /// that a `String`-typed field can accept it -- surfacing it as a
+    /// single-entry map (the historical behaviour) makes serde report
+    /// `invalid type: map, expected a string`.
+    ///
+    /// The representation is chosen by inspecting the element itself, which is
+    /// all the information `deserialize_any` is given. An element is treated as
+    /// a scalar string only when it carries no attributes and its content is a
+    /// single run of text (`<tag>text</tag>`); an element with attributes, with
+    /// child elements, with mixed text-and-elements content, or with no content
+    /// at all is a map. Deciding this needs one event of lookahead beyond the
+    /// element's first child, so that `<tag>text</tag>` (text then end) is told
+    /// apart from `<tag>text<child/></tag>` (text then element).
+    ///
+    /// Values whose concrete type is a number, boolean or other non-string
+    /// scalar still cannot be recovered from a buffered string: nothing in the
+    /// buffered `Content` records that the XML text should be reparsed as, say,
+    /// an `f64`. That is the residual, genuinely serde-side part of #1183.
     fn deserialize_any<V>(self, visitor: V) -> Result<V::Value, Self::Error>
     where
         V: Visitor<'de>,
     {
         match self.map.de.peek()? {
+            // Bare text/CDATA in a value position is always a scalar string.
             DeEvent::Text(_) => self.deserialize_str(visitor),
+            DeEvent::Start(_) => {
+                let start = match self.map.de.next()? {
+                    DeEvent::Start(e) => e,
+                    // `peek()` above returned `Start` and nothing runs between it
+                    // and this `next()`, so the replayed event is that same `Start`.
+                    _ => unreachable!("peek() reported a Start event"),
+                };
+                // Attributes are mapped to fields, so an element that carries any
+                // is structured data rather than a scalar. `ElementMapAccess::new`
+                // takes the start by value, so the already-consumed tag still
+                // drives the map exactly as the untouched `deserialize_map` would.
+                if start.attributes().next().is_some() {
+                    return visitor.visit_map(ElementMapAccess::new(self.map.de, start, &[]));
+                }
+                // Pretty-printed input interleaves blank text between the start
+                // tag and the first child element; drop it so the shape decision
+                // below inspects real content rather than indentation.
+                self.map.de.skip_whitespaces()?;
+                let text_only = matches!(self.map.de.peek()?, DeEvent::Text(_))
+                    && matches!(self.map.de.peek_second()?, Some(DeEvent::End(_)));
+                if text_only {
+                    // `<tag>text</tag>`: the element is its text content.
+                    let text = self.map.de.read_text(start.name())?;
+                    SimpleTypeDeserializer::from_text(text).deserialize_any(visitor)
+                } else {
+                    // Child elements, mixed content, or an empty element: a map.
+                    // The peeked (but unconsumed) events stay in the stream, so
+                    // the map sees the element's full content unchanged.
+                    visitor.visit_map(ElementMapAccess::new(self.map.de, start, &[]))
+                }
+            }
             _ => self.deserialize_map(visitor),
         }
     }
@@ -861,8 +955,10 @@ enum TagFilter<'de> {
     /// </...>
     /// ```
     ///
-    /// The tag name is stored inside (`b"tag"` for that example)
-    Include(BytesStart<'de>), //TODO: Need to store only name instead of a whole tag
+    /// The tag name is stored inside (`b"tag"` for that example). Only the
+    /// name is kept, not the whole tag, so that this comparison does not have
+    /// to carry the tag's attributes around for the lifetime of the sequence.
+    Include(Cow<'de, [u8]>),
     /// A `SeqAccess` interested in tags with any name, except explicitly listed.
     /// Excluded tags are used as struct field names and therefore should not
     /// fall into a `$value` category.
@@ -876,7 +972,7 @@ enum TagFilter<'de> {
 impl<'de> TagFilter<'de> {
     fn is_suitable(&self, start: &BytesStart) -> Result<bool, DeError> {
         match self {
-            Self::Include(n) => Ok(n.name() == start.name()),
+            Self::Include(name) => Ok(name.as_ref() == start.name().as_ref()),
             Self::Exclude(fields, _) => not_in(fields, start),
         }
     }
@@ -986,12 +1082,11 @@ where
                 #[cfg(not(feature = "overlapped-lists"))]
                 DeEvent::Text(_) if self.filter.need_skip_text() => Ok(None),
 
-                // Stop iteration after reaching a closing tag
-                // The matching tag name is guaranteed by the reader
-                DeEvent::End(e) => {
-                    debug_assert_eq!(self.map.start.name(), e.name());
-                    Ok(None)
-                }
+                // Stop iteration after reaching a closing tag. The end name is
+                // guaranteed to match the open one when `Config::check_end_names`
+                // is on; when it is off, any `End` here still terminates this
+                // sequence, which is exactly what that option promises to permit.
+                DeEvent::End(_) => Ok(None),
                 // We cannot get `Eof` legally, because we always inside of the
                 // opened tag `self.map.start`
                 DeEvent::Eof => {

@@ -120,8 +120,6 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriXSerializer<W> {
 
 /// Serializes a TriX document to a [`Write`] implementation.
 ///
-/// Can be built using [`TriXSerializer::for_writer`]. Quads are grouped by graph as they/// Serializes a TriX document to a [`Write`] implementation.
-///
 /// Can be built using [`TriXSerializer::for_writer`]. Quads are grouped by graph as they
 /// arrive: consecutive quads sharing a [`graph_name`](Quad::graph_name) are written under a
 /// single `<graph>` element, while a change of graph closes the current `<graph>` element and
@@ -272,20 +270,132 @@ fn write_literal<W: Write>(writer: &mut Writer<W>, literal: &Literal) -> io::Res
 }
 
 /// Writes `<name attr_name="attr_value">value</name>` (or without the attribute if `attr` is
-/// `None`).
+/// `None`). Shared by [`write_uri`], [`write_id`] and [`write_literal`], so `value` here may be
+/// a URI, a blank node id, or a literal's lexical value; `attr_value` (when present) is a
+/// `<plainLiteral>`'s language tag or a `<typedLiteral>`'s datatype IRI, the only two attributes
+/// this serializer ever writes.
 fn write_text_element<W: Write>(
     writer: &mut Writer<W>,
     name: &str,
     attr: Option<(&str, &str)>,
     value: &str,
 ) -> io::Result<()> {
-    let start = match attr {
-        Some((attr_name, attr_value)) => {
-            BytesStart::new(name).with_attributes([(attr_name, attr_value)])
-        }
-        None => BytesStart::new(name),
-    };
+    let mut start = BytesStart::new(name);
+    if let Some((attr_name, attr_value)) = attr {
+        push_escaped_attribute(&mut start, attr_name, attr_value)?;
+    }
     writer.write_event(Event::Start(start))?;
-    writer.write_event(Event::Text(BytesText::new(value)))?;
+    write_text_content(writer, name, value)?;
     writer.write_event(Event::End(BytesEnd::new(name)))
+}
+
+/// Writes `value` as `name`'s element text content, escaping an embedded carriage return and
+/// rejecting any code point the XML `Char` production forbids outright.
+///
+/// # Carriage returns
+///
+/// XML's end-of-line handling ([XML 1.0 §2.11]) requires every conformant parser to silently
+/// rewrite a raw, unescaped `\r` (and `\r\n`) in text content to `\n`; a character reference is
+/// explicitly exempt from that rewrite. So a value containing a lone `\r` is written as two
+/// [`Event::Text`] runs around a `&#13;` reference (itself carried by an `Event::Text` built with
+/// [`BytesText::from_escaped`], which -- unlike [`BytesText::new`] -- writes its argument
+/// verbatim instead of re-escaping it) rather than as one run that a re-parse would silently turn
+/// into `\n`.
+///
+/// # Code points XML cannot represent
+///
+/// The C0 controls other than tab/LF/CR, and the two byte-order-mark-adjacent noncharacters
+/// U+FFFE/U+FFFF, are outside the XML `Char` production: there is no legal way to write them,
+/// escaped or not, because a character reference still expands back to the same forbidden code
+/// point on re-parse. Rather than silently emit a document that is not well-formed XML, such a
+/// value is rejected with [`io::ErrorKind::InvalidInput`].
+///
+/// [XML 1.0 §2.11]: https://www.w3.org/TR/xml/#sec-line-ends
+fn write_text_content<W: Write>(writer: &mut Writer<W>, name: &str, value: &str) -> io::Result<()> {
+    reject_illegal_xml_char(name, value)?;
+    let mut parts = value.split('\r');
+    if let Some(first) = parts.next() {
+        writer.write_event(Event::Text(BytesText::new(first)))?;
+    }
+    for part in parts {
+        writer.write_event(Event::Text(BytesText::from_escaped("&#13;")))?;
+        writer.write_event(Event::Text(BytesText::new(part)))?;
+    }
+    Ok(())
+}
+
+/// Returns the first code point in `value` that the XML 1.0 `Char` production forbids, if any:
+/// `Char ::= #x9 | #xA | #xD | [#x20-#xD7FF] | [#xE000-#xFFFD] | [#x10000-#x10FFFF]` ([XML 1.0
+/// §2.2]). Shared by [`reject_illegal_xml_char`] and [`push_escaped_attribute`], which each wrap
+/// it in a message tailored to whether `value` is element text or an attribute value.
+///
+/// [XML 1.0 §2.2]: https://www.w3.org/TR/xml/#charsets
+fn first_illegal_char(value: &str) -> Option<char> {
+    value.chars().find(|c| !is_xml_char(*c))
+}
+
+/// Returns an error naming the first code point in `value` that the XML `Char` production
+/// forbids, if any; see [`first_illegal_char`].
+fn reject_illegal_xml_char(element: &str, value: &str) -> io::Result<()> {
+    if let Some(c) = first_illegal_char(value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a TriX <{element}> value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized",
+                c as u32
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns whether `c` is allowed by the XML 1.0 `Char` production; see
+/// [`first_illegal_char`].
+fn is_xml_char(c: char) -> bool {
+    matches!(c, '\t' | '\n' | '\r')
+        || ('\u{20}'..='\u{D7FF}').contains(&c)
+        || ('\u{E000}'..='\u{FFFD}').contains(&c)
+        || ('\u{10000}'..='\u{10FFFF}').contains(&c)
+}
+
+/// Adds `name="value"` to `start`, escaping `value` for attribute syntax and rejecting any code
+/// point the XML `Char` production forbids outright -- the attribute-value counterpart of
+/// [`write_text_content`], applied to a `<plainLiteral>`'s `xml:lang` or a `<typedLiteral>`'s
+/// `datatype` (see [`write_text_element`]).
+///
+/// `oxixml_xml`'s own attribute constructor escapes `<`, `>`, `&`, `'` and `"` but, like
+/// [`BytesText::new`], leaves tab/CR/LF alone; for an *attribute* value that is a worse defect
+/// than for text content, because XML attribute-value normalization ([XML 1.0
+/// §3.3.3](https://www.w3.org/TR/xml/#AVNormalize)) collapses a raw, unescaped one of the three
+/// to a single space on every conformant re-parse, silently changing the value rather than only
+/// its line-ending spelling. A character reference is exempt from that normalization the same
+/// way it is exempt from end-of-line handling, so `value` is escaped by hand into a plain
+/// `String` and pushed through `oxixml_xml`'s raw-bytes attribute constructor (bypassing its own
+/// escaping, which would otherwise re-escape the `&` these character references start with).
+fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -> io::Result<()> {
+    if let Some(c) = first_illegal_char(value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a TriX {name} attribute value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized",
+                c as u32
+            ),
+        ));
+    }
+    let mut escaped = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '<' => escaped.push_str("&lt;"),
+            '>' => escaped.push_str("&gt;"),
+            '&' => escaped.push_str("&amp;"),
+            '\'' => escaped.push_str("&apos;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t' => escaped.push_str("&#9;"),
+            '\n' => escaped.push_str("&#10;"),
+            '\r' => escaped.push_str("&#13;"),
+            _ => escaped.push(ch),
+        }
+    }
+    start.push_attribute((name.as_bytes(), escaped.as_bytes()));
+    Ok(())
 }

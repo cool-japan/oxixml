@@ -75,6 +75,14 @@ impl Header {
                 found: info.control_type.map_or(0, |type_| type_ as u8),
             });
         }
+        // Unlike the dictionary, triples, and global sections, `info.format` is deliberately not
+        // checked against `HEADER_FORMAT` here: this type treats the payload as an opaque blob
+        // regardless of its declared format (see the module docs), so an unexpected `format`
+        // value changes nothing about how the following bytes are read. Rejecting it would only
+        // add a way for an otherwise-harmless file to fail to load, with no matching decoder-side
+        // benefit — unlike the sibling sections, where an unrecognized format really does mean
+        // the following bytes cannot be decoded correctly.
+        //
         // `length` comes straight from the file's free-form control-information properties, so it
         // is fully attacker-controlled: `usize::try_from` and `checked_add` keep an absurd value
         // (`u64::MAX`, say) an `HdtError` instead of an arithmetic overflow panic in debug builds.

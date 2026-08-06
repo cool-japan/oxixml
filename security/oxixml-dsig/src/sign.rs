@@ -24,8 +24,16 @@
 //!
 //! # What can be signed
 //!
-//! HMAC and RSASSA-PKCS1-v1_5, the two families this crate implements. DSA and
-//! ECDSA are not available in either direction; see [the gap list](crate#gaps).
+//! Every `SignatureMethod` XML Signature 1.1 defines: HMAC, RSASSA-PKCS1-v1_5,
+//! RSASSA-PSS, DSA and ECDSA over P-256 and P-384.
+//!
+//! All of them are **deterministic**. HMAC and RSASSA-PKCS1-v1_5 are so by
+//! construction; DSA and ECDSA derive their nonce from the key and the message
+//! per [RFC 6979](https://www.rfc-editor.org/rfc/rfc6979), and RSASSA-PSS derives
+//! its salt the same way. Signing the same `SignedInfo` with the same key twice
+//! therefore yields the same octets, which makes signatures reproducible and
+//! means this crate needs no random number generator. See
+//! [the security notes](crate#security) for what that does and does not buy.
 //!
 //! # Example
 //!
@@ -69,15 +77,15 @@ use oxixml_c14n::{CanonicalizationAlgorithm, InclusiveNamespaces};
 use oxixml_dom::{Document, NodeId};
 
 use crate::algorithm::{
-    DSIG_NAMESPACE, DigestAlgorithm, EXC_C14N_NAMESPACE, FILTER2_NAMESPACE, SignatureAlgorithm,
-    SignatureFamily, TransformAlgorithm,
+    DSIG_NAMESPACE, DSIG11_NAMESPACE, DigestAlgorithm, EXC_C14N_NAMESPACE, FILTER2_NAMESPACE,
+    MGF1_URI, SignatureAlgorithm, SignatureFamily, TransformAlgorithm, XMLDSIG_MORE_NAMESPACE,
 };
-use crate::crypto::{digest, pkcs1};
+use crate::crypto::{digest, dsa, ecdsa, pkcs1, pss};
 use crate::deref::{UriResolver, dereference};
 use crate::error::{DsigError, DsigResult};
 use crate::idref::{DEFAULT_ID_ATTRIBUTES, IdIndex};
-use crate::key::{RsaPublicKey, SigningKey};
-use crate::model::{FilterOperation, Signature};
+use crate::key::{DsaPublicKey, EcPublicKey, RsaPublicKey, SigningKey};
+use crate::model::{FilterOperation, PssParameters, Signature, SignatureMethod};
 use crate::transform::{TransformContext, apply, to_c14n_node_set};
 
 /// One transform of a [`ReferenceSpec`].
@@ -237,6 +245,12 @@ pub enum KeyInfoSpec {
     KeyName(String),
     /// `<ds:KeyValue><ds:RSAKeyValue>`.
     RsaKeyValue(RsaPublicKey),
+    /// `<ds:KeyValue><dsig11:ECKeyValue>`, with a `<dsig11:NamedCurve>` and the
+    /// uncompressed point.
+    EcKeyValue(EcPublicKey),
+    /// `<ds:KeyValue><ds:DSAKeyValue>`, with the full domain parameters — a
+    /// verifier that has to be told the key cannot be assumed to know them.
+    DsaKeyValue(Box<DsaPublicKey>),
     /// `<ds:X509Data><ds:X509Certificate>`, from DER.
     X509Certificate(Vec<u8>),
 }
@@ -248,6 +262,7 @@ pub struct SignatureBuilder {
     canonicalization: CanonicalizationAlgorithm,
     inclusive_prefixes: InclusiveNamespaces,
     hmac_output_length: Option<usize>,
+    pss_parameters: Option<PssParameters>,
     prefix: Option<String>,
     id: Option<String>,
     references: Vec<ReferenceSpec>,
@@ -264,6 +279,7 @@ impl SignatureBuilder {
             canonicalization: CanonicalizationAlgorithm::Canonical1_0,
             inclusive_prefixes: InclusiveNamespaces::none(),
             hmac_output_length: None,
+            pss_parameters: None,
             prefix: None,
             id: None,
             references: Vec::new(),
@@ -297,6 +313,19 @@ impl SignatureBuilder {
     #[must_use]
     pub const fn hmac_output_length(mut self, bits: usize) -> Self {
         self.hmac_output_length = Some(bits);
+        self
+    }
+
+    /// Emits a `<pss:RSAPSSParams>` and signs with those parameters.
+    ///
+    /// Only meaningful for [`SignatureAlgorithm::RsaPss`]. Leaving it unset
+    /// signs with the defaults of
+    /// [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9) —
+    /// SHA-256, MGF1 over SHA-256 and a 32-octet salt — and writes no parameter
+    /// element, which is what those defaults are for.
+    #[must_use]
+    pub const fn pss_parameters(mut self, parameters: PssParameters) -> Self {
+        self.pss_parameters = Some(parameters);
         self
     }
 
@@ -375,6 +404,9 @@ impl SignatureBuilder {
             let length = writer.child(document, method, "HMACOutputLength")?;
             writer.text(document, length, &bits.to_string())?;
         }
+        if let Some(parameters) = self.pss_parameters {
+            writer.pss_parameters(document, method, parameters)?;
+        }
 
         for reference in &self.references {
             writer.reference(document, signed_info, reference)?;
@@ -408,6 +440,21 @@ impl Writer {
 
     fn child(&self, document: &mut Document, parent: NodeId, local: &str) -> DsigResult<NodeId> {
         let node = self.element(document, local)?;
+        document.append_child(parent, node)?;
+        Ok(node)
+    }
+
+    /// Appends a child in a namespace other than the signature's own, with the
+    /// prefix that namespace conventionally uses.
+    fn child_ns(
+        &self,
+        document: &mut Document,
+        parent: NodeId,
+        namespace: &str,
+        prefix: &str,
+        local: &str,
+    ) -> DsigResult<NodeId> {
+        let node = document.create_element_ns(Some(namespace), &format!("{prefix}:{local}"))?;
         document.append_child(parent, node)?;
         Ok(node)
     }
@@ -499,6 +546,60 @@ impl Writer {
         Ok(())
     }
 
+    /// Writes the `<pss:RSAPSSParams>` of RFC 9231 §2.3.9.
+    ///
+    /// Every field is written, defaults included: the point of emitting the
+    /// element at all is to say what was used, and a verifier that disagrees
+    /// about a default would otherwise fail with nothing to look at.
+    fn pss_parameters(
+        &self,
+        document: &mut Document,
+        method: NodeId,
+        parameters: PssParameters,
+    ) -> DsigResult<()> {
+        let element = self.child_ns(
+            document,
+            method,
+            XMLDSIG_MORE_NAMESPACE,
+            "pss",
+            "RSAPSSParams",
+        )?;
+        document.declare_namespace(element, Some("pss"), XMLDSIG_MORE_NAMESPACE)?;
+
+        let digest = self.child(document, element, "DigestMethod")?;
+        document.set_attribute(digest, "Algorithm", parameters.digest().uri())?;
+
+        let mask = self.child_ns(
+            document,
+            element,
+            XMLDSIG_MORE_NAMESPACE,
+            "pss",
+            "MaskGenerationFunction",
+        )?;
+        document.set_attribute(mask, "Algorithm", MGF1_URI)?;
+        let mask_digest = self.child(document, mask, "DigestMethod")?;
+        document.set_attribute(mask_digest, "Algorithm", parameters.mask_digest().uri())?;
+
+        let salt = self.child_ns(
+            document,
+            element,
+            XMLDSIG_MORE_NAMESPACE,
+            "pss",
+            "SaltLength",
+        )?;
+        self.text(document, salt, &parameters.salt_octets().to_string())?;
+
+        let trailer = self.child_ns(
+            document,
+            element,
+            XMLDSIG_MORE_NAMESPACE,
+            "pss",
+            "TrailerField",
+        )?;
+        self.text(document, trailer, &parameters.trailer_field().to_string())?;
+        Ok(())
+    }
+
     fn key_info_item(
         &self,
         document: &mut Document,
@@ -525,6 +626,39 @@ impl Writer {
                     exponent,
                     &oxixml_text::base64::base64_encode(key.exponent()),
                 )?;
+            }
+            KeyInfoSpec::EcKeyValue(key) => {
+                let value = self.child(document, key_info, "KeyValue")?;
+                let ec =
+                    self.child_ns(document, value, DSIG11_NAMESPACE, "dsig11", "ECKeyValue")?;
+                document.declare_namespace(ec, Some("dsig11"), DSIG11_NAMESPACE)?;
+                let named_curve =
+                    self.child_ns(document, ec, DSIG11_NAMESPACE, "dsig11", "NamedCurve")?;
+                document.set_attribute(named_curve, "URI", key.named_curve_uri())?;
+                let public_key =
+                    self.child_ns(document, ec, DSIG11_NAMESPACE, "dsig11", "PublicKey")?;
+                self.text(
+                    document,
+                    public_key,
+                    &oxixml_text::base64::base64_encode(key.encoded_point()),
+                )?;
+            }
+            KeyInfoSpec::DsaKeyValue(key) => {
+                let value = self.child(document, key_info, "KeyValue")?;
+                let dsa = self.child(document, value, "DSAKeyValue")?;
+                for (local, octets) in [
+                    ("P", key.prime()),
+                    ("Q", key.subgroup_order()),
+                    ("G", key.generator()),
+                    ("Y", key.public_value()),
+                ] {
+                    let element = self.child(document, dsa, local)?;
+                    self.text(
+                        document,
+                        element,
+                        &oxixml_text::base64::base64_encode(&octets),
+                    )?;
+                }
             }
             KeyInfoSpec::X509Certificate(der) => {
                 let data = self.child(document, key_info, "X509Data")?;
@@ -626,12 +760,8 @@ pub fn sign_with(
             method
                 .algorithm()
                 .apply_with(document, &subset, method.inclusive_prefixes())?;
-        let value = compute_signature_value(
-            parsed.signed_info().signature_method().algorithm(),
-            parsed.signed_info().signature_method().hmac_output_length(),
-            key,
-            &canonical,
-        )?;
+        let value =
+            compute_signature_value(parsed.signed_info().signature_method(), key, &canonical)?;
         (parsed.signature_value_node(), value)
     };
     set_text(
@@ -644,15 +774,15 @@ pub fn sign_with(
 
 /// Computes the raw `SignatureValue` octets.
 fn compute_signature_value(
-    algorithm: SignatureAlgorithm,
-    hmac_output_length: Option<usize>,
+    method: &SignatureMethod,
     key: &SigningKey,
     signed_info: &[u8],
 ) -> DsigResult<Vec<u8>> {
+    let algorithm = method.algorithm();
     match (algorithm.family(), key) {
         (SignatureFamily::Hmac, SigningKey::Hmac(secret)) => {
             let mut mac = digest::hmac(algorithm.digest(), secret, signed_info);
-            if let Some(bits) = hmac_output_length {
+            if let Some(bits) = method.hmac_output_length() {
                 let floor = algorithm.minimum_hmac_output_length().unwrap_or(80);
                 if bits < floor {
                     return Err(DsigError::Policy(format!(
@@ -681,6 +811,51 @@ fn compute_signature_value(
                     ))
                 },
             )
+        }
+        (SignatureFamily::RsaPss, SigningKey::Rsa(private)) => {
+            let parameters = method.effective_pss_parameters();
+            if parameters.trailer_field() != PssParameters::DEFAULT_TRAILER_FIELD {
+                return Err(DsigError::Policy(format!(
+                    "refusing to emit an RSASSA-PSS TrailerField of {}: RFC 8017 defines only 1, \
+                     and no verifier could check the result",
+                    parameters.trailer_field()
+                )));
+            }
+            pss::sign(private.n(), private.d(), parameters, signed_info).ok_or_else(|| {
+                DsigError::Key(format!(
+                    "the RSA modulus is too small to hold a {} digest and a {}-octet salt",
+                    parameters.digest(),
+                    parameters.salt_octets()
+                ))
+            })
+        }
+        (SignatureFamily::Ecdsa, SigningKey::Ec(private)) => ecdsa::sign(
+            private.parameters(),
+            private.scalar(),
+            algorithm.digest(),
+            signed_info,
+        )
+        .ok_or_else(|| DsigError::Key("the elliptic-curve private key is out of range".to_owned())),
+        (SignatureFamily::Dsa, SigningKey::Dsa(private)) => {
+            let half_width = algorithm
+                .dsa_signature_half_width()
+                .ok_or_else(|| DsigError::UnsupportedAlgorithm(algorithm.uri().to_owned()))?;
+            if !private.fits_signature_width(half_width) {
+                return Err(DsigError::Key(format!(
+                    "the key's subgroup order does not fit the {half_width}-octet halves \
+                     {algorithm} fixes"
+                )));
+            }
+            dsa::sign(
+                private.p(),
+                private.q(),
+                private.g(),
+                private.x(),
+                algorithm.digest(),
+                signed_info,
+                half_width,
+            )
+            .ok_or_else(|| DsigError::Key("the DSA private value is out of range".to_owned()))
         }
         _ => Err(DsigError::NoKey(format!(
             "the signing key cannot be used with {algorithm}"

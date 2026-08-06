@@ -8,7 +8,7 @@
 //! checking every rule §17.6 lays down on the vocabulary.
 
 use super::parser::{self, Duplicates, JsonValue, is_xml_character};
-use super::{JSON_XML_NAMESPACE, JsonOptions};
+use super::{JSON_XML_NAMESPACE, JsonFunction, JsonOptions};
 use crate::error::{FnError, FnErrorCode, FnResult};
 use oxixml_infoset::{AtomicType, AtomicValue, NodeKind, NodeRef, ParseOptions, Tree, XdmNode};
 
@@ -49,13 +49,23 @@ pub fn json_to_xml_with_base(
     options: &JsonOptions<'_>,
     base_uri: Option<&str>,
 ) -> FnResult<NodeRef> {
-    let duplicates = if options.duplicates == Duplicates::UseFirst {
-        // `fn:json-to-xml` defaults to `retain`, which its representation can express.
-        Duplicates::Retain
-    } else {
-        options.duplicates
+    let duplicates = match options.function {
+        // The caller declared which function it is serving, so `duplicates` is already either
+        // `fn:json-to-xml`'s own default — `retain`, which its representation can express — or
+        // the explicit value the option map gave. An explicit `use-first` must survive: it keeps
+        // the *first* entry with a given key and drops the rest (QT3 `app-Walmsley/d1e78807d`).
+        JsonFunction::JsonToXml => options.duplicates,
+        // A caller that left `function` alone handed us `fn:parse-json`'s defaults, whose
+        // `use-first` is a default rather than a choice; substitute this function's own.
+        JsonFunction::ParseJson if options.duplicates == Duplicates::UseFirst => Duplicates::Retain,
+        JsonFunction::ParseJson => options.duplicates,
     };
-    let value = parser::parse(json, duplicates, &options.string_policy())?;
+    let value = parser::parse(
+        json,
+        duplicates,
+        &options.string_policy(),
+        options.max_depth,
+    )?;
     let mut xml = String::new();
     write_element(&mut xml, &value, None, options.escape, true);
     let mut parse_options = ParseOptions::default();
@@ -182,9 +192,9 @@ fn write_attribute_text(out: &mut String, text: &str) {
 ///
 /// # Errors
 ///
-/// [`FnErrorCode::Fojs0006`] when `node` is not a valid instance of the vocabulary, and
-/// [`FnErrorCode::Fojs0007`] when a string marked `escaped="true"` contains an escape sequence
-/// JSON does not define.
+/// [`FnErrorCode::Fojs0006`] when `node` is not a valid instance of the vocabulary, or when it
+/// nests deeper than [`JsonOptions::max_depth`], and [`FnErrorCode::Fojs0007`] when a string
+/// marked `escaped="true"` contains an escape sequence JSON does not define.
 ///
 /// # Examples
 ///
@@ -200,11 +210,26 @@ fn write_attribute_text(out: &mut String, text: &str) {
 /// ```
 pub fn xml_to_json(node: &NodeRef, options: &JsonOptions<'_>) -> FnResult<String> {
     let element = match node.node_kind() {
-        NodeKind::Document => node
-            .children()
-            .into_iter()
-            .find(|child| child.node_kind() == NodeKind::Element)
-            .ok_or_else(|| invalid("the document has no element child"))?,
+        NodeKind::Document => {
+            // A document node stands for the single JSON value its element child represents, so
+            // it must have exactly one. A temporary tree is free to hold several — nothing in
+            // XSLT stops `<xsl:variable>` from building two siblings — and taking the first
+            // would answer a question the caller did not ask (`xml-to-json-C001`).
+            let mut elements = node
+                .children()
+                .into_iter()
+                .filter(|child| child.node_kind() == NodeKind::Element);
+            let first = elements
+                .next()
+                .ok_or_else(|| invalid("the document has no element child"))?;
+            if elements.next().is_some() {
+                return Err(invalid(
+                    "the document has more than one element child, so it represents no single \
+                     JSON value",
+                ));
+            }
+            first
+        }
         NodeKind::Element => node.clone(),
         _ => {
             return Err(invalid(
@@ -213,7 +238,7 @@ pub fn xml_to_json(node: &NodeRef, options: &JsonOptions<'_>) -> FnResult<String
         }
     };
     let mut out = String::new();
-    write_json(&mut out, &element, options.indent, 0)?;
+    write_json(&mut out, &element, options.indent, 0, options.max_depth)?;
     Ok(out)
 }
 
@@ -221,7 +246,23 @@ fn invalid(what: impl Into<String>) -> FnError {
     FnError::new(FnErrorCode::Fojs0006, what.into())
 }
 
-fn write_json(out: &mut String, element: &NodeRef, indent: bool, depth: usize) -> FnResult<()> {
+/// Writes one element of the JSON XML vocabulary as JSON text.
+///
+/// `depth` is how many `map` and `array` elements enclose this one, and `limit` is how many may:
+/// the walk is recursive, and the element tree comes from the caller, so a tree deep enough to
+/// exhaust the stack is rejected rather than allowed to abort the process.
+fn write_json(
+    out: &mut String,
+    element: &NodeRef,
+    indent: bool,
+    depth: usize,
+    limit: usize,
+) -> FnResult<()> {
+    if depth > limit {
+        return Err(invalid(format!(
+            "the XML representation nests more than {limit} levels deep, which is this implementation's configurable limit"
+        )));
+    }
     let Some(name) = element.node_name() else {
         return Err(invalid("an element of the JSON vocabulary was expected"));
     };
@@ -269,7 +310,7 @@ fn write_json(out: &mut String, element: &NodeRef, indent: bool, depth: usize) -
         "array" => {
             let members = json_children(element)?;
             write_group(out, '[', ']', members.len(), indent, depth, |out, index| {
-                write_json(out, &members[index], indent, depth + 1)
+                write_json(out, &members[index], indent, depth + 1, limit)
             })?;
         }
         "map" => {
@@ -307,7 +348,7 @@ fn write_json(out: &mut String, element: &NodeRef, indent: bool, depth: usize) -
                 if indent {
                     out.push(' ');
                 }
-                write_json(out, member, indent, depth + 1)
+                write_json(out, member, indent, depth + 1, limit)
             })?;
         }
         other => {
@@ -492,7 +533,7 @@ fn checked_escapes(text: &str) -> FnResult<String> {
                 // The `json` escaping of Serialization 3.1 and F&O 3.1 §17.6.2 spells a raw
                 // solidus `\/`, even inside a string that is already marked `escaped`.
                 out.push_str("\\/");
-            } else if (character as u32) < 0x20 || character == '\u{7f}' {
+            } else if is_control(character) {
                 out.push_str(&short_escape(character));
             } else {
                 out.push(character);
@@ -537,6 +578,18 @@ fn checked_escapes(text: &str) -> FnResult<String> {
     Ok(out)
 }
 
+/// Whether `fn:xml-to-json` writes `character` as an escape sequence because it is a control.
+///
+/// [F&O 3.1 §17.6.2](https://www.w3.org/TR/xpath-functions-31/#func-xml-to-json) escapes "any
+/// other character in the range 1-31, 127-159", the two-character escapes `\b` `\t` `\n` `\f`
+/// `\r` covering the five it names separately. The upper run is the C1 controls, which are
+/// legal XML 1.0 characters and so reach the writer as themselves rather than being rejected
+/// earlier; JSON still has no way to carry them literally.
+const fn is_control(character: char) -> bool {
+    let code = character as u32;
+    code < 0x20 || (0x7f <= code && code <= 0x9f)
+}
+
 fn short_escape(character: char) -> String {
     match character {
         '\u{8}' => "\\b".to_owned(),
@@ -573,9 +626,9 @@ pub(crate) fn json_string(text: &str) -> String {
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            // F&O 3.1 §17.6.2 escapes the solidus, and `\u007F` with the other controls.
+            // F&O 3.1 §17.6.2 escapes the solidus, and the C0 and C1 controls with it.
             '/' => out.push_str("\\/"),
-            c if (c as u32) < 0x20 || c == '\u{7f}' || !is_xml_character(c) => {
+            c if is_control(c) || !is_xml_character(c) => {
                 out.push_str(&short_escape(c));
             }
             c => out.push(c),
@@ -646,6 +699,70 @@ mod tests {
         assert_eq!(round_trip("[1e6]")?, "[1.0E6]");
         assert_eq!(round_trip("[0.001]")?, "[0.001]");
         assert_eq!(round_trip("[23]")?, "[23]");
+        Ok(())
+    }
+
+    /// F&O 3.1 §17.6.2: "any other character in the range 1-31, 127-159 ... is replaced by
+    /// `\\uHHHH`". The C1 controls (x7F-x9F) are legal XML 1.0 characters, so they reach the
+    /// writer as themselves rather than being rejected earlier, and JSON still has no way to
+    /// carry them literally. QT3 `fn/xml-to-json` `xml-to-json-073` enumerates the whole run and
+    /// `xml-to-json-072` the five with two-character escapes; the C0 half needs an XML 1.1
+    /// document to write at all, which is the shape `xml-to-json-D015`/`-D017`/`-D018` use.
+    #[test]
+    fn the_c0_and_c1_controls_are_escaped() -> FnResult<()> {
+        const JSON: &str = "http://www.w3.org/2005/xpath-functions";
+        let options = JsonOptions::default();
+        for (prolog, reference, expected) in [
+            ("", "&#144;", r#""-\u0090-""#),
+            ("", "&#127;", r#""-\u007F-""#),
+            ("", "&#128;", r#""-\u0080-""#),
+            ("", "&#159;", r#""-\u009F-""#),
+            // The first character past the run stays as it is.
+            ("", "&#160;", "\"-\u{a0}-\""),
+            (r#"<?xml version="1.1"?>"#, "&#7;", r#""-\u0007-""#),
+            (r#"<?xml version="1.1"?>"#, "&#8;", r#""-\b-""#),
+            (r#"<?xml version="1.1"?>"#, "&#12;", r#""-\f-""#),
+        ] {
+            for escaped in ["true", "false"] {
+                let source = format!(
+                    r#"{prolog}<string xmlns="{JSON}" escaped="{escaped}">-{reference}-</string>"#
+                );
+                let tree = Tree::parse_str(&source).expect("well-formed");
+                let root = tree.document_element().expect("a document element");
+                assert_eq!(
+                    xml_to_json(&root, &options)?,
+                    expected,
+                    "{reference}, escaped={escaped}"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// A document node represents the one JSON value its element child does. Two element
+    /// children represent none, which is `FOJS0006` rather than a silent choice of the first
+    /// (`xml-to-json-C001`). A parsed document can never have that shape; a *fragment* and an
+    /// XSLT temporary tree both can.
+    #[test]
+    fn a_document_with_two_element_children_is_rejected() -> FnResult<()> {
+        const JSON: &str = "http://www.w3.org/2005/xpath-functions";
+        let options = JsonOptions::default();
+
+        let two = crate::xmlio::parse_xml_fragment(
+            &format!(
+                r#"<j:string xmlns:j="{JSON}">a</j:string><j:string xmlns:j="{JSON}">b</j:string>"#
+            ),
+            None,
+        )?;
+        let error = xml_to_json(&two, &options).expect_err("two element children");
+        assert!(error.is(FnErrorCode::Fojs0006));
+
+        // One element child is the ordinary case and still answers.
+        let one = crate::xmlio::parse_xml_fragment(
+            &format!(r#"<j:string xmlns:j="{JSON}">a</j:string>"#),
+            None,
+        )?;
+        assert_eq!(xml_to_json(&one, &options)?, "\"a\"");
         Ok(())
     }
 

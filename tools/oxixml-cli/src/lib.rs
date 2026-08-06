@@ -2,7 +2,7 @@
 //! binary over the whole [OxiXML](https://github.com/cool-japan/oxixml) workspace.
 //!
 //! Part of the OxiXML workspace — the COOLJAPAN Pure-Rust foundation for all XML and RDF
-//! processing. This crate wires nine subcommands to the sibling library crates that already
+//! processing. This crate wires ten subcommands to the sibling library crates that already
 //! implement them; it contributes no parsing or processing logic of its own beyond command-line
 //! ergonomics.
 //!
@@ -19,6 +19,7 @@
 //! | `convert` | RDF format conversion, or SPARQL results format conversion | [`oxixml_io`], [`oxixml_sparql_results`] |
 //! | `hdt` | Build, dump, or report statistics about an HDT file | [`oxixml_hdt`] |
 //! | `sparql` | Parse a SPARQL query and print its algebra (SSE) | [`oxixml_sparql_syntax`] |
+//! | `svg` | SVG-aware lint, statistics, and pretty/minified re-serialization | [`oxixml_svg`] |
 //!
 //! Run `oxixml <subcommand> --help` for a subcommand's full reference, or see the `HELP`
 //! constant at the top of its module (under `commands`, an internal module) for the same text.
@@ -28,7 +29,8 @@
 //! * An input path argument of `-` reads that input from stdin.
 //! * **Exit codes**: `0` success; `1` the command line itself was invalid; `2` the input, schema
 //!   or stylesheet could not be read or processed; `3` the requested check completed and found
-//!   the input invalid (`validate`) or not well-formed (`lint`).
+//!   the input invalid (`validate`), not well-formed (`lint`), or containing at least one
+//!   error-severity finding (`svg`).
 //! * **Global flags**, accepted by whichever subcommands they are meaningful for: `--catalog
 //!   <FILE>` (OASIS XML Catalog resolution), `--xinclude` (resolve `xi:include` first),
 //!   `--base <IRI>` (the base IRI for relative references), `--quiet`/`--verbose`, and
@@ -97,6 +99,7 @@ SUBCOMMANDS:
     convert     Convert between RDF serializations, or SPARQL results serializations.
     hdt         Build, dump, or report statistics about an HDT file.
     sparql      Parse a SPARQL query and print its algebra.
+    svg         SVG-aware lint, statistics, and pretty/minified re-serialization.
 
 GLOBAL OPTIONS (accepted by whichever subcommands they are meaningful for):
     --catalog <FILE>    Resolve external references through an OASIS XML Catalog.
@@ -154,6 +157,7 @@ pub fn run_status(
         Some("convert") => commands::convert::run(&args[1..], stdin, stdout, stderr),
         Some("hdt") => commands::hdt::run(&args[1..], stdin, stdout, stderr),
         Some("sparql") => commands::sparql::run(&args[1..], stdin, stdout, stderr),
+        Some("svg") => commands::svg::run(&args[1..], stdin, stdout, stderr),
         Some(other) => {
             let _ = writeln!(stderr, "oxixml: error: unknown subcommand `{other}`");
             let _ = writeln!(stderr, "Try 'oxixml --help' for more information.");

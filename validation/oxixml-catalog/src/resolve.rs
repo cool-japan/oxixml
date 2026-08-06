@@ -16,6 +16,19 @@ use crate::model::{CatalogFile, Entry, Prefer};
 use crate::normalize::{normalize_public_id, normalize_uri_ref, unwrap_publicid};
 use crate::parser::parse_document;
 
+/// The greatest number of `delegatePublic`/`delegateSystem`/`delegateURI` restarts catalog
+/// resolution will follow before giving up and reporting no match.
+///
+/// The `visited` loop-detector stops a delegate chain from re-entering a catalog URI it has
+/// already seen, but it does nothing to bound the depth of a chain that only ever delegates to
+/// *new* URIs — for instance a misbehaving [`CatalogLoader`] that answers every request with a
+/// catalog delegating to yet another, never-before-seen URI. Without this cap that shape of
+/// input recurses the native call stack without bound; this is the same "legal, non-repeating
+/// chain of distinct resources" hazard that `oxixml-xinclude`'s `XIncludeOptions::max_depth`
+/// guards against, for the same reason (their concrete limits differ, chosen independently for
+/// each format).
+pub const MAX_DELEGATE_DEPTH: usize = 256;
+
 /// Fetches the text of a catalog document referenced by a `nextCatalog` or
 /// `delegate*` entry's (already-absolutized) `catalog`/`uriStartString`
 /// target.
@@ -259,13 +272,20 @@ fn scan_external(
 /// `Delegate` outcome, resolution restarts from scratch with *only* the
 /// delegate list. `visited` provides loop detection across the whole call —
 /// shared by both the top-level list and every delegate sub-list, so a
-/// catalog already examined (by URI) is never re-entered.
+/// catalog already examined (by URI) is never re-entered. `visited` alone
+/// cannot bound the depth of a chain that only ever delegates to *new* URIs,
+/// which is what `depth` and [`MAX_DELEGATE_DEPTH`] are for: once it is
+/// reached, the chain is abandoned exactly as OASIS XML Catalogs 1.1 §9
+/// already treats an unreachable or malformed catalog — contributing no
+/// match, not an error — since delegation this deep is indistinguishable in
+/// practice from a misbehaving [`CatalogLoader`] that never terminates.
 fn drive<'a>(
     mut queue: VecDeque<Pending<'a>>,
     scan: impl Fn(&CatalogFile) -> Option<Outcome> + Copy,
     loader: Option<&dyn CatalogLoader>,
     default_prefer: Prefer,
     visited: &mut HashSet<String>,
+    depth: usize,
 ) -> Option<String> {
     while let Some(pending) = queue.pop_front() {
         let loaded_owner;
@@ -284,13 +304,16 @@ fn drive<'a>(
         match scan(file) {
             Some(Outcome::Found(uri)) => return Some(uri),
             Some(Outcome::Delegate(catalog_uris)) => {
+                if depth >= MAX_DELEGATE_DEPTH {
+                    return None;
+                }
                 let mut sub_queue = VecDeque::new();
                 for uri in catalog_uris {
                     if visited.insert(uri.clone()) {
                         sub_queue.push_back(Pending::Unloaded(uri));
                     }
                 }
-                return drive(sub_queue, scan, loader, default_prefer, visited);
+                return drive(sub_queue, scan, loader, default_prefer, visited, depth + 1);
             }
             None => {
                 for uri in next_catalogs(file) {
@@ -335,6 +358,7 @@ pub(crate) fn resolve_external(
         loader,
         default_prefer,
         &mut visited,
+        0,
     )
 }
 
@@ -361,6 +385,7 @@ pub(crate) fn resolve_uri(
             loader,
             default_prefer,
             &mut visited,
+            0,
         );
     }
     let target = normalize_uri_ref(uri);
@@ -374,5 +399,6 @@ pub(crate) fn resolve_uri(
         loader,
         default_prefer,
         &mut visited,
+        0,
     )
 }

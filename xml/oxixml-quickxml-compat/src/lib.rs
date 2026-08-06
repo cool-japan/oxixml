@@ -12,15 +12,19 @@
 //!
 //! ```toml
 //! [dependencies]
-//! quick_xml = { package = "oxixml-quickxml-compat", version = "0.1.0" }
+//! quick_xml = { package = "oxixml-quickxml-compat", version = "0.1.1" }
 //! ```
 //!
 //! Every module path, type name and public method signature below mirrors the
 //! `quick-xml` 0.41 public API — including its optional `arbitrary` feature
-//! (see `README.md`) — so no source changes are required beyond that
-//! `Cargo.toml` edit — everywhere the downstream crate wrote
+//! (see `README.md`) — so, with one exception, no source changes are required
+//! beyond that `Cargo.toml` edit: everywhere the downstream crate wrote
 //! `quick_xml::reader::Reader`, `quick_xml::events::Event` and so on keeps
 //! compiling and behaving the same way, backed by [`oxixml_xml`] underneath.
+//! The exception is [`Error`], which reports an additional `NotWellFormed`
+//! variant beyond quick-xml 0.41's seven: an exhaustive match with no
+//! wildcard arm needs one added, a one-time edit that [`Error`] being
+//! `#[non_exhaustive]` will not ask for again on a future release.
 //!
 //! * [`events`] — the [`Event`](events::Event) enum and its `Bytes*` payloads
 //!   ([`BytesStart`](events::BytesStart), [`BytesText`](events::BytesText), …),

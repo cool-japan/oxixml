@@ -7,13 +7,33 @@
 //! whenever it meets an enclosed expression, and takes it again at the closing brace — which is
 //! exactly the "lexical state" split
 //! [XQuery 3.1 A.2.4](https://www.w3.org/TR/xquery-31/#DirectConstructors) describes.
+//!
+//! The split has to hold for *nested* constructors too. `<a><b/>&amp;'</a>` leaves element
+//! content when `<b/>` opens and re-enters it when `<b/>` closes, so the `&` and the apostrophe
+//! after it are content characters — not the start of a token and not the start of a string
+//! literal. Only [`Parser::direct_constructor`], the entry point the expression grammar reaches
+//! through, resumes tokenizing; the raw scanners call [`Parser::scan_constructor`] instead and
+//! stay in the XML state until the outermost constructor ends.
 
 use super::Parser;
 use crate::ast::{
     Constructor, ContentItem, DirectAttribute, DirectElement, NameSpec, Syntax, SyntaxKind,
 };
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
-use crate::lexer::{Token, is_name_char, is_name_start, resolve_reference};
+use crate::lexer::{Token, XML_SPACE, is_name_char, is_name_start, resolve_reference};
+
+/// How deeply direct constructors may nest inside one another.
+///
+/// A nested constructor is scanned from the raw text rather than through
+/// [`Parser::expr_single`](super::Parser::expr_single), so the expression grammar's own ceiling
+/// never sees it and an unbounded `<a><a><a>…` would recurse until the thread's stack is gone —
+/// a process abort rather than a catchable error. The figure is the workspace's ceiling on
+/// *structural* nesting: an element tree, not an expression, is what is being counted here.
+///
+/// It bounds the *logical* depth, so the deepest input it still admits needs a thread with room
+/// for it, exactly as the expression grammar's [`MAX_NESTING_DEPTH`](super::MAX_NESTING_DEPTH)
+/// does — a scan level costs several kilobytes of native stack in an unoptimized build.
+pub(crate) const MAX_CONSTRUCTOR_DEPTH: usize = 256;
 
 /// A literal run of a constructor's content, and whether it may be boundary whitespace.
 #[derive(Debug, Default)]
@@ -25,10 +45,6 @@ struct TextRun {
 }
 
 impl TextRun {
-    fn is_empty(&self) -> bool {
-        self.text.is_empty()
-    }
-
     fn flush(&mut self, into: &mut Vec<ContentItem>) {
         if self.text.is_empty() {
             // An empty run has nothing to protect — an empty CDATA section contributes no
@@ -47,9 +63,21 @@ impl TextRun {
 }
 
 impl<'a> Parser<'a> {
-    /// Scans a `<`-introduced constructor: an element, a comment or a processing instruction.
+    /// Scans a `<`-introduced constructor at the current token and resumes tokenizing after it.
+    ///
+    /// This is the expression grammar's entry point, so what follows the constructor really is
+    /// an expression again. A constructor nested in another one's content goes through
+    /// [`Parser::scan_constructor`], which leaves the scanner alone.
     pub(crate) fn direct_constructor(&mut self) -> XQueryResult<Syntax> {
-        let start = self.offset();
+        let parsed = self.scan_constructor(self.offset())?;
+        let end = parsed.end;
+        self.resume_at(end)?;
+        Ok(parsed)
+    }
+
+    /// Scans a `<`-introduced constructor — an element, a comment or a processing instruction —
+    /// from the raw text at `start`, without touching the token stream.
+    fn scan_constructor(&mut self, start: usize) -> XQueryResult<Syntax> {
         let source = self.source();
         if source
             .get(start..)
@@ -64,7 +92,6 @@ impl<'a> Parser<'a> {
             return self.direct_processing_instruction(start);
         }
         let (element, end) = self.direct_element(start)?;
-        self.resume_at(end)?;
         Ok(Syntax::native(
             start,
             end,
@@ -90,7 +117,6 @@ impl<'a> Parser<'a> {
             ));
         }
         let end = body_start + relative + 3;
-        self.resume_at(end)?;
         Ok(Syntax::native(
             start,
             end,
@@ -115,7 +141,7 @@ impl<'a> Parser<'a> {
         // `DirPIConstructor ::= "<?" PITarget (S DirPIContents)? "?>"`: the target has to be a
         // whole NCName, so anything but whitespace or `?>` after it is a syntax error.
         let tail = source.get(after..).unwrap_or_default();
-        if !tail.starts_with("?>") && !tail.starts_with([' ', '\t', '\r', '\n']) {
+        if !tail.starts_with("?>") && !tail.starts_with(XML_SPACE) {
             return Err(XQueryError::syntax(
                 "a processing-instruction target must be an NCName",
                 after,
@@ -128,9 +154,10 @@ impl<'a> Parser<'a> {
             ));
         };
         let raw = source.get(after..after + relative).unwrap_or_default();
-        let content = normalize_line_endings(raw.trim_start());
+        // `DirPIConstructor ::= "<?" PITarget (S DirPIContents)? "?>"`: the whole `S` run
+        // separates the target from the content, so none of it is content.
+        let content = normalize_line_endings(raw.trim_start_matches(XML_SPACE));
         let end = after + relative + 2;
-        self.resume_at(end)?;
         Ok(Syntax::native(
             start,
             end,
@@ -417,14 +444,28 @@ impl<'a> Parser<'a> {
                     position += c.len_utf8();
                 }
             }
-            let _ = run.is_empty();
         }
     }
 
     /// Parses a nested `<`-introduced constructor inside element content.
+    ///
+    /// The scanner stays in the XML lexical state throughout: what follows the nested
+    /// constructor is more of the enclosing element's content, where `&`, `'` and `"` are
+    /// ordinary characters rather than the start of a reference or of a string literal.
     fn nested_constructor(&mut self, at: usize) -> XQueryResult<(Syntax, usize)> {
-        self.resume_at(at)?;
-        let parsed = self.direct_constructor()?;
+        if self.constructor_depth >= MAX_CONSTRUCTOR_DEPTH {
+            return Err(XQueryError::syntax(
+                format!(
+                    "direct constructors nest more than {MAX_CONSTRUCTOR_DEPTH} levels deep, \
+                     which is this implementation's limit"
+                ),
+                at,
+            ));
+        }
+        self.constructor_depth += 1;
+        let parsed = self.scan_constructor(at);
+        self.constructor_depth -= 1;
+        let parsed = parsed?;
         let end = parsed.end;
         Ok((parsed, end))
     }
@@ -835,5 +876,118 @@ mod tests {
     fn namespace_attributes_must_be_literal() {
         let failure = parse(r#"<a xmlns:p="{1}"/>"#).expect_err("not a literal");
         assert!(failure.is(XQueryErrorCode::Xqst0022));
+    }
+
+    /// The literal text of an element's content, with enclosed expressions left out.
+    fn literal_content(element: &DirectElement) -> String {
+        element
+            .content
+            .iter()
+            .filter_map(|item| match item {
+                ContentItem::Text(text) | ContentItem::BoundaryWhitespace(text) => {
+                    Some(text.as_str())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn content_after_a_nested_constructor_is_still_content() -> XQueryResult<()> {
+        // Closing a nested constructor returns to the XML lexical state, so none of these
+        // characters starts a token: an apostrophe or a quotation mark is a literal character,
+        // `&…;` is a reference and `}}` is an escaped brace.
+        for (source, expected) in [
+            ("<a><b/>'</a>", "'"),
+            ("<a><b/>\"</a>", "\""),
+            ("<a><b/>&amp;</a>", "&"),
+            ("<a><b/>&apos;x&quot;</a>", "'x\""),
+            ("<a><b/>}}</a>", "}"),
+            ("<a><b/>{{</a>", "{"),
+            ("<a><b/>></a>", ">"),
+            ("<a><b/>#</a>", "#"),
+            ("<a><b/><![CDATA[']]></a>", "'"),
+            ("<a><!-- c -->'&amp;</a>", "'&"),
+            ("<a><?p data?>'&amp;</a>", "'&"),
+            ("<a><b>'</b>'</a>", "'"),
+        ] {
+            let parsed = parse(source)?;
+            let element = element_of(&parsed);
+            assert_eq!(literal_content(element), expected, "`{source}`");
+            assert_eq!(parsed.end, source.len(), "`{source}`");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_script_element_may_hold_quoted_markup() -> XQueryResult<()> {
+        // The `ser/method-html` catalogue writes a script body that mixes apostrophes, entity
+        // references and a nested element; the apostrophes are content, not a string literal.
+        let source = "<html><head><script language=\"Jack&amp;Jill\">go &amp;&amp; \
+                      write('<p class=\"Bill&amp;Ben\">Jekyll&amp;Hyde</p>');</script></head>\
+                      <body><p>Hi!</p></body></html>";
+        let parsed = parse(source)?;
+        assert_eq!(parsed.end, source.len());
+        Ok(())
+    }
+
+    #[test]
+    fn enclosed_expressions_still_hand_the_scanner_back() -> XQueryResult<()> {
+        // An enclosed expression *is* an expression, so a string literal inside one is a string
+        // literal — and what follows the closing brace is content again.
+        let parsed = parse("<a>{'x'}'{\"y\"}&amp;</a>")?;
+        let element = element_of(&parsed);
+        assert_eq!(literal_content(element), "'&");
+        assert_eq!(element.content.len(), 4);
+        let parsed = parse("<a>{ <b>{ 'x' }</b> }'</a>")?;
+        assert_eq!(literal_content(element_of(&parsed)), "'");
+        Ok(())
+    }
+
+    #[test]
+    fn an_attribute_value_may_follow_an_enclosed_expression() -> XQueryResult<()> {
+        let parsed = parse(r#"<a x="{1}&amp;{{y}}"><b/>'</a>"#)?;
+        let element = element_of(&parsed);
+        assert_eq!(literal_content(element), "'");
+        assert_eq!(element.attributes.len(), 1);
+        Ok(())
+    }
+
+    fn nest(levels: usize) -> String {
+        let mut source = String::with_capacity(levels * 7);
+        for _ in 0..levels {
+            source.push_str("<a>");
+        }
+        for _ in 0..levels {
+            source.push_str("</a>");
+        }
+        source
+    }
+
+    #[test]
+    fn nesting_is_bounded_rather_than_exhausting_the_stack() {
+        // Deep-but-legal nesting costs a stack frame per level, so the check runs where there is
+        // room for the deepest input the ceiling still admits — the same arrangement the
+        // expression grammar's own nesting test uses.
+        let outcome = std::thread::Builder::new()
+            .stack_size(64 * 1024 * 1024)
+            .spawn(|| {
+                // The outermost constructor is not itself nested, so the ceiling admits one more
+                // level than it counts.
+                let accepted = parse(&nest(MAX_CONSTRUCTOR_DEPTH + 1)).is_ok();
+                let refused = parse(&nest(MAX_CONSTRUCTOR_DEPTH + 2))
+                    .err()
+                    .is_some_and(|failure| failure.is(XQueryErrorCode::Xpst0003));
+                // A million levels is the case the ceiling exists for: without it the scan
+                // recurses until the thread's stack is gone, which aborts the process.
+                let bounded = parse(&nest(1_000_000))
+                    .err()
+                    .is_some_and(|failure| failure.is(XQueryErrorCode::Xpst0003));
+                (accepted, refused, bounded)
+            })
+            .expect("the helper thread starts")
+            .join()
+            .expect("the helper thread finishes");
+        assert_eq!(outcome, (true, true, true));
     }
 }

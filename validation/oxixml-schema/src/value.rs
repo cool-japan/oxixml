@@ -18,6 +18,7 @@ use oxixml_xsd::{
 };
 
 use crate::bigdecimal::BigDecimal;
+use crate::names::XsdVersion;
 
 /// The `whiteSpace` facet: how a lexical form is normalized before it is mapped
 /// onto a value.
@@ -480,14 +481,23 @@ impl Value {
     }
 }
 
-/// Maps `lexical` (already whitespace-normalized) onto a value of `primitive`.
+/// Maps `lexical` (already whitespace-normalized) onto a value of `primitive`,
+/// under `version`'s reading of the lexical spaces.
 ///
 /// Returns [`None`] when the string is not in the lexical space.
+///
+/// Three lexical spaces were widened between the two versions, and each is
+/// pinned by a test group whose `<expected>` is split by version:
+///
+/// * `xs:anyURI` — see [`is_any_uri`];
+/// * `float`/`double` — see [`parse_binary_float`];
+/// * the year `0000` — see [`year_is_in_the_value_space`].
 #[must_use]
 pub fn parse_primitive(
     primitive: Primitive,
     lexical: &str,
     namespaces: &NamespaceContext,
+    version: XsdVersion,
 ) -> Option<Value> {
     match primitive {
         Primitive::AnySimpleType | Primitive::AnyAtomicType | Primitive::String => {
@@ -499,30 +509,67 @@ pub fn parse_primitive(
             _ => None,
         },
         Primitive::Decimal => BigDecimal::parse(lexical).map(Value::Decimal),
-        Primitive::Float => parse_binary_float(lexical).map(|f| Value::Float(f as f32)),
-        Primitive::Double => parse_binary_float(lexical).map(Value::Double),
+        Primitive::Float => parse_binary_float(lexical, version).map(|f| Value::Float(f as f32)),
+        Primitive::Double => parse_binary_float(lexical, version).map(Value::Double),
         Primitive::Duration => Duration::from_str(lexical).ok().map(Value::Duration),
-        Primitive::DateTime => DateTime::from_str(lexical).ok().map(Value::DateTime),
+        Primitive::DateTime => DateTime::from_str(lexical)
+            .ok()
+            .filter(|value| year_is_in_the_value_space(value.year(), version))
+            .map(Value::DateTime),
         Primitive::Time => Time::from_str(lexical).ok().map(Value::Time),
-        Primitive::Date => Date::from_str(lexical).ok().map(Value::Date),
-        Primitive::GYearMonth => GYearMonth::from_str(lexical).ok().map(Value::GYearMonth),
-        Primitive::GYear => GYear::from_str(lexical).ok().map(Value::GYear),
+        Primitive::Date => Date::from_str(lexical)
+            .ok()
+            .filter(|value| year_is_in_the_value_space(value.year(), version))
+            .map(Value::Date),
+        Primitive::GYearMonth => GYearMonth::from_str(lexical)
+            .ok()
+            .filter(|value| year_is_in_the_value_space(value.year(), version))
+            .map(Value::GYearMonth),
+        Primitive::GYear => GYear::from_str(lexical)
+            .ok()
+            .filter(|value| year_is_in_the_value_space(value.year(), version))
+            .map(Value::GYear),
         Primitive::GMonthDay => GMonthDay::from_str(lexical).ok().map(Value::GMonthDay),
         Primitive::GMonth => GMonth::from_str(lexical).ok().map(Value::GMonth),
         Primitive::GDay => GDay::from_str(lexical).ok().map(Value::GDay),
         Primitive::HexBinary => parse_hex_binary(lexical).map(Value::Binary),
         Primitive::Base64Binary => parse_base64(lexical).map(Value::Binary),
-        Primitive::AnyUri => is_any_uri(lexical).then(|| Value::Uri(lexical.to_owned())),
+        Primitive::AnyUri => is_any_uri(lexical, version).then(|| Value::Uri(lexical.to_owned())),
         Primitive::QName | Primitive::Notation => parse_qname(lexical, namespaces),
     }
 }
 
-/// The XSD lexical space of `float` and `double`: a decimal mantissa with an
-/// optional exponent, or one of `INF`, `+INF`, `-INF` and `NaN`.
+/// Whether a year field may hold `year` under `version`.
+///
+/// [XML Schema 1.0 Part 2 §3.2.7.1](https://www.w3.org/TR/xmlschema-2/#dateTime-lexical-representation)
+/// ends its account of the lexical representation with "the year 0000 is
+/// prohibited", and says the same of `date`, `gYearMonth` and `gYear`; the
+/// prohibition is a property of the year field, so it holds wherever one
+/// appears. [XML Schema 1.1 Part 2 §D.3.2](https://www.w3.org/TR/xmlschema11-2/#dt-yearFrag)
+/// dropped it and gave year 0 its proleptic Gregorian meaning (1 BCE), which is
+/// the reading `oxixml_xsd` implements — so the older prohibition has to be
+/// applied here, where the version is known, rather than in the datatypes.
+/// `msData/datatypes/dateTime011` states exactly that split: `0000-01-01T00:00:00`
+/// is *invalid* under 1.0 and *valid* under 1.1.
 #[must_use]
-pub fn parse_binary_float(value: &str) -> Option<f64> {
+pub const fn year_is_in_the_value_space(year: i64, version: XsdVersion) -> bool {
+    version.is_1_1() || year != 0
+}
+
+/// The XSD lexical space of `float` and `double`: a decimal mantissa with an
+/// optional exponent, or one of `INF`, `-INF` and `NaN` — plus `+INF` from XSD
+/// 1.1 on.
+///
+/// [XML Schema 1.0 Part 2 §3.2.4.1](https://www.w3.org/TR/xmlschema-2/#float)
+/// spells the special values `INF`, `-INF` and `NaN` and gives no `+INF`;
+/// [XML Schema 1.1 Part 2 §3.3.5.2](https://www.w3.org/TR/xmlschema11-2/#f-floatLexmap)
+/// adds it. `msData/datatypes/float018` and `double018` are the `+INF`
+/// instances, *invalid* under 1.0 and *valid* under 1.1.
+#[must_use]
+pub fn parse_binary_float(value: &str, version: XsdVersion) -> Option<f64> {
     match value {
-        "INF" | "+INF" => return Some(f64::INFINITY),
+        "INF" => return Some(f64::INFINITY),
+        "+INF" if version.is_1_1() => return Some(f64::INFINITY),
         "-INF" => return Some(f64::NEG_INFINITY),
         "NaN" => return Some(f64::NAN),
         _ => {}
@@ -658,17 +705,38 @@ pub fn parse_qname(value: &str, namespaces: &NamespaceContext) -> Option<Value> 
     }
 }
 
-/// The `anyURI` lexical space.
+/// The `anyURI` lexical space of `version`.
 ///
-/// [XML Schema Part 2 §3.2.17](https://www.w3.org/TR/xmlschema-2/#anyURI) maps
-/// *any* string that becomes a legal URI reference once the characters a URI
-/// may not carry have been percent-escaped, which is exactly what Xerces does
-/// before parsing. So the only strings rejected here are those that escaping
-/// cannot repair: a malformed percent-escape (which escaping leaves alone), a
-/// second `#`, and a relative reference whose first segment contains a colon —
-/// which would be read as a scheme, and is not a legal one.
+/// [XML Schema 1.1 Part 2 §3.3.17](https://www.w3.org/TR/xmlschema11-2/#anyURI)
+/// makes the value space of `xs:anyURI` "the set of finite-length sequences of
+/// zero or more characters that match the `Char` production from `XML`", and
+/// the lexical mapping the identity: under 1.1 **every** string is an `anyURI`.
+/// The test suite states the change on four schema documents whose `<expected>`
+/// is split by version — `anyURI_a001`, `anyURI_a003`, `anyURI_b004` and
+/// `anyURI_b006` are all *invalid* under 1.0 and *valid* under 1.1 — and
+/// annotates them "In XSD 1.1, any sequence of characters is allowed in
+/// xs:anyURI".
+///
+/// [XML Schema 1.0 Part 2 §3.2.17](https://www.w3.org/TR/xmlschema-2/#anyURI)
+/// instead maps the strings that become a legal URI reference once the
+/// characters a URI may not carry have been percent-escaped, which is what
+/// Xerces does before parsing. So the strings rejected under 1.0 are those that
+/// escaping cannot repair: a malformed percent-escape (which escaping leaves
+/// alone, `anyURI_b004`'s bare `%`), a second `#`, a relative reference whose
+/// first segment contains a colon — which would be read as a scheme, and is not
+/// a legal one (`anyURI_a003`'s `:a`) — and the *reverse solidus*, to which
+/// [RFC 3986] gives no meaning at all and which no processor introduces by
+/// escaping, so `\\` and `//a\b` are not URI references (`anyURI_b006`).
+///
+/// [RFC 3986]: https://www.rfc-editor.org/rfc/rfc3986#section-2
 #[must_use]
-pub fn is_any_uri(value: &str) -> bool {
+pub fn is_any_uri(value: &str, version: XsdVersion) -> bool {
+    if version.is_1_1() {
+        return true;
+    }
+    if value.contains('\\') {
+        return false;
+    }
     let bytes = value.as_bytes();
     let mut fragments = 0_u32;
     let mut index = 0;
@@ -748,7 +816,21 @@ mod tests {
     use super::*;
 
     fn value(primitive: Primitive, lexical: &str) -> Option<Value> {
-        parse_primitive(primitive, lexical, &NamespaceContext::new())
+        parse_primitive(
+            primitive,
+            lexical,
+            &NamespaceContext::new(),
+            XsdVersion::V1_0,
+        )
+    }
+
+    fn value_1_1(primitive: Primitive, lexical: &str) -> Option<Value> {
+        parse_primitive(
+            primitive,
+            lexical,
+            &NamespaceContext::new(),
+            XsdVersion::V1_1,
+        )
     }
 
     #[test]
@@ -785,12 +867,152 @@ mod tests {
 
     #[test]
     fn any_uri_rejects_only_the_irreparable() {
-        assert!(is_any_uri("http://example.com/a b"));
-        assert!(is_any_uri("../relative#frag"));
-        assert!(is_any_uri("urn:x:{brace}"));
-        assert!(!is_any_uri("http://example.com/%zz"));
-        assert!(!is_any_uri("a#b#c"));
-        assert!(!is_any_uri("1http://x"));
+        assert!(is_any_uri("http://example.com/a b", XsdVersion::V1_0));
+        assert!(is_any_uri("../relative#frag", XsdVersion::V1_0));
+        assert!(is_any_uri("urn:x:{brace}", XsdVersion::V1_0));
+        assert!(!is_any_uri("http://example.com/%zz", XsdVersion::V1_0));
+        assert!(!is_any_uri("a#b#c", XsdVersion::V1_0));
+        assert!(!is_any_uri("1http://x", XsdVersion::V1_0));
+    }
+
+    /// XSD 1.1 gives `xs:anyURI` the whole character space, so every string
+    /// the 1.0 lexical space turns away is accepted. The values are the ones
+    /// the version-split schema documents of
+    /// `msData/datatypes/Facets/anyURI/` enumerate: `anyURI_a001`'s `appinfo`
+    /// source, `anyURI_a003`'s `:a`, `anyURI_b004`'s bare `%` and `^`, and
+    /// `anyURI_b006`'s reverse-solidus forms.
+    #[test]
+    fn any_uri_accepts_every_string_under_one_one() {
+        const SPLIT: &[&str] = &[
+            "9999999999999999999999999999999999999999999999999999999999999anyURI:",
+            "1111111111111111111http://foo/bar",
+            ":a",
+            "%",
+            "^",
+            "\\",
+            "\\\\",
+            "//a\\b",
+            "..\\..\\a",
+            "a#b#c",
+        ];
+        for lexical in SPLIT {
+            assert!(
+                is_any_uri(lexical, XsdVersion::V1_1),
+                "`{lexical}` is an `xs:anyURI` under XSD 1.1"
+            );
+            assert_eq!(
+                value_1_1(Primitive::AnyUri, lexical),
+                Some(Value::Uri((*lexical).to_owned()))
+            );
+        }
+        // All but `^` are outside the 1.0 lexical space. `^` is one of the
+        // *unwise* characters of RFC 2396, which percent-escaping repairs, so
+        // 1.0 accepts it too: what makes `anyURI_b004`'s schema document
+        // invalid under 1.0 is the bare `%` beside it, not the `^`.
+        for lexical in SPLIT {
+            let expected = *lexical == "^";
+            assert_eq!(
+                is_any_uri(lexical, XsdVersion::V1_0),
+                expected,
+                "`{lexical}` under XSD 1.0"
+            );
+            assert_eq!(value(Primitive::AnyUri, lexical).is_some(), expected);
+        }
+    }
+
+    /// The one rule XSD 1.0 gains rather than loses: the reverse solidus is in
+    /// no URI reference and percent-escaping does not put it in one, so the
+    /// `anyURI_b006` enumeration is outside the 1.0 lexical space while the
+    /// solidus-only forms beside it stay inside.
+    #[test]
+    fn any_uri_rejects_the_reverse_solidus_under_one_zero() {
+        for lexical in ["/", "//", "///", "/a/", "//a//a"] {
+            assert!(
+                is_any_uri(lexical, XsdVersion::V1_0),
+                "`{lexical}` is an ordinary relative reference"
+            );
+        }
+        for lexical in [
+            "\\",
+            "\\\\",
+            "\\\\\\",
+            "\\\\/",
+            "\\a\\b",
+            "/a\\b",
+            "..\\..\\a",
+        ] {
+            assert!(
+                !is_any_uri(lexical, XsdVersion::V1_0),
+                "`{lexical}` carries a reverse solidus"
+            );
+        }
+    }
+
+    /// `+INF` joined the `float`/`double` lexical space in XSD 1.1
+    /// (`msData/datatypes/float018`, `double018`); `INF`, `-INF` and `NaN`
+    /// were always in it.
+    #[test]
+    fn plus_inf_is_an_xsd_1_1_spelling() {
+        assert_eq!(
+            value_1_1(Primitive::Double, "+INF"),
+            Some(Value::Double(f64::INFINITY))
+        );
+        assert_eq!(
+            value_1_1(Primitive::Float, "+INF"),
+            Some(Value::Float(f32::INFINITY))
+        );
+        assert!(value(Primitive::Double, "+INF").is_none());
+        assert!(value(Primitive::Float, "+INF").is_none());
+        for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+            assert_eq!(parse_binary_float("INF", version), Some(f64::INFINITY));
+            assert_eq!(parse_binary_float("-INF", version), Some(f64::NEG_INFINITY));
+            assert!(
+                parse_binary_float("NaN", version).is_some_and(f64::is_nan),
+                "NaN is spelled the same in both versions"
+            );
+            assert!(parse_binary_float("+inf", version).is_none());
+            assert!(parse_binary_float("Infinity", version).is_none());
+        }
+    }
+
+    /// XSD 1.0 prohibits the year `0000` outright; XSD 1.1 reads it as 1 BCE.
+    /// `msData/datatypes/dateTime011` states the split for `dateTime`, and the
+    /// prohibition belongs to the year field, so `date`, `gYearMonth` and
+    /// `gYear` follow it.
+    #[test]
+    fn year_zero_is_an_xsd_1_1_value() {
+        const ZERO: &[(Primitive, &str)] = &[
+            (Primitive::DateTime, "0000-01-01T00:00:00"),
+            (Primitive::Date, "0000-02-29"),
+            (Primitive::GYearMonth, "0000-01"),
+            (Primitive::GYear, "0000"),
+        ];
+        for (primitive, lexical) in ZERO {
+            assert!(
+                value(*primitive, lexical).is_none(),
+                "`{lexical}` is prohibited under XSD 1.0"
+            );
+            assert!(
+                value_1_1(*primitive, lexical).is_some(),
+                "`{lexical}` is 1 BCE under XSD 1.1"
+            );
+        }
+        // Year 1 and year -1 are unaffected by the prohibition; XSD 1.0's own
+        // `-0001` denotes 1 BCE, since it has no year 0 to shift the count.
+        for version in [XsdVersion::V1_0, XsdVersion::V1_1] {
+            for lexical in ["0001-01-01T00:00:00", "-0001-01-01T00:00:00"] {
+                assert!(
+                    parse_primitive(
+                        Primitive::DateTime,
+                        lexical,
+                        &NamespaceContext::new(),
+                        version
+                    )
+                    .is_some(),
+                    "`{lexical}` is a `dateTime` under XSD {version}"
+                );
+            }
+        }
     }
 
     #[test]

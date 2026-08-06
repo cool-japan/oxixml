@@ -9,6 +9,8 @@ mod query;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use oxixml_xml::XmlVersion;
+
 use crate::error::{DomError, DomResult, NotFound};
 use crate::names::{
     check_attribute_ns, check_cdata, check_chars, check_comment, check_element_ns, check_name,
@@ -18,6 +20,39 @@ use crate::node::{
     AttrData, DocumentTypeData, ElementData, NodeContent, NodeData, NodeId, NodeKind,
     ProcessingInstructionData,
 };
+
+/// The number of nodes one document's arena can hold.
+///
+/// A [`NodeId`] is a `u32` index into the arena, and the index `u32::MAX` is
+/// deliberately never handed out: it is what
+/// [`Document::create_document_fragment`] returns for a full arena, where it
+/// names no node at all rather than aliasing the last one, so that every later
+/// use of it fails with [`DomError::NotFound`] instead of corrupting the tree.
+/// Reaching this ceiling takes hundreds of gigabytes of memory,
+/// since every node is well over 64 bytes.
+pub(crate) const MAX_NODES: usize = u32::MAX as usize;
+
+/// Returns the identifier the next node pushed into an arena of `len` nodes
+/// receives, or `None` once the arena is full.
+///
+/// Kept apart from [`Document::push`] so that the boundary can be tested without
+/// allocating an arena that large.
+fn next_id(len: usize) -> Option<NodeId> {
+    match u32::try_from(len) {
+        Ok(index) if index != u32::MAX => Some(NodeId::from_index(index)),
+        _ => None,
+    }
+}
+
+/// Returns the identifier of the arena slot at `index`.
+///
+/// Because the arena never grows past [`MAX_NODES`], every index of an existing
+/// node fits in a `u32`; an index that does not yields `u32::MAX`, which names
+/// no node and so is rejected by every [`Document`] method rather than aliasing
+/// the last slot.
+fn id_at(index: usize) -> NodeId {
+    NodeId::from_index(u32::try_from(index).unwrap_or(u32::MAX))
+}
 
 /// The lazily maintained document-order index.
 #[derive(Debug, Clone)]
@@ -62,6 +97,10 @@ impl Default for OrderIndex {
 pub struct Document {
     nodes: Vec<NodeData>,
     xml_version: Option<String>,
+    /// The version that selects the `Char` production the node factories apply,
+    /// kept in step with `xml_version` and overridable by the builder when the
+    /// caller forces a version that the declaration does not name.
+    char_version: XmlVersion,
     encoding: Option<String>,
     standalone: Option<bool>,
     /// `element qualified name` (or `None` for "any element") -> attribute
@@ -83,6 +122,7 @@ impl Document {
         Self {
             nodes: vec![NodeData::new(NodeContent::Document)],
             xml_version: None,
+            char_version: XmlVersion::Implicit1_0,
             encoding: None,
             standalone: None,
             id_declarations: HashMap::new(),
@@ -118,8 +158,37 @@ impl Document {
     }
 
     /// Sets the XML version reported by [`Self::xml_version`].
+    ///
+    /// The version also selects the `Char` production the node factories apply:
+    /// `"1.1"` widens it to the [XML 1.1](https://www.w3.org/TR/xml11/) one, so
+    /// that a text node or attribute value may hold the C0 controls a 1.1
+    /// document writes as character references. Anything else — including no
+    /// declaration at all — keeps the XML 1.0 production. Content already in the
+    /// tree is not re-validated, so narrowing the version afterwards does not
+    /// retroactively reject it.
     pub fn set_xml_version(&mut self, version: Option<impl Into<String>>) {
-        self.xml_version = version.map(Into::into);
+        let version = version.map(Into::into);
+        self.char_version = match version.as_deref() {
+            None => XmlVersion::Implicit1_0,
+            Some("1.1") => XmlVersion::Explicit1_1,
+            Some(_) => XmlVersion::Explicit1_0,
+        };
+        self.xml_version = version;
+    }
+
+    /// The XML version that selects the `Char` production of the node factories.
+    pub(crate) const fn char_version(&self) -> XmlVersion {
+        self.char_version
+    }
+
+    /// Overrides the version that selects the `Char` production, without
+    /// touching the declaration reported by [`Self::xml_version`].
+    ///
+    /// This is how [`BuilderOptions::with_xml_version`](crate::BuilderOptions::with_xml_version)
+    /// forces a version onto a document whose declaration says something else,
+    /// or says nothing at all.
+    pub(crate) const fn set_char_version(&mut self, version: XmlVersion) {
+        self.char_version = version;
     }
 
     /// Returns the character encoding declared by the document's XML
@@ -165,11 +234,24 @@ impl Document {
             .ok_or(DomError::NotFound(NotFound::Node(id)))
     }
 
-    pub(crate) fn push(&mut self, content: NodeContent) -> NodeId {
-        let id = NodeId(u32::try_from(self.nodes.len()).unwrap_or(u32::MAX));
+    /// Adds a node to the arena and returns its identifier.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomError::NotSupported`] once the arena is full, which takes
+    /// [`MAX_NODES`] nodes and so hundreds of gigabytes of memory.
+    pub(crate) fn allocate(&mut self, content: NodeContent) -> DomResult<NodeId> {
+        self.push(content).ok_or(DomError::NotSupported {
+            detail: "the document already holds the maximum number of nodes",
+        })
+    }
+
+    /// Adds a node to the arena, or returns `None` when it is full.
+    pub(crate) fn push(&mut self, content: NodeContent) -> Option<NodeId> {
+        let id = next_id(self.nodes.len())?;
         self.nodes.push(NodeData::new(content));
         self.invalidate_order();
-        id
+        Some(id)
     }
 
     pub(crate) fn invalidate_order(&mut self) {
@@ -303,11 +385,11 @@ impl Document {
     pub fn set_node_value(&mut self, id: NodeId, value: impl Into<String>) -> DomResult<()> {
         let value = value.into();
         match self.node(id)?.kind() {
-            NodeKind::Text => check_chars(&value)?,
-            NodeKind::CdataSection => check_cdata(&value)?,
-            NodeKind::Comment => check_comment(&value)?,
-            NodeKind::Attr => check_chars(&value)?,
-            NodeKind::ProcessingInstruction => check_pi_data(&value)?,
+            NodeKind::Text => check_chars(&value, self.char_version)?,
+            NodeKind::CdataSection => check_cdata(&value, self.char_version)?,
+            NodeKind::Comment => check_comment(&value, self.char_version)?,
+            NodeKind::Attr => check_chars(&value, self.char_version)?,
+            NodeKind::ProcessingInstruction => check_pi_data(&value, self.char_version)?,
             _ => {
                 return Err(DomError::NotSupported {
                     detail: "this kind of node has no node value",
@@ -341,11 +423,11 @@ impl Document {
             Some((prefix, local)) => (Some(prefix.to_owned()), local.to_owned()),
             None => (None, name.to_owned()),
         };
-        Ok(self.push(NodeContent::Element(ElementData {
+        self.allocate(NodeContent::Element(ElementData {
             name: expanded(None, &local),
             prefix,
             attributes: Vec::new(),
-        })))
+        }))
     }
 
     /// Creates a namespace-qualified element.
@@ -367,11 +449,11 @@ impl Document {
     ) -> DomResult<NodeId> {
         let (prefix, local) = split_qualified_name(qualified_name)?;
         check_element_ns(namespace, prefix)?;
-        Ok(self.push(NodeContent::Element(ElementData {
+        self.allocate(NodeContent::Element(ElementData {
             name: expanded(namespace, local),
             prefix: prefix.map(str::to_owned),
             attributes: Vec::new(),
-        })))
+        }))
     }
 
     /// Creates a detached attribute node in no namespace.
@@ -385,14 +467,14 @@ impl Document {
             Some((prefix, local)) => (Some(prefix.to_owned()), local.to_owned()),
             None => (None, name.to_owned()),
         };
-        Ok(self.push(NodeContent::Attr(AttrData {
+        self.allocate(NodeContent::Attr(AttrData {
             name: expanded(None, &local),
             prefix,
             value: String::new(),
             specified: true,
             is_id: false,
             owner: None,
-        })))
+        }))
     }
 
     /// Creates a detached namespace-qualified attribute node.
@@ -410,14 +492,14 @@ impl Document {
     ) -> DomResult<NodeId> {
         let (prefix, local) = split_qualified_name(qualified_name)?;
         check_attribute_ns(namespace, prefix, local)?;
-        Ok(self.push(NodeContent::Attr(AttrData {
+        self.allocate(NodeContent::Attr(AttrData {
             name: expanded(namespace, local),
             prefix: prefix.map(str::to_owned),
             value: String::new(),
             specified: true,
             is_id: false,
             owner: None,
-        })))
+        }))
     }
 
     /// Creates a detached text node.
@@ -428,8 +510,8 @@ impl Document {
     /// outside the XML `Char` production.
     pub fn create_text_node(&mut self, data: impl Into<String>) -> DomResult<NodeId> {
         let data = data.into();
-        check_chars(&data)?;
-        Ok(self.push(NodeContent::Text(data)))
+        check_chars(&data, self.char_version)?;
+        self.allocate(NodeContent::Text(data))
     }
 
     /// Creates a detached CDATA section.
@@ -440,8 +522,8 @@ impl Document {
     /// character outside the XML `Char` production.
     pub fn create_cdata_section(&mut self, data: impl Into<String>) -> DomResult<NodeId> {
         let data = data.into();
-        check_cdata(&data)?;
-        Ok(self.push(NodeContent::CdataSection(data)))
+        check_cdata(&data, self.char_version)?;
+        self.allocate(NodeContent::CdataSection(data))
     }
 
     /// Creates a detached comment node.
@@ -452,8 +534,8 @@ impl Document {
     /// with `-`, or contains a character outside the XML `Char` production.
     pub fn create_comment(&mut self, data: impl Into<String>) -> DomResult<NodeId> {
         let data = data.into();
-        check_comment(&data)?;
-        Ok(self.push(NodeContent::Comment(data)))
+        check_comment(&data, self.char_version)?;
+        self.allocate(NodeContent::Comment(data))
     }
 
     /// Creates a detached processing instruction.
@@ -470,13 +552,13 @@ impl Document {
     ) -> DomResult<NodeId> {
         let data = data.into();
         check_pi_target(target)?;
-        check_pi_data(&data)?;
-        Ok(self.push(NodeContent::ProcessingInstruction(
+        check_pi_data(&data, self.char_version)?;
+        self.allocate(NodeContent::ProcessingInstruction(
             ProcessingInstructionData {
                 target: target.to_owned(),
                 data,
             },
-        )))
+        ))
     }
 
     /// Creates a detached entity-reference node for `&name;`.
@@ -486,13 +568,24 @@ impl Document {
     /// Returns [`DomError::InvalidCharacter`] when `name` is not an XML `Name`.
     pub fn create_entity_reference(&mut self, name: &str) -> DomResult<NodeId> {
         check_name(name)?;
-        Ok(self.push(NodeContent::EntityReference(name.to_owned())))
+        self.allocate(NodeContent::EntityReference(name.to_owned()))
     }
 
     /// Creates a detached document fragment.
+    ///
+    /// A fragment is the one node whose creation cannot fail, so this is the
+    /// only factory that does not return a [`DomResult`]. Should the arena ever
+    /// be full — which takes hundreds of gigabytes of nodes — the returned
+    /// identifier names no node, and every operation that is given it fails with
+    /// [`DomError::NotFound`].
     #[must_use]
     pub fn create_document_fragment(&mut self) -> NodeId {
+        debug_assert!(
+            self.nodes.len() < MAX_NODES,
+            "the node arena must never be allowed to fill up"
+        );
         self.push(NodeContent::DocumentFragment)
+            .unwrap_or_else(|| id_at(MAX_NODES))
     }
 
     /// Creates a detached document type declaration node.
@@ -507,12 +600,12 @@ impl Document {
         system_id: Option<&str>,
     ) -> DomResult<NodeId> {
         check_name(name)?;
-        Ok(self.push(NodeContent::DocumentType(DocumentTypeData {
+        self.allocate(NodeContent::DocumentType(DocumentTypeData {
             name: name.to_owned(),
             public_id: public_id.map(str::to_owned),
             system_id: system_id.map(str::to_owned),
             internal_subset: None,
-        })))
+        }))
     }
 
     /// Replaces the internal subset text of a document type node.
@@ -611,7 +704,7 @@ impl Document {
             if values[index] != u32::MAX {
                 continue;
             }
-            let root = self.detached_root(NodeId(u32::try_from(index).unwrap_or(u32::MAX)));
+            let root = self.detached_root(id_at(index));
             if values[root.index()] == u32::MAX {
                 self.walk_order(root, &mut values, &mut counter, &mut stack);
             }
@@ -710,10 +803,42 @@ impl Document {
     pub fn nodes_in_document_order(&self) -> Vec<NodeId> {
         self.refresh_order();
         let values = &self.order.borrow().values;
-        let mut ids: Vec<NodeId> = (0..self.nodes.len())
-            .map(|index| NodeId(u32::try_from(index).unwrap_or(u32::MAX)))
-            .collect();
+        let mut ids: Vec<NodeId> = (0..self.nodes.len()).map(id_at).collect();
         ids.sort_by_key(|id| values.get(id.index()).copied().unwrap_or(u32::MAX));
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{MAX_NODES, id_at, next_id};
+    use crate::node::NodeId;
+
+    #[test]
+    fn identifiers_are_handed_out_in_arena_order() {
+        assert_eq!(next_id(0), Some(NodeId::DOCUMENT));
+        assert_eq!(next_id(1), Some(NodeId::from_index(1)));
+        assert_eq!(
+            next_id(MAX_NODES - 1),
+            Some(NodeId::from_index(u32::MAX - 1))
+        );
+    }
+
+    #[test]
+    fn a_full_arena_hands_out_no_identifier_at_all() {
+        // Saturating here would return the identifier of the *last* node again,
+        // silently aliasing two nodes onto one arena slot.
+        assert_eq!(next_id(MAX_NODES), None);
+        assert_eq!(next_id(usize::MAX), None);
+    }
+
+    #[test]
+    fn an_out_of_range_slot_names_no_node() {
+        let index = id_at(MAX_NODES);
+        assert_eq!(index.index(), MAX_NODES);
+        assert!(
+            crate::Document::new().get(index).is_none(),
+            "the saturated identifier must never resolve to a node"
+        );
     }
 }

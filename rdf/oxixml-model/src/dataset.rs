@@ -32,7 +32,10 @@
 
 mod canon;
 
-pub use self::canon::{CanonicalizationAlgorithm, CanonicalizationHashAlgorithm};
+pub use self::canon::{
+    CanonicalizationAlgorithm, CanonicalizationError, CanonicalizationHashAlgorithm,
+    DEFAULT_CANONICALIZATION_WORK_BUDGET,
+};
 
 use crate::interning::*;
 use crate::*;

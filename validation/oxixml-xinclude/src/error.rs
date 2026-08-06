@@ -143,6 +143,15 @@ pub enum XIncludeError {
     /// specification-legal recursion (see [`Self::LoopDetected`] for what is actually
     /// forbidden) is expected to stay well under the default limit.
     MaxDepthExceeded,
+    /// The document tree nests plain elements deeper than this processor will walk.
+    ///
+    /// Unlike [`Self::MaxDepthExceeded`], which bounds nested resource *acquisitions*, this
+    /// bounds nesting of ordinary elements the processor must descend through on its way to
+    /// finding one — a limit every well-formed XML document read through this workspace's own
+    /// reader already satisfies, so this only ever fires on a
+    /// [`Document`](oxixml_dom::Document) assembled directly through its tree-mutation API
+    /// rather than parsed from text.
+    ElementNestingTooDeep,
     /// A [`Document`](oxixml_dom::Document) tree-mutation operation failed while grafting
     /// included content or splicing `xi:fallback` content into place.
     Dom(DomError),
@@ -221,6 +230,10 @@ impl fmt::Display for XIncludeError {
             Self::MaxDepthExceeded => {
                 f.write_str("the inclusion chain exceeded the configured maximum depth")
             }
+            Self::ElementNestingTooDeep => f.write_str(
+                "the document nests elements too deeply for this processor to walk safely \
+                 (this limit is not configurable)",
+            ),
             Self::Dom(err) => write!(f, "DOM error: {err}"),
         }
     }

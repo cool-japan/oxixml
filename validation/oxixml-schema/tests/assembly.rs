@@ -630,16 +630,16 @@ fn a_zero_occurs_particle_prohibits_a_base_particle_outright() {
     assert!(compile(text).is_ok());
 }
 
-/// `RecurseAsIfGroup` (an element particle restricting a group particle) was
-/// ambiguous enough in the XSD 1.0 Recommendation that the W3C test suite
-/// documents specific cases by name as "invalid restriction[s] which
-/// become valid in XSD 1.1" (`Particles_w3c/particlesHa161`,
-/// `Additional_w3c/addB118`) — 1.1 clarified the wording in a way this
-/// implementation follows only under `XsdVersion::V1_1`, keeping the older,
-/// stricter reading under `V1_0` so as not to regress a 1.0 conformance
-/// case that already passed under it.
+/// `RecurseAsIfGroup` (an element particle restricting a group particle) leaves
+/// it open whether the element's occurrence range belongs on the fake group or
+/// on its single member, and the two readings disagree. XSD 1.0's own wording
+/// puts it on the member and the suite holds a 1.0 processor to that
+/// (`Particles_w3c/particlesHa161` is marked invalid for 1.0 and valid for 1.1
+/// outright); 1.1 clarified it the other way, and needs *both* — `particlesZ001`
+/// needs the range on the fake group, `particlesM002` and `particlesIb001` need
+/// it on the member, and both are marked valid for 1.1.
 #[test]
-fn recurse_as_if_group_is_stricter_under_xsd_1_0_than_1_1() {
+fn recurse_as_if_group_admits_either_reading_of_the_occurrence_range() {
     let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
                     <xs:complexType name="base">
                       <xs:sequence>
@@ -659,23 +659,57 @@ fn recurse_as_if_group_is_stricter_under_xsd_1_0_than_1_1() {
                       </xs:complexContent>
                     </xs:complexType>
                   </xs:schema>"#;
-    let mut under_1_0 = SchemaSet::new().with_version(XsdVersion::V1_0);
-    under_1_0
-        .add_document(None, text)
-        .expect("well-formed schema document");
-    assert!(
-        under_1_0.compile().is_err(),
-        "XSD 1.0's un-clarified RecurseAsIfGroup must still reject this restriction"
-    );
+    // The restriction accepts only the empty sequence or a single `a`, both of
+    // which the base accepts. Only the range-on-the-fake-group reading sees
+    // that, so 1.0 — held to its own literal wording — rejects it and 1.1
+    // accepts it, which is exactly what the suite says of the same shape in
+    // `msData/particles/particlesHa161`.
+    assert!(compile(text).is_err());
+    compile_1_1(text).expect("the `particlesZ001` shape under 1.1");
 
-    let mut under_1_1 = SchemaSet::new().with_version(XsdVersion::V1_1);
-    under_1_1
-        .add_document(None, text)
-        .expect("well-formed schema document");
-    assert!(
-        under_1_1.compile().is_ok(),
-        "XSD 1.1's clarified RecurseAsIfGroup accepts the very same schema"
-    );
+    // The mirror image: an element whose range exceeds the base *group*'s while
+    // fitting the base *member*'s, which only the range-on-the-member reading
+    // sees (`msData/particles/particlesIb001`).
+    let mirror = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                    <xs:complexType name="base">
+                      <xs:choice>
+                        <xs:element name="a" minOccurs="2" maxOccurs="6" type="xs:string"/>
+                        <xs:element name="b" minOccurs="0" maxOccurs="6" type="xs:string"/>
+                      </xs:choice>
+                    </xs:complexType>
+                    <xs:complexType name="derived">
+                      <xs:complexContent>
+                        <xs:restriction base="base">
+                          <xs:choice>
+                            <xs:element name="a" minOccurs="2" maxOccurs="2" type="xs:string"/>
+                          </xs:choice>
+                        </xs:restriction>
+                      </xs:complexContent>
+                    </xs:complexType>
+                  </xs:schema>"#;
+    compile(mirror).expect("the `particlesIb001` shape");
+    compile_1_1(mirror).expect("the `particlesIb001` shape under 1.1");
+
+    // Neither reading admits an element the base group cannot match at all.
+    let unrelated = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                    <xs:complexType name="base">
+                      <xs:choice>
+                        <xs:element name="a" type="xs:string"/>
+                        <xs:element name="b" type="xs:string"/>
+                      </xs:choice>
+                    </xs:complexType>
+                    <xs:complexType name="derived">
+                      <xs:complexContent>
+                        <xs:restriction base="base">
+                          <xs:choice>
+                            <xs:element name="z" type="xs:string"/>
+                          </xs:choice>
+                        </xs:restriction>
+                      </xs:complexContent>
+                    </xs:complexType>
+                  </xs:schema>"#;
+    assert!(compile(unrelated).is_err());
+    assert!(compile_1_1(unrelated).is_err());
 }
 
 /// A two-level restriction chain from `xs:integer`: `based` carries
@@ -775,4 +809,477 @@ fn a_bound_facet_that_actually_widens_the_base_is_still_rejected() {
         ))
         .is_err()
     );
+}
+
+fn compile_1_1(text: &str) -> Result<Schema, SchemaError> {
+    let mut set = SchemaSet::new().with_version(XsdVersion::V1_1);
+    set.add_document(None, text)?;
+    set.compile()
+}
+
+/// A content model in which a particle refers to `d`, the head of a chain of
+/// substitution groups `a` → `b` → `c` → `d`, restricted by a particle
+/// referring to one of the members. `blocking` is written on whichever
+/// declaration the caller names, and `member` is the one the restriction uses.
+fn substitution_chain(blocking: &str, member: &str) -> String {
+    format!(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="a" substitutionGroup="b" type="xs:anyType"/>
+             <xs:element name="b" substitutionGroup="c" type="xs:anyType"{b}/>
+             <xs:element name="c" substitutionGroup="d" type="xs:anyType"{c}/>
+             <xs:element name="d" type="xs:anyType"/>
+             <xs:complexType name="base">
+               <xs:sequence><xs:element ref="d"/></xs:sequence>
+             </xs:complexType>
+             <xs:complexType name="derived">
+               <xs:complexContent>
+                 <xs:restriction base="base">
+                   <xs:sequence><xs:element ref="{member}"/></xs:sequence>
+                 </xs:restriction>
+               </xs:complexContent>
+             </xs:complexType>
+           </xs:schema>"#,
+        b = if blocking == "b" {
+            r#" block="substitution""#
+        } else {
+            ""
+        },
+        c = if blocking == "c" {
+            r#" block="substitution""#
+        } else {
+            ""
+        },
+    )
+}
+
+#[test]
+fn a_restriction_may_narrow_a_particle_to_a_substitution_group_member() -> Result<(), SchemaError> {
+    // §3.9.6: a particle referring to `d` admits every member of `d`'s
+    // substitution group, so narrowing it to one of them accepts strictly
+    // fewer sequences — a valid restriction, even though the two declarations
+    // have different names (`msData/element/elemZ027e`, `elemZ027f`).
+    compile(&substitution_chain("", "c"))?;
+    compile(&substitution_chain("", "a"))?;
+    // `block="substitution"` on the member itself says nothing about the member
+    // standing in for its own head (`msData/element/elemZ027b`).
+    compile(&substitution_chain("c", "c"))?;
+    // …but a head part-way up the chain that blocks substitution breaks it, so
+    // `a` cannot reach `d` at all (`msData/element/elemZ027c`).
+    let error = compile(&substitution_chain("b", "a")).expect_err("a broken chain");
+    assert_eq!(error.code(), "rcase-NameAndTypeOK.1");
+    // A *choice* of members restricting the head is the same narrowing, written
+    // out (`msData/element/elemZ027a`): the table in §3.9.6 has no cell for a
+    // group restricting an element, but a particle referring to a head already
+    // denotes a choice over its substitution group.
+    let choice_of_members = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+         <xs:element name="head"/>
+         <xs:element name="m1" substitutionGroup="head"/>
+         <xs:element name="m2" substitutionGroup="head"/>
+         <xs:complexType name="base">
+           <xs:sequence><xs:element ref="head"/></xs:sequence>
+         </xs:complexType>
+         <xs:complexType name="derived">
+           <xs:complexContent>
+             <xs:restriction base="base">
+               <xs:sequence>
+                 <xs:choice>
+                   <xs:element ref="m1"/>
+                   <xs:element ref="m2"/>
+                 </xs:choice>
+               </xs:sequence>
+             </xs:restriction>
+           </xs:complexContent>
+         </xs:complexType>
+       </xs:schema>"#;
+    compile(choice_of_members)?;
+    compile_1_1(choice_of_members)?;
+    // A head with no substitution group of its own still cannot be restricted
+    // by a group: there is no implicit choice to narrow.
+    let no_group = choice_of_members.replace(r#" substitutionGroup="head""#, "");
+    assert_eq!(
+        compile(&no_group).expect_err("nothing to narrow").code(),
+        "rcase-Forbidden"
+    );
+
+    // An unrelated element is still not a restriction of `d`.
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+         <xs:element name="d" type="xs:anyType"/>
+         <xs:element name="z" type="xs:anyType"/>
+         <xs:complexType name="base">
+           <xs:sequence><xs:element ref="d"/></xs:sequence>
+         </xs:complexType>
+         <xs:complexType name="derived">
+           <xs:complexContent>
+             <xs:restriction base="base">
+               <xs:sequence><xs:element ref="z"/></xs:sequence>
+             </xs:restriction>
+           </xs:complexContent>
+         </xs:complexType>
+       </xs:schema>"#;
+    assert_eq!(
+        compile(text).expect_err("unrelated names").code(),
+        "rcase-NameAndTypeOK.1"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_restriction_of_a_substitution_group_member_still_obeys_the_occurrence_range()
+-> Result<(), SchemaError> {
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+         <xs:element name="m" substitutionGroup="h" type="xs:anyType"/>
+         <xs:element name="h" type="xs:anyType"/>
+         <xs:complexType name="base">
+           <xs:sequence><xs:element ref="h"/></xs:sequence>
+         </xs:complexType>
+         <xs:complexType name="derived">
+           <xs:complexContent>
+             <xs:restriction base="base">
+               <xs:sequence><xs:element ref="m" maxOccurs="2"/></xs:sequence>
+             </xs:restriction>
+           </xs:complexContent>
+         </xs:complexType>
+       </xs:schema>"#;
+    assert_eq!(
+        compile(text).expect_err("a widened range").code(),
+        "rcase-Recurse.1"
+    );
+    Ok(())
+}
+
+/// An abstract global `e1` in the substitution group of `e`, competing with an
+/// unrelated local `e1` in the same content model — the shape of
+/// `wgData/sg/upa.xsd` and `edc.xsd`.
+const ABSTRACT_MEMBER_COMPETES: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+     <xs:element name="e" type="xs:string"/>
+     <xs:element name="e1" substitutionGroup="e" abstract="true"/>
+     <xs:complexType name="t">
+       <xs:choice>
+         <xs:element ref="e"/>
+         <xs:element name="e1" type="xs:string"/>
+       </xs:choice>
+     </xs:complexType>
+   </xs:schema>"#;
+
+#[test]
+fn an_abstract_substitution_group_member_competes_only_under_1_1() -> Result<(), SchemaError> {
+    // XSD 1.0 leaves an abstract element out of the *actual* substitution
+    // group — it can never appear in an instance, so the two particles cannot
+    // both match the same element — and XSD 1.1 deliberately puts it back in
+    // (the resolution of W3C bug 4337).
+    compile(ABSTRACT_MEMBER_COMPETES)?;
+    let error = compile_1_1(ABSTRACT_MEMBER_COMPETES).expect_err("ambiguous under 1.1");
+    assert_eq!(error.code(), "cos-nonambig");
+    // The same for *Element Declarations Consistent*, where the two particles
+    // sit in a sequence and so never compete for attribution, but would give
+    // the same name two types.
+    let consistent = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+         <xs:element name="e" type="xs:string"/>
+         <xs:element name="e1" substitutionGroup="e" abstract="true"/>
+         <xs:complexType name="t">
+           <xs:sequence>
+             <xs:element ref="e"/>
+             <xs:element name="e1" type="xs:int"/>
+           </xs:sequence>
+         </xs:complexType>
+       </xs:schema>"#;
+    compile(consistent)?;
+    assert_eq!(
+        compile_1_1(consistent)
+            .expect_err("inconsistent under 1.1")
+            .code(),
+        "cos-element-consistent"
+    );
+    // A *concrete* member competes under both versions.
+    let concrete = ABSTRACT_MEMBER_COMPETES.replace(r#" abstract="true""#, r#" type="xs:string""#);
+    assert_eq!(
+        compile(&concrete).expect_err("ambiguous under 1.0").code(),
+        "cos-nonambig"
+    );
+    Ok(())
+}
+
+/// Circularity among `xs:redefine`/`xs:override` edges is **not** by itself an
+/// error: `saxonData/Override/over023` is titled "A permissible circular
+/// `xs:override`" and `msData/schema/schU1` is a pair of documents that redefine
+/// each other, both of which the W3C suite marks valid. The loader visits each
+/// document once, so the edge that closes the loop finds a document it has
+/// already seen and contributes nothing further.
+#[test]
+fn a_circular_redefinition_is_accepted() -> Result<(), SchemaError> {
+    // The shape of `msData/schema/schU1`: `a` redefines an attribute group `b`
+    // declares, and `b` redefines one `a` declares.
+    let a = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                          targetNamespace="urn:x" xmlns:t="urn:x">
+                 <xs:redefine schemaLocation="b.xsd">
+                   <xs:attributeGroup name="bg">
+                     <xs:attribute name="b1" type="xs:int"/>
+                   </xs:attributeGroup>
+                 </xs:redefine>
+                 <xs:attributeGroup name="ag">
+                   <xs:attribute name="a1"/>
+                 </xs:attributeGroup>
+               </xs:schema>"#;
+    let b = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:t="urn:x">
+                 <xs:redefine schemaLocation="a.xsd">
+                   <xs:attributeGroup name="ag">
+                     <xs:attribute name="a1" type="xs:int"/>
+                   </xs:attributeGroup>
+                 </xs:redefine>
+                 <xs:attributeGroup name="bg">
+                   <xs:attribute name="b1"/>
+                 </xs:attributeGroup>
+               </xs:schema>"#;
+    let resolver = MemoryResolver::default().with("a.xsd", a).with("b.xsd", b);
+    let mut set = SchemaSet::new().with_resolver(Box::new(resolver));
+    set.add_document(Some("a.xsd"), a)?;
+    set.compile()?;
+    Ok(())
+}
+
+#[test]
+fn a_chain_of_redefinitions_that_does_not_close_is_accepted() -> Result<(), SchemaError> {
+    let resolver = MemoryResolver::default()
+        .with(
+            "a.xsd",
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                          xmlns:t="urn:x" targetNamespace="urn:x">
+                 <xs:redefine schemaLocation="b.xsd">
+                   <xs:complexType name="c">
+                     <xs:complexContent>
+                       <xs:extension base="t:c">
+                         <xs:sequence><xs:element name="extra" type="xs:string"/></xs:sequence>
+                       </xs:extension>
+                     </xs:complexContent>
+                   </xs:complexType>
+                 </xs:redefine>
+               </xs:schema>"#,
+        )
+        .with(
+            "b.xsd",
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:x">
+                 <xs:complexType name="c"><xs:sequence/></xs:complexType>
+               </xs:schema>"#,
+        );
+    compile_with(
+        resolver,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema" targetNamespace="urn:x">
+             <xs:include schemaLocation="a.xsd"/>
+           </xs:schema>"#,
+    )?;
+    Ok(())
+}
+
+/// The `vc:` guards of §4.2.6 exist so that one schema document can serve two
+/// versions of XML Schema, which only works if **both** apply them.
+#[test]
+fn conditional_inclusion_applies_under_xml_schema_1_0_too() -> Result<(), SchemaError> {
+    // `xs:assert` is a 1.1 element and `xs:error` a 1.1 datatype, so a 1.0
+    // processor that ignored the guards would reject this document twice over;
+    // the point of the guards is that it never sees either
+    // (`saxonData/VC/vc001`, `vc014`).
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                             xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning">
+                    <xs:element name="doc">
+                      <xs:complexType>
+                        <xs:attribute name="x" use="required" type="xs:integer"/>
+                        <xs:attribute name="y" type="xs:error" vc:typeAvailable="xs:error"/>
+                        <xs:attribute name="y" type="xs:string" vc:typeUnavailable="xs:error"/>
+                        <xs:assert test="@x &gt; 300" vc:minVersion="1.1"/>
+                      </xs:complexType>
+                    </xs:element>
+                  </xs:schema>"#;
+    let schema = compile(text)?;
+    // The assertion went with its guard, so a value it would have rejected is
+    // accepted, and `y` is the string the other guard left behind.
+    assert!(schema.validate_str(r#"<doc x="204" y="anything"/>"#).valid);
+
+    // Under 1.1 the other halves are the ones that survive: `xs:error` admits
+    // no value at all, and the assertion rejects 204.
+    let schema = compile_1_1(text)?;
+    assert!(!schema.validate_str(r#"<doc x="204" y="anything"/>"#).valid);
+    assert!(schema.validate_str(r#"<doc x="304"/>"#).valid);
+    Ok(())
+}
+
+#[test]
+fn a_facet_guard_names_the_facets_of_the_version_in_force() -> Result<(), SchemaError> {
+    // `assertion` is a facet XML Schema 1.1 adds, so the guard holds under 1.1
+    // and not under 1.0 (`saxonData/VC/vc024`).
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                             xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning">
+                    <xs:element name="doc">
+                      <xs:complexType>
+                        <xs:attribute name="x" use="required" type="xs:integer"/>
+                        <xs:assert test="@x &gt; 300" vc:facetAvailable="xs:assertion"/>
+                      </xs:complexType>
+                    </xs:element>
+                  </xs:schema>"#;
+    assert!(compile(text)?.validate_str(r#"<doc x="204"/>"#).valid);
+    assert!(!compile_1_1(text)?.validate_str(r#"<doc x="204"/>"#).valid);
+    Ok(())
+}
+
+#[test]
+fn an_uninterpretable_guard_is_an_error_only_where_it_is_declared() {
+    // `vc:minVersion` is an `xs:decimal` in the 1.1 schema for schemas and
+    // nothing at all in the 1.0 one, where it is simply an attribute from a
+    // foreign namespace and no constraint speaks about its value.
+    // `saxonData/VC/vc902` and `vc903` are the same document with opposite
+    // expectations for exactly this reason.
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema"
+                             xmlns:vc="http://www.w3.org/2007/XMLSchema-versioning">
+                    <xs:element name="doc" type="xs:string" vc:minVersion="10g"/>
+                  </xs:schema>"#;
+    let schema = compile(text).expect("1.0 has nothing to say about the value");
+    assert!(schema.validate_str("<doc>x</doc>").valid);
+
+    let mut set = SchemaSet::new().with_version(XsdVersion::V1_1);
+    let error = set
+        .add_document(None, text)
+        .expect_err("1.1 declares the attribute an `xs:decimal`");
+    assert_eq!(error.code(), "src-cip");
+}
+
+#[test]
+fn a_schema_document_may_not_nest_without_bound() {
+    // The deep part sits inside `xs:documentation`, whose content the
+    // Recommendation leaves unconstrained — so nothing but the depth bound
+    // stands between it and the recursive walks that read the document.
+    fn document(depth: usize) -> String {
+        let mut text = String::from(
+            r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                 <xs:annotation><xs:documentation>"#,
+        );
+        text.push_str(&"<a>".repeat(depth));
+        text.push_str(&"</a>".repeat(depth));
+        text.push_str(
+            r#"</xs:documentation></xs:annotation>
+                 <xs:element name="doc" type="xs:string"/>
+               </xs:schema>"#,
+        );
+        text
+    }
+
+    let mut set = SchemaSet::new();
+    let error = set
+        .add_document(None, &document(SchemaSet::MAX_DEPTH + 1))
+        .expect_err("a document deeper than the bound");
+    assert_eq!(error.code(), "src-max-depth");
+
+    // Everything up to the bound is read as usual.
+    let mut set = SchemaSet::new();
+    set.add_document(None, &document(SchemaSet::MAX_DEPTH - 4))
+        .expect("a document within the bound");
+    let schema = set.compile().expect("a document within the bound");
+    assert!(schema.validate_str("<doc>x</doc>").valid);
+}
+
+#[test]
+fn a_choice_may_reorder_its_branches_under_xml_schema_1_1() -> Result<(), SchemaError> {
+    // The base offers `c1` or `c2` and the restriction offers `c2` or `c1`, so
+    // the two accept exactly the same sequences. XSD 1.0 all the same asks for
+    // an order-preserving mapping between the branches and refuses; XSD 1.1
+    // asks about the languages, which are equal
+    // (`Particles_w3c/particlesT002`, marked invalid for 1.0 and valid for
+    // 1.1).
+    let text = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+                    <xs:complexType name="b">
+                      <xs:sequence>
+                        <xs:choice>
+                          <xs:element name="c1"/>
+                          <xs:element name="c2"/>
+                        </xs:choice>
+                        <xs:element name="foo"/>
+                      </xs:sequence>
+                    </xs:complexType>
+                    <xs:complexType name="r">
+                      <xs:complexContent>
+                        <xs:restriction base="b">
+                          <xs:sequence>
+                            <xs:choice>
+                              <xs:element name="c2"/>
+                              <xs:element name="c1"/>
+                            </xs:choice>
+                            <xs:element name="foo"/>
+                          </xs:sequence>
+                        </xs:restriction>
+                      </xs:complexContent>
+                    </xs:complexType>
+                  </xs:schema>"#;
+    let code = compile(text)
+        .expect_err("1.0 asks for the branch order to be preserved")
+        .code()
+        .to_owned();
+    assert!(code.starts_with("rcase-"), "unexpected code `{code}`");
+    compile_1_1(text)?;
+    Ok(())
+}
+
+#[test]
+fn a_chain_of_definitions_may_not_run_on_without_bound() {
+    // A cycle among named definitions is already caught, but a *chain* is
+    // perfectly legal and is built by recursion — one frame per link — so a
+    // document is otherwise free to make it as long as it likes.
+    fn groups(links: usize) -> String {
+        let mut text = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+        for link in 0..links {
+            text.push_str(&format!(r#"<xs:group name="g{link}"><xs:sequence>"#));
+            if link + 1 < links {
+                text.push_str(&format!(r#"<xs:group ref="g{}"/>"#, link + 1));
+            } else {
+                text.push_str(r#"<xs:element name="leaf" type="xs:string"/>"#);
+            }
+            text.push_str("</xs:sequence></xs:group>");
+        }
+        text.push_str("</xs:schema>");
+        text
+    }
+
+    let error =
+        compile(&groups(SchemaSet::MAX_DEFINITION_CHAIN + 2)).expect_err("a chain past the bound");
+    assert_eq!(error.code(), "src-max-depth");
+    // Twenty thousand links are what a hostile schema document would actually
+    // carry, and the point is that they are refused rather than aborting the
+    // process.
+    let error = compile(&groups(20_000)).expect_err("a chain far past the bound");
+    assert_eq!(error.code(), "src-max-depth");
+    // The links are built one after another as well as inside one another, so
+    // a chain within the bound must not be refused for the sum of them.
+    compile(&groups(SchemaSet::MAX_DEFINITION_CHAIN - 1)).expect("a chain within the bound");
+}
+
+/// The bound on how deeply a schema document may nest is what stops the
+/// *builders* recursing without limit, not only the readers: a chain of
+/// `xs:element` / `xs:complexType` / `xs:sequence` is read by
+/// `Compiler::build_particle` calling itself once per level, and that is by
+/// some way the most expensive of the recursions the depth governs.
+///
+/// The work runs on a thread with a stack the size a main thread gets, since
+/// that is what the ceiling is chosen against; the harness gives each test a
+/// much smaller one.
+#[test]
+fn the_depth_bound_stops_the_component_builders_too() {
+    fn vocabulary(levels: usize) -> String {
+        let mut text = String::from(r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">"#);
+        text.push_str(&r#"<xs:element name="e"><xs:complexType><xs:sequence>"#.repeat(levels));
+        text.push_str(&"</xs:sequence></xs:complexType></xs:element>".repeat(levels));
+        text.push_str("</xs:schema>");
+        text
+    }
+
+    let work = || {
+        // Three elements of the document tree per level, so this is past the
+        // ceiling with room to spare.
+        let error = compile(&vocabulary(SchemaSet::MAX_DEPTH)).expect_err("past the bound");
+        assert_eq!(error.code(), "src-max-depth");
+        // A depth a real schema might plausibly reach is read as usual.
+        compile(&vocabulary(20)).expect("within the bound");
+    };
+    std::thread::Builder::new()
+        .stack_size(8 * 1024 * 1024)
+        .spawn(work)
+        .expect("the probe thread starts")
+        .join()
+        .expect("the probe thread finishes without aborting");
 }

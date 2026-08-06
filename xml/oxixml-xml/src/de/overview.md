@@ -120,12 +120,15 @@ NOTE: deserialization to non-owned types (i.e. borrow from the input),
 such as `&str`, is possible only if you parse document in the UTF-8
 encoding and content does not contain entity references such as `&amp;`,
 or character references such as `&#xD;`, as well as text content represented
-by one piece of [text] or [CDATA] element.
+by one piece of [text] or [CDATA] element. Violating any of these conditions
+does not panic: [`serde`] itself rejects the owned string it was actually
+given with `serde::de::Error::invalid_type`, surfaced through this crate as
+[`DeError::Custom`].
 </div>
-<!-- TODO: document an error type returned -->
 
 [text]: crate::events::Event::Text
 [CDATA]: crate::events::Event::CData
+[`DeError::Custom`]: crate::errors::serialize::DeError::Custom
 </td>
 </tr>
 <!-- 2 ===================================================================================== -->
@@ -569,8 +572,10 @@ enum AnyName {
 <div style="background:rgba(120,145,255,0.45);padding:0.75em;">
 
 NOTE: You should have variants for all possible tag names in your enum
-or have an `#[serde(other)]` variant.
-<!-- TODO: document an error type if that requirement is violated -->
+or have an `#[serde(other)]` variant. Without either, an unrecognized tag
+name does not panic: [`serde`] itself rejects it with
+`serde::de::Error::unknown_variant`, surfaced through this crate as
+[`DeError::Custom`].
 </div>
 </td>
 </tr>

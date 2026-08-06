@@ -18,13 +18,13 @@ use oxixml_dom::{Document, NodeId, NodeKind};
 
 use crate::algorithm::{
     DSIG_NAMESPACE, DSIG11_NAMESPACE, DigestAlgorithm, EXC_C14N_NAMESPACE, FILTER2_NAMESPACE,
-    SignatureAlgorithm, TransformAlgorithm,
+    MGF1_URI, SignatureAlgorithm, TransformAlgorithm, XMLDSIG_MORE_NAMESPACE,
 };
 use crate::error::{DsigError, DsigResult, decode_base64};
 use crate::key::{IssuerSerial, KeyInfo, KeyInfoItem, X509Data};
 use crate::model::{
-    CanonicalizationMethod, Filter2Step, FilterOperation, Manifest, Reference, Signature,
-    SignatureMethod, SignedInfo, Transform, TransformParameters, XPathParameter,
+    CanonicalizationMethod, Filter2Step, FilterOperation, Manifest, PssParameters, Reference,
+    Signature, SignatureMethod, SignedInfo, Transform, TransformParameters, XPathParameter,
 };
 
 // --- small DOM helpers ------------------------------------------------------------------------
@@ -236,7 +236,66 @@ fn parse_signature_method(document: &Document, node: NodeId) -> DsigResult<Signa
         node,
         algorithm,
         hmac_output_length,
+        pss_parameters: parse_pss_parameters(document, node)?,
     })
+}
+
+/// Parses the `<pss:RSAPSSParams>` child of a `<ds:SignatureMethod>` —
+/// [RFC 9231 §2.3.9](https://www.rfc-editor.org/rfc/rfc9231#section-2.3.9).
+///
+/// Every field is optional and every default is derived from the one before it,
+/// so an empty `<RSAPSSParams/>` means exactly the same thing as no element at
+/// all.
+fn parse_pss_parameters(document: &Document, node: NodeId) -> DsigResult<Option<PssParameters>> {
+    let Some(element) = first_child(document, node, XMLDSIG_MORE_NAMESPACE, "RSAPSSParams") else {
+        return Ok(None);
+    };
+    let digest = first_child(document, element, DSIG_NAMESPACE, "DigestMethod")
+        .map(|child| DigestAlgorithm::from_uri(algorithm_attribute(document, child)?))
+        .transpose()?
+        .unwrap_or(DigestAlgorithm::Sha256);
+    let mut parameters = PssParameters::new(digest);
+
+    if let Some(mask) = first_child(
+        document,
+        element,
+        XMLDSIG_MORE_NAMESPACE,
+        "MaskGenerationFunction",
+    ) {
+        // The Algorithm attribute defaults to MGF1, the only function RFC 8017
+        // defines; anything else is a method this crate cannot compute.
+        if let Some(uri) = document.get_attribute(mask, "Algorithm")
+            && uri != MGF1_URI
+        {
+            return Err(DsigError::UnsupportedAlgorithm(uri.to_owned()));
+        }
+        if let Some(child) = first_child(document, mask, DSIG_NAMESPACE, "DigestMethod") {
+            parameters = parameters.mask_generation_digest(DigestAlgorithm::from_uri(
+                algorithm_attribute(document, child)?,
+            )?);
+        }
+    }
+
+    if let Some(child) = first_child(document, element, XMLDSIG_MORE_NAMESPACE, "SaltLength") {
+        let text = text_of(document, child);
+        let octets = text.trim().parse::<usize>().map_err(|_| {
+            DsigError::Structure(format!(
+                "<SaltLength> is not a non-negative integer: {text:?}"
+            ))
+        })?;
+        parameters = parameters.salt_length(octets);
+    }
+
+    if let Some(child) = first_child(document, element, XMLDSIG_MORE_NAMESPACE, "TrailerField") {
+        let text = text_of(document, child);
+        parameters.trailer_field = text.trim().parse::<u32>().map_err(|_| {
+            DsigError::Structure(format!(
+                "<TrailerField> is not a non-negative integer: {text:?}"
+            ))
+        })?;
+    }
+
+    Ok(Some(parameters))
 }
 
 impl Reference {
@@ -451,11 +510,30 @@ fn parse_key_value(document: &Document, node: NodeId) -> DsigResult<KeyInfoItem>
             exponent: decode_base64("<Exponent>", &text_of(document, exponent))?,
         });
     }
-    if first_child(document, node, DSIG_NAMESPACE, "DSAKeyValue").is_some() {
-        return Ok(KeyInfoItem::DsaKeyValue);
+    if let Some(dsa) = first_child(document, node, DSIG_NAMESPACE, "DSAKeyValue") {
+        let value = |local_name| {
+            first_child(document, dsa, DSIG_NAMESPACE, local_name)
+                .map(|child| decode_base64("<DSAKeyValue>", &text_of(document, child)))
+                .transpose()
+        };
+        let y = value("Y")?
+            .ok_or_else(|| DsigError::Structure("<DSAKeyValue> has no <Y>".to_owned()))?;
+        return Ok(KeyInfoItem::DsaKeyValue {
+            p: value("P")?,
+            q: value("Q")?,
+            g: value("G")?,
+            y,
+        });
     }
-    if first_child(document, node, DSIG11_NAMESPACE, "ECKeyValue").is_some() {
-        return Ok(KeyInfoItem::EcKeyValue);
+    if let Some(ec) = first_child(document, node, DSIG11_NAMESPACE, "ECKeyValue") {
+        let public_key = first_child(document, ec, DSIG11_NAMESPACE, "PublicKey")
+            .ok_or_else(|| DsigError::Structure("<ECKeyValue> has no <PublicKey>".to_owned()))?;
+        return Ok(KeyInfoItem::EcKeyValue {
+            named_curve: first_child(document, ec, DSIG11_NAMESPACE, "NamedCurve")
+                .and_then(|child| document.get_attribute(child, "URI"))
+                .map(str::to_owned),
+            public_key: decode_base64("<PublicKey>", &text_of(document, public_key))?,
+        });
     }
     Ok(KeyInfoItem::Other {
         namespace: Some(DSIG_NAMESPACE.to_owned()),

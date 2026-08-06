@@ -16,9 +16,9 @@ since those syntaxes cannot express one.
 ## Install
 
 ```sh
-cargo add oxixml-io@0.1.0
+cargo add oxixml-io@0.1.1
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-io@0.1.0 --features rdf-12
+cargo add oxixml-io@0.1.1 --features rdf-12
 ```
 
 ## Example

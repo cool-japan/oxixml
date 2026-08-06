@@ -392,6 +392,7 @@ fn compile_pattern(
             &mut running,
             &mut checks,
             &mut chain,
+            0,
         )?;
 
         rules.push(CompiledRule {
@@ -411,6 +412,17 @@ fn compile_pattern(
     })
 }
 
+/// The greatest depth of `extends`/inline-`extends` nesting [`flatten_rule_body`] will follow
+/// before reporting a clean error instead of recursing without bound.
+///
+/// `chain` detects a rule that `extends` back into itself (directly or through
+/// intermediaries) and rejects it as [`SchematronError::ExtendsCycle`], but that alone does
+/// nothing to bound a chain of `extends` references that only ever move on to a *new* rule id —
+/// a schema with `r0` extending `r1` extending `r2` … thousands of rules deep, none of them
+/// repeated, would otherwise recurse the native call stack without bound. This mirrors the
+/// depth guard [`crate::parse`] already places on nested `sch:include`, for the same reason.
+const MAX_EXTENDS_DEPTH: usize = 256;
+
 #[allow(clippy::too_many_arguments)]
 fn flatten_rule_body(
     body: &[RuleItem],
@@ -422,7 +434,13 @@ fn flatten_rule_body(
     running: &mut Vec<CompiledLet>,
     checks_out: &mut Vec<CompiledCheck>,
     chain: &mut Vec<String>,
+    depth: usize,
 ) -> SchematronResult<()> {
+    if depth >= MAX_EXTENDS_DEPTH {
+        return Err(SchematronError::ExtendsDepth {
+            limit: MAX_EXTENDS_DEPTH,
+        });
+    }
     for item in body {
         match item {
             RuleItem::Let(decl) => {
@@ -462,6 +480,7 @@ fn flatten_rule_body(
                     running,
                     checks_out,
                     chain,
+                    depth + 1,
                 )?;
                 chain.pop();
             }
@@ -476,6 +495,7 @@ fn flatten_rule_body(
                     running,
                     checks_out,
                     chain,
+                    depth + 1,
                 )?;
             }
         }

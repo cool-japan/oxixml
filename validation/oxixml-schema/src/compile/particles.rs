@@ -139,7 +139,10 @@ impl Compiler {
             )
             .at(node_path(&doc, source.node)));
         };
-        let particle = self.build_particle(&info, *child, source.redefine.as_ref())?;
+        self.enter_definition("model group")?;
+        let particle = self.build_particle(&info, *child, source.redefine.as_ref());
+        self.leave_definition();
+        let particle = particle?;
         let group = match particle.term {
             Term::Group(group) => group,
             other => ModelGroup {
@@ -161,6 +164,17 @@ impl Compiler {
         match self.attr_group_state[id.index()] {
             BuildState::Built => return Ok(()),
             BuildState::Building => {
+                // XSD 1.1 §3.6.6 dropped the 1.0 prohibition (`src-attribute_group.3`)
+                // on an attribute group referring to itself (W3C bug 15795). The
+                // {attribute uses} of an attribute group are the least fixed point
+                // of the reference graph, so a reference that closes a cycle
+                // contributes nothing the surrounding collection is not already
+                // gathering — the reference is simply skipped
+                // (`msData/attributeGroup/attgC010`, `attgC020`, `attgC031`,
+                // `attgD015`). Under 1.0 it stays an error.
+                if self.schema.version().is_1_1() {
+                    return Ok(());
+                }
                 return Err(SchemaError::new(
                     "src-attribute_group.3",
                     "an attribute group refers to itself",
@@ -176,13 +190,76 @@ impl Compiler {
         let info = self.info(source.doc);
         let doc = Rc::clone(&info.doc);
         let children = content_children(&doc, source.node);
-        let (uses, wildcard) =
-            self.build_attribute_uses(&info, &children, source.redefine.as_ref())?;
+        self.enter_definition("attribute group")?;
+        // Record references this group makes so a cycle broken above can be
+        // closed to its fixed point once every group is built.
+        let outer = self.current_attr_group.replace(id);
+        let built = self.build_attribute_uses(&info, &children, source.redefine.as_ref());
+        self.current_attr_group = outer;
+        self.leave_definition();
+        let (uses, wildcard) = built?;
         let definition = &mut self.schema.attribute_groups[id.index()];
         definition.attribute_uses = uses;
         definition.attribute_wildcard = wildcard;
         self.attr_group_state[id.index()] = BuildState::Built;
         Ok(())
+    }
+
+    /// Completes the {attribute uses} of attribute groups that take part in an
+    /// XSD 1.1 reference cycle.
+    ///
+    /// The first build breaks a cycle by treating the back-reference as empty
+    /// (see [`Compiler::ensure_attribute_group`]), which leaves the group
+    /// entered *second* short of the attributes reachable only past the
+    /// back-edge. Unioning each group's referents into it and iterating to
+    /// stability repairs that: §3.6.6 makes the uses the least fixed point of
+    /// the reference graph, and since uses only ever grow — bounded by the
+    /// number of declarations — the iteration terminates. An attribute already
+    /// present by name is left as it is, so a declaration reached twice around a
+    /// cycle is not duplicated; a genuine clash of two distinct declarations
+    /// sharing a name has already been reported against the group that reaches
+    /// both directly. Under XSD 1.0 a cycle is an error, so there is nothing to
+    /// close.
+    pub(crate) fn close_attribute_group_cycles(&mut self) {
+        if !self.schema.version().is_1_1() || self.attr_group_edges.is_empty() {
+            return;
+        }
+        let edges = self.attr_group_edges.clone();
+        loop {
+            let mut changed = false;
+            for &(from, to) in &edges {
+                if from == to {
+                    continue;
+                }
+                let members = self.schema.attribute_groups[to.index()]
+                    .attribute_uses
+                    .clone();
+                for member in members {
+                    if member.kind == AttributeUseKind::Prohibited {
+                        continue;
+                    }
+                    let name = self.schema.attributes[member.attribute.index()]
+                        .name
+                        .clone();
+                    let present = self.schema.attribute_groups[from.index()]
+                        .attribute_uses
+                        .iter()
+                        .any(|existing| {
+                            self.schema.attributes[existing.attribute.index()].name == name
+                        });
+                    if present {
+                        continue;
+                    }
+                    self.schema.attribute_groups[from.index()]
+                        .attribute_uses
+                        .push(member);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
     }
 
     /// Collects the attribute uses and the attribute wildcard contributed by a
@@ -195,7 +272,14 @@ impl Compiler {
     ) -> Result<(Vec<AttributeUse>, Option<Wildcard>), SchemaError> {
         let doc = Rc::clone(&info.doc);
         let mut uses: Vec<AttributeUse> = Vec::new();
-        let mut wildcard: Option<Wildcard> = None;
+        // §3.4.2 keeps the *local wildcard* — what an `<anyAttribute>` written
+        // here says — apart from the wildcards reached through
+        // `<attributeGroup>` references, because the *complete wildcard* is
+        // their intersection and takes its {process contents} from the local
+        // one alone. Accumulating them in one variable would let whichever
+        // came last in document order overwrite the other.
+        let mut group_wildcard: Option<Wildcard> = None;
+        let mut local_wildcard: Option<Wildcard> = None;
         for node in nodes {
             match xsd_name(&doc, *node) {
                 Some("attribute") => {
@@ -239,6 +323,9 @@ impl Compiler {
                             )
                             .at(node_path(&doc, *node))
                         })?;
+                    if let Some(from) = self.current_attr_group {
+                        self.attr_group_edges.push((from, id));
+                    }
                     self.ensure_attribute_group(id)?;
                     let definition = self.schema.attribute_groups[id.index()].clone();
                     for member in definition.attribute_uses {
@@ -279,21 +366,13 @@ impl Compiler {
                         }
                         uses.push(member);
                     }
-                    if let Some(group_wildcard) = definition.attribute_wildcard {
-                        wildcard = Some(match wildcard {
-                            Some(existing) => Wildcard {
-                                namespace: existing
-                                    .namespace
-                                    .intersection(&group_wildcard.namespace)
-                                    .unwrap_or(existing.namespace.clone()),
-                                process_contents: existing.process_contents,
-                                // §3.10.6: intersecting two wildcards disallows
-                                // everything either of them disallowed.
-                                disallowed: existing
-                                    .disallowed
-                                    .union_with(&group_wildcard.disallowed),
-                            },
-                            None => group_wildcard,
+                    if let Some(referenced) = definition.attribute_wildcard {
+                        group_wildcard = Some(match group_wildcard {
+                            // §3.4.2 clause 2.2.3 takes the {process contents}
+                            // of the first non-absent pointed-to wildcard when
+                            // there is no local one to take it from.
+                            Some(existing) => intersect_wildcards(&existing, &referenced),
+                            None => referenced,
                         });
                     }
                 }
@@ -304,11 +383,21 @@ impl Compiler {
                         info.target_namespace.as_deref(),
                         self.schema.version(),
                     )?;
-                    wildcard = Some(own);
+                    local_wildcard = Some(own);
                 }
                 _ => {}
             }
         }
+        // §3.4.2 clause 2, the *complete wildcard*: with attribute groups in
+        // play it is the intersection of the local wildcard with every
+        // wildcard they contribute, and its {process contents} is the local
+        // wildcard's whenever there is one (`sunData/combined/007`,
+        // `msData/wildcards/wildZ011`).
+        let wildcard = match (local_wildcard, group_wildcard) {
+            (None, referenced) => referenced,
+            (Some(local), None) => Some(local),
+            (Some(local), Some(referenced)) => Some(intersect_wildcards(&local, &referenced)),
+        };
         Ok((uses, wildcard))
     }
 
@@ -345,6 +434,20 @@ impl Compiler {
             return Err(SchemaError::new(
                 "src-attribute.2",
                 "an attribute with a `default` must have `use=\"optional\"`",
+            )
+            .at(node_path(&doc, node)));
+        }
+        // XSD 1.1 §3.2.3 *src-attribute.4*: an attribute use that prohibits the
+        // attribute has no value to constrain, so a `fixed` on it says nothing
+        // and is an error. XSD 1.0 tolerated the combination — it simply
+        // ignored the value constraint — which is why the suite splits the
+        // verdict by version (`msData/attribute/attKb009`, `attKc009`,
+        // `attP029`; W3C bug 14245).
+        if self.schema.version().is_1_1() && kind == AttributeUseKind::Prohibited && fixed.is_some()
+        {
+            return Err(SchemaError::new(
+                "src-attribute.4",
+                "an attribute with `use=\"prohibited\"` may not also have a `fixed` value",
             )
             .at(node_path(&doc, node)));
         }
@@ -408,7 +511,12 @@ impl Compiler {
                 })?;
             // §3.5.6 *au-props-correct.2*: when the referenced declaration
             // fixes a value, a use may only repeat that very value
-            // (`msData/additional/addB108`).
+            // (`msData/additional/addB108`, `msData/attribute/attO025`). The
+            // declaration is built first: a use written inside a *named*
+            // complex type is reached before the pass over the global
+            // attributes, so its {value constraint} would otherwise still be
+            // absent and the rule would pass over a violation.
+            self.build_global_attribute(id)?;
             if let Some(global) = self.schema.attributes[id.index()].value_constraint.clone()
                 && global.fixed
                 && let Some(own) = &value_constraint
@@ -496,6 +604,19 @@ impl Compiler {
         } else {
             None
         };
+        // §3.2.6 *no-xsi*: the XSI namespace holds exactly the four attributes
+        // the Recommendation defines, so no schema document may put another
+        // one there — including by way of `attributeFormDefault="qualified"` in
+        // a document whose target namespace *is* the XSI namespace
+        // (`msData/attribute/attKb018a`). The same rule already guards
+        // top-level declarations in `register_attribute`.
+        if namespace.as_deref() == Some(crate::names::XSI_NS) {
+            return Err(SchemaError::new(
+                "no-xsi",
+                format!("`{local}` would be in the XSI namespace, which is reserved"),
+            )
+            .at(node_path(&doc, node)));
+        }
         let type_id = self.attribute_type(info, node, redefine)?;
         let id = AttributeId(u32::try_from(self.schema.attributes.len()).unwrap_or(u32::MAX));
         self.schema.attributes.push(AttributeDeclaration {
@@ -791,7 +912,14 @@ impl Compiler {
                 let name = self.reference(info, node, text, redefine, RedefineKind::Type)?;
                 self.type_by_name(&name, &doc, node)?
             }
-            (None, Some(child)) => self.build_anonymous_type(info, child, redefine)?,
+            // A type written inside an element declaration is built once every
+            // named component is: what it refers to belongs to the element,
+            // not to the group or type the element is written in, so building
+            // it here would report their definitions as circular when they are
+            // not (see `Compiler::pending_element_types`). Naming the type
+            // instead — the branch above — was always deferred for the same
+            // reason.
+            (None, Some(child)) => self.defer_element_type(info, child, redefine),
             (None, None) => match substitution_group.first() {
                 // §3.3.2: with no type of its own, an element takes the type of
                 // its substitution-group head, or `xs:anyType`.
@@ -878,6 +1006,24 @@ impl Compiler {
                 }
                 _ => continue,
             }
+        }
+
+        // XSD 1.1 §3.3.3: an `xs:alternative` written without a `test` is the
+        // *default* one of the {type table}, and only the last may be written
+        // that way — an earlier one would select its type for every element
+        // information item and leave the alternatives after it unreachable
+        // (`saxonData/CTA/cta9001err`).
+        if alternatives
+            .iter()
+            .rev()
+            .skip(1)
+            .any(|alternative| alternative.test.is_none())
+        {
+            return Err(SchemaError::new(
+                "src-element",
+                "only the last `xs:alternative` of an element declaration may omit its `test`",
+            )
+            .at(node_path(&doc, node)));
         }
 
         let element = &mut self.schema.elements[id.index()];
@@ -1071,6 +1217,17 @@ impl Compiler {
 
     /// Fills in a *global* attribute declaration registered earlier.
     pub(crate) fn build_global_attribute(&mut self, id: AttributeId) -> Result<(), SchemaError> {
+        // An attribute use may need the declaration it refers to before the
+        // pass over the global attributes reaches it, so the state map both
+        // lets it be built early and keeps it from being built twice — a
+        // second build would push a duplicate of any inline `xs:simpleType`.
+        if self
+            .attribute_state
+            .insert(id.0, BuildState::Built)
+            .is_some()
+        {
+            return Ok(());
+        }
         let Some(source) = self.attribute_source.get(&id.0).cloned() else {
             return Ok(());
         };
@@ -1128,6 +1285,28 @@ enum LocalDerivationContext {
     /// Inside a restriction of some other, named base type, which may have a
     /// wildcard `targetNamespace` is narrowing one item out of.
     RestrictsNamedType,
+}
+
+/// The *attribute wildcard intersection* of §3.10.6, as §3.4.2 and §3.6.2 use
+/// it to fold several wildcards into one.
+///
+/// The {process contents} of the result is `first`'s: the callers order their
+/// arguments so that the wildcard entitled to supply it — the local
+/// `<anyAttribute>`, or the first attribute group to contribute one — comes
+/// first. A namespace intersection that cannot be written as one namespace
+/// constraint leaves `first`'s constraint in place rather than widening the
+/// result.
+fn intersect_wildcards(first: &Wildcard, second: &Wildcard) -> Wildcard {
+    Wildcard {
+        namespace: first
+            .namespace
+            .intersection(&second.namespace)
+            .unwrap_or_else(|| first.namespace.clone()),
+        process_contents: first.process_contents,
+        // §3.10.6: intersecting two wildcards disallows everything either of
+        // them disallowed.
+        disallowed: first.disallowed.union_with(&second.disallowed),
+    }
 }
 
 /// Classifies the derivation `node` sits inside, per [`LocalDerivationContext`].

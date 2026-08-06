@@ -29,6 +29,11 @@
 //! * **[`parse_bytes`]** — the encoding sniffing algorithm of
 //!   [HTML § 13.2.3.2](https://html.spec.whatwg.org/multipage/parsing.html#determining-the-character-encoding),
 //!   including the `<meta charset>` prescan, on top of [`oxixml_encoding`].
+//! * **[`StreamingParser`]** — the same parse, driven a chunk at a time
+//!   instead of over one buffer, for a document that arrives from a socket or
+//!   a decoder. A chunk boundary anywhere at all — inside a tag, a character
+//!   reference, a comment or a multi-byte character — produces the identical
+//!   tree; see the [`stream`] module.
 //! * **[`serialize`]** — the HTML fragment serialization algorithm of
 //!   [HTML § 13.3](https://html.spec.whatwg.org/multipage/syntax.html#serialising-html-fragments),
 //!   so a parsed tree can be written back out as HTML rather than as XML.
@@ -125,12 +130,14 @@
 //! | suite | result |
 //! |---|---|
 //! | `tokenizer/` (13 files, all six initial states) | **7032 / 7032** |
-//! | `tree-construction/` (57 files) | **1788 / 1792** |
+//! | `tree-construction/` (57 files) | **1792 / 1792** |
 //! | `encoding/` (3 files, runnable blocks) | **82 / 82** |
 //!
-//! The harnesses assert a threshold just under each rate, so a regression
-//! fails loudly. Everything they do not run is an explicit, documented gap,
-//! counted as a skip and never as a pass:
+//! The harnesses assert a threshold at or just under each rate (tree
+//! construction's is ratcheted all the way to 100%, since that suite is
+//! already a clean pass), so a regression fails loudly. Everything they do
+//! not run is an explicit, documented gap, counted as a skip and never as a
+//! pass:
 //!
 //! * **Script execution.** `tree-construction/scripted/` (4 blocks) and
 //!   `encoding/scripted/` expect trees that only `document.write` or a
@@ -151,12 +158,13 @@
 //!   this one. `encoding/chardet/` additionally asks for the statistical
 //!   detection HTML § 13.2.3.2 leaves optional and implementation-defined.
 //!
-//! The four tree construction blocks this crate *fails* rather than skips are
-//! the `<selectedcontent>` blocks of `webkit02.dat`. Their expected content is
+//! Tree construction is a clean 100%, including the `<selectedcontent>` blocks
+//! of `webkit02.dat` that used to be a known gap: their expected content is
 //! produced by HTML § 4.10.4's "clone option contents" algorithm, which the
-//! `select` element runs from its selectedness and child-mutation steps — DOM
-//! behaviour that happens after § 13.2.6 tree construction has already produced
-//! the empty element this crate produces.
+//! `select` element runs from its own selectedness and child-mutation steps —
+//! DOM behaviour that happens logically *alongside* rather than inside
+//! § 13.2.6 tree construction proper, and that this crate now reproduces
+//! (`src/tree/select.rs`).
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -168,6 +176,7 @@ mod ns;
 mod parse;
 mod quirks;
 mod serialize;
+pub mod stream;
 mod token;
 mod tokenizer;
 mod tree;
@@ -186,5 +195,6 @@ pub use parse::{
 };
 pub use quirks::QuirksMode;
 pub use serialize::{SerializeOptions, dump_tree, serialize, serialize_node};
+pub use stream::StreamingParser;
 pub use token::{Attribute, Doctype, ProcessingInstruction, Tag, Token};
 pub use tokenizer::{ContentModel, Tokenizer};

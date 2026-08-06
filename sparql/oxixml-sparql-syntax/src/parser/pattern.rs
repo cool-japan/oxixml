@@ -48,12 +48,23 @@ impl Parser<'_> {
         self.used_bnodes.extend(taken);
     }
 
+    /// `GroupGraphPatternSub ::= TriplesBlock? ( GraphPatternNotTriples '.'? TriplesBlock? )*`
+    ///
+    /// Every `OPTIONAL`/`MINUS`/`BIND`/nested pattern wraps the graph pattern built so far one
+    /// level deeper (`LeftJoin`/`Minus`/`Extend`/`Join`), every `FILTER` extends a separate `And`
+    /// chain, and a `TriplesBlock` interleaved between them folds through [`build_bgp`] — so a
+    /// group with very many such clauses is, exactly like the other flat-chain productions, a flat
+    /// sequence that folds into a tree one level deeper per clause. Each growth point charges
+    /// [`Parser::enter_recursion`] right before it runs, so the tree this group builds — walked
+    /// natively by `on_in_scope_variable` below on every `BIND`, and later by `Display`/`fmt_sse`/
+    /// `Drop` — never grows deep enough to overflow the stack.
     fn group_graph_pattern_sub(&mut self) -> R<GraphPattern> {
         let mut filter: Option<Expression> = None;
         let mut g = match self.opt_triples_block()? {
-            Some(v) => build_bgp(v),
+            Some(v) => build_bgp(self, v)?,
             None => GraphPattern::default(),
         };
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -61,6 +72,8 @@ impl Parser<'_> {
                 Ok(part) => {
                     match part {
                         PartialGraphPattern::Optional(p, f) => {
+                            self.enter_recursion()?;
+                            charged += 1;
                             g = GraphPattern::LeftJoin {
                                 left: Box::new(g),
                                 right: Box::new(p),
@@ -68,6 +81,8 @@ impl Parser<'_> {
                             }
                         }
                         PartialGraphPattern::Minus(p) => {
+                            self.enter_recursion()?;
+                            charged += 1;
                             g = GraphPattern::Minus {
                                 left: Box::new(g),
                                 right: Box::new(p),
@@ -83,6 +98,8 @@ impl Parser<'_> {
                             if contains {
                                 return self.fatal("BIND overrides an existing variable");
                             }
+                            self.enter_recursion()?;
+                            charged += 1;
                             g = GraphPattern::Extend {
                                 inner: Box::new(g),
                                 variable,
@@ -91,18 +108,26 @@ impl Parser<'_> {
                         }
                         PartialGraphPattern::Filter(expr) => {
                             filter = Some(if let Some(f) = filter {
+                                self.enter_recursion()?;
+                                charged += 1;
                                 Expression::And(Box::new(f), Box::new(expr))
                             } else {
                                 expr
                             })
                         }
-                        PartialGraphPattern::Other(e) => g = new_join(g, e),
+                        PartialGraphPattern::Other(e) => {
+                            self.enter_recursion()?;
+                            charged += 1;
+                            g = new_join(g, e)
+                        }
                     }
                     self.ws();
                     self.try_str(".");
                     self.ws();
                     if let Some(tb) = self.opt_triples_block()? {
-                        g = new_join(g, build_bgp(tb));
+                        self.enter_recursion()?;
+                        charged += 1;
+                        g = new_join(g, build_bgp(self, tb)?);
                     }
                 }
                 Err(e) if e.fatal => return Err(e),
@@ -112,6 +137,7 @@ impl Parser<'_> {
                 }
             }
         }
+        self.leave_recursion_by(charged);
         Ok(if let Some(expr) = filter {
             GraphPattern::Filter {
                 expr,
@@ -168,8 +194,15 @@ impl Parser<'_> {
         )
     }
 
+    /// `GroupOrUnionGraphPattern ::= GroupGraphPattern ( 'UNION' GroupGraphPattern )*`
+    ///
+    /// A flat chain of `n + 1` `UNION`-joined arms folds into a tree `n` levels deep, so — exactly
+    /// like a genuinely nested construct — each additional arm charges [`Parser::enter_recursion`]
+    /// before it is parsed. See [`Parser::leave_recursion_by`] for why the charge happens before,
+    /// not after, and why it is released once for the whole chain rather than per arm.
     fn group_or_union_graph_pattern(&mut self) -> R<PartialGraphPattern> {
         let mut patterns = vec![self.group_graph_pattern()?];
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -178,12 +211,25 @@ impl Parser<'_> {
                 break;
             }
             self.ws();
-            patterns.push(self.group_graph_pattern()?);
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.group_graph_pattern() {
+                Ok(p) => patterns.push(p),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
+            }
         }
-        match not_empty_fold(patterns.into_iter(), |a, b| GraphPattern::Union {
+        let result = not_empty_fold(patterns.into_iter(), |a, b| GraphPattern::Union {
             left: Box::new(a),
             right: Box::new(b),
-        }) {
+        });
+        self.leave_recursion_by(charged);
+        match result {
             Ok(g) => Ok(PartialGraphPattern::Other(g)),
             Err(_) => self.mk_err("expected group pattern"),
         }
@@ -868,8 +914,16 @@ impl Parser<'_> {
         p
     }
 
+    /// `PathAlternative ::= PathSequence ( '|' PathSequence )*`
+    ///
+    /// A flat chain of `n + 1` `|`-joined elements folds into a tree `n` levels deep, so — exactly
+    /// like a genuinely nested construct — each additional element charges
+    /// [`Parser::enter_recursion`] before it is parsed. See [`Parser::leave_recursion_by`] for why
+    /// the charge happens before, not after, and why it is released once for the whole chain
+    /// rather than per element.
     fn path_alternative(&mut self) -> R<PropertyPathExpression> {
         let mut items = vec![self.path_sequence()?];
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -878,18 +932,39 @@ impl Parser<'_> {
                 break;
             }
             self.ws();
-            items.push(self.path_sequence()?);
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.path_sequence() {
+                Ok(p) => items.push(p),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
+            }
         }
-        match not_empty_fold(items.into_iter(), |a, b| {
+        let result = not_empty_fold(items.into_iter(), |a, b| {
             PropertyPathExpression::Alternative(Box::new(a), Box::new(b))
-        }) {
+        });
+        self.leave_recursion_by(charged);
+        match result {
             Ok(p) => Ok(p),
             Err(_) => self.mk_err("expected path"),
         }
     }
 
+    /// `PathSequence ::= PathEltOrInverse ( '/' PathEltOrInverse )*`
+    ///
+    /// See [`Parser::path_alternative`]: the same left-deep fold, charged the same way. The
+    /// resulting bound also protects [`Parser::add_to_triple_or_path`], the only other place that
+    /// walks a `PropertyPathExpression::Sequence` chain (natively, recursively, while expanding it
+    /// into triple/path patterns): it can only recurse as deep as the chain built here, which this
+    /// bound now keeps shallow.
     fn path_sequence(&mut self) -> R<PropertyPathExpression> {
         let mut items = vec![self.path_elt_or_inverse()?];
+        let mut charged = 0_u32;
         loop {
             self.ws();
             let save = self.pos;
@@ -898,11 +973,24 @@ impl Parser<'_> {
                 break;
             }
             self.ws();
-            items.push(self.path_elt_or_inverse()?);
+            if let Err(err) = self.enter_recursion() {
+                self.leave_recursion_by(charged);
+                return Err(err);
+            }
+            charged += 1;
+            match self.path_elt_or_inverse() {
+                Ok(p) => items.push(p),
+                Err(err) => {
+                    self.leave_recursion_by(charged);
+                    return Err(err);
+                }
+            }
         }
-        match not_empty_fold(items.into_iter(), |a, b| {
+        let result = not_empty_fold(items.into_iter(), |a, b| {
             PropertyPathExpression::Sequence(Box::new(a), Box::new(b))
-        }) {
+        });
+        self.leave_recursion_by(charged);
+        match result {
             Ok(p) => Ok(p),
             Err(_) => self.mk_err("expected path"),
         }

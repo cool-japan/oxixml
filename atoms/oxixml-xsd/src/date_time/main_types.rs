@@ -20,11 +20,14 @@ pub struct DateTime {
 }
 
 impl DateTime {
-    /// The largest representable `dateTime` value.
+    /// The largest `dateTime` the internal timeline encoding can hold.
+    ///
+    /// Its year lies past [`MAX_YEAR`](crate::MAX_YEAR), so it is a saturation sentinel
+    /// rather than a value any constructor or lexical form can produce.
     pub const MAX: Self = Self {
         timestamp: Timestamp::MAX,
     };
-    /// The smallest representable `dateTime` value.
+    /// The smallest `dateTime` the internal timeline encoding can hold; see [`Self::MAX`].
     pub const MIN: Self = Self {
         timestamp: Timestamp::MIN,
     };
@@ -70,6 +73,11 @@ impl DateTime {
     /// `wasm32-unknown-unknown` has no host clock at all, so
     /// [`std::time::SystemTime::now`] traps there; use
     /// [`set_now_provider`](crate::set_now_provider) to supply one.
+    ///
+    /// A [`None`] here is ambiguous between "no clock is available" and "the clock reading
+    /// overflows the internal representation" -- the latter is only reachable through a
+    /// [`NowProvider`](crate::NowProvider) reporting a time far outside this representation's
+    /// multi-trillion-year range, but a misbehaving one gives no signal to tell the two apart.
     #[inline]
     #[must_use]
     pub fn checked_now() -> Option<Self> {
@@ -407,6 +415,11 @@ impl Time {
 
     /// [fn:current-time](https://www.w3.org/TR/xpath-functions-31/#func-current-time),
     /// returning [`None`] instead of panicking when the target has no clock.
+    ///
+    /// A [`None`] here is ambiguous between "no clock is available" and "the clock reading
+    /// overflows the internal representation" -- the latter is only reachable through a
+    /// [`NowProvider`](crate::NowProvider) reporting a time far outside this representation's
+    /// multi-trillion-year range, but a misbehaving one gives no signal to tell the two apart.
     #[inline]
     #[must_use]
     pub fn checked_now() -> Option<Self> {
@@ -614,14 +627,17 @@ pub struct Date {
 }
 
 impl Date {
-    /// The largest representable `date` value.
+    /// The largest `date` the internal timeline encoding can hold.
+    ///
+    /// Its year lies past [`MAX_YEAR`](crate::MAX_YEAR), so it is a saturation sentinel
+    /// rather than a value any constructor or lexical form can produce.
     pub const MAX: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(170_141_183_460_469_216_800),
             timezone_offset: Some(TimezoneOffset::MAX),
         },
     };
-    /// The smallest representable `date` value.
+    /// The smallest `date` the internal timeline encoding can hold; see [`Self::MAX`].
     pub const MIN: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(-170_141_183_460_469_216_800),
@@ -672,6 +688,15 @@ impl Date {
 
     /// [fn:current-date](https://www.w3.org/TR/xpath-functions-31/#func-current-date),
     /// returning [`None`] instead of panicking when the target has no clock.
+    ///
+    /// A [`None`] here has the same ambiguity as [`DateTime::checked_now`]'s: "no clock is
+    /// available" versus "the clock reading overflows the internal representation". The final
+    /// `.ok()` also discards any [`Date`]-specific conversion failure -- dropping a
+    /// [`DateTime`]'s time-of-day to derive a [`Date`] can, in principle, fail near either end
+    /// of the representable range -- but that is not reachable through this constructor today:
+    /// [`set_now_provider`](crate::set_now_provider) takes an unsigned duration *since* the
+    /// epoch, so every reading it can produce is already at or after 1970, nowhere near the
+    /// multi-trillion-year-distant boundary such a failure would require.
     #[inline]
     #[must_use]
     pub fn checked_now() -> Option<Self> {

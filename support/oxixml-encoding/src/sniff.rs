@@ -577,12 +577,10 @@ mod tests {
 
     #[test]
     fn unrecognized_declared_label_is_still_captured() {
-        // "gbk" is deliberately unsupported by this crate (see the crate changelog / report for
-        // the encoding-uplift pass that added Shift_JIS, EUC-JP, ISO-2022-JP and the rest of the
-        // WHATWG legacy single-byte set, but cut GBK/gb18030/Big5/EUC-KR).
-        let xml = b"<?xml version=\"1.0\" encoding=\"gbk\"?><root/>";
+        // "windows-874" (Thai) is outside this crate's current scope.
+        let xml = b"<?xml version=\"1.0\" encoding=\"windows-874\"?><root/>";
         let result = sniff_xml_encoding(xml);
-        assert_eq!(result.declared_label.as_deref(), Some("gbk"));
+        assert_eq!(result.declared_label.as_deref(), Some("windows-874"));
         assert_eq!(result.declared_encoding, None);
         // Falls back to the byte-order guess (ASCII-compatible => UTF-8) since the declared
         // label, though present, was not one this crate can decode.
@@ -612,9 +610,9 @@ mod tests {
     /// Appendix F sniffing needs no encoding-specific logic beyond [`Encoding::for_label`]: an
     /// `<?xml ... encoding="LABEL" ?>` declaration is required (XML 1.0 §2.8/§4.3.3) to be pure
     /// ASCII, so it is byte-identical whether the rest of the entity is windows-1250, Shift_JIS,
-    /// EUC-JP, or ISO-2022-JP -- all four pass the same `<?xm` -> ASCII-compatible Appendix F.1
-    /// byte-pattern check as UTF-8 does. This test is the evidence for that claim, one encoding
-    /// from each newly-added family.
+    /// EUC-JP, ISO-2022-JP, GBK, gb18030, Big5, or EUC-KR -- all of these pass the same `<?xm` ->
+    /// ASCII-compatible Appendix F.1 byte-pattern check as UTF-8 does. This test is the evidence
+    /// for that claim, one encoding from each newly-added family.
     #[test]
     fn appendix_f_recognizes_every_newly_added_encoding_family_by_label() {
         for (label, expected) in [
@@ -624,6 +622,10 @@ mod tests {
             ("Shift_JIS", Encoding::ShiftJis),
             ("EUC-JP", Encoding::EucJp),
             ("ISO-2022-JP", Encoding::Iso2022Jp),
+            ("GBK", Encoding::Gbk),
+            ("gb18030", Encoding::Gb18030),
+            ("Big5", Encoding::Big5),
+            ("EUC-KR", Encoding::EucKr),
         ] {
             let xml = format!("<?xml version=\"1.0\" encoding=\"{label}\"?><root/>");
             let result = sniff_xml_encoding(xml.as_bytes());

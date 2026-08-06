@@ -17,7 +17,7 @@ security considerations. No external dependencies are pulled in; hashing comes f
 ## Install
 
 ```sh
-cargo add oxixml-canon@0.1.0
+cargo add oxixml-canon@0.1.1
 ```
 
 ## Example

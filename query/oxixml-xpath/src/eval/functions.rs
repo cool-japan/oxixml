@@ -34,6 +34,16 @@ use std::sync::Arc;
 pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
     match expression {
         Expr::FunctionCall { name, arguments } => {
+            // `fn:count`/`fn:exists`/`fn:empty` over a `to` range (or `fn:reverse` of one) are
+            // answered from the range's bounds, so `count(1 to 2000000000)` costs nothing and
+            // never materializes the sequence its argument denotes.
+            if arguments.len() == 1 && name.namespace() == Some(oxixml_fn::FN_NAMESPACE) {
+                if let Some(result) =
+                    super::operators::range_aggregate(name.local_name(), &arguments[0], context)?
+                {
+                    return Ok(result);
+                }
+            }
             let mut values = Vec::with_capacity(arguments.len());
             for argument in arguments {
                 values.push(super::evaluate(argument, context)?);

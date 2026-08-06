@@ -16,6 +16,22 @@ use crate::normalize::{normalize_public_id, normalize_uri_ref};
 /// (OASIS XML Catalogs 1.1 §3.1).
 const CATALOG_NS: Namespace<'static> = Namespace(b"urn:oasis:names:tc:entity:xmlns:xml:catalog");
 
+/// The greatest depth of nested `group` elements this parser will follow before reporting
+/// [`CatalogError::GroupNestingTooDeep`] instead of exhausting the native call stack.
+///
+/// The internal `parse_children`/`dispatch` functions are mutually recursive, calling one
+/// another once per `group` nesting level, and each level costs several stack frames of its
+/// own — an [`NsReader`] borrow, an absolutized [`Iri`], a resolved `prefer` scope. The reader
+/// underlying every catalog document already bounds *raw* element nesting on its own, but at a
+/// considerably larger depth chosen for XML documents generally: a `group` chain nested deep
+/// enough to still pass the reader's own cap has been confirmed (in a separate process; an
+/// in-process `catch_unwind` cannot observe stack exhaustion) to still exhaust the stack here.
+/// This mirrors the smaller ceiling this workspace uses for its other recursive-descent parsers
+/// (see, for instance, `oxixml_relaxng::compact::parse`'s equivalent guard), rather than the
+/// larger ceiling used for plain data-structure nesting, for the same reason: this recursion
+/// costs measurably more native stack per level than a plain tree walk does.
+pub const MAX_GROUP_DEPTH: usize = 64;
+
 /// Parses `xml` as a catalog document, resolving all relative references
 /// against `base`, and flattening every `group`-scoped `xml:base`/`prefer`
 /// context into each contained entry.
@@ -62,6 +78,7 @@ pub(crate) fn parse_document(
             root_prefer,
             &mut entries,
             "catalog",
+            0,
         )?;
     }
 
@@ -74,12 +91,17 @@ pub(crate) fn parse_document(
 /// Reads events until the `End` matching the element that opened this scope
 /// (a `catalog` or `group` start tag), dispatching every child element found
 /// along the way.
+///
+/// `depth` is how many `group` scopes this call is nested inside — 0 for the root `catalog`
+/// scope itself — checked against [`MAX_GROUP_DEPTH`] before recursing any further; see its
+/// documentation for why.
 fn parse_children(
     reader: &mut NsReader<&[u8]>,
     base: &Iri<String>,
     prefer: Prefer,
     out: &mut Vec<Entry>,
     owner: &'static str,
+    depth: usize,
 ) -> Result<(), CatalogError> {
     loop {
         match reader.read_resolved_event().map_err(CatalogError::Xml)? {
@@ -91,11 +113,29 @@ fn parse_children(
             }
             (ns, Event::Start(start)) => {
                 let in_catalog_ns = matches!(ns, ResolveResult::Bound(n) if n == CATALOG_NS);
-                dispatch(reader, in_catalog_ns, &start, base, prefer, out, true)?;
+                dispatch(
+                    reader,
+                    in_catalog_ns,
+                    &start,
+                    base,
+                    prefer,
+                    out,
+                    true,
+                    depth,
+                )?;
             }
             (ns, Event::Empty(start)) => {
                 let in_catalog_ns = matches!(ns, ResolveResult::Bound(n) if n == CATALOG_NS);
-                dispatch(reader, in_catalog_ns, &start, base, prefer, out, false)?;
+                dispatch(
+                    reader,
+                    in_catalog_ns,
+                    &start,
+                    base,
+                    prefer,
+                    out,
+                    false,
+                    depth,
+                )?;
             }
             _ => {}
         }
@@ -105,6 +145,8 @@ fn parse_children(
 /// Handles one child element of a `catalog` or `group` scope: either a nested
 /// `group` (recursed into), a recognized entry element (parsed into an
 /// [`Entry`]), or anything else (ignored, its subtree skipped).
+///
+/// `depth` is `parse_children`'s own, passed straight through.
 #[allow(clippy::too_many_arguments)]
 fn dispatch(
     reader: &mut NsReader<&[u8]>,
@@ -114,6 +156,7 @@ fn dispatch(
     prefer: Prefer,
     out: &mut Vec<Entry>,
     has_children: bool,
+    depth: usize,
 ) -> Result<(), CatalogError> {
     if !in_catalog_ns {
         if has_children {
@@ -124,10 +167,16 @@ fn dispatch(
 
     match start.local_name().as_ref() {
         b"group" => {
+            let new_depth = depth + 1;
+            if new_depth > MAX_GROUP_DEPTH {
+                return Err(CatalogError::GroupNestingTooDeep {
+                    limit: MAX_GROUP_DEPTH,
+                });
+            }
             let new_base = compute_base(base, start)?;
             let new_prefer = compute_prefer(prefer, start)?;
             if has_children {
-                parse_children(reader, &new_base, new_prefer, out, "group")?;
+                parse_children(reader, &new_base, new_prefer, out, "group", new_depth)?;
             }
             return Ok(());
         }

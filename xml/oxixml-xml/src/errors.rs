@@ -13,7 +13,11 @@ use std::sync::Arc;
 ///
 /// This error does not represent invalid XML *constructs* — for example the tags
 /// `<>` and `</>` are well-formed from a syntactic point of view.
+///
+/// Marked `#[non_exhaustive]` so that adding a new syntax diagnostic in a future
+/// release is not a breaking change for callers who match on this type.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SyntaxError {
     /// The parser started to parse `<!`, but the input ended before it could
     /// recognize anything.
@@ -83,8 +87,12 @@ impl std::error::Error for SyntaxError {}
 ///
 /// These errors are not fatal: parsing can continue after encountering one.
 ///
+/// Marked `#[non_exhaustive]` so that adding a new ill-formedness diagnostic in a
+/// future release is not a breaking change for callers who match on this type.
+///
 /// [well-formed]: https://www.w3.org/TR/xml11/#dt-wellformed
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum IllFormedError {
     /// A `version` attribute was not found in an XML declaration or is not the
     /// first attribute. Contains the name of the found attribute, if any.
@@ -401,7 +409,13 @@ impl std::error::Error for WellFormedError {}
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
 /// The error type used by this crate.
+///
+/// Marked `#[non_exhaustive]`: unlike `quick-xml` 0.41, this crate also reports
+/// optional well-formedness constraints (see [`NotWellFormed`](Self::NotWellFormed))
+/// and will keep growing past that upstream baseline, so a variant match must
+/// carry a wildcard arm to stay source-compatible across releases.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub enum Error {
     /// An XML document cannot be read from the underlying source.
     ///
@@ -434,6 +448,29 @@ impl Error {
     pub(crate) fn missed_end(name: crate::name::QName, decoder: crate::encoding::Decoder) -> Self {
         match decoder.decode(name.as_ref()) {
             Ok(name) => IllFormedError::MissingEndTag(name.into_owned()).into(),
+            Err(err) => err.into(),
+        }
+    }
+
+    /// Builds the error returned when the [serde] deserializer is handed a
+    /// closing tag with no corresponding open tag anywhere in the document.
+    ///
+    /// This can only happen when [`Config::allow_unmatched_ends`] lets the
+    /// reader emit such an [`Event::End`] instead of rejecting it; the
+    /// deserializer has no use for the event, so it is turned into the same
+    /// [`IllFormedError::UnmatchedEndTag`] the reader itself would report if
+    /// that option were off.
+    ///
+    /// [serde]: https://serde.rs/
+    /// [`Config::allow_unmatched_ends`]: crate::reader::Config::allow_unmatched_ends
+    /// [`Event::End`]: crate::events::Event::End
+    #[cfg(feature = "serialize")]
+    pub(crate) fn unmatched_end(
+        name: crate::name::QName,
+        decoder: crate::encoding::Decoder,
+    ) -> Self {
+        match decoder.decode(name.as_ref()) {
+            Ok(name) => IllFormedError::UnmatchedEndTag(name.into_owned()).into(),
             Err(err) => err.into(),
         }
     }

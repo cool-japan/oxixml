@@ -1,10 +1,13 @@
 //! The arena that backs [`Tree`](crate::Tree), and its [`XdmStore`] implementation.
 
+use super::dtd::{Notation, UnparsedEntity};
+use super::position::SourcePosition;
 use crate::atomic::AtomicValue;
 use crate::error::XdmError;
 use crate::node::{DocumentOrderKey, NodeId, NodeKind, XdmStore};
 use crate::sequence::Sequence;
 use oxixml_qname::ExpandedName;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Hands out process-unique tree identifiers.
@@ -74,14 +77,35 @@ pub(crate) struct TreeStore {
     tree_id: u64,
     nodes: Vec<NodeData>,
     document_uri: Option<String>,
+    /// The unparsed entities the document's DTD declared, keyed on name. Empty for a tree with
+    /// no document node, which has nothing to carry the property.
+    unparsed_entities: BTreeMap<String, UnparsedEntity>,
+    /// The notations the document's DTD declared, keyed on name.
+    notations: BTreeMap<String, Notation>,
+    /// Where each node began in the source text, keyed on the node's index.
+    ///
+    /// A side table rather than a field of [`NodeData`]: recording positions is opt-in and rare,
+    /// and a tree that does not record them must not pay a machine word per node for the ones it
+    /// does not have. The map is empty for every tree built without
+    /// [`ParseOptions::record_source_positions`](crate::ParseOptions::record_source_positions).
+    positions: BTreeMap<usize, SourcePosition>,
 }
 
 impl TreeStore {
-    pub(crate) fn new(nodes: Vec<NodeData>, document_uri: Option<String>) -> Self {
+    pub(crate) fn new(
+        nodes: Vec<NodeData>,
+        document_uri: Option<String>,
+        unparsed_entities: BTreeMap<String, UnparsedEntity>,
+        notations: BTreeMap<String, Notation>,
+        positions: BTreeMap<usize, SourcePosition>,
+    ) -> Self {
         Self {
             tree_id: next_tree_id(),
             nodes,
             document_uri,
+            unparsed_entities,
+            notations,
+            positions,
         }
     }
 
@@ -91,6 +115,24 @@ impl TreeStore {
 
     pub(crate) fn document_uri_str(&self) -> Option<&str> {
         self.document_uri.as_deref()
+    }
+
+    pub(crate) const fn unparsed_entity_map(&self) -> &BTreeMap<String, UnparsedEntity> {
+        &self.unparsed_entities
+    }
+
+    pub(crate) const fn notation_map(&self) -> &BTreeMap<String, Notation> {
+        &self.notations
+    }
+
+    /// Whether `node` is the document node these declarations belong to.
+    ///
+    /// The DTD is a property of the document information item, so a query that reaches it from
+    /// somewhere else in the tree has to climb to the root first — which is exactly what
+    /// `fn:unparsed-entity-uri` is specified to do.
+    fn is_document_node(&self, node: NodeId) -> bool {
+        self.node(node)
+            .is_some_and(|data| data.kind == NodeKind::Document)
     }
 
     fn node(&self, id: NodeId) -> Option<&NodeData> {
@@ -147,6 +189,9 @@ impl TreeStore {
 
 impl XdmStore for TreeStore {
     fn node_kind(&self, node: NodeId) -> NodeKind {
+        // Every identifier a caller can obtain names a node of this store; the fallback only
+        // covers a `NodeId` invented elsewhere, and a document node is the least surprising
+        // answer for a tree that has one.
         self.node(node).map_or(NodeKind::Document, |data| data.kind)
     }
 
@@ -249,5 +294,36 @@ impl XdmStore for TreeStore {
 
     fn root(&self, _node: NodeId) -> NodeId {
         NodeId(0)
+    }
+
+    fn unparsed_entity(&self, node: NodeId, name: &str) -> Option<UnparsedEntity> {
+        self.is_document_node(node)
+            .then(|| self.unparsed_entities.get(name).cloned())
+            .flatten()
+    }
+
+    fn unparsed_entity_names(&self, node: NodeId) -> Vec<String> {
+        match self.is_document_node(node) {
+            true => self.unparsed_entities.keys().cloned().collect(),
+            false => Vec::new(),
+        }
+    }
+
+    fn notation(&self, node: NodeId, name: &str) -> Option<Notation> {
+        self.is_document_node(node)
+            .then(|| self.notations.get(name).cloned())
+            .flatten()
+    }
+
+    fn notation_names(&self, node: NodeId) -> Vec<String> {
+        match self.is_document_node(node) {
+            true => self.notations.keys().cloned().collect(),
+            false => Vec::new(),
+        }
+    }
+
+    fn source_position(&self, node: NodeId) -> Option<SourcePosition> {
+        let index = usize::try_from(node.0).ok()?;
+        self.positions.get(&index).copied()
     }
 }

@@ -2,20 +2,23 @@
 //!
 //! # Scope
 //!
-//! This type exists for exactly one reason: to back **RSA signature verification** in
-//! `oxixml-dsig` (XML Digital Signatures). RSA verification reduces to a single modular
-//! exponentiation `s^e mod n` over 2048–4096-bit integers, so this module implements just
-//! enough big-integer arithmetic to compute that:
+//! This type exists to back the public-key arithmetic the XML security specifications need:
+//! **RSA signature verification** in `oxixml-dsig` (XML Digital Signatures), which reduces to a
+//! single modular exponentiation `s^e mod n` over 2048–4096-bit integers, and the prime-field
+//! arithmetic of the NIST curves in [`crate::ec`]. So this module implements just enough
+//! big-integer arithmetic for those:
 //!
 //! * construction from `u64` / `u128` and big-endian bytes,
 //! * ordering and the checked add / subtract / multiply operations,
-//! * schoolbook [`div_rem`](BigUint::div_rem), and
-//! * [`modpow`](BigUint::modpow) via square-and-multiply.
+//! * schoolbook [`div_rem`](BigUint::div_rem),
+//! * [`modpow`](BigUint::modpow) via square-and-multiply, and
+//! * the modular helpers [`add_mod`](BigUint::add_mod), [`sub_mod`](BigUint::sub_mod),
+//!   [`mul_mod`](BigUint::mul_mod) and [`mod_inverse`](BigUint::mod_inverse).
 //!
 //! It is deliberately **not** a general-purpose bignum library: there is no signed arithmetic,
-//! no bitwise API, no fast-multiplication (Karatsuba/FFT), and no attempt at constant-time
-//! execution. Do not use it where side-channel resistance matters — RSA *verification* uses
-//! only public values, so variable-time arithmetic is appropriate there.
+//! no fast-multiplication (Karatsuba/FFT), and no attempt at constant-time execution. Do not
+//! use it where side-channel resistance matters — RSA *verification* uses only public values,
+//! so variable-time arithmetic is appropriate there.
 //!
 //! Values are stored as little-endian [`u64`] limbs with no trailing zero limbs; the integer
 //! zero is the empty limb vector.
@@ -46,6 +49,17 @@ pub struct BigUint {
 }
 
 impl BigUint {
+    /// The largest operand width the arithmetic here is willing to work on.
+    ///
+    /// The quadratic schoolbook algorithms below stay comfortably fast for the RSA key sizes
+    /// this crate exists to serve (up to 8192 bits in practice), but their cost grows with the
+    /// square of the operand width, so an attacker who controls a key embedded in a signed or
+    /// encrypted document could otherwise buy arbitrary CPU time with a few kilobytes of
+    /// base64. [`modpow`](BigUint::modpow) and [`div_rem`](BigUint::div_rem) refuse operands
+    /// wider than this instead, and callers that accept untrusted key material should reject
+    /// oversized moduli earlier still, where a domain-specific error can be reported.
+    pub const MAX_BITS: usize = 16384;
+
     /// The value zero.
     #[inline]
     pub fn zero() -> Self {
@@ -153,9 +167,13 @@ impl BigUint {
     /// Divide by `divisor`, returning `(quotient, remainder)` such that
     /// `self == quotient * divisor + remainder` and `remainder < divisor`.
     ///
-    /// Returns [`None`] if `divisor` is zero. Uses schoolbook binary long division.
+    /// Returns [`None`] if `divisor` is zero, or if either operand is wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS). Uses schoolbook binary long division.
     pub fn div_rem(&self, divisor: &BigUint) -> Option<(BigUint, BigUint)> {
         if divisor.is_zero() {
+            return None;
+        }
+        if self.bit_len() > Self::MAX_BITS || divisor.bit_len() > Self::MAX_BITS {
             return None;
         }
         if cmp_limbs(&self.limbs, &divisor.limbs) == Ordering::Less {
@@ -166,7 +184,7 @@ impl BigUint {
         let mut remainder = Vec::<u64>::new();
         for i in (0..bits).rev() {
             shl1(&mut remainder);
-            if self.get_bit(i) {
+            if self.bit(i) {
                 if remainder.is_empty() {
                     remainder.push(1);
                 } else {
@@ -187,11 +205,18 @@ impl BigUint {
 
     /// Modular exponentiation: computes `self^exponent mod modulus`.
     ///
-    /// Returns [`None`] if `modulus` is zero. Implemented with right-to-left square-and-multiply,
+    /// Returns [`None`] if `modulus` is zero, or if any of the three operands is wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS). Implemented with right-to-left square-and-multiply,
     /// reducing modulo `modulus` (via [`div_rem`](BigUint::div_rem)) after every multiply, so
     /// intermediate values never grow beyond twice the modulus width.
     pub fn modpow(&self, exponent: &BigUint, modulus: &BigUint) -> Option<BigUint> {
         if modulus.is_zero() {
+            return None;
+        }
+        if self.bit_len() > Self::MAX_BITS
+            || exponent.bit_len() > Self::MAX_BITS
+            || modulus.bit_len() > Self::MAX_BITS
+        {
             return None;
         }
         if modulus.is_one() {
@@ -201,7 +226,7 @@ impl BigUint {
         let mut base = self.div_rem(modulus)?.1;
         let bits = exponent.bit_len();
         for i in 0..bits {
-            if exponent.get_bit(i) {
+            if exponent.bit(i) {
                 result = mul_mod(&result, &base, modulus)?;
             }
             // Avoid a redundant final squaring after consuming the top set bit.
@@ -212,7 +237,109 @@ impl BigUint {
         Some(result)
     }
 
+    /// Modular addition: computes `(self + other) mod modulus`.
+    ///
+    /// Both operands are reduced modulo `modulus` before the addition, so neither of them has
+    /// to be in range already.
+    ///
+    /// Returns [`None`] if `modulus` is zero, or if either operand or the modulus is wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS).
+    pub fn add_mod(&self, other: &BigUint, modulus: &BigUint) -> Option<BigUint> {
+        let (a, b) = self.reduced_pair(other, modulus)?;
+        // Both addends are below the modulus, so a single conditional subtraction reduces.
+        let sum = a.checked_add(&b)?;
+        Some(match sum.checked_sub(modulus) {
+            Some(reduced) => reduced,
+            None => sum,
+        })
+    }
+
+    /// Modular subtraction: computes `(self - other) mod modulus`, wrapping into `0..modulus`
+    /// instead of underflowing.
+    ///
+    /// Both operands are reduced modulo `modulus` before the subtraction, so neither of them
+    /// has to be in range already.
+    ///
+    /// Returns [`None`] if `modulus` is zero, or if either operand or the modulus is wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS).
+    pub fn sub_mod(&self, other: &BigUint, modulus: &BigUint) -> Option<BigUint> {
+        let (a, b) = self.reduced_pair(other, modulus)?;
+        match a.checked_sub(&b) {
+            Some(difference) => Some(difference),
+            // `b` is below the modulus, so borrowing one multiple of it always suffices.
+            None => a.checked_add(modulus)?.checked_sub(&b),
+        }
+    }
+
+    /// Modular multiplication: computes `(self * other) mod modulus`.
+    ///
+    /// Both operands are reduced modulo `modulus` before the multiplication, so neither of them
+    /// has to be in range already.
+    ///
+    /// Returns [`None`] if `modulus` is zero, if either operand or the modulus is wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS), or if the intermediate product would be — which is the
+    /// case for a modulus wider than half of [`MAX_BITS`](BigUint::MAX_BITS).
+    pub fn mul_mod(&self, other: &BigUint, modulus: &BigUint) -> Option<BigUint> {
+        let (a, b) = self.reduced_pair(other, modulus)?;
+        Some(a.checked_mul(&b)?.div_rem(modulus)?.1)
+    }
+
+    /// The modular multiplicative inverse of `self` modulo `modulus`.
+    ///
+    /// Returns the unique value `x` in `0..modulus` satisfying `self * x ≡ 1 (mod modulus)`,
+    /// computed with the extended Euclidean algorithm; every intermediate coefficient is kept
+    /// reduced so no signed arithmetic is needed.
+    ///
+    /// Returns [`None`] when the inverse does not exist — that is when `gcd(self, modulus) != 1`,
+    /// which includes `self ≡ 0 (mod modulus)` — when `modulus` is zero, or when an operand,
+    /// the modulus, or an intermediate product would be wider than
+    /// [`MAX_BITS`](BigUint::MAX_BITS) (the last of which happens for a modulus wider than half
+    /// of [`MAX_BITS`](BigUint::MAX_BITS)).
+    ///
+    /// Like everything else in this module the algorithm is **variable time**: both the number
+    /// of iterations and the cost of each one depend on the operands.
+    pub fn mod_inverse(&self, modulus: &BigUint) -> Option<BigUint> {
+        if modulus.is_zero() || modulus.bit_len() > Self::MAX_BITS {
+            return None;
+        }
+        // The remainder sequence of the Euclidean algorithm, alongside the Bézout coefficient
+        // of the modulus-free side; `coefficient` trails `next_coefficient` by one step.
+        let mut remainder = modulus.clone();
+        let mut next_remainder = self.div_rem(modulus)?.1;
+        let mut coefficient = BigUint::zero();
+        let mut next_coefficient = BigUint::one().div_rem(modulus)?.1;
+        while !next_remainder.is_zero() {
+            let (quotient, rest) = remainder.div_rem(&next_remainder)?;
+            let product = mul_mod(&quotient, &next_coefficient, modulus)?;
+            let updated = match coefficient.checked_sub(&product) {
+                Some(difference) => difference,
+                None => coefficient.checked_add(modulus)?.checked_sub(&product)?,
+            };
+            remainder = next_remainder;
+            next_remainder = rest;
+            coefficient = next_coefficient;
+            next_coefficient = updated;
+        }
+        // The last non-zero remainder is `gcd(self, modulus)`; an inverse exists only if it is 1.
+        if remainder.is_one() {
+            Some(coefficient)
+        } else {
+            None
+        }
+    }
+
     // --- private helpers -------------------------------------------------------------------
+
+    /// Reduce `self` and `other` modulo `modulus`, rejecting a zero or oversized modulus.
+    ///
+    /// [`div_rem`](BigUint::div_rem) already rejects oversized operands, so this is the single
+    /// gate every modular operation above needs.
+    fn reduced_pair(&self, other: &BigUint, modulus: &BigUint) -> Option<(BigUint, BigUint)> {
+        if modulus.is_zero() || modulus.bit_len() > Self::MAX_BITS {
+            return None;
+        }
+        Some((self.div_rem(modulus)?.1, other.div_rem(modulus)?.1))
+    }
 
     /// Build from raw limbs and normalize.
     fn from_limbs(mut limbs: Vec<u64>) -> Self {
@@ -237,15 +364,23 @@ impl BigUint {
     }
 
     /// Number of significant bits (0 for zero).
-    fn bit_len(&self) -> usize {
+    ///
+    /// Callers accepting untrusted key material use this to reject an oversized modulus or
+    /// exponent before any arithmetic runs; see [`MAX_BITS`](BigUint::MAX_BITS).
+    #[must_use]
+    pub fn bit_len(&self) -> usize {
         match self.limbs.last() {
             None => 0,
             Some(&top) => self.limbs.len() * 64 - top.leading_zeros() as usize,
         }
     }
 
-    /// The bit at position `index` (0 = least significant).
-    fn get_bit(&self, index: usize) -> bool {
+    /// The bit at position `index`, counting from 0 at the least significant end.
+    ///
+    /// Positions at or above [`bit_len`](BigUint::bit_len) read as `false`, so the caller may
+    /// walk a fixed number of bits without a bounds check of its own.
+    #[must_use]
+    pub fn bit(&self, index: usize) -> bool {
         match self.limbs.get(index / 64) {
             Some(&limb) => (limb >> (index % 64)) & 1 == 1,
             None => false,
@@ -601,6 +736,127 @@ mod tests {
             let want = modpow_u128(u128::from(base), u128::from(exp), u128::from(modulus));
             assert_eq!(got, BigUint::from_u128(want));
         }
+    }
+
+    #[test]
+    fn bit_accessor() {
+        let value = BigUint::from_u128(0b1011 << 100);
+        assert!(value.bit(100));
+        assert!(value.bit(101));
+        assert!(!value.bit(102));
+        assert!(value.bit(103));
+        // Everything at or above the bit length reads as zero, without a bounds check.
+        assert!(!value.bit(104));
+        assert!(!value.bit(100_000));
+        assert!(!BigUint::zero().bit(0));
+    }
+
+    #[test]
+    fn modular_helpers_small() {
+        let m = BigUint::from_u64(97);
+        let a = BigUint::from_u64(90);
+        let b = BigUint::from_u64(20);
+        assert_eq!(a.add_mod(&b, &m), Some(BigUint::from_u64(13)));
+        assert_eq!(a.sub_mod(&b, &m), Some(BigUint::from_u64(70)));
+        assert_eq!(b.sub_mod(&a, &m), Some(BigUint::from_u64(27)));
+        // 90 * 20 = 1800 = 18 * 97 + 54.
+        assert_eq!(a.mul_mod(&b, &m), Some(BigUint::from_u64(54)));
+
+        // Operands out of range are reduced first.
+        let large = BigUint::from_u64(97 * 3 + 5);
+        assert_eq!(
+            large.add_mod(&BigUint::zero(), &m),
+            Some(BigUint::from_u64(5))
+        );
+
+        // A zero modulus is rejected everywhere.
+        assert_eq!(a.add_mod(&b, &BigUint::zero()), None);
+        assert_eq!(a.sub_mod(&b, &BigUint::zero()), None);
+        assert_eq!(a.mul_mod(&b, &BigUint::zero()), None);
+        assert_eq!(a.mod_inverse(&BigUint::zero()), None);
+    }
+
+    #[test]
+    fn modular_helpers_match_u128() {
+        let mut rng = SplitMix64::new(0x00C0_FFEE_0BAD_CAFE);
+        for _ in 0..5_000 {
+            // 32-bit operands keep every product well within `u128`.
+            let a = rng.next_u64() >> 32;
+            let b = rng.next_u64() >> 32;
+            let m = (rng.next_u64() >> 32) | 1;
+            let (big_a, big_b, big_m) = (
+                BigUint::from_u64(a),
+                BigUint::from_u64(b),
+                BigUint::from_u64(m),
+            );
+            let (wide_a, wide_b, wide_m) = (u128::from(a), u128::from(b), u128::from(m));
+
+            assert_eq!(
+                big_a.add_mod(&big_b, &big_m),
+                Some(BigUint::from_u128((wide_a + wide_b) % wide_m))
+            );
+            assert_eq!(
+                big_a.sub_mod(&big_b, &big_m),
+                Some(BigUint::from_u128(
+                    (wide_a % wide_m + wide_m - wide_b % wide_m) % wide_m
+                ))
+            );
+            assert_eq!(
+                big_a.mul_mod(&big_b, &big_m),
+                Some(BigUint::from_u128(wide_a * wide_b % wide_m))
+            );
+        }
+    }
+
+    #[test]
+    fn mod_inverse_edge_cases() {
+        // 3 * 5 = 15 = 1 (mod 7).
+        assert_eq!(
+            BigUint::from_u64(3).mod_inverse(&BigUint::from_u64(7)),
+            Some(BigUint::from_u64(5))
+        );
+        // Zero is never invertible.
+        assert_eq!(BigUint::zero().mod_inverse(&BigUint::from_u64(7)), None);
+        // Nor is a value sharing a factor with the modulus.
+        assert_eq!(
+            BigUint::from_u64(2).mod_inverse(&BigUint::from_u64(4)),
+            None
+        );
+        // Modulo one every value is congruent to zero, which is its own inverse.
+        assert_eq!(
+            BigUint::from_u64(5).mod_inverse(&BigUint::one()),
+            Some(BigUint::zero())
+        );
+    }
+
+    #[test]
+    fn mod_inverse_round_trips() {
+        let modulus = BigUint::from_u64(1_000_000_007);
+        let mut rng = SplitMix64::new(0x1357_9BDF_2468_ACE0);
+        for _ in 0..2_000 {
+            let value = BigUint::from_u64(rng.next_u64() >> 24);
+            let inverse = value
+                .mod_inverse(&modulus)
+                .expect("the modulus is prime and the value is never a multiple of it");
+            assert_eq!(
+                value.mul_mod(&inverse, &modulus),
+                Some(BigUint::one()),
+                "inverse of {value:?} is wrong"
+            );
+        }
+    }
+
+    #[test]
+    fn modular_helpers_reject_oversized_operands() {
+        // One bit past `MAX_BITS`, built from bytes so no arithmetic runs first.
+        let huge = BigUint::from_be_bytes(&vec![0xFF; BigUint::MAX_BITS / 8 + 1]);
+        assert!(huge.bit_len() > BigUint::MAX_BITS);
+        let small = BigUint::from_u64(7);
+        assert_eq!(huge.add_mod(&small, &small), None);
+        assert_eq!(huge.sub_mod(&small, &small), None);
+        assert_eq!(huge.mul_mod(&small, &small), None);
+        assert_eq!(huge.mod_inverse(&small), None);
+        assert_eq!(small.mod_inverse(&huge), None);
     }
 
     // A real RSA-2048 verification vector generated with OpenSSL/PyCA:

@@ -38,8 +38,13 @@ pub trait DeclHandler {
     }
 
     /// Called for an internal general entity declaration
-    /// (`<!ENTITY name "value">`). `value` is the raw, unexpanded replacement
-    /// text.
+    /// (`<!ENTITY name "value">`). `value` is the *literal entity value* of
+    /// [XML 1.0 §4.5](https://www.w3.org/TR/xml/#intern-replacement) — the
+    /// quoted string exactly as it is written, with its character and general
+    /// entity references intact — so that a handler can reproduce the
+    /// declaration verbatim. The parser resolves those references itself
+    /// wherever the entity is used, and reports the result through
+    /// [`ContentHandler::characters`](crate::ContentHandler::characters).
     fn internal_entity_decl(&mut self, _name: &str, _value: &str) -> Result<(), SaxError> {
         Ok(())
     }

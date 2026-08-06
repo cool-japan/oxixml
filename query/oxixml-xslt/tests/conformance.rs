@@ -11,9 +11,11 @@
 //! ```
 //!
 //! Test sets covering the documented gaps — streaming, packaging, schema-awareness,
-//! higher-order functions, `xsl:evaluate`, `xsl:merge`, `xsl:try` — are excluded by the
-//! allowlist below rather than being counted as failures, and individual cases whose
-//! `<dependencies>` name an unimplemented feature are skipped in the same way.
+//! higher-order functions, `xsl:evaluate`, `xsl:merge` — are excluded by the allowlist below
+//! rather than being counted as failures, and individual cases whose `<dependencies>` name an
+//! unimplemented feature are skipped in the same way. The `try` set is excluded for a different
+//! reason, recorded with the allowlist: the instruction is implemented, but most of its cases
+//! declare an `<environment>` this harness does not load.
 
 mod support;
 
@@ -34,10 +36,13 @@ use support::{Outcome, Tally, canonical, child_elements, find_child, suite_dir, 
 ///   `accept`, `expose`, `override`, `package-version`), schema-awareness (`import-schema`,
 ///   `validation`, `strip-type-annotations`, `notation`), higher-order functions
 ///   (`higher-order-functions`, `function-lookup`, `type-functions`), `xsl:evaluate`,
-///   `xsl:merge`, `xsl:try`, accumulators, and the JSON functions (`xml-to-json`,
-///   `json-to-xml`, `transform`, `load-xquery-module`);
+///   `xsl:merge`, accumulators, and the JSON functions (`xml-to-json`, `json-to-xml`,
+///   `transform`, `load-xquery-module`);
 /// * or a case in it does not terminate in this processor: `unicode-90` and
-///   `normalize-unicode`, both of which drive Unicode normalization.
+///   `normalize-unicode`, both of which drive Unicode normalization;
+/// * or measuring it needs harness work rather than processor work: the `try` set, whose
+///   instruction — `xsl:try`/`xsl:catch` with the `err:` variables — is implemented and runs,
+///   but whose cases mostly name an `<environment>` this harness does not load.
 ///
 /// Everything else is measured, including the areas an earlier and much narrower allowlist left
 /// out — types, axes, the regular-expression sets, and most of the function library — several of
@@ -201,12 +206,15 @@ const UNSUPPORTED_FEATURES: &[&str] = &[
     "serialization",
 ];
 
+/// The stack the harness thread runs on, which every transformation it drives is told about.
+const HARNESS_STACK: usize = 256 * 1024 * 1024;
+
 #[test]
 fn xslt30_test_suite() {
     // A stylesheet in the suite may recurse deeply on purpose, so the harness runs on a thread
     // with room for it rather than on the default test stack.
     let handle = std::thread::Builder::new()
-        .stack_size(256 * 1024 * 1024)
+        .stack_size(HARNESS_STACK)
         .spawn(run_suite)
         .expect("the harness thread starts");
     handle.join().expect("the harness thread finishes");
@@ -288,7 +296,7 @@ fn run_suite() {
     }
 
     // A regression guard, not a conformance claim: the measured rate at the time of writing is
-    // 82.9% overall (4 160 of 5 017 judged, 4 080 skipped) across the 121 test sets the
+    // 86.3% overall (4 298 of 4 979 judged, 4 118 skipped) across the 119 test sets the
     // allowlist names. The figure is *lower* than the 90.3% an earlier, much narrower
     // allowlist reported, because that allowlist left out most of the type, axis and function
     // sets — several of which this processor scores poorly on. Each threshold sits just under
@@ -312,7 +320,7 @@ fn run_suite() {
         ("iterate", 89.0),
         ("mode", 89.5),
         ("match", 90.5),
-        ("output", 89.0),
+        ("output", 93.0),
         ("number", 94.5),
         ("for-each-group", 86.0),
         ("variable", 95.5),
@@ -511,8 +519,12 @@ fn run_case(
     };
 
     // A handful of cases in the suite are deliberately exponential without memoization; a
-    // budget turns those into skips instead of a hung run.
-    let mut parameters = Parameters::new().with_step_limit(4_000_000);
+    // budget turns those into skips instead of a hung run. The stack the harness thread was
+    // spawned with is declared too, since suite stylesheets recurse a thousand levels on
+    // purpose and the engine otherwise assumes an ordinary thread's 2 MiB.
+    let mut parameters = Parameters::new()
+        .with_step_limit(4_000_000)
+        .with_stack_size(HARNESS_STACK);
     for (name, select) in &environment.params {
         parameters = parameters.with_parameter(name.clone(), literal_value(select));
     }
@@ -731,6 +743,10 @@ fn check_one(
             "expected the error {}, but the transformation succeeded",
             attribute(assertion, "code").unwrap_or_default()
         )),
+        "assert-serialization-error" => Outcome::Failed(format!(
+            "expected the serialization error {}, but the result serialized",
+            attribute(assertion, "code").unwrap_or_default()
+        )),
         _ => Outcome::Skipped,
     }
 }
@@ -768,7 +784,9 @@ fn evaluate_assertion(assertion: &NodeRef, root: &NodeRef) -> Outcome {
 fn check_error(assertion: &NodeRef, code: &str) -> Outcome {
     fn expects(assertion: &NodeRef, code: &str) -> Option<bool> {
         match local_name(assertion).as_str() {
-            "error" => {
+            // A serialization error is raised by the same machinery and reported under the same
+            // code, so the two assertions are judged alike.
+            "error" | "assert-serialization-error" => {
                 let wanted = attribute(assertion, "code").unwrap_or_default();
                 // A bare name in the catalog means the standard `err:` namespace, which
                 // `error_name` also writes bare.
@@ -792,7 +810,9 @@ fn check_error(assertion: &NodeRef, code: &str) -> Outcome {
     };
     fn wanted(assertion: &NodeRef, out: &mut Vec<String>) {
         match local_name(assertion).as_str() {
-            "error" => out.push(attribute(assertion, "code").unwrap_or_default()),
+            "error" | "assert-serialization-error" => {
+                out.push(attribute(assertion, "code").unwrap_or_default());
+            }
             "all-of" | "any-of" => {
                 for child in child_elements(assertion) {
                     wanted(&child, out);

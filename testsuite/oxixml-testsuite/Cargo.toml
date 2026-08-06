@@ -57,8 +57,11 @@ oxixml-xpath = { workspace = true }
 oxixml-xquery = { workspace = true }
 # XSLT 3.0 processor (xslt30-test).
 oxixml-xslt = { workspace = true }
-# `serialization-matches` assertions in the XSLT 3.0 catalogue.
+# `serialization-matches` assertions in the QT3 and XSLT 3.0 catalogues.
 oxixml-regex = { workspace = true }
+# XInclude 1.0 processing for the one xslt30-test source document that asks for it
+# (`<source role="." xinclude="true"/>`).
+oxixml-xinclude = { workspace = true }
 # RELAX NG (jing-trang spectest/compacttest).
 oxixml-relaxng = { workspace = true }
 # Schematron (ISO-namespace reference-suite compile smoke test).

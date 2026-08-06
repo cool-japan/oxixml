@@ -8,7 +8,10 @@
 //! * a relative `order by … collation` URI must still resolve against the static base URI, and
 //!   cyclic module imports must keep compiling (XQuery 3.0 erratum E8);
 //! * the recursive-descent parser had no nesting-depth guard, so deeply nested parentheses
-//!   aborted the process with a stack overflow.
+//!   aborted the process with a stack overflow;
+//! * loading a chain of imported library modules recursed on the native stack and rescanned the
+//!   modules already loaded once per import, so a few hundred of them aborted the process;
+//! * a runaway recursive function outran the thread's stack well below the nesting limit.
 
 use oxixml_xquery::{
     DynamicQueryContext, InMemoryModules, StaticQueryContext, XQuery, XQueryErrorCode, XQueryResult,
@@ -249,4 +252,154 @@ fn group_by_reads_a_floating_date_time_key_in_the_context_implicit_timezone() ->
         "`group by` must use the context's implicit timezone, not hardcode UTC"
     );
     Ok(())
+}
+
+// --- long import chains ----------------------------------------------------------------------
+
+/// Runs `body` on a thread with the stack `std::thread::spawn` gives by default, which is what a
+/// thread pool or an async executor's worker hands a library.
+fn on_an_ordinary_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 'static) -> T {
+    std::thread::Builder::new()
+        .stack_size(oxixml_xquery::DEFAULT_STACK_SIZE)
+        .spawn(body)
+        .expect("the helper thread starts")
+        .join()
+        .expect("the helper thread finishes")
+}
+
+/// A library built out of modules that each import the next is an ordinary shape, and nothing
+/// bounds how long the chain may be — so loading one must cost neither a native stack frame per
+/// module nor a rescan of everything loaded so far. Two thousand of them load on an ordinary
+/// thread's stack, and quickly enough that the cost is plainly not quadratic.
+#[test]
+fn a_long_import_chain_loads_without_recursing() {
+    let (result, elapsed) = on_an_ordinary_thread(|| {
+        const LENGTH: usize = 2_000;
+        let mut library = InMemoryModules::new();
+        for index in 0..LENGTH {
+            let namespace = format!("urn:chain:{index}");
+            let import = if index + 1 == LENGTH {
+                String::new()
+            } else {
+                format!("import module namespace next = 'urn:chain:{}';", index + 1)
+            };
+            let source = format!(
+                "module namespace m{index} = '{namespace}'; {import} \
+                 declare function m{index}:value() {{ {index} }};"
+            );
+            library = library.with_module(namespace, source);
+        }
+        let context = StaticQueryContext::new().with_module_resolver(Arc::new(library));
+        let started = std::time::Instant::now();
+        let compiled = XQuery::compile(
+            "import module namespace m = 'urn:chain:0'; m:value()",
+            context,
+        )
+        .map(|compiled| compiled.execute_to_string(&DynamicQueryContext::new()));
+        (compiled, started.elapsed())
+    });
+    let text = result
+        .expect("a two-thousand-module chain compiles")
+        .expect("and runs");
+    assert_eq!(text, "0");
+    assert!(
+        elapsed < std::time::Duration::from_secs(30),
+        "loading the chain took {elapsed:?}"
+    );
+}
+
+// --- the native stack under recursive function calls -------------------------------------------
+
+/// A runaway recursive function must report `XPDY0130` rather than run the thread out of stack:
+/// exhausting it aborts the process, which neither the caller nor a `try`/`catch` can intercept.
+#[test]
+fn recursive_function_calls_stop_before_the_stack_does() {
+    let code = on_an_ordinary_thread(|| {
+        let query = "declare function local:f($n as xs:integer) as xs:integer { \
+                       if ($n le 0) then 0 else local:f($n - 1) + 1 \
+                     }; local:f(100000)";
+        XQuery::compile_default(query)
+            .expect("the query compiles")
+            .execute_to_string(&DynamicQueryContext::new())
+            .err()
+            .and_then(|error| error.code())
+    });
+    assert_eq!(code, Some(XQueryErrorCode::Xpdy0130));
+}
+
+/// The same query on a thread with room for it, declared, runs to completion — the ceiling is a
+/// property of the thread, and the caller is the only one who knows what it is. The depth stays
+/// modest because each call also nests several levels of *expression*, which
+/// [`oxixml_xpath`] guards separately and which reports `XPDY0130` of its own.
+#[test]
+fn a_declared_stack_carries_the_recursion_the_thread_can_hold() {
+    let depth = 100;
+    let text = std::thread::Builder::new()
+        .stack_size(64 * 1024 * 1024)
+        .spawn(move || {
+            let query = format!(
+                "declare function local:f($n as xs:integer) as xs:integer {{ \
+                   if ($n le 0) then 0 else local:f($n - 1) + 1 \
+                 }}; local:f({depth})"
+            );
+            let context = DynamicQueryContext::new().with_stack_size(64 * 1024 * 1024);
+            XQuery::compile_default(&query)
+                .expect("the query compiles")
+                .execute_to_string(&context)
+        })
+        .expect("the helper thread starts")
+        .join()
+        .expect("the helper thread finishes")
+        .expect("the declared stack carries the recursion");
+    assert_eq!(text, depth.to_string());
+}
+
+/// A declared function is reached through [`oxixml_fn`]'s registry, so the depth it may recurse
+/// to is that library's budget rather than this engine's — and a stack declared on the query's
+/// dynamic context has to raise both. QT3's `numberformat121` and `numberformat122` recurse five
+/// thousand calls deep through `local:timesTenToThe`, which no ceiling admits by default.
+#[test]
+fn a_declared_stack_carries_a_recursive_declared_function() {
+    const PROLOG: &str = "declare function local:times-ten-to-the($n as xs:decimal, \
+                          $exp as xs:integer) as xs:decimal { \
+                            if ($exp eq 0) then $n \
+                            else if ($exp gt 0) \
+                              then ($n * 10) => local:times-ten-to-the($exp - 1) \
+                              else ($n div 10) => local:times-ten-to-the($exp + 1) \
+                          }; ";
+    // `FOAR0002` is a numeric-overflow code of the function library rather than of XQuery, so it
+    // is matched by name; `XPDY0130` is this crate's own.
+    let run = |stack: usize, exponent: i32, picture: &str| -> Result<String, String> {
+        let query = format!(
+            "{PROLOG} fn:format-number(1 => local:times-ten-to-the({exponent}), '{picture}')"
+        );
+        std::thread::Builder::new()
+            .stack_size(stack)
+            .spawn(move || {
+                let context = DynamicQueryContext::new().with_stack_size(stack);
+                XQuery::compile_default(&query)
+                    .expect("the query compiles")
+                    .execute_to_string(&context)
+                    .map_err(|error| error.name().local_name().to_owned())
+            })
+            .expect("the helper thread starts")
+            .join()
+            .expect("the helper thread finishes")
+    };
+    // `numberformat121`: five thousand calls, then an exponent no double can hold. The catalogue
+    // admits either the formatted value or `FOAR0002`; what it never admits is stopping short.
+    assert_eq!(
+        run(512 * 1024 * 1024, 5_000, "9.9999e9999"),
+        Err("FOAR0002".to_owned())
+    );
+    // `numberformat122`: the same recursion downwards, which underflows to zero.
+    assert_eq!(
+        run(512 * 1024 * 1024, -5_000, "0.0000e0001"),
+        Ok("0.0000e0000".to_owned())
+    );
+    // Undeclared, the default budget still bounds the same recursion tightly.
+    assert_eq!(
+        run(oxixml_xquery::DEFAULT_STACK_SIZE, 5_000, "9.9999e9999"),
+        Err("XPDY0130".to_owned())
+    );
 }

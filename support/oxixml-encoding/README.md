@@ -12,7 +12,7 @@ heuristic for `<?xml ... encoding="..."?>` prologues.
 
 ```toml
 [dependencies]
-oxixml-encoding = "0.1.0"
+oxixml-encoding = "0.1.1"
 ```
 
 ## Usage
@@ -41,9 +41,14 @@ assert_eq!(out, "héllo");
 
 `UTF-8`, `UTF-16` (both byte orders), `ISO-8859-1`/`windows-1252`, `US-ASCII`, the rest of the
 WHATWG Encoding Standard's legacy single-byte encodings (the full `ISO-8859-*`, `windows-125x`,
-`KOI8-*`, `IBM866`, `macintosh`, `x-mac-cyrillic` families), and the three legacy Japanese
-multi-byte encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`) prioritized for COOLJAPAN. `UTF-32` and
-`EBCDIC` prologues are recognized by `sniff_xml_encoding` but are out of scope for decoding.
+`KOI8-*`, `IBM866`, `macintosh`, `x-mac-cyrillic` families), the three legacy Japanese multi-byte
+encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`), and the legacy CJK multi-byte encodings (`GBK`,
+`gb18030`, `Big5`, `EUC-KR`) prioritized for COOLJAPAN. `gb18030`'s encoder is total over Unicode:
+every scalar value except the single documented exception, `U+E5E5`, has a representation (this
+does not imply every character round-trips through encode-then-decode -- 18 Private Use Area code
+points are deliberately encoded to a fixed legacy byte pair for GB18030-2005 compatibility; see
+`oxixml_encoding`'s own rustdoc for the full list). `UTF-32` and `EBCDIC` prologues are recognized
+by `sniff_xml_encoding` but are out of scope for decoding.
 
 ## What it replaces
 
@@ -55,8 +60,9 @@ does not provide.
 
 Every supported encoding is round-tripped through a "chunk-boundary torture test" — encode, then
 feed the bytes back through an incremental decoder one, two, and three bytes at a time — and the
-three Japanese multi-byte encodings have dedicated coverage for their lead/trail byte error ranges
-and escape-sequence state machine.
+multi-byte encodings have dedicated coverage for their lead/trail byte error ranges, GBK/gb18030's
+2-/4-byte state machine, Big5's two-code-point decode outputs, and ISO-2022-JP's escape-sequence
+state machine.
 
 ## License
 

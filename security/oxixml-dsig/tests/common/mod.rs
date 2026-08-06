@@ -44,6 +44,35 @@ pub fn xml_files(directory: &Path) -> Vec<PathBuf> {
     found
 }
 
+/// Decodes a hexadecimal string, ignoring ASCII whitespace.
+///
+/// The published key and signature vectors these tests use are all printed in
+/// hexadecimal, so they are transcribed that way rather than converted, which
+/// would make them impossible to check against their source.
+pub fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u32> = text
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .map(|character| {
+            character
+                .to_digit(16)
+                .expect("the transcribed vector is hexadecimal")
+        })
+        .collect();
+    assert!(
+        digits.len() % 2 == 0,
+        "a hexadecimal vector has an even number of digits"
+    );
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let high = pair.first().copied().unwrap_or(0);
+            let low = pair.get(1).copied().unwrap_or(0);
+            u8::try_from((high << 4) | low).unwrap_or(0)
+        })
+        .collect()
+}
+
 /// Parses a document, panicking with the parser's message on failure.
 pub fn parse(xml: &str) -> Document {
     build::parse_str(xml).expect("the test input is well-formed XML")

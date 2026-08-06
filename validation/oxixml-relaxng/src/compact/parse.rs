@@ -81,6 +81,27 @@ impl Env {
     }
 }
 
+/// The greatest depth of nested patterns, `div`/`include` grammar content, parenthesised name
+/// classes or nested annotation elements this parser will follow before reporting a
+/// [`SchemaError`] instead of exhausting the native call stack.
+///
+/// The compact syntax's grammar has no bound of its own on any of these — parentheses,
+/// `element`/`attribute`/`mixed`/`list`/`grammar` bodies and datatype `except` clauses all
+/// recurse back into a pattern; `div` and `include` bodies recurse back into grammar content;
+/// name classes recurse through their own parentheses; and `[ … ]` annotations can nest inside
+/// one another. Hostile input exploiting any of these (`((((…))))` tens of thousands of
+/// parentheses deep, or the equivalent with `div { div { … } } }`) would otherwise crash the
+/// process rather than fail to parse. No legitimate schema comes remotely close to this depth.
+///
+/// This mirrors the size of the workspace's other expression-grammar recursive-descent parsers
+/// rather than the larger ceiling used for pure data-structure nesting (element trees, DOM
+/// trees and the like): each level of *this* grammar's mutual recursion passes through several
+/// stack frames carrying owned `String`/`Element` data, which costs measurably more native
+/// stack per level than a plain tree walk. A cap sized for the cheaper case would not
+/// consistently prevent a stack overflow on a reduced-size stack (a worker thread, for
+/// instance, rather than a generously sized main thread).
+const MAX_PARSE_NESTING_DEPTH: usize = 64;
+
 /// Parses a compact-syntax schema into the RELAX NG data model.
 pub(super) fn parse(source: &str, base: Option<&str>) -> Result<Element, SchemaError> {
     let tokens = tokenize(source)?;
@@ -90,6 +111,7 @@ pub(super) fn parse(source: &str, base: Option<&str>) -> Result<Element, SchemaE
         env: Env::initial(),
         context: Context::new(base.map(Rc::from), Rc::new(NamespaceMap::initial())),
         base: base.map(Rc::from),
+        depth: 0,
     };
     parser.top_level()
 }
@@ -100,6 +122,10 @@ struct Parser {
     env: Env,
     context: Context,
     base: Option<Rc<str>>,
+    /// How many of the mutually-recursive production families below are currently nested
+    /// inside one another, checked against [`MAX_PARSE_NESTING_DEPTH`] by
+    /// [`guard_depth`](Self::guard_depth).
+    depth: usize,
 }
 
 impl Parser {
@@ -162,6 +188,35 @@ impl Parser {
         Element::new(name, self.context.clone(), self.position())
     }
 
+    /// Runs `body` — a call into one of this parser's four recursively-nestable productions
+    /// ([`primary`](Self::primary), [`component`](Self::component),
+    /// [`name_class_item`](Self::name_class_item) or
+    /// [`annotation_element`](Self::annotation_element)) — with the shared nesting-depth
+    /// counter raised by one for its duration, restoring it again once `body` returns
+    /// (successfully or not) so that unrelated constructs later in the document are never
+    /// charged for depth a sibling subtree already unwound.
+    ///
+    /// Every mutually-recursive production family in this grammar funnels its recursive step
+    /// through one of those four call sites, so bounding depth there — rather than at every
+    /// intermediate production — bounds every path a hostile document could use to exhaust the
+    /// native call stack.
+    fn guard_depth<T>(
+        &mut self,
+        body: impl FnOnce(&mut Self) -> Result<T, SchemaError>,
+    ) -> Result<T, SchemaError> {
+        self.depth += 1;
+        if self.depth > MAX_PARSE_NESTING_DEPTH {
+            self.depth -= 1;
+            return self.error(format!(
+                "the schema nests patterns, grammar content, name classes or annotations more \
+                 than {MAX_PARSE_NESTING_DEPTH} levels deep"
+            ));
+        }
+        let result = body(self);
+        self.depth -= 1;
+        result
+    }
+
     // -----------------------------------------------------------------------
     // Annotations, which are parsed and discarded
     // -----------------------------------------------------------------------
@@ -216,7 +271,14 @@ impl Parser {
     /// `annotationElement ::= foreignElementName annotationAttributesContent`,
     /// and the `nestedAnnotationElement` production, which differs only in that
     /// its name may be in the RELAX NG namespace.
+    /// Recurses into [`annotation_attributes_content`](Self::annotation_attributes_content),
+    /// which calls back into this function for a nested annotation element, so this is the
+    /// annotation family's guarded call site — see [`guard_depth`](Self::guard_depth).
     fn annotation_element(&mut self, nested: bool) -> Result<(), SchemaError> {
+        self.guard_depth(|parser| parser.annotation_element_at_depth(nested))
+    }
+
+    fn annotation_element_at_depth(&mut self, nested: bool) -> Result<(), SchemaError> {
         match self.bump() {
             Token::Ident(_) | Token::Keyword(_) => {}
             Token::CName(prefix, _) => {
@@ -500,7 +562,14 @@ impl Parser {
         }
     }
 
+    /// `member ::= …`. Recurses into [`grammar_content`](Self::grammar_content) for `div` and
+    /// `include` bodies, so this is one of the two call sites guarded against pathological
+    /// nesting — see [`guard_depth`](Self::guard_depth).
     fn component(&mut self) -> Result<Element, SchemaError> {
+        self.guard_depth(Self::component_at_depth)
+    }
+
+    fn component_at_depth(&mut self) -> Result<Element, SchemaError> {
         if self.is_keyword("start") {
             let mut start = self.element("start");
             let _ = self.bump();
@@ -667,7 +736,15 @@ impl Parser {
         wrapper
     }
 
+    /// Recurses into [`pattern`](Self::pattern) (parens, `element`/`attribute`/`mixed`/`list`
+    /// bodies), [`grammar_content`](Self::grammar_content) (`grammar` bodies) and itself
+    /// (datatype `except` clauses), so this is the other call site guarded against
+    /// pathological nesting — see [`guard_depth`](Self::guard_depth).
     fn primary(&mut self) -> Result<Element, SchemaError> {
+        self.guard_depth(Self::primary_at_depth)
+    }
+
+    fn primary_at_depth(&mut self) -> Result<Element, SchemaError> {
         match self.peek().clone() {
             Token::Keyword(keyword) => match keyword.as_str() {
                 "element" | "attribute" => {
@@ -814,7 +891,15 @@ impl Parser {
         Ok(choice)
     }
 
+    /// Recurses into [`name_class`](Self::name_class) (parens) and
+    /// [`except_name_class`](Self::except_name_class) (which itself calls back into this
+    /// function), so this is the name-class family's guarded call site — see
+    /// [`guard_depth`](Self::guard_depth).
     fn name_class_item(&mut self, is_element: bool) -> Result<Element, SchemaError> {
+        self.guard_depth(|parser| parser.name_class_item_at_depth(is_element))
+    }
+
+    fn name_class_item_at_depth(&mut self, is_element: bool) -> Result<Element, SchemaError> {
         self.lead_annotations()?;
         let class = match self.peek().clone() {
             Token::Star => {

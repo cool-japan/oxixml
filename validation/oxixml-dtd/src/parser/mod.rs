@@ -20,7 +20,7 @@
 
 mod content;
 
-pub use content::MAX_CONTENT_MODEL_DEPTH;
+pub use content::{MAX_CONTENT_MODEL_DEPTH, MAX_CONTENT_MODEL_POSITIONS};
 mod scanner;
 mod subset;
 
@@ -105,9 +105,25 @@ impl DtdParser {
     }
 
     /// How much of the expansion budget the last parse consumed.
+    ///
+    /// [`DocumentValidator`](crate::DocumentValidator) shares this same running total with the
+    /// content it validates after the DTD is read — it seeds its own expansion budget from this
+    /// value and writes the further cost of validating a document's content back into it once
+    /// finished — so a parser driven through [`DocumentValidator`](crate::DocumentValidator)
+    /// reports the combined DTD-and-content total here, not just the DTD-phase share.
     #[must_use]
     pub fn budget(&self) -> Budget {
         self.budget
+    }
+
+    /// Overwrites the expansion budget, keeping the configured [`limits`](Self::limits).
+    ///
+    /// Used by [`DocumentValidator`](crate::DocumentValidator) to write the cost of validating a
+    /// document's content back into this parser's own running total, so that the two phases
+    /// share one genuinely combined budget rather than each silently getting its own full
+    /// allowance.
+    pub(crate) fn set_budget(&mut self, budget: Budget) {
+        self.budget = budget;
     }
 
     /// The installed resolver, for callers that must fetch external entities

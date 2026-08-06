@@ -223,7 +223,20 @@ impl TreeBuilder<'_> {
     }
 
     /// Inserts an element in any namespace and pushes it onto the stack of open
-    /// elements.
+    /// elements, unless [`ParseOptions::max_depth`](crate::ParseOptions::max_depth)
+    /// has already been reached.
+    ///
+    /// This is the single point every element insertion funnels through
+    /// (directly, or via [`TreeBuilder::insert_html_element`]), so it is
+    /// where the depth ceiling is enforced: every tree construction algorithm
+    /// that walks [`TreeBuilder::open`] from the top down (matching an end
+    /// tag, the six element scopes, the adoption agency algorithm) is thereby
+    /// bounded by the same ceiling, without needing a check of its own. The
+    /// element is still created and inserted into the document either way —
+    /// only whether it becomes *tracked as open* depends on the depth check —
+    /// so content past the ceiling is not lost, it is simply no longer
+    /// distinguished from a sibling of whatever was current when the ceiling
+    /// was first reached.
     pub(crate) fn insert_element(
         &mut self,
         tag: &Tag,
@@ -237,8 +250,13 @@ impl TreeBuilder<'_> {
             let content = self.document.create_document_fragment();
             self.template_contents.push((element, content));
         }
-        self.open
-            .push(OpenElement::new(element, namespace, tag.name.clone()));
+        if self.open.len() < self.max_depth {
+            self.open
+                .push(OpenElement::new(element, namespace, tag.name.clone()));
+        } else if !self.max_depth_exceeded {
+            self.max_depth_exceeded = true;
+            self.error(codes::MAX_DEPTH_EXCEEDED);
+        }
         element
     }
 
@@ -283,7 +301,15 @@ impl TreeBuilder<'_> {
                     .unwrap_or_default()
                     .to_owned();
                 existing.push_str(&clean);
-                let _ = self.document.set_node_value(previous, existing);
+                let result = self.document.set_node_value(previous, existing);
+                debug_assert!(
+                    result.is_ok(),
+                    "`previous` was just confirmed to be a Text node above, which always \
+                     accepts a node value, and `existing` is that node's own already-XML-safe \
+                     value with `clean` appended -- `clean` already passed through \
+                     dom::character_data, so the concatenation is still made only of characters \
+                     the XML Char production allows: {result:?}"
+                );
                 return;
             }
         }

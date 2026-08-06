@@ -79,6 +79,8 @@ xquery_error_codes! {
     Xpst0008 => "XPST0008", static;
     /// `XPTY0018` — the last step of a path expression yields both nodes and non-nodes.
     Xpty0018 => "XPTY0018", dynamic;
+    /// `XPTY0019` — a step of a path expression is applied to something that is not a node.
+    Xpty0019 => "XPTY0019", dynamic;
     /// `XPST0017` — the expanded name and arity do not match a known function.
     Xpst0017 => "XPST0017", static;
     /// `XPST0081` — a namespace prefix used in the query is not bound.
@@ -239,6 +241,8 @@ xquery_error_codes! {
     Xqst0125 => "XQST0125", static;
     /// `XQST0113` — a library module's context item declaration supplies a value.
     Xqst0113 => "XQST0113", static;
+    /// `XQST0134` — the namespace axis is not supported in XQuery.
+    Xqst0134 => "XQST0134", static;
     /// `FOER0000` — the unidentified error `fn:error` raises by default.
     Foer0000 => "FOER0000", dynamic;
 }

@@ -112,8 +112,12 @@
 //! The crate is tested against the W3C *XSLT 3.0* test suite (`xslt30-test`), whose catalog
 //! defines several hundred test sets. The harness runs the ones that do not exercise a
 //! documented gap — everything except streaming, packaging, schema-awareness, higher-order
-//! functions, `xsl:evaluate`, `xsl:merge`, `xsl:try`, accumulators and the JSON functions, plus
-//! `unicode-90` and `normalize-unicode`, whose cases do not terminate in this processor. A case
+//! functions, `xsl:evaluate`, `xsl:merge`, accumulators and the JSON functions, plus
+//! `unicode-90` and `normalize-unicode`, whose cases do not terminate in this processor. The
+//! `try` test set is outside the measured allowlist as well, but not as a gap: `xsl:try`,
+//! `xsl:catch` and the `err:` variables are implemented and run, and what the set needs before
+//! it can be measured honestly is a harness that loads each case's declared `<environment>`. A
+//! case
 //! inside those sets is *skipped*, not failed, in three documented situations: its
 //! `<dependencies>` name a feature listed above as a gap; its stylesheet uses a construct the
 //! compiler rejects with `OXIXML0001`; or it is pinned to `XSLT10` or `XSLT20` alone, asserting
@@ -156,5 +160,6 @@ pub use names::XSLT_NAMESPACE;
 pub use output::{OutputMethod, OutputProperties, Standalone};
 pub use pattern::Pattern;
 pub use resolve::{FileResolver, MemoryResolver, Resolver, resolve_uri};
+pub use run::DEFAULT_STACK_SIZE;
 pub use serialize::serialize;
 pub use tree::ResultTree;

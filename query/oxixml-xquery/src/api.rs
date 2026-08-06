@@ -8,15 +8,18 @@ use crate::compile::{
 use crate::context::{DynamicQueryContext, StaticQueryContext};
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
 use crate::eval::program::{Program, TypeCheck, UserFunction};
-use crate::eval::{Frame, RuntimeOptions, apply_type_check, call_function, evaluate};
+use crate::eval::{
+    Frame, RuntimeOptions, apply_type_check, call_function, declare_stack, evaluate,
+};
 use crate::parser::Parser;
 use crate::prolog::{FunctionDeclaration, Module, VariableDeclaration};
 use oxixml_fn::numeric::DecimalFormat;
+use oxixml_fn::xmlio::SerializationParameters;
 use oxixml_fn::{FnError, FunctionRegistry, builtins};
 use oxixml_infoset::{ExpandedName, Sequence};
 use oxixml_xpath::{DynamicContext, StaticContext, XPathErrorCode, XpathItem, XpathValue};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock, Weak};
 
 /// The compiler.
@@ -142,7 +145,6 @@ pub struct CompiledQuery {
     variables: Vec<PrologVariable>,
     context_item: Option<ContextItemSpec>,
     body: Program,
-    decimal_formats: Vec<(Option<ExpandedName>, DecimalFormat)>,
     /// The collations the application installed on the static context, which have to reach the
     /// evaluator too — `declare default collation` names one of them by URI.
     collations: Vec<Arc<dyn oxixml_fn::Collation>>,
@@ -151,9 +153,23 @@ pub struct CompiledQuery {
     /// program shares, so its value has to match what each of them declared, not only what the
     /// main module did.
     imported_context_item_types: Vec<TypeCheck>,
+    /// The main module's output declarations, as `(parameter name, declared value)` pairs in
+    /// declaration order, and the prefix map they are read against.
+    output: OutputDeclarations,
     /// Keeps the user-declared functions alive; the registry only holds a weak reference.
     #[allow(dead_code)]
     functions: Arc<FunctionStore>,
+}
+
+/// What a main module's `declare option output:…` declarations amount to.
+#[derive(Debug, Default)]
+struct OutputDeclarations {
+    declarations: Vec<(String, String)>,
+    /// The module's in-scope prefix map, which a QName-valued parameter resolves against.
+    namespaces: BTreeMap<String, String>,
+    /// The module's `declare default element namespace`, which an *unprefixed* name in a
+    /// QName-valued parameter denotes.
+    default_element_namespace: Option<String>,
 }
 
 impl CompiledQuery {
@@ -161,6 +177,86 @@ impl CompiledQuery {
     #[must_use]
     pub fn query(&self) -> &str {
         &self.source
+    }
+
+    /// The main module's *output declarations*, as `(parameter name, declared value)` pairs in
+    /// declaration order.
+    ///
+    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations) writes
+    /// one as `declare option output:name "value"` with `output` bound to the serialization
+    /// namespace; the parameter name here is the option's *local* name, its prefix already
+    /// resolved. An empty slice means the prolog declared none, which is not the same as
+    /// declaring the defaults — a host that serializes only when the query asks it to can tell
+    /// the two apart.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xquery::{OUTPUT_NAMESPACE, XQuery};
+    ///
+    /// let compiled = XQuery::compile_default(&format!(
+    ///     "declare namespace output = \"{OUTPUT_NAMESPACE}\";
+    ///      declare option output:method \"html\"; <a/>"
+    /// ))?;
+    /// assert_eq!(
+    ///     compiled.output_declarations(),
+    ///     [("method".to_owned(), "html".to_owned())]
+    /// );
+    /// # Ok::<(), oxixml_xquery::XQueryError>(())
+    /// ```
+    #[must_use]
+    pub fn output_declarations(&self) -> &[(String, String)] {
+        &self.output.declarations
+    }
+
+    /// The serialization parameters the main module's output declarations set, applied over
+    /// [`SerializationParameters::default()`](oxixml_fn::xmlio::SerializationParameters).
+    ///
+    /// The engine never serializes a result itself, so nothing here is applied to an execution;
+    /// this is what a host that *does* serialize needs in order to honour
+    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations).
+    ///
+    /// The parameters a declaration does not name keep their default value, and that default is
+    /// `fn:serialize`'s parameter set rather than Serialization 3.1 §3's: the two agree except
+    /// that `omit-xml-declaration` starts at `yes` here and at `no` there. A host serializing a
+    /// whole query result to a document rather than to a `fn:serialize` value therefore has to
+    /// set it itself unless the prolog does. A prolog with no output declaration at all yields
+    /// the defaults unchanged — use [`CompiledQuery::output_declarations`] to tell that case
+    /// apart from a prolog that declared them explicitly.
+    ///
+    /// A declared value is only checked when it is asked for, so a query whose declaration is
+    /// inadmissible still compiles: `XQST0109` and `XQST0110` are what the *prolog grammar*
+    /// requires, and the admissible values of a parameter belong to serialization, which happens
+    /// later or not at all.
+    ///
+    /// # Errors
+    ///
+    /// `SEPM0017` when a declared value is not admissible for its parameter — the code
+    /// Serialization 3.1 §3.1 gives a fault inside an `output:serialization-parameters` element,
+    /// which is the route the values are checked by.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_fn::xmlio::OutputMethod;
+    /// use oxixml_xquery::{OUTPUT_NAMESPACE, XQuery};
+    ///
+    /// let compiled = XQuery::compile_default(&format!(
+    ///     "declare namespace output = \"{OUTPUT_NAMESPACE}\";
+    ///      declare option output:method \"html\";
+    ///      declare option output:indent \"yes\"; <a/>"
+    /// ))?;
+    /// let parameters = compiled.serialization_parameters()?;
+    /// assert_eq!(parameters.method(), OutputMethod::Html);
+    /// assert!(parameters.indent());
+    /// # Ok::<(), oxixml_xquery::XQueryError>(())
+    /// ```
+    pub fn serialization_parameters(&self) -> XQueryResult<SerializationParameters> {
+        crate::serialization::resolve(
+            &self.output.declarations,
+            &self.output.namespaces,
+            self.output.default_element_namespace.as_deref(),
+        )
     }
 
     /// Executes the query and returns its result as a sequence.
@@ -180,6 +276,7 @@ impl CompiledQuery {
     /// Any dynamic error.
     pub fn execute_value(&self, context: &DynamicQueryContext) -> XQueryResult<XpathValue> {
         let prepared = self.prepare(context)?;
+        let _stack = declare_stack(context.stack_size);
         let guard = push_ambient(prepared.clone());
         let frame = Frame::new(Arc::clone(&self.options), prepared);
         let result = evaluate(&self.body, &frame);
@@ -252,9 +349,12 @@ impl CompiledQuery {
         if let Some(resolver) = &context.resolver {
             dynamic = dynamic.with_document_resolver(Arc::clone(resolver));
         }
-        if !self.decimal_formats.is_empty() || !context.decimal_formats.is_empty() {
+        // The *main* module's declarations, and the caller's: a library module's own are
+        // installed when its code runs, by `crate::eval::rebase`.
+        if !self.options.decimal_formats.is_empty() || !context.decimal_formats.is_empty() {
             let mut fn_context = dynamic.fn_context().clone();
             for (name, format) in self
+                .options
                 .decimal_formats
                 .iter()
                 .chain(context.decimal_formats.iter())
@@ -409,10 +509,21 @@ struct Unit {
 
 fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<CompiledQuery> {
     let mut units = Vec::new();
-    let mut imported = Vec::new();
-    load_unit(query.to_owned(), &context, None, &mut units, &mut imported)?;
+    load_units(query.to_owned(), &context, &mut units)?;
     check_annotations(&units)?;
     check_variable_references(&units, &context)?;
+
+    // Each module's decimal formats join its own runtime options, before anything that captures
+    // them — a declared function keeps the options of the module it was written in.
+    for unit in &mut units {
+        let formats = unit_decimal_formats(unit)?;
+        if formats.is_empty() {
+            continue;
+        }
+        let mut options = (*unit.options).clone();
+        options.decimal_formats = Arc::new(formats);
+        unit.options = Arc::new(options);
+    }
 
     // Every function every module declares, so that a call across modules resolves — except a
     // `%private` function of a library module, which only that module may call. Each unit
@@ -468,13 +579,15 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
     let mut imported_context_item_types: Vec<TypeCheck> = Vec::new();
     let mut main_statik = None;
     let mut main_options = None;
-    let mut decimal_formats: Vec<(Option<ExpandedName>, DecimalFormat)> = Vec::new();
+    let mut output = OutputDeclarations::default();
 
     for unit in &units {
-        // `XQST0111` is a constraint on *a* prolog, and a module import does not import decimal
-        // formats, so the names already seen are reset for every module.
-        let mut format_names: Vec<Option<ExpandedName>> = Vec::new();
-        let statik = xpath_static_context(&unit.context, &unit.namespaces, registry.clone());
+        // A named function reference to a declared function — `local:f#2` — is compiled by the
+        // XPath engine, which finds the function in the registry but not the sequence types it
+        // was declared with. A `function(…) as …` item test needs them (XQuery 3.1 §2.5.5.5),
+        // so the store answers for them.
+        let statik = xpath_static_context(&unit.context, &unit.namespaces, registry.clone())
+            .with_host_signatures(declared_signatures(&store));
         let mut compiler = Compiler::new(
             &unit.source,
             statik,
@@ -482,26 +595,6 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
             unit.context.default_element_namespace().map(str::to_owned),
             Arc::clone(&unit.options),
         );
-        for declaration in &unit.module.prolog.decimal_formats {
-            let name = match &declaration.name {
-                Some(lexical) => Some(resolve_name(&unit.namespaces, None, lexical)?),
-                None => None,
-            };
-            if format_names.contains(&name) {
-                return Err(XQueryError::new(
-                    XQueryErrorCode::Xqst0111,
-                    "the same decimal format is declared more than once",
-                ));
-            }
-            format_names.push(name.clone());
-            let format = decimal_format(&declaration.properties)?;
-            // `fn:format-number` receives its format name as a *lexical* string, which the
-            // function library has no namespaces to resolve, so the format is also registered
-            // under every spelling the query could use for it.
-            for alias in format_aliases(name, &unit.namespaces) {
-                decimal_formats.push((alias, format.clone()));
-            }
-        }
         for declaration in &unit.module.prolog.variables {
             check_visibility(
                 &declaration.annotations,
@@ -579,6 +672,20 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
             body = Some(compiler.compile(expression)?);
             main_statik = Some(Arc::new(compiler.static_context().clone()));
             main_options = Some(Arc::clone(&unit.options));
+            // Output declarations belong to the main module — `XQST0108` makes one in a library
+            // module a static error — so only its prolog contributes them, and only its prefix
+            // map resolves a QName-valued parameter.
+            output = OutputDeclarations {
+                declarations: crate::serialization::output_declarations(
+                    &unit.module.prolog.options,
+                    &unit.namespaces,
+                ),
+                namespaces: unit.namespaces.clone(),
+                default_element_namespace: unit
+                    .context
+                    .default_element_namespace()
+                    .map(str::to_owned),
+            };
         }
     }
 
@@ -596,9 +703,9 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
         variables,
         context_item,
         body,
-        decimal_formats,
         collations: context.collations.clone(),
         imported_context_item_types,
+        output,
         functions: store,
     })
 }
@@ -985,6 +1092,18 @@ fn decimal_format(properties: &[(String, String)]) -> XQueryResult<DecimalFormat
     Ok(format)
 }
 
+/// The source of declared signatures the XPath engine consults for a named function reference.
+///
+/// The reference holds only a `Weak` handle, because the store owns the compiled functions and
+/// the static context is held by every expression compiled from them: an `Arc` here would keep
+/// the query alive through its own static context.
+fn declared_signatures(store: &Arc<FunctionStore>) -> oxixml_xpath::HostSignatures {
+    let weak: Weak<FunctionStore> = Arc::downgrade(store);
+    Arc::new(move |name: &ExpandedName, arity: usize| {
+        weak.upgrade()?.get(name, arity)?.declared_signature.clone()
+    })
+}
+
 fn register(
     registry: &mut FunctionRegistry,
     store: &Arc<FunctionStore>,
@@ -1132,32 +1251,101 @@ fn compile_function(
         Some(expr) => compiler.compile(expr)?,
         None => Program::EmptySequence,
     };
+    let declared_signature = compiler.declared_signature(
+        &declaration
+            .parameters
+            .iter()
+            .map(|(_, declared)| declared.clone())
+            .collect::<Vec<_>>(),
+        declaration.result_type.as_deref(),
+    );
     Ok(UserFunction {
         name: Some(name),
         options: Arc::clone(&unit.options),
         parameters,
         parameter_types: checks,
         result_type,
+        declared_signature,
         body,
     })
 }
 
-/// Parses one module, applies its prolog to a copy of the static context, and recursively loads
-/// everything it imports.
-/// Compiles one module and everything it imports, depth first.
+/// The target namespace of an import still to be loaded, and the module sources that satisfy it.
+type PendingImports = Vec<(String, Vec<String>)>;
+
+/// One step of the module-loading worklist.
+enum Loading {
+    /// A module still to be parsed, and the target namespace it was imported under.
+    Module {
+        source: String,
+        target_namespace: Option<String>,
+    },
+    /// A module whose imports have all been loaded, ready to join the program.
+    Prepared(Box<Unit>),
+}
+
+/// Compiles a module and everything it imports, depth first, so that a module is compiled after
+/// everything it depends on.
 ///
-/// `imported` is the set of target namespaces already loaded anywhere in the program, which
-/// keeps a module from being compiled twice and makes a cycle terminate. Cycles are *not* an
-/// error: XQuery 3.0 erratum E8 removed that restriction, and the W3C test suite requires a
-/// module that imports itself — directly (`modules-circular`) or indirectly (`errata8-002a`,
-/// `errata8-003`) — to compile and run, so `XQST0093` is deliberately never raised.
-fn load_unit(
+/// The chain of imports is walked with an explicit worklist rather than by recursion. A library
+/// built out of modules that each import the next is an ordinary shape, and nothing bounds how
+/// long such a chain may be, so its length must not be a depth of the native stack: a chain of
+/// any length costs the same handful of bytes here.
+///
+/// # Errors
+///
+/// Every static error a module's prolog raises, and `XQST0059` for an import that cannot be
+/// resolved.
+fn load_units(
+    source: String,
+    base: &StaticQueryContext,
+    units: &mut Vec<Unit>,
+) -> XQueryResult<()> {
+    // The set of target namespaces already loaded anywhere in the program, which keeps a module
+    // from being compiled twice and makes a cycle terminate. Cycles are *not* an error: XQuery
+    // 3.0 erratum E8 removed that restriction, and the W3C test suite requires a module that
+    // imports itself — directly (`modules-circular`) or indirectly (`errata8-002a`,
+    // `errata8-003`) — to compile and run, so `XQST0093` is deliberately never raised.
+    let mut imported: HashSet<String> = HashSet::new();
+    let mut worklist = vec![Loading::Module {
+        source,
+        target_namespace: None,
+    }];
+    while let Some(step) = worklist.pop() {
+        let (source, target_namespace) = match step {
+            Loading::Prepared(unit) => {
+                units.push(*unit);
+                continue;
+            }
+            Loading::Module {
+                source,
+                target_namespace,
+            } => (source, target_namespace),
+        };
+        let (unit, pending) = prepare_unit(source, base, target_namespace, &mut imported)?;
+        // The worklist is a stack, so the unit goes on first and its imports on top of it, in
+        // reverse, which leaves them in written order and the unit itself last.
+        worklist.push(Loading::Prepared(Box::new(unit)));
+        for (target, sources) in pending.into_iter().rev() {
+            for module_source in sources.into_iter().rev() {
+                worklist.push(Loading::Module {
+                    source: module_source,
+                    target_namespace: Some(target.clone()),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Parses one module and applies its prolog to a copy of the static context, returning the unit
+/// and the modules it imports that are not loaded yet.
+fn prepare_unit(
     source: String,
     base: &StaticQueryContext,
     target_namespace: Option<String>,
-    units: &mut Vec<Unit>,
-    imported: &mut Vec<String>,
-) -> XQueryResult<()> {
+    imported: &mut HashSet<String>,
+) -> XQueryResult<(Unit, PendingImports)> {
     // XQuery 3.1 §A.2.2 "End-of-Line Handling": before parsing, `#xD #xA` and a `#xD` not
     // followed by `#xA` are both replaced by a single `#xA`. Doing it here, over the whole
     // module, is what keeps `string-to-codepoints('&#xD;&#xA;')` a single line feed — and every
@@ -1360,25 +1548,22 @@ fn load_unit(
                     format!("no module was found for `{}`", import.target_namespace),
                 )
             })?;
-        imported.push(import.target_namespace.clone());
+        imported.insert(import.target_namespace.clone());
         pending.push((import.target_namespace.clone(), sources));
-    }
-    for (target, sources) in pending {
-        for module_source in sources {
-            load_unit(module_source, base, Some(target.clone()), units, imported)?;
-        }
     }
 
     let options = Arc::new(default_options(&context));
-    units.push(Unit {
-        source,
-        module,
-        namespaces,
-        context,
-        options,
-        target_namespace,
-    });
-    Ok(())
+    Ok((
+        Unit {
+            source,
+            module,
+            namespaces,
+            context,
+            options,
+            target_namespace,
+        },
+        pending,
+    ))
 }
 
 /// Replaces every byte of every range in `ranges` with a space, leaving the text the same length
@@ -1406,7 +1591,42 @@ fn default_options(context: &StaticQueryContext) -> RuntimeOptions {
         empty_order: context.empty_order(),
         default_collation: context.default_collation().to_owned(),
         base_uri: context.base_uri().map(str::to_owned),
+        decimal_formats: Arc::new(Vec::new()),
     }
+}
+
+/// Compiles the `declare decimal-format` declarations of one module's prolog.
+///
+/// [XQuery 3.1 §4.17](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) scopes them to the
+/// module, so they belong to that module's [`RuntimeOptions`] rather than to one map shared by
+/// the whole program: `decimal-format-21` imports a module that declares `df001` with a
+/// grouping separator of its own and expects each module's `fn:format-number` to read its own.
+///
+/// `XQST0111` is likewise a constraint on *a* prolog, so the names seen are per module.
+fn unit_decimal_formats(unit: &Unit) -> XQueryResult<Vec<(Option<ExpandedName>, DecimalFormat)>> {
+    let mut names: Vec<Option<ExpandedName>> = Vec::new();
+    let mut formats = Vec::new();
+    for declaration in &unit.module.prolog.decimal_formats {
+        let name = match &declaration.name {
+            Some(lexical) => Some(resolve_name(&unit.namespaces, None, lexical)?),
+            None => None,
+        };
+        if names.contains(&name) {
+            return Err(XQueryError::new(
+                XQueryErrorCode::Xqst0111,
+                "the same decimal format is declared more than once",
+            ));
+        }
+        names.push(name.clone());
+        let format = decimal_format(&declaration.properties)?;
+        // `fn:format-number` receives its format name as a *lexical* string, which the function
+        // library has no namespaces to resolve, so the format is also registered under every
+        // spelling the query could use for it.
+        for alias in format_aliases(name, &unit.namespaces) {
+            formats.push((alias, format.clone()));
+        }
+    }
+    Ok(formats)
 }
 
 #[cfg(test)]

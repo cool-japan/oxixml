@@ -14,7 +14,19 @@
 //! sequences, and ISO-2022-JP's encoder additionally uses [`iso2022jp_katakana`]. The actual
 //! decoder/encoder state machines for those three live in [`crate::jis`]; this module only holds
 //! their generated data and the small amount of lookup logic that is naturally table-shaped.
+//!
+//! The four CJK legacy encodings (GBK, gb18030, Big5, EUC-KR) follow the same split: their
+//! generated indexes live here ([`gb18030_decode`], [`gb18030_encode`], [`gb18030_ranges`],
+//! [`big5_decode`], [`big5_encode`], [`euc_kr_decode`], [`euc_kr_encode`]), and their
+//! decoder/encoder state machines live in [`crate::cjk`].
 
+mod big5_decode;
+mod big5_encode;
+mod euc_kr_decode;
+mod euc_kr_encode;
+mod gb18030_decode;
+mod gb18030_encode;
+mod gb18030_ranges;
 mod iso2022jp_katakana;
 mod jis0208_decode;
 mod jis0208_encode_full;
@@ -27,6 +39,14 @@ pub(crate) use jis0208_decode::JIS0208_DECODE;
 pub(crate) use jis0208_encode_full::JIS0208_ENCODE_FULL;
 pub(crate) use jis0208_encode_shift_jis::JIS0208_ENCODE_SHIFT_JIS;
 pub(crate) use jis0212_decode::JIS0212_DECODE;
+
+use big5_decode::BIG5_DECODE;
+use big5_encode::BIG5_ENCODE;
+use euc_kr_decode::EUC_KR_DECODE;
+use euc_kr_encode::EUC_KR_ENCODE;
+use gb18030_decode::GB18030_DECODE;
+use gb18030_encode::GB18030_ENCODE;
+use gb18030_ranges::GB18030_RANGES;
 
 use crate::label::Encoding;
 
@@ -154,9 +174,14 @@ pub(crate) fn encode_single_byte_upper(table: &[u32; 128], scalar: u32) -> Optio
 /// The 128-entry upper-half decode table for one of the legacy single-byte encodings this crate
 /// supports beyond [`Encoding::Latin1`]/[`Encoding::Windows1252`]/[`Encoding::Ascii`].
 ///
-/// This `match` is intentionally exhaustive only over the single-byte-table-backed variants of
-/// [`Encoding`]; [`crate::decoder::DecoderKind::LegacySingleByte`] is the only caller, and it is
-/// constructed only for those variants (see `Decoder::new`), so the panic below is unreachable.
+/// This `match` enumerates every [`Encoding`] variant explicitly instead of falling back to a
+/// wildcard arm, so that adding a new variant to the enum without updating this function is a
+/// compile error (a "non-exhaustive patterns" diagnostic naming the missing variant) rather than
+/// a debug-only assertion that no-ops in release and leaves the panic below for a future caller
+/// to hit at runtime. [`crate::decoder::DecoderKind::LegacySingleByte`] is the only caller, and
+/// it is constructed only for the single-byte-table-backed variants (see `Decoder::new`, which
+/// enumerates the same 26 variants for the same reason), so the panic itself stays unreachable
+/// today; the exhaustiveness is what keeps it that way as the enum grows.
 ///
 /// # Panics
 ///
@@ -192,9 +217,22 @@ pub(crate) fn legacy_single_byte_table(encoding: Encoding) -> &'static [u32; 128
         Encoding::Windows1257 => &WINDOWS_1257_UPPER,
         Encoding::Windows1258 => &WINDOWS_1258_UPPER,
         Encoding::XMacCyrillic => &X_MAC_CYRILLIC_UPPER,
-        // Every other `Encoding` variant either predates this table (handled by the 256-entry
-        // tables above) or is multi-byte (handled entirely under `crate::jis`).
-        _ => unreachable!(
+        // Every one of these predates this table (handled by the 256-entry tables above) or is
+        // multi-byte (handled entirely under `crate::jis`); named explicitly, rather than via a
+        // wildcard, so the compiler rejects a new `Encoding` variant left out of this match.
+        Encoding::Utf8
+        | Encoding::Utf16Le
+        | Encoding::Utf16Be
+        | Encoding::Latin1
+        | Encoding::Windows1252
+        | Encoding::Ascii
+        | Encoding::ShiftJis
+        | Encoding::EucJp
+        | Encoding::Iso2022Jp
+        | Encoding::Gbk
+        | Encoding::Gb18030
+        | Encoding::Big5
+        | Encoding::EucKr => unreachable!(
             "legacy_single_byte_table called for non-single-byte-table encoding {encoding:?}"
         ),
     }
@@ -260,6 +298,124 @@ pub(crate) fn jis0208_encode_shift_jis(scalar: u32) -> Option<u16> {
 pub(crate) fn iso2022jp_katakana_replacement(codepoint: u32) -> u32 {
     let index = (codepoint - 0xFF61) as usize;
     ISO2022JP_KATAKANA[index]
+}
+
+/// The code point for `pointer` in the GB18030/GBK 2-byte region, or [`None`] if `pointer` is
+/// out of range or unassigned. Shared by the GBK and gb18030 decoders (`crate::cjk::gb18030`),
+/// which are the same decoder per the WHATWG Encoding Standard ("GBK's decoder is gb18030's
+/// decoder").
+#[inline]
+pub(crate) fn gb18030_decode_2byte(pointer: u32) -> Option<char> {
+    let index = usize::try_from(pointer).ok()?;
+    let codepoint = *GB18030_DECODE.get(index)?;
+    if codepoint == UNMAPPED {
+        None
+    } else {
+        Some(codepoint_to_char(codepoint))
+    }
+}
+
+/// The first (smallest) GB18030/GBK 2-byte pointer for `scalar`, or [`None`] if `scalar` has no
+/// 2-byte representation. Shared by the gb18030 and GBK encoders; a GBK encode additionally
+/// falls back to `0x80` for U+20AC and errors instead of falling through to the 4-byte ranges
+/// below on a miss here (`crate::cjk::gb18030::encode`).
+#[inline]
+pub(crate) fn gb18030_encode_2byte(scalar: u32) -> Option<u16> {
+    GB18030_ENCODE
+        .binary_search_by_key(&scalar, |&(cp, _)| cp)
+        .ok()
+        .map(|i| GB18030_ENCODE[i].1)
+}
+
+/// The gb18030 4-byte algorithmic ("ranges") code point for `pointer`, per the WHATWG "index
+/// gb18030 ranges code point" algorithm. [`None`] if `pointer` falls in the gap between the BMP
+/// and supplementary-plane ranges, is beyond `U+10FFFF`'s pointer, or (unreachable in practice,
+/// since [`GB18030_RANGES`] is exhaustively range-tested) would compute a value outside the
+/// Unicode scalar value space (e.g. a surrogate).
+#[inline]
+pub(crate) fn gb18030_ranges_decode(pointer: u32) -> Option<char> {
+    if (pointer > 39419 && pointer < 189000) || pointer > 1_237_575 {
+        return None;
+    }
+    if pointer == 7457 {
+        // GB18030-2022 revision override: this pointer's linear-interpolation result was
+        // reassigned without shifting every later range, so it is special-cased directly by the
+        // spec rather than being a range boundary of its own.
+        return Some('\u{E7C7}');
+    }
+    // `GB18030_RANGES` always has an entry at pointer 0, so `partition_point` here is always
+    // `>= 1` for any `pointer` that reached this point (`pointer: u32` is never negative).
+    let i = GB18030_RANGES.partition_point(|&(p, _)| p <= pointer) - 1;
+    let (pointer_offset, codepoint_offset) = GB18030_RANGES[i];
+    char::from_u32(codepoint_offset + (pointer - pointer_offset))
+}
+
+/// The gb18030 4-byte algorithmic ("ranges") pointer for `scalar`, per the WHATWG "index
+/// gb18030 ranges pointer" algorithm. [`None`] only if `scalar` is below the first range's code
+/// point (`U+0080`) -- unreachable in practice, since every caller has already tried an ASCII
+/// and a 2-byte-index encode first, and gb18030 is total over every remaining Unicode scalar
+/// value.
+#[inline]
+pub(crate) fn gb18030_ranges_encode(scalar: u32) -> Option<u32> {
+    if scalar == 0xE7C7 {
+        return Some(7457);
+    }
+    let i = GB18030_RANGES.partition_point(|&(_, cp)| cp <= scalar);
+    if i == 0 {
+        return None;
+    }
+    let (pointer_offset, codepoint_offset) = GB18030_RANGES[i - 1];
+    Some(pointer_offset + (scalar - codepoint_offset))
+}
+
+/// The Big5 code point for `pointer`, or [`None`] if `pointer` is out of range or unassigned.
+/// Does not cover the four pointers (1133, 1135, 1164, 1166) that decode to *two* code points --
+/// a table entry can only hold one, so `crate::cjk::big5` special-cases those directly, exactly
+/// as the WHATWG Big5 decoder algorithm does.
+#[inline]
+pub(crate) fn big5_decode(pointer: u32) -> Option<char> {
+    let index = usize::try_from(pointer).ok()?;
+    let codepoint = *BIG5_DECODE.get(index)?;
+    if codepoint == UNMAPPED {
+        None
+    } else {
+        Some(codepoint_to_char(codepoint))
+    }
+}
+
+/// The Big5 pointer for `scalar`, or [`None`] if `scalar` has no Big5 representation. Per the
+/// WHATWG "index Big5 pointer" algorithm: [`BIG5_ENCODE`] is generated already excluding the
+/// low-pointer Hong Kong Supplementary Character Set duplicates and already preferring the
+/// *last* pointer for the handful of code points the spec calls out by name.
+#[inline]
+pub(crate) fn big5_encode(scalar: u32) -> Option<u16> {
+    BIG5_ENCODE
+        .binary_search_by_key(&scalar, |&(cp, _)| cp)
+        .ok()
+        .map(|i| BIG5_ENCODE[i].1)
+}
+
+/// The code point for `pointer` in the EUC-KR index, or [`None`] if `pointer` is out of range or
+/// unassigned.
+#[inline]
+pub(crate) fn euc_kr_decode(pointer: u32) -> Option<char> {
+    let index = usize::try_from(pointer).ok()?;
+    let codepoint = *EUC_KR_DECODE.get(index)?;
+    if codepoint == UNMAPPED {
+        None
+    } else {
+        Some(codepoint_to_char(codepoint))
+    }
+}
+
+/// The first (smallest) EUC-KR pointer for `scalar`, or [`None`] if `scalar` has no EUC-KR
+/// representation.
+#[inline]
+pub(crate) fn euc_kr_encode(scalar: u32) -> Option<u16> {
+    EUC_KR_ENCODE
+        .binary_search_by_key(&scalar, |&(cp, _)| cp)
+        .ok()
+        .map(|i| EUC_KR_ENCODE[i].1)
 }
 
 #[cfg(test)]
@@ -341,6 +497,51 @@ mod tests {
                 );
             }
         }
+    }
+
+    // Regression test for a hand-synchronized invariant that used to be enforced only by a
+    // catch-all `_ => unreachable!()` arm: `legacy_single_byte_table` now names every
+    // `Encoding` variant explicitly, so a variant added to the enum without a corresponding
+    // arm here fails the *build* (a "non-exhaustive patterns" error naming the missing
+    // variant) rather than compiling clean and then panicking the first time some caller
+    // reaches it with the new variant. This test pins the two halves of that partition — which
+    // variants resolve to a table, and which do not — so a change to either list is caught here
+    // even though the compile-time exhaustiveness itself has no runtime observable.
+    #[test]
+    fn legacy_single_byte_table_partitions_every_encoding_variant_without_panicking() {
+        for &encoding in Encoding::ALL {
+            if encoding.is_legacy_single_byte_table() {
+                // Must not panic (this used to be the `unreachable!()` branch's complement).
+                let _ = legacy_single_byte_table(encoding);
+            }
+        }
+        // The complement — UTF-8/UTF-16LE/UTF-16BE, the original Latin-1/windows-1252/ASCII
+        // trio, and the seven multi-byte encodings — is exactly what the exhaustive match's
+        // non-table arm names; confirm none of `Encoding::ALL` silently drifted out of that
+        // specific list without this test noticing.
+        let non_table: Vec<Encoding> = Encoding::ALL
+            .iter()
+            .copied()
+            .filter(|e| !e.is_legacy_single_byte_table())
+            .collect();
+        assert_eq!(
+            non_table,
+            vec![
+                Encoding::Utf8,
+                Encoding::Utf16Le,
+                Encoding::Utf16Be,
+                Encoding::Latin1,
+                Encoding::Windows1252,
+                Encoding::Ascii,
+                Encoding::ShiftJis,
+                Encoding::EucJp,
+                Encoding::Iso2022Jp,
+                Encoding::Gbk,
+                Encoding::Gb18030,
+                Encoding::Big5,
+                Encoding::EucKr,
+            ]
+        );
     }
 
     #[test]

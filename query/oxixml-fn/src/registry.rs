@@ -364,6 +364,7 @@ pub fn builtins() -> FunctionRegistry {
     register_maps(&mut registry);
     register_arrays(&mut registry);
     register_xmlio(&mut registry);
+    register_external_processors(&mut registry);
     registry
 }
 
@@ -529,15 +530,25 @@ fn register_numeric(registry: &mut FunctionRegistry) {
 }
 
 fn register_strings(registry: &mut FunctionRegistry) {
-    registry.add(FN_NAMESPACE, "codepoints-to-string", 1, |_, arguments| {
-        let codepoints: Vec<i64> = argument(arguments, 0)
-            .atomize()?
-            .iter()
-            .filter_map(|item| item.as_atomic().and_then(AtomicValue::as_f64))
-            .map(|value| value.trunc().clamp(-9.0e18, 9.0e18) as i64)
-            .collect();
-        Ok(as_string(strings::codepoints_to_string(&codepoints)?))
-    });
+    registry.add(
+        FN_NAMESPACE,
+        "codepoints-to-string",
+        1,
+        |context, arguments| {
+            let codepoints: Vec<i64> = argument(arguments, 0)
+                .atomize()?
+                .iter()
+                .filter_map(|item| item.as_atomic().and_then(AtomicValue::as_f64))
+                .map(|value| value.trunc().clamp(-9.0e18, 9.0e18) as i64)
+                .collect();
+            // Which code points are characters at all is the processor's XML version, not the
+            // call's; the context carries it and defaults to XML 1.0.
+            Ok(as_string(strings::codepoints_to_string_in(
+                &codepoints,
+                context.xml_version(),
+            )?))
+        },
+    );
     registry.add(FN_NAMESPACE, "string-to-codepoints", 1, |_, arguments| {
         let value = text(arguments, 0)?;
         Ok(Sequence::from_iter(
@@ -1504,6 +1515,42 @@ fn register_arrays(registry: &mut FunctionRegistry) {
     });
 }
 
+/// The two functions that hand the work to a *separate* processor:
+/// [`fn:load-xquery-module`](https://www.w3.org/TR/xpath-functions-31/#func-load-xquery-module)
+/// and [`fn:transform`](https://www.w3.org/TR/xpath-functions-31/#func-transform).
+///
+/// F&O 3.1 makes both optional and gives each the error a processor raises when it cannot serve
+/// the request: `FOQM0006` when no XQuery processor is available to compile and run a library
+/// module, and `FOXT0004` when the transformation is not carried out. This library evaluates
+/// expressions; it neither compiles library modules nor drives a stylesheet from inside one, so
+/// every call reports the corresponding error.
+///
+/// They are registered all the same, because the specification distinguishes a function that is
+/// *absent* from one that is *unavailable*: an absent name is `XPST0017` at the call site and
+/// makes `fn:function-lookup` answer the empty sequence, whereas these two must be found — and
+/// fail only when they are invoked.
+///
+/// Neither declares its parameter types in [`crate::signature`], so an argument reaches the body
+/// unconverted: the unavailability error is what a call reports whatever it was passed, rather
+/// than an argument type error raised on the way in. A host that does have an XQuery or XSLT
+/// processor to offer replaces these entries by registering its own under the same name.
+fn register_external_processors(registry: &mut FunctionRegistry) {
+    for arity in 1..=2 {
+        registry.add(FN_NAMESPACE, "load-xquery-module", arity, |_, _| {
+            Err(FnError::new(
+                FnErrorCode::Foqm0006,
+                "no XQuery processor is available to fn:load-xquery-module",
+            ))
+        });
+    }
+    registry.add(FN_NAMESPACE, "transform", 1, |_, _| {
+        Err(FnError::new(
+            FnErrorCode::Foxt0004,
+            "fn:transform performs no transformation in this processor",
+        ))
+    });
+}
+
 fn register_xmlio(registry: &mut FunctionRegistry) {
     // F&O 3.1 §14.7.1–2 declare `fn:parse-xml` and `fn:parse-xml-fragment` with *one* argument
     // each; the two-argument forms of the working drafts were dropped, and calling one is
@@ -1513,8 +1560,10 @@ fn register_xmlio(registry: &mut FunctionRegistry) {
         let Some(xml) = optional_text(arguments, 0)? else {
             return Ok(Sequence::empty());
         };
-        let tree = xmlio::parse_xml(&xml, context.static_base_uri())?;
-        Ok(Sequence::from(tree.root()))
+        Ok(Sequence::from(xmlio::parse_xml(
+            &xml,
+            context.static_base_uri(),
+        )?))
     });
     registry.add(
         FN_NAMESPACE,
@@ -1697,6 +1746,15 @@ fn serialization_parameters(sequence: &Sequence) -> FnResult<xmlio::Serializatio
                 parameters
             }
             "use-character-maps" => parameters.with_character_map(character_map_option(value)?),
+            "cdata-section-elements" => {
+                parameters.with_cdata_section_elements(xmlio::qnames_from_option(value, &name)?)
+            }
+            "suppress-indentation" => {
+                // Accepted, not acted on — but Serialization 3.1 §3.2 types the entry `xs:QName*`,
+                // so a value of the wrong type is `XPTY0004` (QT3 `serialize-xml-108`, `-109`).
+                xmlio::qnames_from_option(value, &name)?;
+                parameters
+            }
             _ => parameters,
         };
     }

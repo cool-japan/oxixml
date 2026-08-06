@@ -1023,4 +1023,45 @@ mod tests {
         );
         Ok(())
     }
+
+    /// Regression test: an unrecognized `\x` escape inside an IRIREF (`<...\x...>`) or a long
+    /// string (`"""...\x..."""`) used to be reported once, correctly, and then leave the lexer
+    /// resuming mid-token: everything after the bad escape up to the next real delimiter was
+    /// re-lexed as fresh top-level tokens, each one failing to parse and reporting its own
+    /// spurious error on top of the first, genuine one. `TurtleParser` already handled this
+    /// correctly for a short string (`"...\x..."`); the fix makes an IRIREF and a long string
+    /// consume through to their own closing delimiter the same way, so every case here produces
+    /// exactly one error before recovering to the following, well-formed triple.
+    #[test]
+    fn a_bad_escape_reports_exactly_one_error_and_recovers() {
+        let cases = [
+            (
+                r#"<http://example.com/\zbogus> <http://example.com/p> <http://example.com/o> ."#,
+                "an IRIREF",
+            ),
+            (
+                r#"<http://example.com/\z\y\x> <http://example.com/p> <http://example.com/o> ."#,
+                "an IRIREF with several bad escapes in a row",
+            ),
+            (
+                "\"\"\"abc\\zdef\"\"\" <http://example.com/p> <http://example.com/o> .",
+                "a long string used as a (grammatically invalid, but lexically complete) subject",
+            ),
+        ];
+        for (first_line, description) in cases {
+            let input = format!(
+                "{first_line}\n<http://example.com/s2> <http://example.com/p2> <http://example.com/o2> ."
+            );
+            let results: Vec<_> = TurtleParser::new().for_slice(&input).collect();
+            let error_count = results.iter().filter(|r| r.is_err()).count();
+            assert_eq!(
+                error_count, 1,
+                "{description}: expected exactly one error, got {results:?}"
+            );
+            assert!(
+                results.iter().any(|r| matches!(r, Ok(triple) if triple.subject.to_string() == "<http://example.com/s2>")),
+                "{description}: the following well-formed triple must still parse: {results:?}"
+            );
+        }
+    }
 }

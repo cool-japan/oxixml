@@ -21,6 +21,17 @@ use crate::lexer::{Lexer, Spanned, Token};
 use crate::prolog::Module;
 
 /// The kind tests, whose names are followed by `(` in a step but which are not function calls.
+/// The axes whose steps run from the context node backwards. Their node tests and predicates see
+/// that order, so `ancestor::*[1]` is the *nearest* ancestor even though the step's value is in
+/// document order.
+const REVERSE_AXES: &[&str] = &[
+    "ancestor",
+    "ancestor-or-self",
+    "parent",
+    "preceding",
+    "preceding-sibling",
+];
+
 const KIND_TESTS: &[&str] = &[
     "element",
     "attribute",
@@ -143,6 +154,12 @@ pub(crate) struct Parser<'a> {
     prolog_closed: bool,
     /// How many expressions are currently open around the one being parsed.
     depth: usize,
+    /// How many direct constructors are currently open around the one being scanned.
+    ///
+    /// Constructor nesting is counted separately from expression nesting because a nested
+    /// constructor is scanned from the raw text and never passes through [`Parser::expr_single`],
+    /// and because what it bounds is the depth of an element tree rather than of an expression.
+    pub(crate) constructor_depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -157,6 +174,7 @@ impl<'a> Parser<'a> {
             seen: Observations::default(),
             prolog_closed: false,
             depth: 0,
+            constructor_depth: 0,
         })
     }
 
@@ -814,6 +832,7 @@ impl<'a> Parser<'a> {
         let mut steps = vec![PathStep {
             descendant: false,
             simple_map: false,
+            reverse: false,
             base: first,
             predicates: Vec::new(),
         }];
@@ -822,6 +841,7 @@ impl<'a> Parser<'a> {
             steps.push(PathStep {
                 descendant: false,
                 simple_map: true,
+                reverse: false,
                 base: operand,
                 predicates: Vec::new(),
             });
@@ -939,6 +959,7 @@ impl<'a> Parser<'a> {
         Ok(PathStep {
             descendant,
             simple_map: false,
+            reverse: false,
             base,
             predicates: Vec::new(),
         })
@@ -947,6 +968,7 @@ impl<'a> Parser<'a> {
     /// Parses an axis step when the current token can only begin one.
     fn try_axis_step(&mut self, descendant: bool) -> XQueryResult<Option<PathStep>> {
         let start = self.offset();
+        let mut reverse = false;
         let scanned = match self.peek().clone() {
             Token::At => {
                 self.advance()?;
@@ -955,6 +977,7 @@ impl<'a> Parser<'a> {
             }
             Token::DotDot => {
                 self.advance()?;
+                reverse = true;
                 true
             }
             Token::Star | Token::BracedWildcard { .. } => {
@@ -963,12 +986,23 @@ impl<'a> Parser<'a> {
             }
             Token::Name(name) => {
                 if self.next_is(&Token::ColonColon)? {
+                    // XQuery has no namespace axis: `namespace::*` is not in its grammar at all
+                    // (XQuery 3.1 §3.3.2.1), so it is a syntax error rather than a step that
+                    // selects nothing.
+                    if name == "namespace" {
+                        return Err(XQueryError::syntax(
+                            "the namespace axis is not part of the XQuery grammar",
+                            self.offset(),
+                        ));
+                    }
+                    reverse = REVERSE_AXES.contains(&name.as_str());
                     self.advance()?;
                     self.advance()?;
                     self.node_test()?;
                     true
                 } else if self.next_is(&Token::LeftParen)? {
                     if KIND_TESTS.contains(&name.as_str()) {
+                        self.reject_namespace_node_test(&name)?;
                         self.advance()?;
                         self.balanced_parens()?;
                         true
@@ -1013,9 +1047,28 @@ impl<'a> Parser<'a> {
         Ok(Some(PathStep {
             descendant,
             simple_map: false,
+            reverse,
             base,
             predicates,
         }))
+    }
+
+    /// An *abbreviated* forward step whose node test is `namespace-node()` runs on the namespace
+    /// axis, which XQuery does not have; XQuery 3.1 §3.3.2.1 gives that its own code, `XQST0134`
+    /// (`Axes112`). Written with an axis of its own the test is perfectly legal — `Axes115`
+    /// expects `attribute::namespace-node()` to select nothing and `Axes117` expects
+    /// `self::namespace-node()` to select the namespace node it is applied to — and so it is in
+    /// a `SequenceType`, where it merely names the kind of an item.
+    fn reject_namespace_node_test(&self, name: &str) -> XQueryResult<()> {
+        if name == "namespace-node" {
+            return Err(XQueryError::new(
+                XQueryErrorCode::Xqst0134,
+                "the namespace axis is not supported in XQuery, so `namespace-node()` cannot be \
+                 the node test of an axis step",
+            )
+            .at(self.offset()));
+        }
+        Ok(())
     }
 
     /// `NodeTest ::= KindTest | NameTest`, with the axis already consumed.

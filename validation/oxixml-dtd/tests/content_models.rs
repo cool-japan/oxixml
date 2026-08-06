@@ -179,7 +179,10 @@ fn ambiguous_models_still_validate_correctly() {
 
 #[test]
 fn a_wide_model_compiles_without_blowing_up() {
-    let alternatives: Vec<String> = (0..200).map(|index| format!("e{index}")).collect();
+    // Wide but legitimate: well under `MAX_CONTENT_MODEL_POSITIONS`, comfortably past what any
+    // real DTD names in one group, yet still nowhere near the cap this crate now enforces.
+    let count = oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS / 2;
+    let alternatives: Vec<String> = (0..count).map(|index| format!("e{index}")).collect();
     let model = format!("({})*", alternatives.join(" | "));
     let dtd = DtdParser::new()
         .parse_internal_subset(&format!("<!ELEMENT a {model}>"))
@@ -233,4 +236,67 @@ fn honestly_nested_content_model_groups_still_parse() {
         .parse_internal_subset(&text)
         .expect("a modestly nested content model is fine");
     assert!(dtd.compiled_content("root").is_some());
+}
+
+// ------------------------------------------------- hostile grammar position count (§3.2.1 [47])
+
+#[test]
+fn a_flat_group_naming_too_many_children_is_a_clean_error_not_a_superlinear_stall() {
+    // A single, flat, repeatable group of many distinct child names — `(e0|e1|...|eN)+` — sits
+    // at parenthesis-nesting depth 1, entirely unbounded by `MAX_CONTENT_MODEL_DEPTH`, yet
+    // compiling it into the position automaton is superlinear in the number of leaves. The
+    // position-count cap must reject it before the expensive automaton construction runs.
+    let count = oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS + 1;
+    let names: Vec<String> = (0..count).map(|i| format!("e{i}")).collect();
+    let text = format!("<!ELEMENT root ({})+>", names.join("|"));
+    let error = DtdParser::new()
+        .parse_internal_subset(&text)
+        .expect_err("a content model naming this many positions must be rejected");
+    assert!(
+        matches!(
+            error.kind(),
+            oxixml_dtd::DtdErrorKind::ContentModelPositions(limit)
+                if *limit == oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS
+        ),
+        "unexpected error kind: {:?}",
+        error.kind()
+    );
+}
+
+#[test]
+fn a_flat_group_at_the_position_cap_still_compiles() {
+    // The cap must be far above anything a real content model reaches, and must not reject a
+    // model that lands exactly on the limit.
+    let count = oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS;
+    let names: Vec<String> = (0..count).map(|i| format!("e{i}")).collect();
+    let text = format!("<!ELEMENT root ({})+>", names.join("|"));
+    let dtd = DtdParser::new()
+        .parse_internal_subset(&text)
+        .expect("a content model naming exactly the cap's worth of positions is fine");
+    assert!(dtd.compiled_content("root").is_some());
+}
+
+#[test]
+fn positions_spread_across_several_nested_groups_still_count_toward_the_cap() {
+    // The cap counts leaves anywhere in the particle tree, not just within one flat group, so
+    // splitting a hostile declaration across nested groups does not evade it.
+    let count = oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS + 1;
+    let names: Vec<String> = (0..count).map(|i| format!("e{i}")).collect();
+    let groups: Vec<String> = names
+        .chunks(4)
+        .map(|chunk| format!("({})", chunk.join("|")))
+        .collect();
+    let text = format!("<!ELEMENT root ({})>", groups.join(","));
+    let error = DtdParser::new()
+        .parse_internal_subset(&text)
+        .expect_err("splitting the same leaf count across nested groups is still rejected");
+    assert!(
+        matches!(
+            error.kind(),
+            oxixml_dtd::DtdErrorKind::ContentModelPositions(limit)
+                if *limit == oxixml_dtd::MAX_CONTENT_MODEL_POSITIONS
+        ),
+        "unexpected error kind: {:?}",
+        error.kind()
+    );
 }

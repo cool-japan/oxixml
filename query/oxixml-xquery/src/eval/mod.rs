@@ -18,46 +18,33 @@ use oxixml_infoset::{
 };
 use oxixml_xpath::{DynamicContext, Focus, XPathErrorCode, XpathFunction, XpathItem, XpathValue};
 use program::{CompiledPostfix, LookupSpec, Program, TypeCheck, UserFunction};
-use std::cell::Cell;
 use std::sync::Arc;
 
-/// How deeply a query may nest function calls before `XPDY0130` is raised.
+/// The stack a query assumes the thread it runs on has, when the caller does not say.
+///
+/// `std::thread::spawn` gives a new thread 2 MiB unless it is told otherwise, which is what a
+/// thread pool or an async executor's worker hands a library, so it is the figure the evaluator
+/// has to stay inside by default. A caller on a process's main thread, or on a thread it spawned
+/// with room for deep recursion on purpose, says so with
+/// [`DynamicQueryContext::with_stack_size`](crate::DynamicQueryContext::with_stack_size).
+pub use oxixml_xpath::DEFAULT_STACK_SIZE;
+
+/// How deeply a query may nest function calls before `XPDY0130` is raised, when the caller
+/// declares no stack of its own.
 ///
 /// The specification lets a processor impose an implementation-defined limit, and one is needed:
 /// an unguarded runaway recursion would exhaust the thread's stack rather than raise an error a
-/// `try`/`catch` can see. A query that recurses more than a few hundred deep needs a thread with
-/// a correspondingly large stack.
-const MAX_CALL_DEPTH: usize = 500;
+/// `try`/`catch` can see. A larger declared stack raises it — see
+/// [`oxixml_xpath::EvaluationLimits`].
+pub use oxixml_xpath::DEFAULT_MAX_CALL_DEPTH;
 
-thread_local! {
-    static CALL_DEPTH: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Increments the call depth for as long as it is alive.
-struct DepthGuard;
-
-impl DepthGuard {
-    fn enter() -> XQueryResult<Self> {
-        let depth = CALL_DEPTH.with(|depth| {
-            let next = depth.get() + 1;
-            depth.set(next);
-            next
-        });
-        if depth > MAX_CALL_DEPTH {
-            CALL_DEPTH.with(|depth| depth.set(depth.get() - 1));
-            return Err(XQueryError::new(
-                XQueryErrorCode::Xpdy0130,
-                format!("function calls nested more than {MAX_CALL_DEPTH} deep"),
-            ));
-        }
-        Ok(Self)
-    }
-}
-
-impl Drop for DepthGuard {
-    fn drop(&mut self) {
-        CALL_DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
-    }
+/// Declares the stack of the thread an execution runs on, for as long as the guard is alive.
+///
+/// The declaration is the XPath engine's, so that a query, the XPath expressions it delegates and
+/// the function items either of them builds all measure themselves against one figure. It
+/// nests: a query executed from inside another one leaves the outer figure in place afterwards.
+pub(crate) fn declare_stack(size: Option<usize>) -> oxixml_xpath::EvaluationLimits {
+    oxixml_xpath::EvaluationLimits::declare(size.unwrap_or(DEFAULT_STACK_SIZE))
 }
 
 /// The prolog-settable components an evaluation reads.
@@ -70,6 +57,14 @@ pub(crate) struct RuntimeOptions {
     pub(crate) default_collation: String,
     /// The static base URI, which every constructed element and document node inherits.
     pub(crate) base_uri: Option<String>,
+    /// The decimal formats this module's prolog declared, under every spelling
+    /// `fn:format-number`'s `$decimal-format-name` could name them by.
+    ///
+    /// [XQuery 3.1 §4.17](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) makes a
+    /// decimal format a component of the *static context of the module it is declared in*, and a
+    /// module import does not import one. A same-named declaration in another module of the same
+    /// program therefore does not displace it, which is what `decimal-format-21` checks.
+    pub(crate) decimal_formats: Arc<Vec<(Option<ExpandedName>, oxixml_fn::numeric::DecimalFormat)>>,
 }
 
 /// One evaluation's environment.
@@ -180,11 +175,26 @@ impl Frame {
 }
 
 /// Evaluates one compiled expression.
+/// The frame's dynamic context, re-pointed at the static context `compiled` was compiled with.
+///
+/// A direct element constructor's namespace declaration attributes extend the statically known
+/// namespaces for the whole of its content, so the compiler builds a static context per
+/// constructor and compiles the enclosed expressions against it. Everything the *evaluator* then
+/// reads from the statically known namespaces — the prefix of a lexical `xs:QName`, an
+/// `xs:untypedAtomic` converted to one, `fn:in-scope-prefixes` on a name it constructs — has to
+/// read the same context, not the module's.
+fn in_scope(compiled: &oxixml_xpath::CompiledXPath, frame: &Frame) -> DynamicContext {
+    frame
+        .context
+        .clone()
+        .with_static_context(Arc::clone(compiled.static_context()))
+}
+
 pub(crate) fn evaluate(program: &Program, frame: &Frame) -> XQueryResult<XpathValue> {
     match program {
-        Program::Xpath(compiled) => Ok(compiled.evaluate_value_in(&frame.context)?),
+        Program::Xpath(compiled) => Ok(compiled.evaluate_value_in(&in_scope(compiled, frame))?),
         Program::Spliced { template, holes } => {
-            let mut context = frame.context.clone();
+            let mut context = in_scope(template, frame);
             for (name, hole) in holes {
                 let value = evaluate(hole, frame)?;
                 context = context.with_variable_name(name.clone(), value);
@@ -333,14 +343,38 @@ pub(crate) fn apply_type_check(
     let context = frame
         .context
         .clone()
-        .with_variable_name(typed_value_name(), value);
-    check.convert.evaluate_value_in(&context).map_err(|error| {
+        .with_variable_name(typed_value_name(), value.clone());
+    let converted = check.convert.evaluate_value_in(&context).map_err(|error| {
         if error.code() == Some(XPathErrorCode::Xpdy0050) {
             XQueryError::new(XQueryErrorCode::Xpty0004, error.message().to_owned())
         } else {
             XQueryError::from(error)
         }
-    })
+    })?;
+    Ok(name_coerced_function(value, converted))
+}
+
+/// Carries a function's name across function coercion.
+///
+/// [XQuery 3.1 §3.1.5.2](https://www.w3.org/TR/xquery-31/#id-function-coercion) wraps a function
+/// item that does not match the expected signature in one that does, and says of the wrapper
+/// that it "has the same name and arity" as the function it wraps. The wrapper is written here
+/// as an inline function expression, which the grammar gives no name, so the name is put back
+/// once the conversion has run — the only case where the conversion turns a *named* function
+/// item into an anonymous one.
+fn name_coerced_function(original: XpathValue, converted: XpathValue) -> XpathValue {
+    let (Some(XpathItem::Function(before)), Some(XpathItem::Function(after))) =
+        (original.first(), converted.first())
+    else {
+        return converted;
+    };
+    if converted.len() != 1 || after.name().is_some() {
+        return converted;
+    }
+    let Some(name) = before.name().cloned() else {
+        return converted;
+    };
+    XpathValue::from(XpathItem::Function(after.clone().with_name(Some(name))))
 }
 
 fn evaluate_binding(
@@ -438,19 +472,17 @@ fn evaluate_path(
             return Ok(XpathValue::default());
         };
         remaining = rest;
-        let mut value = evaluate(&first.base, frame)?;
-        for predicate in &first.predicates {
-            value = filter(value, predicate, frame)?;
-        }
+        let value = apply_predicates(evaluate(&first.base, frame)?, first, frame)?;
         let items = value.into_items();
         if first.simple_map {
             items
         } else {
-            normalize(items)?
+            normalize(items, rest.is_empty())?
         }
     };
 
-    for step in remaining {
+    let last = remaining.len().saturating_sub(1);
+    for (ordinal, step) in remaining.iter().enumerate() {
         let requires_nodes = !step.simple_map;
         if step.descendant {
             current = expand_descendant_or_self(&current)?;
@@ -460,24 +492,53 @@ fn evaluate_path(
         for (position, item) in current.iter().enumerate() {
             if requires_nodes && !item.is_node() {
                 return Err(XQueryError::new(
-                    XQueryErrorCode::Xpty0004,
+                    XQueryErrorCode::Xpty0019,
                     format!("a path step was applied to {}, not a node", item.describe()),
                 ));
             }
             let focus = Focus::new(item.clone(), position + 1, size);
             let inner = frame.with_focus(focus);
-            let mut value = evaluate(&step.base, &inner)?;
-            for predicate in &step.predicates {
-                value = filter(value, predicate, &inner)?;
-            }
+            let value = apply_predicates(evaluate(&step.base, &inner)?, step, &inner)?;
             collected.extend(value.into_items());
         }
         if !step.simple_map {
-            collected = normalize(collected)?;
+            collected = normalize(collected, ordinal == last)?;
         }
         current = collected;
     }
     Ok(XpathValue::from_items(current))
+}
+
+/// Applies a step's predicates in the order the step's axis runs.
+///
+/// XPath 3.1 §3.3.2: a predicate of an axis step is evaluated with the nodes selected by the axis
+/// as its focus, and on a reverse axis that focus runs from the context node outwards. The step's
+/// *value* is in document order either way, so the sequence is turned back around afterwards —
+/// which is the whole difference between `ancestor::*[1]` (the nearest ancestor) and
+/// `(ancestor::*)[1]` (the outermost one).
+fn apply_predicates(
+    value: XpathValue,
+    step: &program::CompiledStep,
+    frame: &Frame,
+) -> XQueryResult<XpathValue> {
+    if step.predicates.is_empty() {
+        return Ok(value);
+    }
+    let reverse = step.reverse;
+    let mut items = value.into_items();
+    if reverse {
+        items.reverse();
+    }
+    let mut value = XpathValue::from_items(items);
+    for predicate in &step.predicates {
+        value = filter(value, predicate, frame)?;
+    }
+    if reverse {
+        let mut items = value.into_items();
+        items.reverse();
+        value = XpathValue::from_items(items);
+    }
+    Ok(value)
 }
 
 fn expand_descendant_or_self(items: &[XpathItem]) -> XQueryResult<Vec<XpathItem>> {
@@ -485,7 +546,7 @@ fn expand_descendant_or_self(items: &[XpathItem]) -> XQueryResult<Vec<XpathItem>
     for item in items {
         let node = item.as_node().ok_or_else(|| {
             XQueryError::new(
-                XQueryErrorCode::Xpty0004,
+                XQueryErrorCode::Xpty0019,
                 format!("`//` was applied to {}, not a node", item.describe()),
             )
         })?;
@@ -496,14 +557,24 @@ fn expand_descendant_or_self(items: &[XpathItem]) -> XQueryResult<Vec<XpathItem>
 }
 
 /// Applies the "all nodes, in document order, without duplicates" rule of a path step.
-fn normalize(items: Vec<XpathItem>) -> XQueryResult<Vec<XpathItem>> {
+///
+/// `last` says whether the step is the final one, because XPath 3.1 §3.3.1 gives the two
+/// positions different codes: a mixture in the last step is `XPTY0018`, while a mixture anywhere
+/// earlier is an operand of the following `/`, and every such operand must be a sequence of
+/// nodes — `XPTY0019`.
+fn normalize(items: Vec<XpathItem>, last: bool) -> XQueryResult<Vec<XpathItem>> {
     let node_count = items.iter().filter(|item| item.is_node()).count();
     if node_count == 0 {
         return Ok(items);
     }
     if node_count != items.len() {
-        // XPath 3.1 §3.3.1 gives this its own code: the result of the *last* step of a path
-        // expression must be all nodes or all non-nodes.
+        if !last {
+            return Err(XQueryError::new(
+                XQueryErrorCode::Xpty0019,
+                "a step of a path expression produced both nodes and non-nodes, and its result \
+                 is the input of the following step",
+            ));
+        }
         return Err(XQueryError::new(
             XQueryErrorCode::Xpty0018,
             "the last step of a path expression produced both nodes and non-nodes",
@@ -695,7 +766,8 @@ pub(crate) fn function_item(function: Arc<UserFunction>, frame: &Frame) -> Xpath
     let inherited = Arc::clone(&frame.inherited);
     let arity = function.parameters.len();
     let name = function.name.clone();
-    XpathFunction::native(name, arity, move |_context, arguments| {
+    let signature = function.declared_signature.clone();
+    let item = XpathFunction::native(name, arity, move |_context, arguments| {
         let inner = Frame {
             options: Arc::clone(&options),
             context: captured.clone(),
@@ -704,7 +776,11 @@ pub(crate) fn function_item(function: Arc<UserFunction>, frame: &Frame) -> Xpath
             parent_base: None,
         };
         Ok(call_function(&function, arguments, &inner)?)
-    })
+    });
+    match signature {
+        Some((parameters, result)) => item.with_signature(parameters, result),
+        None => item,
+    }
 }
 
 /// Re-points a dynamic context's static base URI at the module the code being run belongs to.
@@ -715,13 +791,25 @@ pub(crate) fn function_item(function: Arc<UserFunction>, frame: &Frame) -> Xpath
 /// `fn:resolve-uri#1`, `fn:doc` and every node it constructs — not the base URI of the module
 /// that imported it.
 pub(crate) fn rebase(context: &DynamicContext, options: &RuntimeOptions) -> DynamicContext {
-    let Some(base) = options.base_uri.as_deref() else {
-        return context.clone();
-    };
-    if context.fn_context().static_base_uri() == Some(base) {
+    let rebase_uri = options
+        .base_uri
+        .as_deref()
+        .filter(|base| context.fn_context().static_base_uri() != Some(*base));
+    if rebase_uri.is_none() && options.decimal_formats.is_empty() {
         return context.clone();
     }
-    let fn_context = context.fn_context().clone().with_static_base_uri(base);
+    let mut fn_context = context.fn_context().clone();
+    if let Some(base) = rebase_uri {
+        fn_context = fn_context.with_static_base_uri(base);
+    }
+    // The module's own declarations take precedence over any same-named declaration of the
+    // module that imported it (XQuery 3.1 §4.17).
+    for (name, format) in options.decimal_formats.iter() {
+        fn_context = match name {
+            Some(name) => fn_context.with_decimal_format(name.clone(), format.clone()),
+            None => fn_context.with_default_decimal_format(format.clone()),
+        };
+    }
     context.clone().with_fn_context(fn_context)
 }
 
@@ -731,7 +819,10 @@ pub(crate) fn call_function(
     arguments: &[XpathValue],
     frame: &Frame,
 ) -> XQueryResult<XpathValue> {
-    let _guard = DepthGuard::enter()?;
+    // A declared function reached through the function library does not pass through
+    // `XpathFunction::call`, so it takes its level of the shared budget here; that is what makes
+    // one recursive `local:f()` cost exactly one level however the call was routed.
+    let _guard = oxixml_xpath::CallGuard::enter()?;
     let mut inner = frame.without_focus();
     inner.options = Arc::clone(&function.options);
     inner.context = rebase(&inner.context, &inner.options);

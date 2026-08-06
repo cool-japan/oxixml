@@ -82,6 +82,9 @@ impl Tokenizer<'_> {
                 self.state = State::BeforeDoctypeName;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.new_doctype();
                 self.doctype_eof();
             }
@@ -110,6 +113,9 @@ impl Tokenizer<'_> {
                 self.state = State::DoctypeName;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.new_doctype();
                 self.doctype_eof();
             }
@@ -141,6 +147,9 @@ impl Tokenizer<'_> {
                     .get_or_insert_with(String::new)
                     .push(ch.to_ascii_lowercase()),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.doctype_eof();
                     return;
                 }
@@ -153,9 +162,19 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some(ch) if is_html_whitespace(ch) => {}
             Some('>') => self.doctype_close(),
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.unconsume(ch);
+                // `PUBLIC` and `SYSTEM` are six bytes each, counted from the
+                // character just put back.
+                if self.needs_lookahead(6) {
+                    return;
+                }
                 if self.consume_if_match("PUBLIC", true) {
                     self.state = State::AfterDoctypePublicKeyword;
                 } else if self.consume_if_match("SYSTEM", true) {
@@ -190,7 +209,12 @@ impl Tokenizer<'_> {
                 self.doctype.force_quirks = true;
                 self.doctype_close();
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -217,7 +241,12 @@ impl Tokenizer<'_> {
                 self.doctype.force_quirks = true;
                 self.doctype_close();
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_PUBLIC_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -254,6 +283,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.identifier_mut(identifier).push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.doctype_eof();
                     return;
                 }
@@ -285,7 +317,12 @@ impl Tokenizer<'_> {
                 self.doctype.system_id = Some(String::new());
                 self.state = State::DoctypeSystemIdentifierSingleQuoted;
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -308,7 +345,12 @@ impl Tokenizer<'_> {
                 self.doctype.system_id = Some(String::new());
                 self.state = State::DoctypeSystemIdentifierSingleQuoted;
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -339,7 +381,12 @@ impl Tokenizer<'_> {
                 self.doctype.force_quirks = true;
                 self.doctype_close();
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -366,7 +413,12 @@ impl Tokenizer<'_> {
                 self.doctype.force_quirks = true;
                 self.doctype_close();
             }
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::MISSING_QUOTE_BEFORE_DOCTYPE_SYSTEM_IDENTIFIER);
                 self.doctype.force_quirks = true;
@@ -381,7 +433,12 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some(ch) if is_html_whitespace(ch) => {}
             Some('>') => self.doctype_close(),
-            None => self.doctype_eof(),
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.doctype_eof();
+            }
             Some(ch) => {
                 self.error(codes::UNEXPECTED_CHARACTER_AFTER_DOCTYPE_SYSTEM_IDENTIFIER);
                 self.unconsume(ch);
@@ -401,6 +458,9 @@ impl Tokenizer<'_> {
                 Some('\0') => self.error(codes::UNEXPECTED_NULL_CHARACTER),
                 Some(_) => {}
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.emit_doctype();
                     self.emit_eof();
                     return;

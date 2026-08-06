@@ -17,7 +17,8 @@
 //!                    ├── EncryptionMethod?              (Algorithm, KeySize?, OAEPparams?,
 //!                    │                                   ds:DigestMethod?, xenc11:MGF?, …)
 //!                    ├── ds:KeyInfo?                    (KeyName | RetrievalMethod |
-//!                    │                                   EncryptedKey | …)
+//!                    │                                   EncryptedKey | AgreementMethod |
+//!                    │                                   EcKeyValue | DhKeyValue | …)
 //!                    ├── CipherData                     (CipherValue | CipherReference)
 //!                    └── EncryptionProperties?
 //!
@@ -53,6 +54,7 @@
 //! # Ok::<(), oxixml_enc::EncError>(())
 //! ```
 
+mod agreement;
 mod cipher;
 mod encrypted;
 mod keyinfo;
@@ -61,9 +63,10 @@ mod parse;
 mod properties;
 mod serialize;
 
+pub use agreement::{AgreementMethod, DhKeyValue, EcKeyValue, KeyDerivationMethod};
 pub use cipher::{CipherData, CipherReference, Transform, XmlFragment};
 pub use encrypted::{ContentType, EncryptedData, EncryptedKey, EncryptedType};
 pub use keyinfo::{KeyInfo, KeyInfoItem, Reference, ReferenceKind, ReferenceList};
 pub use method::EncryptionMethod;
 pub use properties::{EncryptionProperties, EncryptionProperty};
-pub use serialize::{DS_PREFIX, XENC_PREFIX, XENC11_PREFIX};
+pub use serialize::{DS_PREFIX, DSIG11_PREFIX, XENC_PREFIX, XENC11_PREFIX};

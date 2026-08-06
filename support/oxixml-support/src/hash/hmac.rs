@@ -12,7 +12,7 @@
 //! [RFC 2104]: https://www.rfc-editor.org/rfc/rfc2104
 //! [FIPS 198-1]: https://doi.org/10.6028/NIST.FIPS.198-1
 
-use super::Digest;
+use super::{Digest, LengthError};
 
 /// The largest block size among the supported digests (SHA-512 uses 128-byte blocks).
 const MAX_BLOCK_SIZE: usize = 128;
@@ -58,7 +58,10 @@ impl<D: Digest> Hmac<D> {
         if key.len() > block {
             let mut hasher = D::default();
             hasher.absorb(key);
-            hasher.digest_into(&mut key_block[..D::OUTPUT_SIZE]);
+            hasher.digest_into(&mut key_block[..D::OUTPUT_SIZE]).expect(
+                "key_block is MAX_BLOCK_SIZE bytes long, which is at least D::OUTPUT_SIZE \
+                 for every Digest implementation in this crate",
+            );
         } else {
             key_block[..key.len()].copy_from_slice(key);
         }
@@ -87,22 +90,41 @@ impl<D: Digest> Hmac<D> {
 
     /// Finish and write the tag (exactly `D::OUTPUT_SIZE` bytes) into `out`.
     ///
-    /// `out` must be at least `D::OUTPUT_SIZE` bytes long.
-    pub fn finalize_into(self, out: &mut [u8]) {
+    /// # Errors
+    ///
+    /// Returns [`LengthError`] if `out` is shorter than `D::OUTPUT_SIZE`, leaving `out`
+    /// unmodified, rather than panicking. Prefer [`Hmac::finalize`] when an allocation is
+    /// acceptable and this precondition would otherwise need checking by hand.
+    pub fn finalize_into(self, out: &mut [u8]) -> Result<(), LengthError> {
+        if out.len() < D::OUTPUT_SIZE {
+            return Err(LengthError {
+                expected: D::OUTPUT_SIZE,
+                actual: out.len(),
+            });
+        }
         let block = D::BLOCK_SIZE;
         let mut inner_digest = [0u8; MAX_OUTPUT_SIZE];
-        self.inner.digest_into(&mut inner_digest[..D::OUTPUT_SIZE]);
+        self.inner
+            .digest_into(&mut inner_digest[..D::OUTPUT_SIZE])
+            .expect(
+                "inner_digest is MAX_OUTPUT_SIZE bytes long, which is at least D::OUTPUT_SIZE \
+                 for every Digest implementation in this crate",
+            );
 
         let mut outer = D::default();
         outer.absorb(&self.outer_pad[..block]);
         outer.absorb(&inner_digest[..D::OUTPUT_SIZE]);
-        outer.digest_into(&mut out[..D::OUTPUT_SIZE]);
+        outer
+            .digest_into(&mut out[..D::OUTPUT_SIZE])
+            .expect("checked out.len() >= D::OUTPUT_SIZE above");
+        Ok(())
     }
 
     /// Finish and return the tag as a freshly allocated `Vec<u8>` of length `D::OUTPUT_SIZE`.
     pub fn finalize(self) -> Vec<u8> {
         let mut out = vec![0u8; D::OUTPUT_SIZE];
-        self.finalize_into(&mut out);
+        self.finalize_into(&mut out)
+            .expect("out was just allocated with exactly D::OUTPUT_SIZE bytes");
         out
     }
 }
@@ -244,5 +266,45 @@ mod tests {
             hex(&mac.finalize()),
             hex(&hmac_sha256(b"secret", b"hello world"))
         );
+    }
+
+    // A caller that sizes its output buffer from untrusted or parsed data (for example a
+    // digest length read out of a document) must get a checkable error, not a panic, when
+    // that data turns out to be too short. See `Digest::digest_into`'s own equivalent test in
+    // `sha256.rs`/`sha512.rs` for the same guarantee one level down.
+    #[test]
+    fn finalize_into_reports_undersized_buffer_instead_of_panicking() {
+        let mut mac = Hmac::<Sha256>::new(b"key");
+        mac.update(b"message");
+        let mut short = [0u8; 31]; // Sha256::OUTPUT_SIZE is 32.
+        let err = mac
+            .finalize_into(&mut short)
+            .expect_err("31 bytes is one short of Sha256::OUTPUT_SIZE");
+        assert_eq!(err.expected, 32);
+        assert_eq!(err.actual, 31);
+    }
+
+    #[test]
+    fn finalize_into_reports_empty_buffer_instead_of_panicking() {
+        let mut mac = Hmac::<Sha1>::new(b"key");
+        mac.update(b"message");
+        let mut empty: [u8; 0] = [];
+        let err = mac
+            .finalize_into(&mut empty)
+            .expect_err("an empty buffer can never hold a digest");
+        assert_eq!(err.expected, 20);
+        assert_eq!(err.actual, 0);
+    }
+
+    #[test]
+    fn finalize_into_accepts_an_oversized_buffer_and_leaves_the_tail_untouched() {
+        // The documented contract is "at least OUTPUT_SIZE bytes"; a longer buffer is fine,
+        // and only the first OUTPUT_SIZE bytes are written.
+        let mut mac = Hmac::<Sha256>::new(b"key");
+        mac.update(b"message");
+        let mut oversized = [0xAAu8; 40];
+        mac.finalize_into(&mut oversized)
+            .expect("a 40-byte buffer is more than enough for a 32-byte SHA-256 tag");
+        assert_eq!(&oversized[32..], [0xAA; 8]);
     }
 }

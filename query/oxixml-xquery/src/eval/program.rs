@@ -2,7 +2,7 @@
 
 use crate::ast::{BindingKind, CatchTest};
 use oxixml_infoset::{AtomicValue, ExpandedName};
-use oxixml_xpath::CompiledXPath;
+use oxixml_xpath::{CompiledXPath, SequenceType};
 use std::sync::Arc;
 
 /// A compiled expression.
@@ -71,6 +71,12 @@ pub(crate) struct UserFunction {
     pub(crate) parameters: Vec<ExpandedName>,
     pub(crate) parameter_types: Vec<Option<TypeCheck>>,
     pub(crate) result_type: Option<TypeCheck>,
+    /// The declared signature, as sequence types rather than as the conversions that enforce
+    /// them. A `function(…) as …` item test judges a function item by exactly this
+    /// (XQuery 3.1 §2.5.5.5), so a named reference to a declared function has to carry it.
+    /// `None` when a declared type could not be read as a sequence type, in which case the test
+    /// falls back on comparing arities.
+    pub(crate) declared_signature: Option<(Vec<SequenceType>, SequenceType)>,
     pub(crate) body: Program,
 }
 
@@ -88,6 +94,10 @@ pub(crate) struct CompiledLetBinding {
 pub(crate) struct CompiledStep {
     pub(crate) descendant: bool,
     pub(crate) simple_map: bool,
+    /// `true` when the step's base is an axis step on a reverse axis. The step's *value* is in
+    /// document order either way, but its predicates number the nodes along the axis, so a
+    /// reverse axis numbers them from the context node outwards.
+    pub(crate) reverse: bool,
     pub(crate) base: Program,
     pub(crate) predicates: Vec<Program>,
 }

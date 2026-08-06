@@ -208,8 +208,23 @@ impl TreeBuilder<'_> {
             }
             Token::Doctype(_) => self.dispatch(Mode::InBody, token),
             Token::StartTag(ref tag) if tag.name == "html" => self.dispatch(Mode::InBody, token),
-            Token::Characters(ref text) if crate::tree::is_all_whitespace(text) => {
-                self.dispatch(Mode::InBody, token)
+            Token::Characters(text) => {
+                // Each character is a token of its own here: the white space
+                // ones go through the "in body" rules and the rest are
+                // dropped, so " te st" contributes two spaces and nothing
+                // else. Unlike "after after body", this mode does not switch
+                // and reprocess, so a run cannot be handled by splitting it in
+                // two at the first non-white-space character.
+                for ch in text.chars() {
+                    if matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
+                        let mut buffer = [0_u8; 4];
+                        let encoded = ch.encode_utf8(&mut buffer).to_owned();
+                        let _ = self.dispatch(Mode::InBody, Token::Characters(encoded));
+                    } else {
+                        self.error(codes::UNEXPECTED_CHARACTER);
+                    }
+                }
+                Action::Done
             }
             Token::Eof => {
                 self.stop_parsing();

@@ -371,7 +371,18 @@ fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
             // per element in the data model, so the inherited bindings have to reach all the way
             // down rather than stopping at the topmost copy.
             if options.copy_namespaces.inherit {
+                // An element whose own name is in no namespace cannot have a default namespace
+                // binding in scope: XDM requires an element's in-scope namespaces to be able to
+                // spell its own name, and `xmlns="urn:x"` would make the unprefixed name mean
+                // `{urn:x}name`. Inheritance therefore skips the default binding for such an
+                // element, and only for it (`K2-InScopePrefixesFunc-12`).
+                let unqualified = node
+                    .node_name()
+                    .is_none_or(|name| name.namespace().is_none());
                 for (prefix, uri) in &options.inherited {
+                    if unqualified && prefix.is_none() && !uri.is_empty() {
+                        continue;
+                    }
                     push_binding(&mut bindings, prefix.clone(), uri.clone());
                 }
             }
@@ -379,8 +390,25 @@ fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
             for attribute in node.attributes() {
                 draft.attributes.push(copy_inner(&attribute, options));
             }
+            // §3.9.1.3 resolves a copied element's `xml:base` "against the base-uri property of
+            // its new parent node", and the new parent of a copied *descendant* is the copy just
+            // made — so the chain has to be rebased as it is walked, not resolved against the
+            // outermost constructor throughout. `<e xml:base="…/ABC/"><a xml:base="../">
+            // <b xml:base="DEF/f"/></a></e>` gives `b` the base `…/DEF/f`, not `…/ABC/DEF/f`
+            // (`K2-BaseURIFunc-33`).
+            let rebased;
+            let child_options = match &draft.base_uri {
+                Some(base) => {
+                    rebased = CopyOptions {
+                        base_uri: Some(base.clone()),
+                        ..options.clone()
+                    };
+                    &rebased
+                }
+                None => options,
+            };
             for child in node.children() {
-                draft.children.push(copy_inner(&child, options));
+                draft.children.push(copy_inner(&child, child_options));
             }
             draft
         }

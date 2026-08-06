@@ -14,8 +14,53 @@ use oxixml_infoset::{
     compare_atomic_in_context,
 };
 use oxixml_xsd::TimezoneOffset;
+use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
+
+/// How deeply the comparison may descend into a tree, a map or an array.
+///
+/// The relation is defined recursively and the two values are the caller's, so without a
+/// ceiling a pair of deeply nested arrays — or two trees built a hundred thousand elements deep
+/// — exhausts the thread's stack, which is a process abort rather than a catchable error. Past
+/// the ceiling the comparison raises [`FnErrorCode::Xpdy0130`], the code reserved for an
+/// implementation-defined limit.
+pub const MAX_DEPTH: usize = 256;
+
+thread_local! {
+    /// How many levels of the comparison are open on this thread.
+    static DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Holds one level of comparison depth for as long as it is alive, so that the count is right
+/// however the comparison returns.
+struct DepthGuard;
+
+impl DepthGuard {
+    fn enter() -> FnResult<Self> {
+        let depth = DEPTH.with(|depth| {
+            let next = depth.get() + 1;
+            depth.set(next);
+            next
+        });
+        if depth > MAX_DEPTH {
+            DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+            return Err(FnError::new(
+                FnErrorCode::Xpdy0130,
+                format!(
+                    "the values compared nest more than {MAX_DEPTH} levels deep, which is this implementation's limit"
+                ),
+            ));
+        }
+        Ok(Self)
+    }
+}
+
+impl Drop for DepthGuard {
+    fn drop(&mut self) {
+        DEPTH.with(|depth| depth.set(depth.get().saturating_sub(1)));
+    }
+}
 
 /// `fn:deep-equal` on two sequences under `collation`.
 ///
@@ -31,7 +76,8 @@ use std::sync::Arc;
 ///
 /// # Errors
 ///
-/// [`FnErrorCode::Foty0015`] for a function item that is neither a map nor an array, plus
+/// [`FnErrorCode::Foty0015`] for a function item that is neither a map nor an array,
+/// [`FnErrorCode::Xpdy0130`] when the values nest more than [`MAX_DEPTH`] levels deep, plus
 /// whatever atomizing an attribute raises.
 pub fn deep_equal_with(
     left: &Sequence,
@@ -39,6 +85,7 @@ pub fn deep_equal_with(
     collation: &Arc<dyn Collation>,
     implicit_timezone: TimezoneOffset,
 ) -> FnResult<bool> {
+    let _guard = DepthGuard::enter()?;
     if left.len() != right.len() {
         return Ok(false);
     }
@@ -61,6 +108,7 @@ pub fn items_equal(
     collation: &Arc<dyn Collation>,
     implicit_timezone: TimezoneOffset,
 ) -> FnResult<bool> {
+    let _guard = DepthGuard::enter()?;
     match (left, right) {
         (Item::Atomic(a), Item::Atomic(b)) => Ok(atomics_equal(a, b, collation, implicit_timezone)),
         (Item::Node(a), Item::Node(b)) => nodes_equal(a, b, collation, implicit_timezone),
@@ -299,5 +347,21 @@ mod tests {
             TimezoneOffset::UTC
         )?);
         Ok(())
+    }
+
+    /// The relation is recursive over both trees and arrays, and both come from the caller, so
+    /// a value nested past the ceiling has to come back as an error rather than as a stack
+    /// overflow, which would abort the process.
+    #[test]
+    fn nesting_past_the_ceiling_is_an_error_not_an_overflow() {
+        let mut left = Sequence::from(AtomicValue::integer(1_i64));
+        for _ in 0..600 {
+            left = Sequence::from(Item::Array(oxixml_infoset::XdmArray::from_members([left])));
+        }
+        let right = left.clone();
+        let error = deep_equal_with(&left, &right, &codepoint(), TimezoneOffset::UTC)
+            .expect_err("past the nesting ceiling");
+        assert!(error.is(FnErrorCode::Xpdy0130));
+        assert!(error.to_string().contains(&MAX_DEPTH.to_string()));
     }
 }

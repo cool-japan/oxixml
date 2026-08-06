@@ -16,9 +16,9 @@ pub mod uri;
 
 pub use analyze::analyze_string;
 pub use basic::{
-    NormalizationForm, codepoints_to_string, concat, lower_case, normalize_space,
-    normalize_unicode, optional_string, string_join, string_length, string_to_codepoints,
-    substring, translate, upper_case,
+    NormalizationForm, codepoints_to_string, codepoints_to_string_in, concat, lower_case,
+    normalize_space, normalize_unicode, optional_string, string_join, string_length,
+    string_to_codepoints, substring, translate, upper_case,
 };
 pub use compare::{
     codepoint_equal, collation_key, compare, contains, contains_token, default_collation,

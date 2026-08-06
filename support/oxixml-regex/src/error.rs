@@ -15,6 +15,16 @@
 //! [`RegexError::BudgetExceeded`] has no `FORX` counterpart: it is an
 //! implementation safety valve that stops pathological back-tracking (for
 //! example `(a+)+\1$` against a long non-matching string) instead of hanging.
+//! The budget is cumulative across every starting position tried while
+//! looking for *one* match, so a back-reference pattern that is merely
+//! expensive (never catastrophic) at each of many positions is bounded too,
+//! not only the single-position worst case; [`Regex::replace`]
+//! (crate::Regex::replace) and [`Regex::tokenize`](crate::Regex::tokenize)
+//! extend that same cumulative budget across every match found during their
+//! one call, since each is a single operation with one result. See
+//! `crate::backtrack::DEFAULT_BUDGET` for the exact scope in each case,
+//! including why [`Regex::find_iter`](crate::Regex::find_iter) does not
+//! extend it across the matches it yields.
 
 use core::fmt;
 

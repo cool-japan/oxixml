@@ -223,6 +223,53 @@ fn a_poison_clique_exhausts_the_default_budget() -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+// Builds an N-Quads document chaining `n` blank nodes together through the same predicate
+// (`_:e0` related to `_:e1`, `_:e1` to `_:e2`, ...). Unlike the poison clique above, no
+// gossip-path permutation here ever grows past a handful of choices — every interior node has
+// exactly one predecessor and one successor — so this shape triggers no combinatorial blowup at
+// all. It does, however, drive `hash_n_degree_quads`'s own native recursion to a depth
+// proportional to `n`, since every interior node is structurally indistinguishable from every
+// other and so can only be disambiguated by that recursion.
+fn chain_document(n: usize) -> String {
+    let mut document = String::new();
+    for i in 0..n {
+        document.push_str(&format!("_:e{i} <http://example.com/p> _:e{} .\n", i + 1));
+    }
+    document
+}
+
+#[test]
+fn a_short_chain_stays_within_the_default_budget() -> Result<(), Box<dyn Error>> {
+    // A chain shallower than the engine's safe-recursion-depth ceiling must canonicalize
+    // normally: this guards against a charging scheme that penalizes depth starting from the
+    // very first call, which would wrongly reject long *legitimate* chains (RDF lists of
+    // indistinguishable items produce exactly this shape) even though they pose no stack-safety
+    // risk whatsoever.
+    canonicalize_quads(parse(&chain_document(200))?)?;
+    Ok(())
+}
+
+#[test]
+fn a_long_chain_is_rejected_not_crashed() -> Result<(), Box<dyn Error>> {
+    // Before the engine charged anything based on recursion depth, canonicalizing a long enough
+    // chain overflowed the native stack and aborted the process well before the flat, depth-blind
+    // work charge ever caught up with the default budget — this is the same defect class as
+    // `a_poison_clique_exhausts_the_default_budget` (an unbounded-compute DoS reachable from a
+    // public API on adversarial-but-syntactically-valid input) via a different graph shape that
+    // does not trip the permutation charge at all. 2 000 nodes is far more than needed to exceed
+    // the *shipped* default budget (rejection happens at a fixed, small native recursion depth
+    // regardless of chain length or budget size — see `SAFE_RECURSION_DEPTH` in `engine.rs`) but
+    // stays fast to build and parse.
+    let error = canonicalize_quads(parse(&chain_document(2_000))?)
+        .err()
+        .ok_or("a 2 000-node indistinguishable chain was expected to be rejected")?;
+    assert!(matches!(
+        error,
+        CanonicalizationError::WorkBudgetExceeded { .. }
+    ));
+    Ok(())
+}
+
 #[test]
 fn the_double_circle_needs_hash_n_degree_quads() -> Result<(), Box<dyn Error>> {
     // A one-unit budget covers the single outer hash-n-degree-quads call but not the gossip-path

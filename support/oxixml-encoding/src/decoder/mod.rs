@@ -4,6 +4,7 @@ mod single_byte;
 mod utf16;
 mod utf8;
 
+use crate::cjk::{big5, euc_kr, gb18030};
 use crate::jis::{euc_jp, iso2022jp, shift_jis};
 use crate::label::Encoding;
 
@@ -116,6 +117,12 @@ enum DecoderKind {
     ShiftJis(shift_jis::ShiftJisState),
     EucJp(euc_jp::EucJpState),
     Iso2022Jp(iso2022jp::Iso2022JpState),
+    /// GBK and gb18030 share this state and decode identically; see [`Encoding::Gbk`] and
+    /// [`Encoding::Gb18030`] for how the two differ (only in their encoder).
+    Gbk(gb18030::Gb18030State),
+    Gb18030(gb18030::Gb18030State),
+    Big5(big5::Big5State),
+    EucKr(euc_kr::EucKrState),
 }
 
 impl Decoder {
@@ -133,11 +140,17 @@ impl Decoder {
             Encoding::ShiftJis => DecoderKind::ShiftJis(shift_jis::ShiftJisState::new()),
             Encoding::EucJp => DecoderKind::EucJp(euc_jp::EucJpState::new()),
             Encoding::Iso2022Jp => DecoderKind::Iso2022Jp(iso2022jp::Iso2022JpState::new()),
+            Encoding::Gbk => DecoderKind::Gbk(gb18030::Gb18030State::new()),
+            Encoding::Gb18030 => DecoderKind::Gb18030(gb18030::Gb18030State::new()),
+            Encoding::Big5 => DecoderKind::Big5(big5::Big5State::new()),
+            Encoding::EucKr => DecoderKind::EucKr(euc_kr::EucKrState::new()),
             // Every remaining variant is one of the 26 legacy single-byte encodings; verified in
             // debug/test builds (this function must stay `const`, so a full `match` guard on
             // `is_legacy_single_byte_table` is not usable here without also enumerating all 26
-            // variants a second time, which `crate::tables::legacy_single_byte_table`'s own
-            // exhaustive `match` already does and enforces at first use).
+            // variants a second time). `crate::tables::legacy_single_byte_table` enumerates
+            // every `Encoding` variant explicitly rather than through a wildcard, so a future
+            // variant left unhandled everywhere is still caught at compile time there, even if
+            // this debug-only assertion is never exercised by a test.
             other => {
                 debug_assert!(
                     other.is_legacy_single_byte_table(),
@@ -163,6 +176,10 @@ impl Decoder {
             DecoderKind::ShiftJis(_) => Encoding::ShiftJis,
             DecoderKind::EucJp(_) => Encoding::EucJp,
             DecoderKind::Iso2022Jp(_) => Encoding::Iso2022Jp,
+            DecoderKind::Gbk(_) => Encoding::Gbk,
+            DecoderKind::Gb18030(_) => Encoding::Gb18030,
+            DecoderKind::Big5(_) => Encoding::Big5,
+            DecoderKind::EucKr(_) => Encoding::EucKr,
         }
     }
 
@@ -184,6 +201,9 @@ impl Decoder {
             DecoderKind::ShiftJis(state) => state.has_pending(),
             DecoderKind::EucJp(state) => state.has_pending(),
             DecoderKind::Iso2022Jp(state) => state.has_pending(),
+            DecoderKind::Gbk(state) | DecoderKind::Gb18030(state) => state.has_pending(),
+            DecoderKind::Big5(state) => state.has_pending(),
+            DecoderKind::EucKr(state) => state.has_pending(),
         }
     }
 
@@ -226,6 +246,11 @@ impl Decoder {
             DecoderKind::ShiftJis(state) => shift_jis::decode(state, input, dst, last),
             DecoderKind::EucJp(state) => euc_jp::decode(state, input, dst, last),
             DecoderKind::Iso2022Jp(state) => iso2022jp::decode(state, input, dst, last),
+            DecoderKind::Gbk(state) | DecoderKind::Gb18030(state) => {
+                gb18030::decode(state, input, dst, last)
+            }
+            DecoderKind::Big5(state) => big5::decode(state, input, dst, last),
+            DecoderKind::EucKr(state) => euc_kr::decode(state, input, dst, last),
         }
     }
 
@@ -251,6 +276,11 @@ impl Decoder {
             DecoderKind::ShiftJis(state) => shift_jis::decode_lossy(state, input, dst, last),
             DecoderKind::EucJp(state) => euc_jp::decode_lossy(state, input, dst, last),
             DecoderKind::Iso2022Jp(state) => iso2022jp::decode_lossy(state, input, dst, last),
+            DecoderKind::Gbk(state) | DecoderKind::Gb18030(state) => {
+                gb18030::decode_lossy(state, input, dst, last)
+            }
+            DecoderKind::Big5(state) => big5::decode_lossy(state, input, dst, last),
+            DecoderKind::EucKr(state) => euc_kr::decode_lossy(state, input, dst, last),
         }
     }
 }
@@ -296,6 +326,24 @@ mod tests {
         assert!(decoder.has_pending_state());
         decoder.decode_to_string(&[0x28, 0x42], &mut out, true)?;
         assert!(!decoder.has_pending_state());
+        Ok(())
+    }
+
+    #[test]
+    fn cjk_decoders_report_pending_state_mid_sequence() -> Result<(), DecodeError> {
+        for (encoding, lead, trail) in [
+            (Encoding::Gbk, 0xD6u8, 0xD0u8),
+            (Encoding::Gb18030, 0xD6, 0xD0),
+            (Encoding::Big5, 0xA4, 0xA4),
+            (Encoding::EucKr, 0xC7, 0xD1),
+        ] {
+            let mut decoder = encoding.new_decoder();
+            let mut out = String::new();
+            decoder.decode_to_string(&[lead], &mut out, false)?;
+            assert!(decoder.has_pending_state(), "{encoding}");
+            decoder.decode_to_string(&[trail], &mut out, true)?;
+            assert!(!decoder.has_pending_state(), "{encoding}");
+        }
         Ok(())
     }
 

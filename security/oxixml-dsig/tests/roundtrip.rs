@@ -14,12 +14,13 @@ mod common;
 use oxixml_c14n::{CanonicalizationAlgorithm, InclusiveNamespaces};
 use oxixml_dom::{Document, NodeId};
 use oxixml_dsig::{
-    DigestAlgorithm, Filter2Spec, FilterOperation, FixedKey, KeyInfoSpec, ReferenceSpec,
-    RsaPrivateKey, SharedSecret, Signature, SignatureAlgorithm, SignatureBuilder, SigningKey,
-    StaticResolver, TransformSpec, UntrustedKeyInfo, Verifier, sign, sign_with,
+    DigestAlgorithm, DsaPrivateKey, DsigError, EcPrivateKey, Filter2Spec, FilterOperation,
+    FixedKey, KeyInfoSpec, NamedCurve, PathValidator, PssParameters, ReferenceSpec, RsaPrivateKey,
+    SharedSecret, Signature, SignatureAlgorithm, SignatureBuilder, SigningKey, StaticResolver,
+    Timestamp, TransformSpec, TrustedCertificates, UntrustedKeyInfo, Verifier, sign, sign_with,
 };
 
-use common::parse;
+use common::{hex, parse};
 
 type Failure = Box<dyn std::error::Error>;
 
@@ -121,6 +122,255 @@ fn every_rsa_algorithm_round_trips() -> Result<(), Failure> {
                 .verify(&document, &signature, &pinned)?
                 .core_valid(),
             "{algorithm} with a pinned key"
+        );
+    }
+    Ok(())
+}
+
+/// The P-256 and P-384 private keys of RFC 6979 Appendix A.2, which are the two
+/// curves XML Signature 1.1 requires.
+const P256_PRIVATE_KEY: &str = "C9AFA9D845BA75166B5C215767B1D6934E50C3DB36E89B127B8A622B120F6721";
+const P384_PRIVATE_KEY: &str = concat!(
+    "6B9D3DAD2E1B8C1C05B19875B6659F4DE23C3B667BF297BA9AA47740787137D8",
+    "96D5724E4C70A825F872C9EA60D2EDF5",
+);
+
+#[test]
+fn every_ecdsa_algorithm_round_trips_on_both_curves() -> Result<(), Failure> {
+    for (curve, scalar) in [
+        (NamedCurve::P256, P256_PRIVATE_KEY),
+        (NamedCurve::P384, P384_PRIVATE_KEY),
+    ] {
+        let key = EcPrivateKey::from_scalar(curve, &hex(scalar))?;
+        for algorithm in [
+            SignatureAlgorithm::EcdsaSha1,
+            SignatureAlgorithm::EcdsaSha224,
+            SignatureAlgorithm::EcdsaSha256,
+            SignatureAlgorithm::EcdsaSha384,
+            SignatureAlgorithm::EcdsaSha512,
+        ] {
+            let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+            let root = document.document_element().expect("a document element");
+            let node = SignatureBuilder::new(algorithm)
+                .reference(ReferenceSpec::new("#p"))
+                .key_info(KeyInfoSpec::EcKeyValue(key.public_key()))
+                .build_into(&mut document, root)?;
+            sign(&mut document, node, &SigningKey::ec(key.clone()))?;
+
+            let signature = Signature::parse(&document, node)?;
+            // XML Signature §6.4.3: `r ‖ s`, each as wide as the group order.
+            assert_eq!(
+                signature.signature_value().len(),
+                2 * curve.field_bytes(),
+                "{curve} with {algorithm}"
+            );
+            assert!(
+                Verifier::new()
+                    .verify(&document, &signature, &UntrustedKeyInfo)?
+                    .core_valid(),
+                "{curve} with {algorithm}"
+            );
+            assert!(
+                Verifier::new()
+                    .verify(&document, &signature, &FixedKey::ec(key.public_key()))?
+                    .core_valid(),
+                "{curve} with {algorithm}, pinned"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// A key on the other curve must not verify, even though the family matches.
+#[test]
+fn an_ecdsa_signature_does_not_verify_under_the_other_curve() -> Result<(), Failure> {
+    let key = EcPrivateKey::from_scalar(NamedCurve::P256, &hex(P256_PRIVATE_KEY))?;
+    let other = EcPrivateKey::from_scalar(NamedCurve::P384, &hex(P384_PRIVATE_KEY))?;
+
+    let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+    let root = document.document_element().expect("a document element");
+    let node = SignatureBuilder::new(SignatureAlgorithm::EcdsaSha256)
+        .reference(ReferenceSpec::new("#p"))
+        .build_into(&mut document, root)?;
+    sign(&mut document, node, &SigningKey::ec(key))?;
+
+    let signature = Signature::parse(&document, node)?;
+    let result =
+        Verifier::new().verify(&document, &signature, &FixedKey::ec(other.public_key()))?;
+    assert!(!result.signature_valid());
+    Ok(())
+}
+
+#[test]
+fn both_dsa_algorithms_round_trip() -> Result<(), Failure> {
+    // The FIPS 186-2 Appendix 5 parameters, which XML Signature §6.4.1 uses as
+    // its own worked example.
+    let p = hex(concat!(
+        "8DF2A494492276AA3D25759BB06869CBEAC0D83AFB8D0CF7CBB8324F0D7882E5",
+        "D0762FC5B7210EAFC2E9ADAC32AB7AAC49693DFBF83724C2EC0736EE31C80291",
+    ));
+    let q = hex("C773218C737EC8EE993B4F2DED30F48EDACE915F");
+    let g = hex(concat!(
+        "626D027839EA0A13413163A55B4CB500299D5522956CEFCB3BFF10F399CE2C2E",
+        "71CB9DE5FA24BABF58E5B79521925C9CC42E9F6F464B088CC572AF53E6D78802",
+    ));
+    let x = hex("2070B3223DBA372FDE1C0FFC7B2E3B498B260614");
+    let key = DsaPrivateKey::from_components(&p, &q, &g, &x)?;
+
+    for (algorithm, half_width) in [
+        (SignatureAlgorithm::DsaSha1, 20),
+        (SignatureAlgorithm::DsaSha256, 32),
+    ] {
+        let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+        let root = document.document_element().expect("a document element");
+        let node = SignatureBuilder::new(algorithm)
+            .reference(ReferenceSpec::new("#p"))
+            .key_info(KeyInfoSpec::DsaKeyValue(Box::new(key.public_key())))
+            .build_into(&mut document, root)?;
+        sign(&mut document, node, &SigningKey::dsa(key.clone()))?;
+
+        let signature = Signature::parse(&document, node)?;
+        // §6.4.1 and §6.4.2 fix the width by identifier, not by key: the
+        // 160-bit `q` here is left-padded into 32-octet halves for SHA-256.
+        assert_eq!(
+            signature.signature_value().len(),
+            2 * half_width,
+            "{algorithm}"
+        );
+        assert!(
+            Verifier::new()
+                .verify(&document, &signature, &UntrustedKeyInfo)?
+                .core_valid(),
+            "{algorithm}"
+        );
+        assert!(
+            Verifier::new()
+                .verify(&document, &signature, &FixedKey::dsa(key.public_key()))?
+                .core_valid(),
+            "{algorithm}, pinned"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn rsa_pss_round_trips_with_the_default_and_declared_parameters() -> Result<(), Failure> {
+    let key = rsa_key()?;
+
+    // No <pss:RSAPSSParams>: the RFC 9231 defaults apply on both sides.
+    let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+    let root = document.document_element().expect("a document element");
+    let node = SignatureBuilder::new(SignatureAlgorithm::RsaPss)
+        .reference(ReferenceSpec::new("#p"))
+        .key_info(KeyInfoSpec::RsaKeyValue(key.public_key()))
+        .build_into(&mut document, root)?;
+    sign(&mut document, node, &SigningKey::rsa(key.clone()))?;
+    let signature = Signature::parse(&document, node)?;
+    assert!(
+        signature
+            .signed_info()
+            .signature_method()
+            .pss_parameters()
+            .is_none()
+    );
+    assert_eq!(
+        signature
+            .signed_info()
+            .signature_method()
+            .effective_pss_parameters(),
+        PssParameters::default()
+    );
+    assert!(
+        Verifier::new()
+            .verify(&document, &signature, &UntrustedKeyInfo)?
+            .core_valid()
+    );
+
+    // Declared parameters must be honoured rather than replaced by the
+    // defaults — a SHA-384 digest with MGF1 over SHA-1 and a short salt is
+    // nothing like the default set.
+    let declared = PssParameters::new(DigestAlgorithm::Sha384)
+        .mask_generation_digest(DigestAlgorithm::Sha1)
+        .salt_length(16);
+    let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+    let root = document.document_element().expect("a document element");
+    let node = SignatureBuilder::new(SignatureAlgorithm::RsaPss)
+        .pss_parameters(declared)
+        .reference(ReferenceSpec::new("#p"))
+        .key_info(KeyInfoSpec::RsaKeyValue(key.public_key()))
+        .build_into(&mut document, root)?;
+    sign(&mut document, node, &SigningKey::rsa(key.clone()))?;
+
+    let signature = Signature::parse(&document, node)?;
+    assert_eq!(
+        signature
+            .signed_info()
+            .signature_method()
+            .pss_parameters()
+            .copied(),
+        Some(declared)
+    );
+    assert!(
+        Verifier::new()
+            .verify(&document, &signature, &UntrustedKeyInfo)?
+            .core_valid()
+    );
+
+    // Rewriting the declared salt length must break verification: the
+    // parameters are part of what the signature commits to.
+    let salt = document
+        .get_elements_by_tag_name(document.root(), "pss:SaltLength")
+        .next()
+        .expect("a <pss:SaltLength>");
+    document.set_text_content(salt, "20")?;
+    let signature = Signature::parse(&document, node)?;
+    assert!(
+        !Verifier::new()
+            .verify(&document, &signature, &UntrustedKeyInfo)?
+            .signature_valid()
+    );
+    Ok(())
+}
+
+/// A `<pss:SaltLength>` is attacker-supplied text with no bound of its own, and
+/// it reaches the arithmetic as an arbitrary `usize`. Both directions must
+/// refuse an impossible one in constant time rather than trying to produce or
+/// consume a salt of that size — a signature template of a few hundred octets
+/// would otherwise ask for gigabytes of mask generation output.
+#[test]
+fn an_absurd_declared_salt_length_is_refused_rather_than_generated() -> Result<(), Failure> {
+    let key = rsa_key()?;
+
+    // First a genuine signature, so that verification has something to chew on.
+    let mut document = parse(r##"<doc><payload Id="p">content</payload></doc>"##);
+    let root = document.document_element().expect("a document element");
+    let node = SignatureBuilder::new(SignatureAlgorithm::RsaPss)
+        .pss_parameters(PssParameters::default())
+        .reference(ReferenceSpec::new("#p"))
+        .key_info(KeyInfoSpec::RsaKeyValue(key.public_key()))
+        .build_into(&mut document, root)?;
+    sign(&mut document, node, &SigningKey::rsa(key.clone()))?;
+
+    let salt = document
+        .get_elements_by_tag_name(document.root(), "pss:SaltLength")
+        .next()
+        .expect("a <pss:SaltLength>");
+    for declared in [usize::MAX.to_string(), (usize::MAX / 2).to_string()] {
+        document.set_text_content(salt, &declared)?;
+
+        // Verification: a bounded "not valid", not a panic and not a hang.
+        let signature = Signature::parse(&document, node)?;
+        let result = Verifier::new().verify(&document, &signature, &UntrustedKeyInfo)?;
+        assert!(!result.signature_valid(), "salt length {declared}");
+        assert!(!result.core_valid(), "salt length {declared}");
+
+        // Signing: a bounded error, before any salt is generated.
+        assert!(
+            matches!(
+                sign(&mut document, node, &SigningKey::rsa(key.clone())),
+                Err(oxixml_dsig::DsigError::Key(_))
+            ),
+            "salt length {declared}"
         );
     }
     Ok(())
@@ -395,20 +645,35 @@ fn several_references_are_all_checked() -> Result<(), Failure> {
     Ok(())
 }
 
+/// A self-signed certificate carrying the pinned test key, valid from
+/// 2026-01-01 to 2036-01-01.
+const CERTIFICATE_BASE64: &str = concat!(
+    "MIIBpDCCAQ2gAwIBAgIFASNFZ4kwDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLT3hpWE1MIFRl",
+    "c3QwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtPeGlYTUwgVGVz",
+    "dDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAjkcoCslxEus5u8QIPMAYjDIpNgX12fbWalSP",
+    "mhbKjlNeR5ukRjB0xBJqYvncXrPl7lHzDemgFsdEbJCvTgF1imtaMkc6yfaHkJ4+RgzPR2SBU4KE",
+    "aVq69fNR5Dco0vl/VUZD54drPqBBvXhiqwpAK3ZLHcPSLxzRQi1a20l+tlUCAwEAATANBgkqhkiG",
+    "9w0BAQsFAAOBgQAbgJ1S/Y0svcUZpowjNkA5BxrXfJNopeDC6Rxz77AHzTfqnwkVWkjAYxY8mfbe",
+    "CQkEucKK2FxB8bv1WzDE/rlW5h8jtyxmvYA3d/imKCjC7SPcibgHh55nIkmwA9oXpLL5C4rM0fcA",
+    "pbudoveWWwRHWAlxDiusBrr8vbzaDOByHA==",
+);
+
+/// Builds and signs a document whose `<ds:KeyInfo>` carries `der`.
+fn certified_document(der: &[u8]) -> Result<(Document, NodeId), Failure> {
+    let mut document = parse(r##"<doc><payload Id="p">certified</payload></doc>"##);
+    let root = document.document_element().expect("a document element");
+    let node = SignatureBuilder::new(SignatureAlgorithm::RsaSha256)
+        .prefix("ds")
+        .reference(ReferenceSpec::new("#p"))
+        .key_info(KeyInfoSpec::X509Certificate(der.to_vec()))
+        .build_into(&mut document, root)?;
+    sign(&mut document, node, &SigningKey::rsa(rsa_key()?))?;
+    Ok((document, node))
+}
+
 #[test]
 fn a_signature_with_an_x509_certificate_key_info_round_trips() -> Result<(), Failure> {
-    // A self-signed certificate carrying the pinned test key.
-    const CERTIFICATE: &str = concat!(
-        "MIIBpDCCAQ2gAwIBAgIFASNFZ4kwDQYJKoZIhvcNAQELBQAwFjEUMBIGA1UEAwwLT3hpWE1MIFRl",
-        "c3QwHhcNMjYwMTAxMDAwMDAwWhcNMzYwMTAxMDAwMDAwWjAWMRQwEgYDVQQDDAtPeGlYTUwgVGVz",
-        "dDCBnzANBgkqhkiG9w0BAQEFAAOBjQAwgYkCgYEAjkcoCslxEus5u8QIPMAYjDIpNgX12fbWalSP",
-        "mhbKjlNeR5ukRjB0xBJqYvncXrPl7lHzDemgFsdEbJCvTgF1imtaMkc6yfaHkJ4+RgzPR2SBU4KE",
-        "aVq69fNR5Dco0vl/VUZD54drPqBBvXhiqwpAK3ZLHcPSLxzRQi1a20l+tlUCAwEAATANBgkqhkiG",
-        "9w0BAQsFAAOBgQAbgJ1S/Y0svcUZpowjNkA5BxrXfJNopeDC6Rxz77AHzTfqnwkVWkjAYxY8mfbe",
-        "CQkEucKK2FxB8bv1WzDE/rlW5h8jtyxmvYA3d/imKCjC7SPcibgHh55nIkmwA9oXpLL5C4rM0fcA",
-        "pbudoveWWwRHWAlxDiusBrr8vbzaDOByHA==",
-    );
-    let der = oxixml_text::base64::base64_decode(CERTIFICATE)?;
+    let der = oxixml_text::base64::base64_decode(CERTIFICATE_BASE64)?;
 
     let mut document = parse(r##"<doc><payload Id="p">certified</payload></doc>"##);
     let root = document.document_element().expect("a document element");
@@ -437,6 +702,91 @@ fn a_signature_with_an_x509_certificate_key_info_round_trips() -> Result<(), Fai
             )
             .is_err()
     );
+    Ok(())
+}
+
+/// The same certificate used as a *trust anchor* rather than as a pinned
+/// encoding. The store now builds a certification path — one certificate long,
+/// since this one signs itself — and checks it before the key is used at all.
+#[test]
+fn a_certificate_is_path_validated_before_its_key_is_used() -> Result<(), Failure> {
+    let der = oxixml_text::base64::base64_decode(CERTIFICATE_BASE64)?;
+    let (document, node) = certified_document(&der)?;
+    let signature = Signature::parse(&document, node)?;
+
+    // 2027, inside the certificate's validity period.
+    let trusted = TrustedCertificates::new()
+        .with_certificate(der.clone())
+        .with_path_validation(PathValidator::new(Timestamp::from_unix_seconds(
+            1_800_000_000,
+        )));
+    assert!(
+        Verifier::new()
+            .verify(&document, &signature, &trusted)?
+            .core_valid()
+    );
+
+    // Outside it, verification does not merely report a caveat: it fails, with
+    // an error naming the certificate and the dates.
+    let lapsed = TrustedCertificates::new()
+        .with_certificate(der)
+        .with_path_validation(PathValidator::new(Timestamp::from_unix_seconds(0)));
+    let error = Verifier::new()
+        .verify(&document, &signature, &lapsed)
+        .expect_err("the certificate is not valid until 2026");
+    assert!(matches!(error, DsigError::Certificate(_)), "{error}");
+    assert!(error.to_string().contains("CN=OxiXML Test"), "{error}");
+    assert!(
+        error.to_string().contains("2026-01-01T00:00:00Z"),
+        "{error}"
+    );
+    Ok(())
+}
+
+/// A chain the store cannot reach an anchor from is refused outright — the leaf
+/// is never trusted "anyway" because it happens to carry a usable key.
+#[test]
+fn a_certificate_that_reaches_no_anchor_is_refused() -> Result<(), Failure> {
+    let der = oxixml_text::base64::base64_decode(CERTIFICATE_BASE64)?;
+    let (document, node) = certified_document(&der)?;
+    let signature = Signature::parse(&document, node)?;
+
+    let at = PathValidator::new(Timestamp::from_unix_seconds(1_800_000_000));
+
+    // A store with no anchors at all can trust nothing.
+    let error = Verifier::new()
+        .verify(
+            &document,
+            &signature,
+            &TrustedCertificates::new().with_path_validation(at),
+        )
+        .expect_err("there is no anchor to reach");
+    assert!(matches!(error, DsigError::Certificate(_)), "{error}");
+
+    // An anchor for somebody else: the same encoding with one letter of its
+    // *subject* changed, so the certificate in the document no longer names it
+    // as its issuer. (Altering the anchor's serial or signature would change
+    // nothing — RFC 5280 §6.1.1 takes only a name and a key from an anchor.)
+    let mut other = der.clone();
+    let subject = der
+        .windows(b"OxiXML Test".len())
+        .enumerate()
+        .filter(|(_, window)| *window == b"OxiXML Test")
+        .map(|(index, _)| index)
+        .next_back()
+        .expect("the subject common name");
+    if let Some(byte) = other.get_mut(subject) {
+        *byte = b'0';
+    }
+    assert_ne!(other, der);
+    let elsewhere = TrustedCertificates::new()
+        .with_certificate(other)
+        .with_path_validation(at);
+    let error = Verifier::new()
+        .verify(&document, &signature, &elsewhere)
+        .expect_err("the certificate chains to nothing in this store");
+    assert!(matches!(error, DsigError::Certificate(_)), "{error}");
+    assert!(error.to_string().contains("CN=OxiXML Test"), "{error}");
     Ok(())
 }
 

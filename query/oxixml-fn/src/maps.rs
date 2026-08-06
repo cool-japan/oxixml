@@ -180,26 +180,55 @@ pub fn find(input: &Sequence, key: &AtomicValue) -> XdmArray {
     XdmArray::from_members(found)
 }
 
+/// One step still owed by the search: a sequence to look through, or a value already found to
+/// be under `key` and waiting to be reported in its turn.
+enum Search {
+    Look(Sequence),
+    Report(Sequence),
+}
+
+/// Collects, in pre-order, every value the input holds under `key`.
+///
+/// The walk keeps its own stack on the heap rather than recursing. The structure it descends is
+/// the caller's, and nothing bounds how deeply maps and arrays may be nested inside one another
+/// — `fold-left(1 to 100000, [], function($a, $b) { [$a] })` builds a hundred thousand levels
+/// without any recursion of its own — so a native recursion here would exhaust the thread's
+/// stack, which is a process abort rather than an error a host can catch.
 fn collect_matches(input: &Sequence, key: &AtomicValue, found: &mut Vec<Sequence>) {
-    for item in input.iter() {
-        match item {
-            Item::Map(map) => {
-                for (candidate, value) in map.entries() {
-                    if same_key(candidate, key) {
-                        found.push(value.clone());
+    let mut pending = vec![Search::Look(input.clone())];
+    while let Some(step) = pending.pop() {
+        let sequence = match step {
+            Search::Report(value) => {
+                found.push(value);
+                continue;
+            }
+            Search::Look(sequence) => sequence,
+        };
+        // Everything this sequence owes is collected in order and then pushed reversed, so that
+        // popping walks it left to right and finishes each subtree before starting the next.
+        let mut owed = Vec::new();
+        for item in sequence.iter() {
+            match item {
+                Item::Map(map) => {
+                    for (candidate, value) in map.entries() {
+                        if same_key(candidate, key) {
+                            owed.push(Search::Report(value.clone()));
+                        }
+                        owed.push(Search::Look(value.clone()));
                     }
-                    collect_matches(value, key, found);
                 }
-            }
-            Item::Array(array) => {
-                for member in array.members() {
-                    collect_matches(member, key, found);
+                Item::Array(array) => {
+                    for member in array.members() {
+                        owed.push(Search::Look(member.clone()));
+                    }
                 }
+                // A node, an atomic value or an opaque function item holds no map entries to
+                // search: `fn:map:find` descends only through maps and arrays.
+                Item::Node(_) | Item::Atomic(_) | Item::Function(_) => {}
             }
-            // A node, an atomic value or an opaque function item holds no map entries to
-            // search: `fn:map:find` descends only through maps and arrays.
-            Item::Node(_) | Item::Atomic(_) | Item::Function(_) => {}
         }
+        owed.reverse();
+        pending.append(&mut owed);
     }
 }
 
@@ -355,6 +384,59 @@ mod tests {
 
         let missing = find(&Sequence::empty(), &AtomicValue::integer(1_i64));
         assert_eq!(missing.len(), 0);
+    }
+
+    /// The search used to descend by recursing, so a value nested deeply enough — which
+    /// `fn:fold-left` builds without recursing at all — aborted the process with a stack
+    /// overflow. It now walks an explicit stack and simply answers.
+    ///
+    /// The depth this can reach is not the walk's own limit but the data model's: freeing a
+    /// nested [`Sequence`] still recurses, once per level, so the value cannot be *dropped* much
+    /// past this even though the search now sails through it. That is also why the case runs on
+    /// a thread of its own rather than on whatever stack the harness happens to give a test.
+    /// Raise the depth once freeing a sequence has stopped recursing too.
+    #[test]
+    fn find_walks_a_deeply_nested_value_without_recursing() {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let key = AtomicValue::integer(1_i64);
+                let mut value = Sequence::from(AtomicValue::string("deep"));
+                for _ in 0..5_000 {
+                    value = Sequence::singleton(Item::from(XdmArray::from_members([value])));
+                }
+                // The sought entry sits at the very bottom, under every one of those arrays.
+                let nested = entry(key.clone(), value);
+                assert_eq!(
+                    find(&Sequence::singleton(Item::from(nested)), &key).len(),
+                    1
+                );
+            })
+            .expect("the helper thread starts")
+            .join()
+            .expect("the helper thread finishes");
+    }
+
+    /// Matches come back in the pre-order the recursive walk produced, outermost first.
+    #[test]
+    fn find_reports_matches_in_document_order() {
+        let key = AtomicValue::integer(1_i64);
+        let inner = entry(key.clone(), Sequence::from(AtomicValue::string("inner")));
+        let outer = entry(
+            key.clone(),
+            Sequence::from_items([Item::from(AtomicValue::string("outer")), Item::from(inner)]),
+        );
+        let found = find(&Sequence::singleton(Item::from(outer)), &key);
+        let members: Vec<&Sequence> = found.members().collect();
+        // The outer binding comes first and carries both its items; the binding nested inside it
+        // follows. Reversing the two would mean the walk had stopped being pre-order.
+        assert_eq!(members.len(), 2);
+        assert_eq!(members[0].len(), 2);
+        assert_eq!(members[1].len(), 1);
+        assert_eq!(
+            members[1].first().map(ToString::to_string),
+            Some("inner".to_owned())
+        );
     }
 
     #[test]

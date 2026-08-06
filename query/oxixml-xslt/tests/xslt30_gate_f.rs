@@ -611,11 +611,16 @@ fn a_named_only_initial_template_is_still_the_default_entry_point() {
 /// is around 100 KiB per level — would overflow a test thread's own stack long before the
 /// ceiling was reached. The thousand-level case itself is covered by the conformance harness,
 /// which runs on a 256 MiB thread.
+///
+/// Six levels, against a declared ceiling of three: the *native-stack* guard — two thirds of the
+/// 2 MiB a thread is assumed to have — is not what this test is about, and at a debug build's
+/// hundred-odd kilobytes per level it is the guard that would fire first if the depth were much
+/// larger. Six leaves it roughly half the budget of headroom.
 #[test]
 fn the_recursion_ceiling_is_a_parameter() {
     let xsl = stylesheet(
         r#"<xsl:template name="main">
-             <out><xsl:call-template name="rec"><xsl:with-param name="n" select="12"/></xsl:call-template></out>
+             <out><xsl:call-template name="rec"><xsl:with-param name="n" select="6"/></xsl:call-template></out>
            </xsl:template>
            <xsl:template name="rec">
              <xsl:param name="n" as="xs:integer"/>
@@ -631,14 +636,14 @@ fn the_recursion_ceiling_is_a_parameter() {
         }
         run_source_with(&xsl, "<empty/>", &parameters)
     };
-    let error = run(Some(5)).expect_err("12 levels is past a ceiling of 5");
+    let error = run(Some(3)).expect_err("6 levels is past a ceiling of 3");
     assert_eq!(error.code(), Some("XTDE0640"), "{error}");
     assert_eq!(
-        run(Some(200)).expect("a ceiling of 200 admits 12 levels"),
+        run(Some(200)).expect("a ceiling of 200 admits 6 levels"),
         "<out/>"
     );
     assert_eq!(
-        run(None).expect("the default ceiling admits 12 levels"),
+        run(None).expect("the default ceiling admits 6 levels"),
         "<out/>"
     );
     assert_eq!(Parameters::new().recursion_limit(), None);

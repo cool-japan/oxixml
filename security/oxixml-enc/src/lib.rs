@@ -14,6 +14,12 @@
 //! * **Implements the primitives**: AES from FIPS 197, CBC and CTR from SP 800-38A, GCM from
 //!   SP 800-38D, AES Key Wrap from RFC 3394 and RFC 5649, and RSA with OAEP and PKCS#1 v1.5
 //!   from RFC 8017 ([`crypto`]). No external crates, no `unsafe`, no C.
+//! * **Agrees keys**: `ECDH-ES` over P-256 and P-384, finite-field Diffie–Hellman, and the
+//!   ConcatKDF of NIST SP 800-56A that turns the shared secret into a key-encryption key
+//!   ([`agreement`]) — including reading and writing the `xenc:AgreementMethod` that carries an
+//!   agreement's public values through a document ([`model::AgreementMethod`]) and resolving a
+//!   registered EC or Diffie–Hellman private key against one
+//!   ([`key::KeyStore::open_encrypted_key`]).
 //!
 //! # Example: encrypt an element, then get it back
 //!
@@ -77,10 +83,14 @@
 //!   associated data, so `Type`, `Id`, `EncryptionMethod` and `KeyInfo` are unprotected.
 //!   Combine with XML Signature when the document's structure matters.
 //! * **The primitives are not constant-time.** AES uses table lookups indexed by secret octets,
-//!   and RSA private-key operations use the variable-time exponentiation of
-//!   [`oxixml_support::bigint`]. This crate is built for processing documents, not for serving
-//!   an attacker who can co-locate and measure it. Everything that *can* be data-independent —
-//!   tag comparison, padding validation, OAEP decoding — is; see [`crypto::ct`].
+//!   and RSA private-key operations, finite-field Diffie–Hellman and the curve arithmetic all
+//!   rest on the variable-time big integers of [`oxixml_support::bigint`]. This crate is built
+//!   for processing documents, not for serving an attacker who can co-locate and measure it.
+//!   Everything that *can* be data-independent — tag comparison, padding validation, OAEP
+//!   decoding — is; see [`crypto::ct`].
+//! * **A key agreement authenticates nobody.** `ECDH-ES` is ephemeral-static, so anyone at all
+//!   can produce a document that decrypts correctly. Combine it with XML Signature if the
+//!   sender's identity matters; see [`agreement`].
 //! * **Encryption hides content, not shape.** The position and approximate size of every
 //!   encrypted element remain visible (XMLEnc §6.3).
 //!
@@ -91,14 +101,22 @@
 //!
 //! * **Triple DES** (`tripledes-cbc`, `kw-tripledes`) — disallowed for encryption by
 //!   NIST SP 800-131A; shipping it would invite new documents to use it.
-//! * **Key agreement and derivation** (`dh`, `dh-es`, `ECDH-ES`, `ConcatKDF`, `pbkdf2`) — these
-//!   need Diffie–Hellman or elliptic-curve arithmetic, which belongs in a dedicated crate.
+//! * **PBKDF2** (`pbkdf2`) — it derives a key from a passphrase, not from a shared secret, and
+//!   is OPTIONAL in XMLEnc 1.1. Choosing an iteration count and a passphrase policy is the
+//!   application's decision, not this crate's.
+//! * **Curves other than P-256 and P-384**, and compressed point encodings. A `NamedCurve`
+//!   naming anything else — P-521, a Brainpool curve — is refused rather than approximated.
 //! * **Dereferencing `CipherReference`** — fetching a URI named by an untrusted document is
 //!   server-side request forgery; the reference is modelled faithfully and
 //!   [`EncError::CipherReferenceNotResolved`] hands the decision back to the application.
 //! * **`ds:Transform` evaluation** — transforms are modelled and preserved, never run.
-//! * **RSA key generation** — XML Encryption consumes long-lived keys from a PKI rather than
-//!   making them.
+//! * **Building an `xenc:AgreementMethod` for `dh` or `dh-es`.** [`KeyStore::open_encrypted_key`]
+//!   *decrypts* an `EncryptedKey` agreed via any of the three key-agreement methods, and
+//!   [`ecdh_es_wrap_key_for_key_info`] builds one for `ECDH-ES`, but there is no equivalent
+//!   builder for the two finite-field methods yet; an application that wants `dh`/`dh-es` builds
+//!   the `AgreementMethod` by hand from [`model::AgreementMethod`]'s public fields.
+//!
+//! [`KeyStore::open_encrypted_key`]: key::KeyStore::open_encrypted_key
 //!
 //! # Module map
 //!
@@ -108,7 +126,8 @@
 //! | [`model`] | `EncryptedData`, `EncryptedKey` and everything under them |
 //! | [`key`] | key material, and the [`KeyResolver`] hook that finds the right one |
 //! | [`cipher`] | the IV/tag framing of XMLEnc §5.2, and key wrapping and transport |
-//! | [`crypto`] | AES, CBC, CTR, GCM, key wrap, MGF1, RSA, constant-time helpers |
+//! | [`agreement`] | the key agreement of XMLEnc §5.6 and the key derivation of §5.4 |
+//! | [`crypto`] | AES, CBC, CTR, GCM, key wrap, MGF1, RSA, ECDH, DH, KDFs, primes |
 //! | [`fragment`] | the namespace and entity handling of XMLEnc §4.5.3 and §4.5.4 |
 //! | [`random`] | where initialization vectors and OAEP seeds come from |
 //! | [`api`] | [`encrypt_element`], [`encrypt_content`] and [`decrypt`] |
@@ -116,6 +135,7 @@
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
+pub mod agreement;
 pub mod algorithm;
 pub mod api;
 pub mod cipher;
@@ -126,10 +146,10 @@ pub mod key;
 pub mod model;
 pub mod random;
 
-pub use algorithm::{BlockEncryption, KeyTransport, KeyWrap};
+pub use algorithm::{BlockEncryption, KeyAgreement, KeyDerivation, KeyTransport, KeyWrap};
 pub use api::{
-    Decrypted, EncryptOptions, decrypt, encrypt_content, encrypt_element,
-    transport_key_for_key_info, wrap_key_for_key_info,
+    Decrypted, EncryptOptions, decrypt, ecdh_es_wrap_key_for_key_info, encrypt_content,
+    encrypt_element, transport_key_for_key_info, wrap_key_for_key_info,
 };
 pub use error::{EncError, Result};
 pub use key::{KeyResolver, KeyStore, SymmetricKey};

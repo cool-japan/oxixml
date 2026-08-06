@@ -411,7 +411,11 @@ where
     )
 }
 
-const fn is_xml10_normalization_char(b: &u8) -> bool {
+/// Whether a byte begins a character that XML 1.0 attribute-value normalization
+/// rewrites — a callable form of the scan
+/// [`normalize_xml10_attribute_value`] performs, for a caller that wants to know
+/// whether normalizing would change anything before it pays for the attempt.
+pub(crate) const fn is_xml10_normalization_char(b: &u8) -> bool {
     matches!(*b, b'\t' | b'\r' | b'\n' | b'&')
 }
 
@@ -481,6 +485,7 @@ where
             0,
             i,
             depth,
+            false,
             &is_normalization_char,
             &normalize_eol_step,
             &mut resolve_entity,
@@ -492,6 +497,7 @@ where
             value,
             pos,
             depth,
+            false,
             &is_normalization_char,
             &normalize_eol_step,
             &mut resolve_entity,
@@ -501,6 +507,13 @@ where
     Ok(Cow::Borrowed(value))
 }
 
+/// Applies the normalization steps to a whole run of text.
+///
+/// `in_entity` says whether `input` is an entity's replacement text rather than the attribute's
+/// own value; it selects which of the two white-space rules of [XML 1.0 §3.3.3] applies — see
+/// [`normalize_entity_whitespace_step`].
+///
+/// [XML 1.0 §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
 #[allow(clippy::too_many_arguments)]
 fn normalize_attr_steps<'entity, C, E, F>(
     normalized: &mut String,
@@ -508,6 +521,7 @@ fn normalize_attr_steps<'entity, C, E, F>(
     input: &str,
     mut pos: usize,
     depth: usize,
+    in_entity: bool,
     is_normalization_char: &C,
     normalize_eol_step: &E,
     resolve_entity: &mut F,
@@ -525,6 +539,7 @@ where
             pos,
             pos + i,
             depth,
+            in_entity,
             is_normalization_char,
             normalize_eol_step,
             resolve_entity,
@@ -548,6 +563,7 @@ fn normalize_attr_step<'entity, C, E, F>(
     last_pos: usize,
     index: usize,
     depth: usize,
+    in_entity: bool,
     is_normalization_char: &C,
     normalize_eol_step: &E,
     resolve_entity: &mut F,
@@ -589,6 +605,7 @@ where
                     value,
                     0,
                     depth.saturating_sub(1),
+                    true,
                     is_normalization_char,
                     normalize_eol_step,
                     resolve_entity,
@@ -604,13 +621,59 @@ where
             Ok(index + 1) // skip \t
         }
         _ => {
-            let pos = normalize_eol_step(normalized, input, index, ' ');
+            let pos = if in_entity {
+                normalize_entity_whitespace_step(normalized, input, index)
+            } else {
+                normalize_eol_step(normalized, input, index, ' ')
+            };
             // Advance the iterator because several bytes may have been skipped.
             for _ in 0..pos - index - 1 {
                 iter.next();
             }
             Ok(pos)
         }
+    }
+}
+
+/// Applies the white-space rule of [XML 1.0 §3.3.3] to one character of an entity's
+/// *replacement text*, and reports the index of the next unprocessed byte.
+///
+/// Step 1 of the algorithm has the attribute's own text end-of-line normalized first, so a
+/// literal `#xD#xA` there is a single line break and contributes a single space — which is what
+/// the end-of-line steps do while they normalize. A replacement text is different: it was built
+/// from an entity declaration whose literal value had already been end-of-line normalized when
+/// the declaration was parsed, so any `#xD` still in it came from a character reference. Those
+/// are never line breaks, and step 3 appends one space for *each* white space character it
+/// visits, so `<!ENTITY e "&#13;&#10;">` used in an attribute value contributes two spaces
+/// rather than one.
+///
+/// [XML 1.0 §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
+fn normalize_entity_whitespace_step(normalized: &mut String, text: &str, index: usize) -> usize {
+    let input = text.as_bytes();
+    match input[index] {
+        b'\r' | b'\n' => {
+            normalized.push(' ');
+            index + 1
+        }
+        // Start of the UTF-8 encoding of U+0085 (`c2 85`), a line break in XML 1.1 only.
+        0xC2 => {
+            if index + 1 < input.len() && input[index + 1] == 0x85 {
+                normalized.push(' ');
+            } else {
+                normalized.push_str(&text[index..index + 2]);
+            }
+            index + 2
+        }
+        // Start of the UTF-8 encoding of U+2028 (`e2 80 a8`), a line break in XML 1.1 only.
+        0xE2 => {
+            if index + 2 < input.len() && input[index + 1] == 0x80 && input[index + 2] == 0xA8 {
+                normalized.push(' ');
+            } else {
+                normalized.push_str(&text[index..index + 3]);
+            }
+            index + 3
+        }
+        _ => index + 1,
     }
 }
 

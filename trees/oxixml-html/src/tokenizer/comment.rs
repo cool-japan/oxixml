@@ -50,6 +50,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.comment.push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.emit_comment();
                     self.emit_eof();
                     return;
@@ -60,6 +63,12 @@ impl Tokenizer<'_> {
 
     /// <https://html.spec.whatwg.org/multipage/parsing.html#markup-declaration-open-state>
     fn markup_declaration_open_state(&mut self) {
+        // The three markup declarations this state recognises are at most
+        // seven bytes long (`DOCTYPE`, `[CDATA[`), so seven bytes of input
+        // settle which of them — if any — is here.
+        if self.needs_lookahead(7) {
+            return;
+        }
         if self.consume_if_match("--", false) {
             self.comment.clear();
             self.state = State::CommentStart;
@@ -91,6 +100,9 @@ impl Tokenizer<'_> {
                 self.emit_comment();
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -114,6 +126,9 @@ impl Tokenizer<'_> {
                 self.state = State::Comment;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_COMMENT);
                 self.emit_comment();
                 self.emit_eof();
@@ -144,6 +159,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.comment.push(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_COMMENT);
                     self.emit_comment();
                     self.emit_eof();
@@ -162,6 +180,9 @@ impl Tokenizer<'_> {
             }
             Some('<') => self.comment.push('<'),
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -175,6 +196,9 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some('-') => self.state = State::CommentLessThanSignBangDash,
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -188,6 +212,9 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some('-') => self.state = State::CommentLessThanSignBangDashDash,
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -203,7 +230,12 @@ impl Tokenizer<'_> {
                 self.unconsume('>');
                 self.state = State::CommentEnd;
             }
-            None => self.state = State::CommentEnd,
+            None => {
+                if self.suspended {
+                    return;
+                }
+                self.state = State::CommentEnd;
+            }
             Some(ch) => {
                 self.error(codes::NESTED_COMMENT);
                 self.unconsume(ch);
@@ -222,6 +254,9 @@ impl Tokenizer<'_> {
                 self.state = State::Comment;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_COMMENT);
                 self.emit_comment();
                 self.emit_eof();
@@ -244,6 +279,9 @@ impl Tokenizer<'_> {
                 self.state = State::Comment;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_COMMENT);
                 self.emit_comment();
                 self.emit_eof();
@@ -269,6 +307,9 @@ impl Tokenizer<'_> {
                 self.state = State::Comment;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_COMMENT);
                 self.emit_comment();
                 self.emit_eof();
@@ -290,6 +331,9 @@ impl Tokenizer<'_> {
                 }
                 Some(ch) => self.emit_char(ch),
                 None => {
+                    if self.suspended {
+                        return;
+                    }
                     self.error(codes::EOF_IN_CDATA);
                     self.emit_eof();
                     return;
@@ -303,6 +347,9 @@ impl Tokenizer<'_> {
         match self.consume() {
             Some(']') => self.state = State::CdataSectionEnd,
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_char(']');
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -318,6 +365,9 @@ impl Tokenizer<'_> {
             Some(']') => self.emit_char(']'),
             Some('>') => self.state = State::Data,
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_str("]]");
                 if let Some(ch) = other {
                     self.unconsume(ch);

@@ -21,14 +21,38 @@ use crate::tree::{Mode, OpenElement, TreeBuilder};
 /// extension; see [`Tokenizer::set_processing_instructions`](crate::Tokenizer::set_processing_instructions).
 /// It is off by default, so `<?php ?>` is the bogus comment the HTML standard
 /// asks for.
-#[derive(Debug, Clone, Default)]
+///
+/// `max_depth` bounds how many elements may be open at once; see
+/// [`Self::with_max_depth`].
+#[derive(Debug, Clone)]
 pub struct ParseOptions {
     scripting: bool,
     processing_instructions: bool,
+    max_depth: usize,
+}
+
+impl Default for ParseOptions {
+    fn default() -> Self {
+        Self {
+            scripting: false,
+            processing_instructions: false,
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+        }
+    }
 }
 
 impl ParseOptions {
-    /// The default options: scripting disabled.
+    /// The default ceiling [`Self::max_depth`] uses when not set explicitly:
+    /// the workspace-wide ceiling on structural (element/DOM tree) nesting.
+    ///
+    /// This is generous enough that no well-formed, humanly-authored document
+    /// comes anywhere close to it — it exists to bound the cost of the tree
+    /// construction algorithms that walk the stack of open elements (see
+    /// [`Self::with_max_depth`]) on a document engineered to be pathologically
+    /// deep, not to reject deep-but-ordinary markup.
+    pub const DEFAULT_MAX_DEPTH: usize = 256;
+
+    /// The default options: scripting disabled, [`Self::DEFAULT_MAX_DEPTH`].
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -74,6 +98,51 @@ impl ParseOptions {
     #[must_use]
     pub const fn processing_instructions(&self) -> bool {
         self.processing_instructions
+    }
+
+    /// Sets the maximum number of elements that may be simultaneously open
+    /// while the tree is built — the length of the stack of open elements —
+    /// defaulting to [`Self::DEFAULT_MAX_DEPTH`].
+    ///
+    /// Several tree construction algorithms (matching an end tag against the
+    /// open elements, the six element scopes, the adoption agency algorithm)
+    /// walk this stack from the top down, so its length bounds their cost.
+    /// Without a ceiling, a document that opens an ordinary (non-"special")
+    /// element tens of thousands of levels deep and then closes it with a
+    /// handful of end tags that do not match anything currently open makes
+    /// every one of those end tags cost time proportional to the nesting
+    /// depth rather than to a small constant — a cheap, syntactically
+    /// ordinary input that can pin a CPU core for tens of seconds.
+    ///
+    /// Once the limit is reached, the tree builder keeps parsing rather than
+    /// failing the whole document: further elements are still created and
+    /// inserted into the tree, they are simply no longer tracked as open, so
+    /// they end up as children of whichever element was current when the
+    /// limit was first reached rather than of the element that actually
+    /// encloses them in the source. [`crate::error::codes::MAX_DEPTH_EXCEEDED`]
+    /// is recorded the first time this happens.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_html::{ParseOptions, parse_document_with};
+    /// use oxixml_html::error::codes;
+    ///
+    /// let deep = "<div>".repeat(1_000);
+    /// let options = ParseOptions::new().with_max_depth(10);
+    /// let parsed = parse_document_with(&deep, &options);
+    /// assert!(parsed.errors().iter().any(|e| e.code() == codes::MAX_DEPTH_EXCEEDED));
+    /// ```
+    #[must_use]
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// Returns the maximum open-element depth; see [`Self::with_max_depth`].
+    #[must_use]
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
     }
 }
 
@@ -215,11 +284,24 @@ pub fn parse_document(html: &str) -> ParseOutput {
 /// Parses a whole HTML document.
 #[must_use]
 pub fn parse_document_with(html: &str, options: &ParseOptions) -> ParseOutput {
-    let mut builder = TreeBuilder::new(html, options.scripting());
+    let mut builder = TreeBuilder::new(html, options.scripting(), options.max_depth());
+    configure(&mut builder, options);
+    builder.run();
+    finish_document(builder)
+}
+
+/// Applies the options that are not already constructor arguments. Kept as a
+/// function of its own so that the streaming parser cannot drift away from the
+/// one-shot entry points.
+pub(crate) fn configure(builder: &mut TreeBuilder<'_>, options: &ParseOptions) {
     builder
         .tokenizer
         .set_processing_instructions(options.processing_instructions());
-    builder.run();
+}
+
+/// Assembles the result of a document parse once the tree builder has seen
+/// the end-of-file token.
+pub(crate) fn finish_document(builder: TreeBuilder<'_>) -> ParseOutput {
     let root = builder.document.root();
     ParseOutput {
         root,
@@ -269,10 +351,23 @@ pub fn parse_fragment_with(
     context: &str,
     options: &ParseOptions,
 ) -> ParseOutput {
-    let mut builder = TreeBuilder::new(fragment, options.scripting());
-    builder
-        .tokenizer
-        .set_processing_instructions(options.processing_instructions());
+    let mut builder = TreeBuilder::new(fragment, options.scripting(), options.max_depth());
+    configure(&mut builder, options);
+    let root = begin_fragment(&mut builder, namespace, context, options);
+    builder.run();
+    finish_fragment(builder, root)
+}
+
+/// The fragment parsing algorithm's steps 3 to 7
+/// ([HTML § 13.2.4](https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments)):
+/// everything that has to happen before the token loop starts. Returns the
+/// `html` element the fragment is built inside.
+pub(crate) fn begin_fragment(
+    builder: &mut TreeBuilder<'_>,
+    namespace: Namespace,
+    context: &str,
+    options: &ParseOptions,
+) -> NodeId {
     builder.fragment = true;
     builder.quirks = QuirksMode::NoQuirks;
 
@@ -298,7 +393,14 @@ pub fn parse_fragment_with(
     };
     let root = builder.create_element_for_token(&root_tag, Namespace::Html, Vec::new());
     let document_root = builder.document.root();
-    let _ = builder.document.append_child(document_root, root);
+    let result = builder.document.append_child(document_root, root);
+    debug_assert!(
+        result.is_ok(),
+        "`builder.document` was just created a few lines above by TreeBuilder::new and has no \
+         children yet, and `root` was just created detached, so appending it as the very first \
+         (and, for a fragment parse, only) document element cannot violate any document-node \
+         constraint: {result:?}"
+    );
     builder
         .open
         .push(OpenElement::new(root, Namespace::Html, "html"));
@@ -321,15 +423,31 @@ pub fn parse_fragment_with(
     // Step 7.
     builder.reset_insertion_mode();
 
-    builder.run();
+    root
+}
 
-    // Step 9: the fragment is the children of the root element.
+/// The fragment parsing algorithm's step 9: the fragment is the children of
+/// the `html` element [`begin_fragment`] built into.
+pub(crate) fn finish_fragment(mut builder: TreeBuilder<'_>, root: NodeId) -> ParseOutput {
+    let document_root = builder.document.root();
     let content = builder.document.create_document_fragment();
     let children: Vec<NodeId> = builder.document.children(root).collect();
     for child in children {
-        let _ = builder.document.append_child(content, child);
+        let result = builder.document.append_child(content, child);
+        debug_assert!(
+            result.is_ok(),
+            "`content` was just created empty above, and `child` is currently a child of \
+             `root` (snapshotted right before this loop), so moving it under the \
+             still-childless `content` cannot form a cycle; a document fragment accepts \
+             exactly the child kinds an element does, so the kind is accepted too: {result:?}"
+        );
     }
-    let _ = builder.document.remove_child(document_root, root);
+    let result = builder.document.remove_child(document_root, root);
+    debug_assert!(
+        result.is_ok(),
+        "`root` has been `document_root`'s child since it was appended above, and nothing in \
+         between moves or removes the fragment root: {result:?}"
+    );
 
     ParseOutput {
         root: content,

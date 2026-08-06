@@ -105,8 +105,11 @@ pub(crate) fn evaluate_constructor(
                     super::program::Program::Literal(value) => value.string_value(),
                     other => atomized_string(&evaluate(other, frame)?)?,
                 },
+                // XQuery 3.1 §3.9.3.5 removes the *leading white space* of a computed
+                // processing instruction's content, and white space there is XML's `S` — a
+                // content that begins with a no-break space begins with content.
                 Some(program) => atomized_string(&evaluate(program, frame)?)?
-                    .trim_start()
+                    .trim_start_matches(crate::lexer::XML_SPACE)
                     .to_owned(),
                 None => String::new(),
             };
@@ -353,13 +356,17 @@ fn rename_attributes(attributes: &mut [Draft], names: &[ConstructedName]) {
 /// `…/fluster/now` rather than `…/now`.
 fn annotate(draft: &mut Draft, frame: &Frame) {
     draft.base_uri = element_base_uri(&draft.attributes, frame);
-    let annotation = match frame.options.construction {
-        ConstructionMode::Strip => "untyped",
-        ConstructionMode::Preserve => "anyType",
-    };
+    // §3.9.1.3 annotates a newly constructed element `xs:anyType` under construction mode
+    // preserve — but only a processor with the Schema Import Feature can ever give it anything
+    // else, and this one has none: nothing constructed here has been validated. Its annotation
+    // is therefore `xs:untyped`, whichever mode is in force, which is what a processor without
+    // typed data is required to report (`K2-DirectConElemContent-35b`,
+    // `K2-ExternalVariablesWith-22a`). `element(*, xs:anyType)` still matches, because
+    // `xs:untyped` derives from it, so the construction-mode cases are unaffected; the mode
+    // continues to govern whether a *copied* node keeps the annotation it arrived with.
     draft.type_name = Some(ExpandedName::new(
         Some(oxixml_infoset::XSD_NAMESPACE),
-        annotation,
+        "untyped",
     ));
 }
 

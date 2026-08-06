@@ -29,10 +29,11 @@ mod xpath10;
 
 use crate::cast;
 use crate::context::{
-    ARRAY_NAMESPACE, DynamicContext, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext,
+    ARRAY_NAMESPACE, DynamicContext, InvocationKind, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext,
 };
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::function::XpathFunction;
+use crate::types::{ItemType, KindTest, Occurrence, SequenceType};
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
 use oxixml_fn::{FN_NAMESPACE, nodes};
@@ -54,6 +55,7 @@ pub(crate) fn is_known(
     }
     engine_supports(name, arity)
         || is_numeric_constructor(name, arity)
+        || is_error_constructor(name, arity)
         || constructor_type(name, arity).is_some()
         || list_constructor_type(name, arity).is_some()
         || context.functions().contains(name, arity)
@@ -78,11 +80,76 @@ pub(crate) fn function_item(
     // however it is later applied, so the defining context — not the call site's — is what the
     // built-in sees.
     let defining = context.clone();
-    Ok(XpathFunction::native(
-        Some(name.clone()),
-        arity,
-        move |_call_site, arguments| call(&defining, &owned, arguments),
-    ))
+    // Everything reached through this closure is reached through a *function item*, whatever
+    // later applies it, so the call it makes is a dynamic one — see [`InvocationKind`].
+    let function =
+        XpathFunction::native(Some(name.clone()), arity, move |_call_site, arguments| {
+            call_as(&defining, &owned, arguments, InvocationKind::Dynamic)
+        });
+    // A function the host registered — an XQuery `declare function`, say — is not in F&O's
+    // table, and only the host knows the types it declared.
+    let signature = context
+        .static_context()
+        .host_signature(name, arity)
+        .or_else(|| declared_signature(name, arity));
+    Ok(match signature {
+        Some((parameters, result)) => function.with_signature(parameters, result),
+        None => function,
+    })
+}
+
+/// The signature a built-in *declares*, translated into the engine's own [`SequenceType`]s.
+///
+/// XPath 3.1 §2.5.5.5 judges a function item against `function(A₁, …, Aₙ) as R` by its declared
+/// signature, so a built-in that carries none can only be checked for arity — `fn:abs#1` would
+/// then satisfy `function(xs:string) as xs:date` as readily as its real signature.
+/// [`oxixml_fn::signature`] holds what F&O declares, and both halves have to be known for the
+/// judgement to be sound: [`None`] here leaves the item unsignatured and the test arity-only,
+/// which is what this engine did for every built-in before.
+fn declared_signature(
+    name: &ExpandedName,
+    arity: usize,
+) -> Option<(Vec<SequenceType>, SequenceType)> {
+    let namespace = name.namespace()?;
+    let local = name.local_name();
+    let declared = oxixml_fn::signature::signature(namespace, local, arity)?;
+    let result = oxixml_fn::signature::result_type(namespace, local, arity)?;
+    // A variadic entry such as `fn:concat` is served a prefix of its parameter table, and only a
+    // signature of exactly the reference's arity describes the item being built.
+    if declared.len() != arity {
+        return None;
+    }
+    let parameters = declared
+        .iter()
+        .map(|parameter| declared_type(*parameter))
+        .collect::<Option<Vec<_>>>()?;
+    Some((parameters, declared_type(result)?))
+}
+
+/// Translates one declared type of [`oxixml_fn::signature`] into this engine's own.
+///
+/// [`None`] for an item type the function library has grown and this engine does not yet map,
+/// which leaves the whole signature undeclared rather than declaring a wrong one.
+fn declared_type(declared: oxixml_fn::signature::ParamType) -> Option<SequenceType> {
+    use oxixml_fn::signature::{Occurrence as Declared, ParamItemType};
+
+    let item_type = match declared.item_type() {
+        ParamItemType::Item => ItemType::Item,
+        ParamItemType::Node => ItemType::Kind(KindTest::AnyKind),
+        ParamItemType::Numeric => ItemType::Numeric,
+        ParamItemType::Atomic(atomic) => ItemType::Atomic(atomic),
+        ParamItemType::Map => ItemType::AnyMap,
+        ParamItemType::Array => ItemType::AnyArray,
+        ParamItemType::Function => ItemType::AnyFunction,
+        _ => return None,
+    };
+    let occurrence = match declared.occurrence() {
+        Declared::One => Occurrence::One,
+        Declared::ZeroOrOne => Occurrence::ZeroOrOne,
+        Declared::ZeroOrMore => Occurrence::ZeroOrMore,
+        Declared::OneOrMore => Occurrence::OneOrMore,
+    };
+    Some(SequenceType::new(item_type, occurrence))
 }
 
 /// The namespace-sensitive constructor functions — `xs:QName` and any `xs:NOTATION`
@@ -143,6 +210,17 @@ pub(crate) fn call(
     name: &ExpandedName,
     arguments: &[XpathValue],
 ) -> XPathResult<XpathValue> {
+    call_as(context, name, arguments, InvocationKind::Static)
+}
+
+/// [`call`], recording how the function was reached for the benefit of a host-language function
+/// that has to distinguish a static call from a dynamic one ([`InvocationKind`]).
+fn call_as(
+    context: &DynamicContext,
+    name: &ExpandedName,
+    arguments: &[XpathValue],
+    kind: InvocationKind,
+) -> XPathResult<XpathValue> {
     // XPath 1.0 converts every argument to the type its signature expects, rather than raising
     // a type error the way XPath 2.0 does.
     if context.version().is_xpath_10() && name.namespace() == Some(FN_NAMESPACE) {
@@ -150,10 +228,10 @@ pub(crate) fn call(
             return Ok(result);
         }
         if let Some(converted) = xpath10::coerce(name.local_name(), arguments)? {
-            return dispatch(context, name, &converted);
+            return dispatch(context, name, &converted, kind);
         }
     }
-    dispatch(context, name, arguments)
+    dispatch(context, name, arguments, kind)
 }
 
 /// Applies the *function conversion rules* of XPath 3.1 §3.1.5 to the arguments of a built-in
@@ -228,17 +306,19 @@ fn dispatch(
     context: &DynamicContext,
     name: &ExpandedName,
     arguments: &[XpathValue],
+    kind: InvocationKind,
 ) -> XPathResult<XpathValue> {
     if let Some(converted) = convert_arguments(context, name, arguments)? {
-        return dispatch_converted(context, name, &converted);
+        return dispatch_converted(context, name, &converted, kind);
     }
-    dispatch_converted(context, name, arguments)
+    dispatch_converted(context, name, arguments, kind)
 }
 
 fn dispatch_converted(
     context: &DynamicContext,
     name: &ExpandedName,
     arguments: &[XpathValue],
+    kind: InvocationKind,
 ) -> XPathResult<XpathValue> {
     let arity = arguments.len();
     if let Some(result) = call_engine(context, name, arguments)? {
@@ -259,11 +339,14 @@ fn dispatch_converted(
         }
         return construct(context, AtomicType::Double, &arguments[0]);
     }
+    if is_error_constructor(name, arity) {
+        return construct_error(&arguments[0]);
+    }
     if let Some(target) = constructor_type(name, arity) {
         return construct(context, target, &arguments[0]);
     }
     if let Some(member) = list_constructor_type(name, arity) {
-        return construct_list(context, member, &arguments[0]);
+        return construct_list(member, &arguments[0]);
     }
     if let Some(function) = context.static_context().functions().lookup(name, arity) {
         let mut converted = Vec::with_capacity(arity);
@@ -275,8 +358,9 @@ fn dispatch_converted(
         // depends on the context item at the *call site* — XSLT's `fn:key` and `fn:id` identify
         // the document to search that way, and `$e/key('k','v')` rebinds that item per step.
         // Publishing the focus around the call is what lets such a function see the live value
-        // rather than whichever one the host happened to record when evaluation began.
-        return crate::context::with_calling_focus(context.focus(), || {
+        // rather than whichever one the host happened to record when evaluation began. `kind`
+        // travels with it, for the host functions that must reject a dynamic call outright.
+        return crate::context::with_call_site(context.focus(), kind, || {
             Ok(XpathValue::from(
                 function.call(context.fn_context(), &converted)?,
             ))
@@ -307,6 +391,36 @@ fn constructor_type(name: &ExpandedName, arity: usize) -> Option<AtomicType> {
     .then_some(atomic_type)
 }
 
+/// Whether `name` is the constructor function of the built-in *union* type `xs:error`.
+///
+/// F&O 3.1 §18.4 *Constructor functions for XML Schema built-in union types* gives it the
+/// signature `xs:error($arg as xs:anyAtomicType?) as xs:error?` and defines its semantics as
+/// "equivalent to casting to the corresponding union type" — with the consequence spelled out in
+/// the same section: "Because `xs:error` has no member types, and therefore has an empty value
+/// space, casting will always fail with a dynamic error except in the case where the supplied
+/// argument is an empty sequence, in which case the result is also an empty sequence."
+///
+/// It is not an [`AtomicType`], and deliberately not made one: no value can ever have this type,
+/// so an [`AtomicValue`] must never be able to claim it. Only the constructor function exists,
+/// and it is the one entry of the F&O function list that no cast can serve.
+fn is_error_constructor(name: &ExpandedName, arity: usize) -> bool {
+    arity == 1 && name.namespace() == Some(XSD_NAMESPACE) && name.local_name() == "error"
+}
+
+/// Applies `xs:error`: the empty sequence for an empty argument, `FORG0001` for anything else.
+fn construct_error(argument: &XpathValue) -> XPathResult<XpathValue> {
+    let Some(value) = argument.clone().atomize_at_most_one("xs:error")? else {
+        return Ok(XpathValue::empty());
+    };
+    Err(XPathError::new(
+        XPathErrorCode::Forg0001,
+        format!(
+            "`{}` cannot be cast to xs:error, which has an empty value space",
+            value.string_value()
+        ),
+    ))
+}
+
 /// The *item* type of the three built-in list types XML Schema derives over the `xs:IDREF`,
 /// `xs:NMTOKEN` and `xs:ENTITY` hierarchies.
 ///
@@ -326,20 +440,16 @@ fn list_constructor_type(name: &ExpandedName, arity: usize) -> Option<AtomicType
     }
 }
 
-fn construct_list(
-    context: &DynamicContext,
-    member: AtomicType,
-    argument: &XpathValue,
-) -> XPathResult<XpathValue> {
+fn construct_list(member: AtomicType, argument: &XpathValue) -> XPathResult<XpathValue> {
     let Some(value) = argument.atomize_at_most_one("a constructor function")? else {
         return Ok(XpathValue::empty());
     };
-    let lexical = cast::cast(&value, AtomicType::String, context.static_context())?;
-    let mut items = Vec::new();
-    for token in lexical.string_value().split_whitespace() {
-        items.push(AtomicValue::parse(member, token)?);
-    }
-    Ok(XpathValue::from_iter(items))
+    // F&O 3.1 §18.3: "the semantics of the constructor function are the same as casting to the
+    // type", so the constructor and `cast as xs:IDREFS` are one implementation.
+    let target = crate::types::ListType::new(member, false);
+    Ok(XpathValue::from_iter(crate::eval::typing::cast_tokens(
+        &value, &target,
+    )?))
 }
 
 fn construct(
@@ -363,6 +473,46 @@ fn construct(
     };
     let casted = cast::cast_with(&value, target, context.static_context(), source_kind)?;
     Ok(XpathValue::from(casted))
+}
+
+/// Whether this engine serves the function `name` at `arity` itself, rather than through
+/// [`oxixml_fn`]'s [`FunctionRegistry`](oxixml_fn::FunctionRegistry).
+///
+/// A registry entry is a closure over sequences, so three families of function cannot be one:
+/// the context-dependent functions, which read the focus; the higher-order functions, whose
+/// arguments are function items only an evaluator can apply; and the external-resource functions,
+/// which need a retrieval policy. This engine serves all three, and they are as much part of the
+/// function library as `fn:abs` is.
+///
+/// A host that answers questions *about* the library — XSLT's `fn:function-available`, an editor
+/// completing a name — therefore has to ask both: the registry for what it holds, and this for
+/// the rest. It is the predicate behind [`XPath`](crate::XPath)'s own `XPST0017` check, so a
+/// name it accepts is
+/// a name an expression may call, and one it rejects at that arity is not.
+///
+/// Constructor functions (`xs:date#1` and friends) are not covered: they are a `cast as` in
+/// disguise rather than library entries, and a host that wants them asks about the *type*.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_infoset::ExpandedName;
+/// use oxixml_xpath::{FN_NAMESPACE, MAP_NAMESPACE, supports_function};
+///
+/// // A higher-order function, which no registry of sequence-to-sequence closures can hold.
+/// let for_each = ExpandedName::new(Some(MAP_NAMESPACE), "for-each");
+/// assert!(supports_function(&for_each, 2));
+/// assert!(!supports_function(&for_each, 1));
+///
+/// // A context-dependent one.
+/// assert!(supports_function(&ExpandedName::new(Some(FN_NAMESPACE), "position"), 0));
+///
+/// // `fn:abs` is an ordinary library entry, so it is not served here.
+/// assert!(!supports_function(&ExpandedName::new(Some(FN_NAMESPACE), "abs"), 1));
+/// ```
+#[must_use]
+pub fn supports_function(name: &ExpandedName, arity: usize) -> bool {
+    engine_supports(name, arity)
 }
 
 /// Whether this crate implements the function itself, rather than delegating to the library.
@@ -767,6 +917,47 @@ mod tests {
         Ok(())
     }
 
+    /// `fn:id` reads the focus, `fn:idref` reads it too — and the two-argument form of either
+    /// searches the tree of the node it is *given*, which need not be the one the focus is in
+    /// (xslt30 `id-043`: `idref(('a', .), doc('id302.xml'))` while the context item is a string
+    /// inside another document altogether). Whether a candidate is tokenized is the difference
+    /// between the two functions, and both arities answer the same way.
+    #[test]
+    fn the_id_functions_search_the_tree_they_are_pointed_at() -> XPathResult<()> {
+        let referring = Tree::parse_str(
+            "<!DOCTYPE t [<!ATTLIST a id ID #REQUIRED><!ATTLIST a ref IDREFS #IMPLIED>]>\
+             <t><a id='a'/><a id='b' ref='c d'/><a id='c' ref='d a'/></t>",
+        )?;
+        let elsewhere = Tree::parse_str("<root/>")?;
+        let idref = ExpandedName::new(Some(FN_NAMESPACE), "idref");
+        let id = ExpandedName::new(Some(FN_NAMESPACE), "id");
+
+        // One argument: the focus names the tree.
+        let here = context().with_context_item(referring.root());
+        assert_eq!(call(&here, &idref, &[string("a")])?.len(), 1);
+        assert_eq!(call(&here, &id, &[string("a b")])?.len(), 2);
+        // `fn:idref` does not tokenize, so the same two identifiers as one string match nothing.
+        assert!(call(&here, &idref, &[string("a b")])?.is_empty());
+
+        // Two arguments: the second names it, and the focus is left out of it.
+        let outside = context().with_context_item(elsewhere.root());
+        let target = XpathValue::from(referring.root());
+        assert_eq!(
+            call(&outside, &idref, &[string("a"), target.clone()])?.len(),
+            1
+        );
+        assert_eq!(call(&outside, &id, &[string("a b"), target])?.len(), 2);
+        assert!(
+            call(
+                &outside,
+                &idref,
+                &[string("a"), XpathValue::from(elsewhere.root())]
+            )?
+            .is_empty()
+        );
+        Ok(())
+    }
+
     #[test]
     fn constructors_cast() -> XPathResult<()> {
         let context = context();
@@ -774,6 +965,34 @@ mod tests {
         assert_eq!(call(&context, &name, &[string("42")])?.to_string(), "42");
         assert!(call(&context, &name, &[string("x")]).is_err());
         assert!(call(&context, &name, &[XpathValue::empty()])?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn the_error_constructor_admits_nothing_but_the_empty_sequence() -> XPathResult<()> {
+        let context = context();
+        let name = ExpandedName::new(Some(XSD_NAMESPACE), "error");
+        // F&O 3.1 §18.4: `xs:error(())` is the empty sequence, and every other argument fails —
+        // the type has no member types and therefore an empty value space.
+        assert!(call(&context, &name, &[XpathValue::empty()])?.is_empty());
+        for argument in [string(""), string("boo"), integer(1)] {
+            assert_eq!(
+                call(&context, &name, &[argument])
+                    .expect_err("xs:error rejects every non-empty argument")
+                    .code(),
+                Some(XPathErrorCode::Forg0001)
+            );
+        }
+        // The arity is exactly one: there is no `xs:error()` and no `xs:error#0`.
+        let statik = StaticContext::new();
+        assert!(is_known(&statik, &name, 1, XPathVersion::XPath31));
+        for arity in [0, 2] {
+            assert!(!is_known(&statik, &name, arity, XPathVersion::XPath31));
+        }
+        // And it is not an atomic type, so it stays out of the cast machinery entirely.
+        assert!(oxixml_infoset::AtomicType::from_local_name("error").is_none());
+        assert!(constructor_type(&name, 1).is_none());
+        assert!(list_constructor_type(&name, 1).is_none());
         Ok(())
     }
 }

@@ -29,6 +29,15 @@ pub(crate) fn call(
             let Some(uri) = optional_uri(&arguments[0])? else {
                 return Ok(XpathValue::empty());
             };
+            // F&O 3.1 §14.5.4: "If $uri is not a valid URI reference, an error is raised
+            // [err:FODC0005]" — and that is decided before anything is retrieved, so a
+            // malformed reference is not reported as a resource that happens to be missing.
+            if !is_uri_reference(&uri) {
+                return Err(XPathError::new(
+                    XPathErrorCode::Fodc0005,
+                    format!("`{uri}` is not a valid URI reference"),
+                ));
+            }
             let uri = absolute(context, &uri);
             let node = resolve(context, &uri)?;
             Ok(XpathValue::from(node))
@@ -55,23 +64,28 @@ pub(crate) fn call(
             // available collections, exactly as `fn:doc` does; the unresolved form is tried
             // first so that a resolver keyed on the relative name still answers
             // (`collection-006`, `-007`).
-            let nodes = resolver
-                .collection(uri.as_deref())
+            let items = resolver
+                .collection_items(uri.as_deref())
                 .or_else(|| {
                     let absolute = uri.as_deref().map(|uri| absolute(context, uri))?;
-                    resolver.collection(Some(absolute.as_str()))
+                    resolver.collection_items(Some(absolute.as_str()))
                 })
                 .ok_or_else(|| unavailable(uri.as_deref()))?;
             if local == "uri-collection" {
-                let uris: Vec<AtomicValue> = nodes
+                // Only a node has a document URI; an atomic member of a collection contributes
+                // nothing, which is why this is a filter and not an error.
+                let uris: Vec<AtomicValue> = items
                     .iter()
-                    .filter_map(|node| {
-                        oxixml_infoset::XdmNode::document_uri(node).map(AtomicValue::any_uri)
+                    .filter_map(|item| {
+                        oxixml_infoset::XdmNode::document_uri(item.as_node()?)
+                            .map(AtomicValue::any_uri)
                     })
                     .collect();
                 return Ok(XpathValue::from_iter(uris));
             }
-            Ok(XpathValue::from_iter(nodes))
+            Ok(XpathValue::from_items(
+                items.into_iter().map(crate::value::XpathItem::from),
+            ))
         }
         "unparsed-text" | "unparsed-text-lines" | "unparsed-text-available" => {
             let Some(uri) = require_text(&arguments[0], "the $href of fn:unparsed-text")? else {
@@ -269,6 +283,33 @@ fn retrieval_error(uri: &str, reason: TextRetrievalError) -> XPathError {
             format!("no text resource is available at `{uri}`"),
         ),
     }
+}
+
+/// Whether `text` has the shape of an RFC 3986 `URI-reference`, as far as `fn:doc` has to decide.
+///
+/// A full grammar is not needed and would be actively unhelpful: the set of *available
+/// documents* is implementation-defined, so a resolver is free to key itself on names a strict
+/// reading would reject, and rejecting those would turn "this document is not there" into a
+/// syntax error. What is checked is the one part of the syntax that can never be a name at all:
+/// a reference whose first segment contains a `:` is an absolute URI, and its `scheme` must then
+/// be `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." )`. That is what makes `:/` — a colon with no
+/// scheme in front of it — invalid rather than merely unavailable.
+fn is_uri_reference(text: &str) -> bool {
+    let Some(colon) = text.find(':') else {
+        return true;
+    };
+    // A `:` after the first `/`, `?` or `#` belongs to a path, query or fragment, where it is an
+    // ordinary character.
+    if text[..colon].contains(['/', '?', '#']) {
+        return true;
+    }
+    let mut characters = text[..colon].chars();
+    characters
+        .next()
+        .is_some_and(|first| first.is_ascii_alphabetic())
+        && characters.all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '+' | '-' | '.')
+        })
 }
 
 fn unavailable(uri: Option<&str>) -> XPathError {

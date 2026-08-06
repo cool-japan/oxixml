@@ -309,14 +309,26 @@ fn escape_attribute(out: &mut String, text: &str) {
 #[must_use]
 pub fn dump_tree(parsed: &ParseOutput) -> String {
     let mut out = String::new();
-    for child in parsed
-        .document()
-        .children(parsed.root())
-        .collect::<Vec<_>>()
-    {
-        dump_node(&mut out, parsed, child, 1);
+    let mut stack: Vec<DumpEntry> = Vec::new();
+    push_dump_children(&mut stack, parsed.document(), parsed.root(), 1);
+    while let Some((node, depth)) = stack.pop() {
+        dump_node(&mut out, parsed, node, depth, &mut stack);
     }
     out
+}
+
+/// One entry of the tree dump's explicit work-list: a node still waiting to
+/// be dumped, together with the indentation depth it belongs at.
+type DumpEntry = (NodeId, usize);
+
+/// Schedules the children of `node` to be dumped at `depth`, in reverse so
+/// that popping the stack (last-in, first-out) yields them in document
+/// order.
+fn push_dump_children(stack: &mut Vec<DumpEntry>, document: &Document, node: NodeId, depth: usize) {
+    let children: Vec<NodeId> = document.children(node).collect();
+    for child in children.into_iter().rev() {
+        stack.push((child, depth));
+    }
 }
 
 /// Writes the `| ` gutter and `depth - 1` levels of two-space indentation.
@@ -327,10 +339,21 @@ fn indent(out: &mut String, depth: usize) {
     }
 }
 
-fn dump_node(out: &mut String, parsed: &ParseOutput, node: NodeId, depth: usize) {
+/// Dumps one node, scheduling whatever it contains onto `stack` rather than
+/// recursing into it directly — see [`write_tree`]'s documentation for why:
+/// one native stack frame per DOM level would abort the process with a stack
+/// overflow on a deeply nested (but otherwise perfectly ordinary) document
+/// that parsed just fine.
+fn dump_node(
+    out: &mut String,
+    parsed: &ParseOutput,
+    node: NodeId,
+    depth: usize,
+    stack: &mut Vec<DumpEntry>,
+) {
     let document = parsed.document();
     match document.kind(node) {
-        Some(NodeKind::Element) => dump_element(out, parsed, node, depth),
+        Some(NodeKind::Element) => dump_element(out, parsed, node, depth, stack),
         Some(NodeKind::Text) | Some(NodeKind::CdataSection) => {
             indent(out, depth);
             let _ = writeln!(
@@ -375,7 +398,13 @@ fn dump_node(out: &mut String, parsed: &ParseOutput, node: NodeId, depth: usize)
     }
 }
 
-fn dump_element(out: &mut String, parsed: &ParseOutput, node: NodeId, depth: usize) {
+fn dump_element(
+    out: &mut String,
+    parsed: &ParseOutput,
+    node: NodeId,
+    depth: usize,
+    stack: &mut Vec<DumpEntry>,
+) {
     let document = parsed.document();
     let Some(element) = document.element(node) else {
         return;
@@ -414,15 +443,16 @@ fn dump_element(out: &mut String, parsed: &ParseOutput, node: NodeId, depth: usi
         let _ = writeln!(out, "{attribute}");
     }
 
+    // Schedule the node's own children first (so they sort under everything
+    // the template content below pushes — a stack pops last-in first) and
+    // the template content's children last (so they are popped, and
+    // therefore dumped, before the node's own children). That reproduces
+    // the order the equivalent recursive walk would produce (content, then
+    // the node's own children) without ever recursing into either.
+    push_dump_children(stack, document, node, depth + 1);
     if let Some(content) = parsed.template_contents(node) {
         indent(out, depth + 1);
         out.push_str("content\n");
-        for child in document.children(content).collect::<Vec<_>>() {
-            dump_node(out, parsed, child, depth + 2);
-        }
-    }
-
-    for child in document.children(node).collect::<Vec<_>>() {
-        dump_node(out, parsed, child, depth + 1);
+        push_dump_children(stack, document, content, depth + 2);
     }
 }

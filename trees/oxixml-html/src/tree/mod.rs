@@ -85,6 +85,17 @@ pub(crate) struct TreeBuilder<'a> {
     pub(crate) context: Option<OpenElement>,
     pub(crate) fragment: bool,
     pub(crate) scripting: bool,
+    /// The configured ceiling on [`OpenElements`] length; see
+    /// [`crate::ParseOptions::with_max_depth`].
+    pub(crate) max_depth: usize,
+    /// Whether [`codes::MAX_DEPTH_EXCEEDED`] has already been recorded for
+    /// the stack of open elements, so a document that lingers at the
+    /// ceiling does not get one error per element past it.
+    pub(crate) max_depth_exceeded: bool,
+    /// The same one-shot latch as [`Self::max_depth_exceeded`], for the list
+    /// of active formatting elements; see
+    /// [`TreeBuilder::push_formatting_element`].
+    pub(crate) formatting_max_depth_exceeded: bool,
     pub(crate) frameset_ok: bool,
     pub(crate) foster_parenting: bool,
     pub(crate) ignore_next_lf: bool,
@@ -101,13 +112,30 @@ pub(crate) struct TreeBuilder<'a> {
     /// Per-`select` bookkeeping the "Customizable Select" `selectedcontent`
     /// reactions need (see the `tree::select` module).
     pub(crate) select_state: HashMap<NodeId, SelectState>,
+    /// The number of Noah's-Ark name/attribute comparisons
+    /// [`TreeBuilder::push_formatting_element`] has performed, test-only:
+    /// this is what a regression test asserts a bound on directly, rather
+    /// than on wall-clock time (unreliable on a loaded machine) or on a
+    /// document depth chosen to keep wall-clock time reasonable.
+    #[cfg(test)]
+    pub(crate) noah_ark_comparisons: usize,
 }
 
 impl<'a> TreeBuilder<'a> {
-    /// Creates a tree builder for a whole document.
-    pub(crate) fn new(input: &'a str, scripting: bool) -> Self {
+    /// Creates a tree builder over an input that is complete already.
+    pub(crate) fn new(input: &'a str, scripting: bool, max_depth: usize) -> Self {
+        Self::with_tokenizer(Tokenizer::new(input), scripting, max_depth)
+    }
+
+    /// Creates a tree builder over an input that arrives in chunks; see
+    /// [`Tokenizer::streaming`] and [`Self::pump`].
+    pub(crate) fn streaming(scripting: bool, max_depth: usize) -> Self {
+        Self::with_tokenizer(Tokenizer::streaming(), scripting, max_depth)
+    }
+
+    fn with_tokenizer(tokenizer: Tokenizer<'a>, scripting: bool, max_depth: usize) -> Self {
         Self {
-            tokenizer: Tokenizer::new(input),
+            tokenizer,
             document: Document::new(),
             mode: Mode::Initial,
             original_mode: Mode::Initial,
@@ -119,6 +147,9 @@ impl<'a> TreeBuilder<'a> {
             context: None,
             fragment: false,
             scripting,
+            max_depth,
+            max_depth_exceeded: false,
+            formatting_max_depth_exceeded: false,
             frameset_ok: true,
             foster_parenting: false,
             ignore_next_lf: false,
@@ -130,22 +161,43 @@ impl<'a> TreeBuilder<'a> {
             originals: Vec::new(),
             fragment_root: None,
             select_state: HashMap::new(),
+            #[cfg(test)]
+            noah_ark_comparisons: 0,
         }
     }
 
-    /// Runs the parser to completion.
-    pub(crate) fn run(&mut self) {
+    /// Drives tokenization and tree construction as far as the input
+    /// currently allows.
+    ///
+    /// Returns `true` once the end-of-file token has been processed and the
+    /// tree is final, and `false` when the tokenizer stopped because it wants
+    /// more input — which only a tokenizer whose input is still open can do,
+    /// so on the one-shot path this always runs the parse to completion.
+    pub(crate) fn pump(&mut self) -> bool {
         loop {
             let foreign = self.adjusted_current_is_foreign();
             self.tokenizer.set_in_foreign_content(foreign);
-            let token = self.tokenizer.next_token();
+            let token = self.tokenizer.try_next_token();
             self.errors.append(&mut self.tokenizer.take_errors());
+            let Some(token) = token else {
+                return false;
+            };
             let is_eof = token == Token::Eof;
             self.process(token);
             if is_eof {
-                return;
+                return true;
             }
         }
+    }
+
+    /// Runs the parser to completion over an input that is complete already.
+    pub(crate) fn run(&mut self) {
+        let finished = self.pump();
+        debug_assert!(
+            finished,
+            "TreeBuilder::run drives a tokenizer built from a complete input, which never asks \
+             for more, so the pump can only stop at the end-of-file token"
+        );
     }
 
     /// Records a tree construction parse error at the tokenizer's position.
@@ -442,10 +494,4 @@ impl<'a> TreeBuilder<'a> {
             _ => Tag::default(),
         }
     }
-}
-
-/// Returns `true` when every character of `text` is HTML white space.
-pub(crate) fn is_all_whitespace(text: &str) -> bool {
-    text.chars()
-        .all(|ch| matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' '))
 }

@@ -4,6 +4,8 @@
 
 use std::collections::HashMap;
 
+use oxixml_qname::ExpandedName;
+
 use crate::automaton::{ContentModel, LeafTerm};
 use crate::components::{ElementId, TypeId, TypeKind};
 use crate::error::SchemaError;
@@ -290,10 +292,13 @@ fn check_element_declarations_consistent(
     owner: TypeId,
     model: &ContentModel,
 ) -> Result<(), SchemaError> {
-    let mut seen: HashMap<String, (ElementId, TypeId)> = HashMap::new();
+    // The key is the expanded name itself, not a rendering of it: Clark
+    // notation is unescaped, so two different `(namespace, local)` pairs can
+    // render alike whenever a namespace URI contains a `}`.
+    let mut seen: HashMap<ExpandedName, (ElementId, TypeId)> = HashMap::new();
     for element in implicitly_contained(schema, model) {
         let declaration = schema.element_declaration(element);
-        let key = declaration.name.to_string();
+        let key = declaration.name.clone();
         // XSD 1.1 adds the {type table} to what must agree: two particles of
         // the same name whose conditional type assignment differs would give
         // the same element two governing types
@@ -505,31 +510,48 @@ fn terms_compete(schema: &Schema, left: &LeafTerm, right: &LeafTerm) -> bool {
     }
 }
 
-/// The names a particle referring to `element` can match.
+/// The members of `element`'s substitution group that can actually stand in for
+/// it — its *actual* substitution group.
 ///
 /// A head whose `{disallowed substitutions}` contains `substitution` cannot be
-/// stood in for at all (§3.3.6 *cvc-elt.4*), so its substitution group
-/// contributes no names and cannot make a content model ambiguous
-/// (`msData/element/elemZ028a`).
-fn substitution_names(schema: &Schema, element: ElementId) -> Vec<String> {
+/// stood in for at all (§3.3.6 *cvc-elt.4*), so it contributes no members and
+/// cannot make a content model ambiguous (`msData/element/elemZ028a`). What
+/// remains is filtered by [`Schema::is_actual_substitution_member`], which is
+/// where XML Schema 1.0 and 1.1 part company over `abstract` members:
+/// `wgData/sg/upa.xsd` is written to pin exactly that down — an abstract global
+/// `e1` in the substitution group of `e`, competing with an unrelated local
+/// `e1`, is a legal content model under 1.0 and not under 1.1.
+fn actual_substitution_members(schema: &Schema, element: ElementId) -> Vec<ElementId> {
     let declaration = schema.element_declaration(element);
-    let mut names = vec![declaration.name.to_string()];
     if declaration.block.substitution {
-        return names;
+        return Vec::new();
     }
-    for member in &declaration.substitutable_by {
-        names.push(schema.element_declaration(*member).name.to_string());
-    }
+    declaration
+        .substitutable_by
+        .iter()
+        .copied()
+        .filter(|member| schema.is_actual_substitution_member(*member))
+        .collect()
+}
+
+/// The names a particle referring to `element` can match.
+fn substitution_names(schema: &Schema, element: ElementId) -> Vec<ExpandedName> {
+    let mut names = vec![schema.element_declaration(element).name.clone()];
+    names.extend(
+        actual_substitution_members(schema, element)
+            .into_iter()
+            .map(|member| schema.element_declaration(member).name.clone()),
+    );
     names
 }
 
 fn substitution_namespaces(schema: &Schema, element: ElementId) -> Vec<Option<String>> {
     let declaration = schema.element_declaration(element);
     let mut namespaces = vec![declaration.name.namespace().map(str::to_owned)];
-    for member in &declaration.substitutable_by {
+    for member in actual_substitution_members(schema, element) {
         namespaces.push(
             schema
-                .element_declaration(*member)
+                .element_declaration(member)
                 .name
                 .namespace()
                 .map(str::to_owned),
@@ -552,19 +574,15 @@ fn describe(schema: &Schema, term: &LeafTerm) -> String {
 ///
 /// This is what makes a locally declared `n` conflict with a global `n` that
 /// stands in a substitution group the same model refers to
-/// (`saxonData/Subsgroup/subsgroup901`). A head that blocks substitution
-/// contributes no members, exactly as in [`substitution_names`].
+/// (`saxonData/Subsgroup/subsgroup901`). Only the ·actual· substitution group
+/// counts, exactly as in [`substitution_names`].
 fn implicitly_contained(schema: &Schema, model: &ContentModel) -> Vec<ElementId> {
     let mut elements = Vec::new();
     for element in model_elements(model) {
         elements.push(element);
-        let declaration = schema.element_declaration(element);
-        if declaration.block.substitution {
-            continue;
-        }
-        for member in &declaration.substitutable_by {
-            if !elements.contains(member) {
-                elements.push(*member);
+        for member in actual_substitution_members(schema, element) {
+            if !elements.contains(&member) {
+                elements.push(member);
             }
         }
     }

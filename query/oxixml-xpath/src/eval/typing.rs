@@ -12,7 +12,7 @@ use crate::ast::Expr;
 use crate::cast;
 use crate::context::DynamicContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
-use crate::types::{ItemType, SequenceType, SingleType};
+use crate::types::{ItemType, ListType, SequenceType, SingleType};
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{AtomicType, AtomicValue};
 
@@ -98,6 +98,116 @@ pub(crate) fn castable(
         context.static_context(),
         string_source(operand, context),
     )))
+}
+
+/// `E cast as T` for one of the three built-in list types.
+///
+/// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types): the input's string
+/// value is split on white space and each token is cast to the list's item type, so the result is
+/// a *sequence*. All three built-in list types are declared with `minLength = 1`, so a value that
+/// yields no token is not in the type at all — `xs:NMTOKENS("")` names no NMTOKEN.
+///
+/// # Errors
+///
+/// `XPTY0004` when the operand atomizes to more than one value, or to the empty sequence with no
+/// `?` on the target; `FORG0001` when a token is not in the item type's lexical space, or when
+/// there is no token.
+pub(crate) fn cast_list(
+    operand: &Expr,
+    target: &ListType,
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    let value = evaluate(operand, context)?;
+    let Some(atomic) = value.atomize_at_most_one("the operand of `cast as`")? else {
+        if target.optional {
+            return Ok(XpathValue::empty());
+        }
+        return Err(XPathError::type_error(format!(
+            "the empty sequence cannot be cast to `{target}`"
+        )));
+    };
+    Ok(XpathValue::from_iter(cast_tokens(&atomic, target)?))
+}
+
+/// `E castable as T` for one of the three built-in list types, which never raises the cast's own
+/// error.
+///
+/// # Errors
+///
+/// Whatever evaluating or atomizing the operand raises.
+pub(crate) fn castable_list(
+    operand: &Expr,
+    target: &ListType,
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    let value = evaluate(operand, context)?;
+    let atomized = value.atomize()?;
+    let atomic = match atomized.as_slice() {
+        [] => return Ok(super::boolean(target.optional)),
+        [single] => single,
+        // A sequence of more than one item is not a single value to cast, so the answer is
+        // `false` rather than the `XPTY0004` a `cast as` would raise — the same rule
+        // [`castable`] applies, and QT3's `cbcl-castable-ENTITIES-007` pins it for a list type.
+        _ => return Ok(super::boolean(false)),
+    };
+    Ok(super::boolean(cast_tokens(atomic, target).is_ok()))
+}
+
+/// Splits `value`'s string form and casts every token to the list's item type.
+///
+/// This is the whole of [XPath 3.1
+/// §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types), and it is shared by `cast
+/// as`, `castable as` and the list type's own constructor function so that the three cannot
+/// disagree.
+///
+/// # Errors
+///
+/// `XPTY0004` when the input is neither `xs:string`, `xs:untypedAtomic` nor a type derived from
+/// `xs:string`; `FORG0001` when a token is not in the item type's lexical space, or when the
+/// input holds no token at all.
+pub(crate) fn cast_tokens(value: &AtomicValue, target: &ListType) -> XPathResult<Vec<AtomicValue>> {
+    // "The supplied value must be an instance of xs:string or xs:untypedAtomic (or a type derived
+    // from one of these)": `xs:ENTITY("a")` is a string in the type hierarchy and casts, while
+    // `xs:anyURI("abcd")` is not (QT3's `CastAs-ListType-17`).
+    if !derived_from_string(value.atomic_type()) {
+        return Err(XPathError::type_error(format!(
+            "`xs:{}` cannot be cast to `{target}`, which takes a string",
+            value.atomic_type().local_name()
+        )));
+    }
+    let lexical = value.string_value();
+    let mut items = Vec::new();
+    // The list types carry `whiteSpace = collapse`, so the separator is a run of XML white space
+    // and leading and trailing runs contribute no token. XML white space is the four characters
+    // of the `S` production and nothing else: a value separated by, say, a no-break space is one
+    // token holding a character no item type admits, not two tokens.
+    for token in lexical
+        .split([' ', '\t', '\r', '\n'])
+        .filter(|token| !token.is_empty())
+    {
+        items.push(AtomicValue::parse(target.member, token)?);
+    }
+    if items.is_empty() {
+        return Err(XPathError::new(
+            XPathErrorCode::Forg0001,
+            format!("`{lexical}` holds no token, and `{target}` requires at least one"),
+        ));
+    }
+    Ok(items)
+}
+
+/// Whether `atomic_type` is `xs:untypedAtomic`, `xs:string`, or derived from `xs:string`.
+fn derived_from_string(atomic_type: AtomicType) -> bool {
+    let mut current = atomic_type;
+    loop {
+        match current {
+            AtomicType::String | AtomicType::UntypedAtomic => return true,
+            _ => match current.base_type() {
+                Some(base) => current = base,
+                None => return false,
+            },
+        }
+    }
 }
 
 /// The [function conversion rules](https://www.w3.org/TR/xpath-31/#dt-function-conversion) an
@@ -266,6 +376,32 @@ mod tests {
             .is_err()
         );
         assert!(cast(&empty, &SingleType::new(AtomicType::String, true), &context)?.is_empty());
+        Ok(())
+    }
+
+    /// A list type's `whiteSpace = collapse` facet separates on XML white space — `#x20`, `#x9`,
+    /// `#xD` and `#xA` — and on nothing else, so a no-break space is part of the token it sits
+    /// in rather than a separator, and the token it makes is in no item type's lexical space.
+    #[test]
+    fn a_list_cast_separates_on_xml_white_space_only() -> XPathResult<()> {
+        let idrefs = ListType::new(AtomicType::Idref, false);
+        let spaced = cast_tokens(&AtomicValue::string(" one \r\n two\t"), &idrefs)?;
+        assert_eq!(spaced.len(), 2);
+        assert_eq!(spaced[0].string_value(), "one");
+        assert_eq!(spaced[1].string_value(), "two");
+
+        assert_eq!(
+            cast_tokens(&AtomicValue::string("one\u{a0}two"), &idrefs)
+                .expect_err("`one\u{a0}two` is one token and no `xs:IDREF`")
+                .code(),
+            Some(XPathErrorCode::Forg0001)
+        );
+        assert_eq!(
+            cast_tokens(&AtomicValue::string("  \n "), &idrefs)
+                .expect_err("a value of nothing but separators holds no token")
+                .code(),
+            Some(XPathErrorCode::Forg0001)
+        );
         Ok(())
     }
 

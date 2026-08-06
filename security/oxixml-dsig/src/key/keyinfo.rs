@@ -40,6 +40,8 @@
 //! ```
 
 use crate::algorithm::DigestAlgorithm;
+use crate::key::dsa::DsaPublicKey;
+use crate::key::ec::{EcPublicKey, named_curve_from_uri};
 use crate::key::rsa::RsaPublicKey;
 
 /// A parsed `<ds:KeyInfo>`.
@@ -113,6 +115,77 @@ impl KeyInfo {
         None
     }
 
+    /// The first elliptic-curve public key that can be recovered from this
+    /// `KeyInfo`, trying `<dsig11:ECKeyValue>`, then
+    /// `<dsig11:DEREncodedKeyValue>`, then `<ds:X509Certificate>`.
+    ///
+    /// Returns [`None`] when there is no EC key here, when the key material is
+    /// malformed, and when it names a curve other than P-256 or P-384 — a
+    /// `KeyInfo` is a *hint*, and a hint this crate cannot act on is not a usable
+    /// key. A caller that needs to tell those cases apart can read
+    /// [`KeyInfoItem::EcKeyValue`] directly.
+    #[must_use]
+    pub fn ec_public_key(&self) -> Option<EcPublicKey> {
+        for item in &self.items {
+            let candidate = match item {
+                KeyInfoItem::EcKeyValue {
+                    named_curve,
+                    public_key,
+                } => named_curve
+                    .as_deref()
+                    .and_then(named_curve_from_uri)
+                    .and_then(|curve| EcPublicKey::from_sec1_point(curve, public_key).ok()),
+                KeyInfoItem::DerEncodedKeyValue(der) => {
+                    EcPublicKey::from_subject_public_key_info(der).ok()
+                }
+                KeyInfoItem::X509Data(data) => data
+                    .certificates
+                    .iter()
+                    .find_map(|der| EcPublicKey::from_x509_certificate(der).ok()),
+                _ => None,
+            };
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+        None
+    }
+
+    /// The first DSA public key that can be recovered from this `KeyInfo`,
+    /// trying `<ds:DSAKeyValue>`, then `<dsig11:DEREncodedKeyValue>`, then
+    /// `<ds:X509Certificate>`.
+    ///
+    /// A `<ds:DSAKeyValue>` that omits `P`, `Q` or `G` — which the schema permits,
+    /// on the theory that the verifier already knows the domain parameters —
+    /// yields [`None`], because this crate has nowhere else to get them from.
+    #[must_use]
+    pub fn dsa_public_key(&self) -> Option<DsaPublicKey> {
+        for item in &self.items {
+            let candidate = match item {
+                KeyInfoItem::DsaKeyValue { p, q, g, y } => {
+                    match (p.as_deref(), q.as_deref(), g.as_deref()) {
+                        (Some(p), Some(q), Some(g)) => {
+                            DsaPublicKey::from_components(p, q, g, y).ok()
+                        }
+                        _ => None,
+                    }
+                }
+                KeyInfoItem::DerEncodedKeyValue(der) => {
+                    DsaPublicKey::from_subject_public_key_info(der).ok()
+                }
+                KeyInfoItem::X509Data(data) => data
+                    .certificates
+                    .iter()
+                    .find_map(|der| DsaPublicKey::from_x509_certificate(der).ok()),
+                _ => None,
+            };
+            if candidate.is_some() {
+                return candidate;
+            }
+        }
+        None
+    }
+
     /// Appends more hints, used when a `<dsig11:KeyInfoReference>` is followed
     /// and the two `KeyInfo` elements are merged.
     pub(crate) fn extend_items(&mut self, items: impl IntoIterator<Item = KeyInfoItem>) {
@@ -147,12 +220,37 @@ pub enum KeyInfoItem {
         /// The public exponent `e`, big-endian.
         exponent: Vec<u8>,
     },
-    /// `<ds:KeyValue><ds:DSAKeyValue>`. Recognised so that a caller can report
-    /// it; DSA is not implemented — see [the gap list](crate#gaps).
-    DsaKeyValue,
-    /// `<ds:KeyValue><dsig11:ECKeyValue>`. Recognised only; ECDSA is not
-    /// implemented — see [the gap list](crate#gaps).
-    EcKeyValue,
+    /// `<ds:KeyValue><ds:DSAKeyValue>` — the domain parameters and the public
+    /// value, base64 decoded.
+    ///
+    /// [§4.5.2.1](https://www.w3.org/TR/xmldsig-core1/#sec-DSAKeyValue) makes
+    /// `P` and `Q` an optional pair and `G` optional on its own, so all three are
+    /// [`Option`]; only `Y` is required. The `J`, `Seed` and `PgenCounter`
+    /// children record how the parameters were generated rather than what they
+    /// are, and are not retained.
+    DsaKeyValue {
+        /// `<ds:P>`, the prime modulus, big-endian.
+        p: Option<Vec<u8>>,
+        /// `<ds:Q>`, the subgroup order, big-endian.
+        q: Option<Vec<u8>>,
+        /// `<ds:G>`, the generator, big-endian.
+        g: Option<Vec<u8>>,
+        /// `<ds:Y>`, the public value, big-endian.
+        y: Vec<u8>,
+    },
+    /// `<ds:KeyValue><dsig11:ECKeyValue>` — a named curve and a point on it.
+    ///
+    /// The `URI` is kept verbatim rather than resolved, so that a curve this
+    /// crate does not implement can still be reported by name. It is [`None`]
+    /// when the key gave explicit `<dsig11:ECParameters>` instead of naming a
+    /// curve, a form this crate does not interpret.
+    EcKeyValue {
+        /// The `URI` of the `<dsig11:NamedCurve>`, verbatim.
+        named_curve: Option<String>,
+        /// The `<dsig11:PublicKey>`, base64 decoded — an uncompressed SEC 1
+        /// point.
+        public_key: Vec<u8>,
+    },
     /// `<dsig11:DEREncodedKeyValue>` — a DER `SubjectPublicKeyInfo`.
     DerEncodedKeyValue(Vec<u8>),
     /// `<dsig11:KeyInfoReference URI="…"/>` — an indirection to another

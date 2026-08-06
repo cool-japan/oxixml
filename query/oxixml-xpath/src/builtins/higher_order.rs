@@ -9,7 +9,7 @@
 
 use super::{integer, optional, require_function};
 use crate::context::{DynamicContext, MAP_NAMESPACE};
-use crate::error::{XPathError, XPathResult};
+use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::eval::compare_atomic_values;
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName, Item, XdmArray, XdmMap};
@@ -89,6 +89,20 @@ pub(crate) fn call_fn(
                 .members()
                 .map(|member| XpathValue::from(member.clone()))
                 .collect();
+            // F&O 3.1 §16.3.3 gives the arity mismatch its own code: `fn:apply` spreads the
+            // array over the parameters, so an array of the wrong length is a fault in the
+            // *call* — `FOAP0001` — not the ordinary argument type error `XPTY0004` that
+            // [`XpathFunction::call`](crate::XpathFunction::call) would otherwise report.
+            if supplied.len() != function.arity() {
+                return Err(XPathError::new(
+                    XPathErrorCode::Foap0001,
+                    format!(
+                        "fn:apply was given an array of {} member(s) for {}",
+                        supplied.len(),
+                        function.describe()
+                    ),
+                ));
+            }
             function.call(context, &supplied)
         }
         "function-lookup" => {
@@ -322,15 +336,39 @@ fn compare_keys(
     Ok(left.len().cmp(&right.len()))
 }
 
+/// The result of a `function(item()) as xs:boolean` predicate, read through the *function
+/// conversion rules*.
+///
+/// `fn:filter` and `array:filter` declare `$f` as `function(item()) as xs:boolean`, so the
+/// function supplied to them is *coerced* to that type
+/// ([XPath 3.1 §3.1.5.2](https://www.w3.org/TR/xpath-31/#id-function-coercion)) and the
+/// conversion rules apply to what it returns: the value is atomized, and an `xs:untypedAtomic` —
+/// which is what atomizing an untyped element node yields — is cast to `xs:boolean`. That is
+/// what makes `filter((1 to 20), function($i){<a>{1 - ($i mod 2)}</a>})` select the even
+/// numbers (`filter-006`) rather than raise a type error.
+///
+/// There is no promotion *to* `xs:boolean`, so a returned `xs:integer` stays `XPTY0004`.
 fn require_boolean(value: &XpathValue, what: &str) -> XPathResult<bool> {
-    match value.as_slice() {
-        [XpathItem::Value(Item::Atomic(atomic))] => atomic
-            .as_bool()
-            .ok_or_else(|| XPathError::type_error(format!("{what} must be an xs:boolean"))),
-        _ => Err(XPathError::type_error(format!(
+    let atomized = value.atomize()?;
+    let [atomic] = atomized.as_slice() else {
+        return Err(XPathError::type_error(format!(
             "{what} must be exactly one xs:boolean"
-        ))),
+        )));
+    };
+    if let Some(verdict) = atomic.as_bool() {
+        return Ok(verdict);
     }
+    if atomic.atomic_type() == AtomicType::UntypedAtomic {
+        // A cast, so a lexical form that is not a boolean is `FORG0001` rather than a type error.
+        let cast = AtomicValue::parse(AtomicType::Boolean, &atomic.string_value())?;
+        return cast
+            .as_bool()
+            .ok_or_else(|| XPathError::type_error(format!("{what} must be an xs:boolean")));
+    }
+    Err(XPathError::type_error(format!(
+        "{what} must be an xs:boolean, not an {}",
+        atomic.atomic_type()
+    )))
 }
 
 fn require_map(value: &XpathValue, what: &str) -> XPathResult<XdmMap> {
@@ -491,6 +529,103 @@ mod tests {
         )?;
         assert_eq!(descending.to_string(), "3 2 1");
         Ok(())
+    }
+
+    /// A map whose keys are the strings `a`, `b` and `c`, each bound to the sequence of the two
+    /// integers that follow its position.
+    fn sample_map() -> XpathValue {
+        let mut map = XdmMap::new();
+        for (index, key) in ["a", "b", "c"].into_iter().enumerate() {
+            let first = i64::try_from(index).unwrap_or_default() * 2 + 1;
+            map.insert(
+                AtomicValue::string(key),
+                oxixml_infoset::Sequence::from_iter([
+                    oxixml_infoset::Item::from(AtomicValue::integer(first)),
+                    oxixml_infoset::Item::from(AtomicValue::integer(first + 1)),
+                ]),
+            );
+        }
+        XpathValue::from(Item::Map(map))
+    }
+
+    fn map_for_each(context: &DynamicContext, action: XpathValue) -> XPathResult<XpathValue> {
+        call_collection(
+            context,
+            &ExpandedName::new(Some(MAP_NAMESPACE), "for-each"),
+            &[sample_map(), action],
+        )
+    }
+
+    #[test]
+    fn map_for_each_concatenates_what_the_action_returns() -> XPathResult<()> {
+        let context = context();
+        // F&O 3.1 §17.1.10: the result is the concatenation of the results of applying `$action`
+        // to every entry, so an action returning one item per entry returns one item per entry.
+        let key_only =
+            XpathValue::singleton(XpathFunction::native(None, 2, |_context, arguments| {
+                Ok(arguments[0].clone())
+            }));
+        assert_eq!(map_for_each(&context, key_only)?.to_string(), "a b c");
+
+        // And an action returning a *sequence* contributes all of it, in order: the value bound
+        // to each key is two integers, so nine items come back for three entries.
+        let both = XpathValue::singleton(XpathFunction::native(None, 2, |_context, arguments| {
+            let mut out = arguments[0].clone();
+            out.append(arguments[1].clone());
+            Ok(out)
+        }));
+        assert_eq!(
+            map_for_each(&context, both)?.to_string(),
+            "a 1 2 b 3 4 c 5 6"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn map_for_each_over_an_empty_map_returns_the_empty_sequence() -> XPathResult<()> {
+        let context = context();
+        let action =
+            XpathValue::singleton(XpathFunction::native(None, 2, |_context, arguments| {
+                Ok(arguments[0].clone())
+            }));
+        let empty = call_collection(
+            &context,
+            &ExpandedName::new(Some(MAP_NAMESPACE), "for-each"),
+            &[XpathValue::from(Item::Map(XdmMap::new())), action],
+        )?;
+        assert!(empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn map_for_each_rejects_a_wrongly_typed_argument() {
+        /// The error code a call raised, or `None` when it did not raise one.
+        fn code(result: XPathResult<XpathValue>) -> Option<XPathErrorCode> {
+            result.err().and_then(|error| error.code())
+        }
+
+        let context = context();
+        let action =
+            XpathValue::singleton(XpathFunction::native(None, 2, |_context, arguments| {
+                Ok(arguments[0].clone())
+            }));
+        assert_eq!(
+            code(call_collection(
+                &context,
+                &ExpandedName::new(Some(MAP_NAMESPACE), "for-each"),
+                &[XpathValue::from(AtomicValue::integer(1_i64)), action],
+            )),
+            Some(XPathErrorCode::Xpty0004),
+            "the first argument must be a map"
+        );
+        assert_eq!(
+            code(map_for_each(
+                &context,
+                XpathValue::from(AtomicValue::integer(1_i64))
+            )),
+            Some(XPathErrorCode::Xpty0004),
+            "the second argument must be a function"
+        );
     }
 
     #[test]

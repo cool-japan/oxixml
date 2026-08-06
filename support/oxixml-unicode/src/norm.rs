@@ -39,7 +39,7 @@ const N_COUNT: u32 = V_COUNT * T_COUNT; // 588
 const S_COUNT: u32 = L_COUNT * N_COUNT; // 11172
 
 /// Returns the canonical combining class of `c` (0 for starters).
-fn ccc(c: char) -> u8 {
+pub(crate) fn ccc(c: char) -> u8 {
     match COMBINING_CLASS.binary_search_by(|&(from, _)| from.cmp(&c)) {
         Ok(i) => COMBINING_CLASS[i].1,
         Err(_) => 0,

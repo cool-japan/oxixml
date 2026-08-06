@@ -43,6 +43,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataEscapeStartDash;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -59,6 +62,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataEscapedDashDash;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -85,6 +91,9 @@ impl Tokenizer<'_> {
             }
             Some(ch) => self.emit_char(ch),
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -109,6 +118,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataEscaped;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -134,6 +146,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataEscaped;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -154,6 +169,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataDoubleEscapeStart;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_char('<');
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -174,6 +192,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataEscapedEndTagName;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_str("</");
                 if let Some(ch) = other {
                     self.unconsume(ch);
@@ -199,6 +220,9 @@ impl Tokenizer<'_> {
                 self.temp_buffer.push(ch);
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 self.emit_str("</");
                 self.emit_temp_buffer();
                 if let Some(ch) = other {
@@ -225,6 +249,9 @@ impl Tokenizer<'_> {
                 self.emit_char(ch);
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -254,6 +281,9 @@ impl Tokenizer<'_> {
             }
             Some(ch) => self.emit_char(ch),
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -281,6 +311,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataDoubleEscaped;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -309,6 +342,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataDoubleEscaped;
             }
             None => {
+                if self.suspended {
+                    return;
+                }
                 self.error(codes::EOF_IN_SCRIPT_HTML_COMMENT_LIKE_TEXT);
                 self.emit_eof();
             }
@@ -324,6 +360,9 @@ impl Tokenizer<'_> {
                 self.state = State::ScriptDataDoubleEscapeEnd;
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }
@@ -348,6 +387,9 @@ impl Tokenizer<'_> {
                 self.emit_char(ch);
             }
             other => {
+                if self.suspended {
+                    return;
+                }
                 if let Some(ch) = other {
                     self.unconsume(ch);
                 }

@@ -24,6 +24,19 @@ pub struct TriGRecognizer {
     #[cfg(feature = "rdf-12")]
     cur_reifier: Vec<NamedOrBlankNode>,
     lenient: bool,
+    /// The graph name `cur_graph` held right before the most recent
+    /// [`Self::error`]/[`error_recovery_state`](RuleRecognizer::error_recovery_state) reset it to
+    /// [`GraphName::DefaultGraph`], captured only when `stack` also held a
+    /// [`TriGState::WrappedGraphPossibleEnd`] frame at that point -- i.e. only when the error
+    /// happened while inside an open `GRAPH { ... }` block, never for a bare top-level statement.
+    /// Neither `stack` nor `cur_graph` themselves carry any memory of this past the clear, so it
+    /// is captured here instead: the next `.`/`}` that resynchronizes the parser (in
+    /// [`Self::recognize_next`]) needs it to tell "end of one statement inside the block" apart
+    /// from "end of the document's top level", and to restore the right graph name for whatever
+    /// comes after, rather than unconditionally resetting to the top level -- which used to both
+    /// misparse every following token until the block's real closing `}`, and lose track of the
+    /// graph name for any triple recovery did manage to parse before that.
+    recovering_graph_name: Option<GraphName>,
 }
 
 #[expect(clippy::partial_pub_fields)]
@@ -45,6 +58,7 @@ impl RuleRecognizer for TriGRecognizer {
     type Context = TriGRecognizerContext;
 
     fn error_recovery_state(mut self) -> Self {
+        self.recovering_graph_name = self.graph_name_to_recover();
         self.stack.clear();
         self.cur_subject.clear();
         self.cur_predicate.clear();
@@ -1259,8 +1273,29 @@ impl RuleRecognizer for TriGRecognizer {
                 }
             }
         } else if token == N3Token::Punctuation(".") || token == N3Token::Punctuation("}") {
-            // TODO: be smarter depending if we are in '{' or not
+            // The empty stack means a previous error cleared it (see `error` /
+            // `error_recovery_state`); this token is the resynchronization point recovery scans
+            // forward for. `TriGDoc` always sits back at the bottom once we resync, but a `.`
+            // reached while the error happened *inside* an open `GRAPH { ... }` block only ends
+            // one statement of that block, not the block itself: staying unconditionally at the
+            // top level would then misparse every following token as top-level input until the
+            // block's real closing `}` turned up unexpectedly. So a `.` in that situation resumes
+            // inside the block instead, exactly mirroring `WrappedGraphPossibleEnd`'s own
+            // response to a `.` (ready for the block's next statement, or its closing `}`) rather
+            // than the fresh "expect a directive or a top-level block" `TriGDoc` gives; a `}`
+            // closes the block either way, exactly like reaching it at the top level closes
+            // nothing further.
             self.stack.push(TriGState::TriGDoc);
+            if let (Some(graph_name), true) = (
+                self.recovering_graph_name.take(),
+                token == N3Token::Punctuation("."),
+            ) {
+                self.cur_graph = graph_name;
+                self.stack.push(TriGState::WrappedGraphPossibleEnd);
+                self.stack.push(TriGState::Triples);
+            } else {
+                self.recovering_graph_name = None;
+            }
             self
         } else {
             self
@@ -1294,7 +1329,47 @@ impl RuleRecognizer for TriGRecognizer {
                 self.emit_quad(results);
                 errors.push("Triples should be followed by a dot".into())
             }
-            _ => errors.push("Unexpected end".into()), // TODO
+            // The handful of states below cover the truncation points a malformed document most
+            // commonly ends on; every other state falls through to the generic arm at the end,
+            // which names the exact parser state rather than trying to enumerate the full
+            // grammar (well over two dozen states, most only reachable while nested inside a
+            // collection, a blank node property list, or -- with the `rdf-12` feature -- a
+            // quoted or reified triple) one by one for marginal benefit over that name alone.
+            [
+                ..,
+                TriGState::WrappedGraph | TriGState::WrappedGraphPossibleEnd,
+            ] => {
+                errors.push("a GRAPH block was not closed with '}'".into());
+            }
+            [.., TriGState::Verb] => {
+                errors.push("expected a predicate, found the end of the file".into());
+            }
+            [.., TriGState::Object | TriGState::ObjectsList] => {
+                errors.push("expected an object, found the end of the file".into());
+            }
+            [
+                ..,
+                TriGState::SubjectCollectionBeginning
+                | TriGState::SubjectCollectionPossibleEnd
+                | TriGState::ObjectCollectionBeginning
+                | TriGState::ObjectCollectionPossibleEnd,
+            ] => {
+                errors.push("a collection '(' was not closed with ')'".into());
+            }
+            [
+                ..,
+                TriGState::SubjectBlankNodePropertyListEnd
+                | TriGState::SubjectBlankNodePropertyListAfter
+                | TriGState::WrappedGraphBlankNodePropertyListCurrent
+                | TriGState::TriplesBlankNodePropertyListCurrent
+                | TriGState::ObjectBlankNodePropertyListCurrent
+                | TriGState::ObjectBlankNodePropertyListEnd,
+            ] => {
+                errors.push("a blank node property list '[' was not closed with ']'".into());
+            }
+            [.., last] => {
+                errors.push(format!("unexpected end of file (parser state: {last:?})").into());
+            }
         }
     }
 
@@ -1331,6 +1406,7 @@ impl TriGRecognizer {
                 #[cfg(feature = "rdf-12")]
                 cur_reifier: Vec::new(),
                 lenient,
+                recovering_graph_name: None,
             },
             TriGRecognizerContext {
                 with_graph_name,
@@ -1347,12 +1423,25 @@ impl TriGRecognizer {
         msg: impl Into<RuleRecognizerError>,
     ) -> Self {
         errors.push(msg.into());
+        self.recovering_graph_name = self.graph_name_to_recover();
         self.stack.clear();
         self.cur_subject.clear();
         self.cur_predicate.clear();
         self.cur_object.clear();
         self.cur_graph = GraphName::DefaultGraph;
         self
+    }
+
+    /// Returns `cur_graph`, if `stack` currently holds a [`TriGState::WrappedGraphPossibleEnd`]
+    /// frame -- i.e. if parsing is anywhere inside an open `GRAPH { ... }` block -- or `None`
+    /// otherwise. TriG blocks do not nest, so at most one such frame can ever be on the stack at
+    /// a time. `cur_graph` alone is not a reliable enough signal: it is set as soon as a graph
+    /// name is read, before the `{` that would actually open the block is even confirmed present.
+    fn graph_name_to_recover(&self) -> Option<GraphName> {
+        self.stack
+            .iter()
+            .any(|state| matches!(state, TriGState::WrappedGraphPossibleEnd))
+            .then(|| self.cur_graph.clone())
     }
 
     fn emit_quad(&mut self, results: &mut Vec<Quad>) {

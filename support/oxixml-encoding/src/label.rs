@@ -13,8 +13,9 @@ use crate::decoder::Decoder;
 /// Beyond that core, this crate also implements the rest of the
 /// [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/)'s legacy single-byte encodings
 /// (the full `ISO-8859-*`, `windows-125x`, `KOI8-*`, `IBM866`, `macintosh` and `x-mac-cyrillic`
-/// families) and its three legacy Japanese multi-byte encodings (Shift_JIS, EUC-JP, and
-/// ISO-2022-JP), prioritized for COOLJAPAN. See [`Encoding::ALL`] for the complete list.
+/// families), its three legacy Japanese multi-byte encodings (Shift_JIS, EUC-JP, and
+/// ISO-2022-JP), and its legacy CJK multi-byte encodings (GBK, gb18030, Big5, EUC-KR),
+/// prioritized for COOLJAPAN. See [`Encoding::ALL`] for the complete list.
 ///
 /// Unlike the WHATWG Encoding Standard, which folds `ISO-8859-1` into `windows-1252` for web
 /// compatibility, this crate keeps them distinct: XML tooling (libxml2, Xerces, .NET, the JDK,
@@ -116,6 +117,28 @@ pub enum Encoding {
     /// ISO-2022-JP: the 7-bit, escape-sequence-switched Japanese encoding historically used for
     /// Japanese email (`Content-Transfer-Encoding: 7bit`-safe).
     Iso2022Jp,
+
+    // --- Legacy multi-byte CJK encodings ------------------------------------------------------
+    /// GBK: the 2-byte-only Chinese (Simplified) encoding, a.k.a. `CP936`. Decodes identically to
+    /// [`Encoding::Gb18030`] (per the WHATWG Encoding Standard, "GBK's decoder is gb18030's
+    /// decoder"); its encoder is the more conservative one, refusing to emit the 4-byte sequences
+    /// [`Encoding::Gb18030`]'s encoder falls back to for code points outside GBK's repertoire.
+    Gbk,
+    /// gb18030: the Chinese national standard encoding. A superset of [`Encoding::Gbk`] with
+    /// 1/2/4-byte sequences whose *encoder* is total over Unicode -- every scalar value except
+    /// `U+E5E5` has a representation (see [`crate::encode_from_utf8`]). This does not quite mean
+    /// every scalar value round-trips through encode-then-decode: per the WHATWG gb18030 encoder
+    /// algorithm, 18 Private Use Area code points are deliberately encoded to a fixed legacy byte
+    /// pair (for compatibility with the GB18030-2005 standard) that decodes back to a *different*
+    /// code point under the current index -- see `crate::cjk::gb18030::encode`'s own docs for the
+    /// full list.
+    Gb18030,
+    /// Big5: the Traditional Chinese encoding historically used in Taiwan and Hong Kong, including
+    /// the Hong Kong Supplementary Character Set (HKSCS) extensions per the WHATWG index.
+    Big5,
+    /// EUC-KR: the Korean encoding covering KS X 1001 plus the Unified Hangul Code (a.k.a.
+    /// Windows-949) extension, per the WHATWG index.
+    EucKr,
 }
 
 impl Encoding {
@@ -171,6 +194,10 @@ impl Encoding {
         Encoding::ShiftJis,
         Encoding::EucJp,
         Encoding::Iso2022Jp,
+        Encoding::Gbk,
+        Encoding::Gb18030,
+        Encoding::Big5,
+        Encoding::EucKr,
     ];
 
     /// Resolve an IANA/WHATWG charset label to an [`Encoding`], case-insensitively and after
@@ -180,7 +207,7 @@ impl Encoding {
     /// [`Encoding`] itself.
     ///
     /// Returns [`None`] for labels this crate does not resolve to a supported encoding (for
-    /// example `"utf-32"`, `"gb18030"` or `"ebcdic-cp-us"`).
+    /// example `"utf-32"`, `"windows-874"` or `"ebcdic-cp-us"`).
     ///
     /// # Examples
     ///
@@ -193,7 +220,8 @@ impl Encoding {
     /// assert_eq!(Encoding::for_label("iso-8859-1"), Some(Encoding::Latin1));
     /// assert_eq!(Encoding::for_label("Shift_JIS"), Some(Encoding::ShiftJis));
     /// assert_eq!(Encoding::for_label("EUC-JP"), Some(Encoding::EucJp));
-    /// assert_eq!(Encoding::for_label("gb18030"), None);
+    /// assert_eq!(Encoding::for_label("gb18030"), Some(Encoding::Gb18030));
+    /// assert_eq!(Encoding::for_label("windows-874"), None);
     /// ```
     #[must_use]
     pub fn for_label(label: &str) -> Option<Encoding> {
@@ -260,6 +288,10 @@ impl Encoding {
             Encoding::ShiftJis => "Shift_JIS",
             Encoding::EucJp => "EUC-JP",
             Encoding::Iso2022Jp => "ISO-2022-JP",
+            Encoding::Gbk => "GBK",
+            Encoding::Gb18030 => "gb18030",
+            Encoding::Big5 => "Big5",
+            Encoding::EucKr => "EUC-KR",
         }
     }
 
@@ -270,12 +302,14 @@ impl Encoding {
     ///
     /// This holds for every single-byte encoding this crate supports (all of them agree with
     /// ASCII below `0x80`, by construction — see [`Encoding::ALL`]), not only the original four.
-    /// It does *not* hold for the three multi-byte Japanese encodings: even though each of them
-    /// also encodes `0x00..=0x7F` as ASCII in their respective *initial* shift state (which is
-    /// enough to make [`crate::sniff_xml_encoding`]'s prologue scan work, since an `<?xml ...?>`
-    /// declaration is required to be the first thing in the entity and is itself pure ASCII), a
-    /// non-initial byte elsewhere in the document is not reliably ASCII-interpretable without
-    /// tracking shift state, so this method intentionally answers `false` for them.
+    /// It does *not* hold for the seven multi-byte encodings (the three legacy Japanese ones and
+    /// the four legacy CJK ones): even though each of them also encodes `0x00..=0x7F` as ASCII at
+    /// the start of the document (which is enough to make [`crate::sniff_xml_encoding`]'s
+    /// prologue scan work, since an `<?xml ...?>` declaration is required to be the first thing
+    /// in the entity and is itself pure ASCII), a byte elsewhere in the document is not reliably
+    /// ASCII-interpretable without tracking decoder state (ISO-2022-JP's shift state, or --
+    /// for the other six -- whether the byte is a lead or trail byte of a multi-byte sequence),
+    /// so this method intentionally answers `false` for all seven.
     #[must_use]
     pub const fn is_ascii_compatible_single_byte(&self) -> bool {
         matches!(
@@ -316,8 +350,8 @@ impl Encoding {
     /// Whether this encoding is one of the 26 legacy single-byte encodings backed by a generated
     /// 128-entry upper-half table in `crate::tables::legacy_single_byte` (every [`Encoding`]
     /// variant except UTF-8/UTF-16LE/UTF-16BE, the original [`Encoding::Latin1`]/
-    /// [`Encoding::Windows1252`]/[`Encoding::Ascii`] trio, and the three multi-byte Japanese
-    /// encodings).
+    /// [`Encoding::Windows1252`]/[`Encoding::Ascii`] trio, and the seven multi-byte encodings —
+    /// the three legacy Japanese ones and the four legacy CJK ones).
     #[must_use]
     pub(crate) const fn is_legacy_single_byte_table(&self) -> bool {
         matches!(
@@ -521,6 +555,20 @@ fn encoding_for_lowercase_label(label: &str) -> Option<Encoding> {
         "csshiftjis" | "ms932" | "ms_kanji" | "shift-jis" | "shift_jis" | "sjis"
         | "windows-31j" | "x-sjis" => Some(Encoding::ShiftJis),
 
+        // --- GBK ---------------------------------------------------------------------------------
+        "chinese" | "csgb2312" | "csiso58gb231280" | "gb2312" | "gb_2312" | "gb_2312-80"
+        | "gbk" | "iso-ir-58" | "x-gbk" => Some(Encoding::Gbk),
+
+        // --- gb18030 -----------------------------------------------------------------------------
+        "gb18030" => Some(Encoding::Gb18030),
+
+        // --- Big5 --------------------------------------------------------------------------------
+        "big5" | "big5-hkscs" | "cn-big5" | "csbig5" | "x-x-big5" => Some(Encoding::Big5),
+
+        // --- EUC-KR ------------------------------------------------------------------------------
+        "cseuckr" | "csksc56011987" | "euc-kr" | "iso-ir-149" | "korean" | "ks_c_5601-1987"
+        | "ks_c_5601-1989" | "ksc5601" | "ksc_5601" | "windows-949" => Some(Encoding::EucKr),
+
         _ => None,
     }
 }
@@ -559,13 +607,30 @@ mod tests {
         assert_eq!(Encoding::for_label("utf-32"), None);
         assert_eq!(Encoding::for_label(""), None);
         assert_eq!(Encoding::for_label("   "), None);
-        // Deliberately unsupported (cut from this pass; see crate changelog/report).
-        assert_eq!(Encoding::for_label("gbk"), None);
-        assert_eq!(Encoding::for_label("gb18030"), None);
-        assert_eq!(Encoding::for_label("big5"), None);
-        assert_eq!(Encoding::for_label("euc-kr"), None);
+        // Deliberately unsupported: Thai (windows-874/iso-8859-11) is outside this crate's
+        // current scope.
         assert_eq!(Encoding::for_label("windows-874"), None);
         assert_eq!(Encoding::for_label("iso-8859-11"), None);
+    }
+
+    #[test]
+    fn for_label_cjk_multi_byte_labels() {
+        assert_eq!(Encoding::for_label("gbk"), Some(Encoding::Gbk));
+        assert_eq!(Encoding::for_label("GBK"), Some(Encoding::Gbk));
+        assert_eq!(Encoding::for_label("gb2312"), Some(Encoding::Gbk));
+        assert_eq!(Encoding::for_label("x-gbk"), Some(Encoding::Gbk));
+        assert_eq!(Encoding::for_label("chinese"), Some(Encoding::Gbk));
+        assert_eq!(Encoding::for_label("gb18030"), Some(Encoding::Gb18030));
+        assert_eq!(Encoding::for_label("GB18030"), Some(Encoding::Gb18030));
+        assert_eq!(Encoding::for_label("big5"), Some(Encoding::Big5));
+        assert_eq!(Encoding::for_label("Big5"), Some(Encoding::Big5));
+        assert_eq!(Encoding::for_label("big5-hkscs"), Some(Encoding::Big5));
+        assert_eq!(Encoding::for_label("cn-big5"), Some(Encoding::Big5));
+        assert_eq!(Encoding::for_label("euc-kr"), Some(Encoding::EucKr));
+        assert_eq!(Encoding::for_label("EUC-KR"), Some(Encoding::EucKr));
+        assert_eq!(Encoding::for_label("windows-949"), Some(Encoding::EucKr));
+        assert_eq!(Encoding::for_label("ks_c_5601-1987"), Some(Encoding::EucKr));
+        assert_eq!(Encoding::for_label("korean"), Some(Encoding::EucKr));
     }
 
     #[test]
@@ -661,6 +726,10 @@ mod tests {
         assert!(!Encoding::ShiftJis.is_ascii_compatible_single_byte());
         assert!(!Encoding::EucJp.is_ascii_compatible_single_byte());
         assert!(!Encoding::Iso2022Jp.is_ascii_compatible_single_byte());
+        assert!(!Encoding::Gbk.is_ascii_compatible_single_byte());
+        assert!(!Encoding::Gb18030.is_ascii_compatible_single_byte());
+        assert!(!Encoding::Big5.is_ascii_compatible_single_byte());
+        assert!(!Encoding::EucKr.is_ascii_compatible_single_byte());
     }
 
     #[test]
@@ -676,6 +745,10 @@ mod tests {
         assert!(!Encoding::ShiftJis.is_legacy_single_byte_table());
         assert!(!Encoding::EucJp.is_legacy_single_byte_table());
         assert!(!Encoding::Iso2022Jp.is_legacy_single_byte_table());
+        assert!(!Encoding::Gbk.is_legacy_single_byte_table());
+        assert!(!Encoding::Gb18030.is_legacy_single_byte_table());
+        assert!(!Encoding::Big5.is_legacy_single_byte_table());
+        assert!(!Encoding::EucKr.is_legacy_single_byte_table());
     }
 
     #[test]

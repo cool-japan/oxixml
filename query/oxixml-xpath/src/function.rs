@@ -149,6 +149,22 @@ impl XpathFunction {
         self.signature.as_deref()
     }
 
+    /// Gives this function the name `name`, discarding any it had.
+    ///
+    /// [XPath 3.1 §3.1.5.2](https://www.w3.org/TR/xpath-31/#id-function-coercion) needs it:
+    /// function coercion builds a *new* function item around the one it was given, and that new
+    /// item "has the same name and arity" as the original, so `fn:function-name` reports the
+    /// original's name through the wrapper.
+    ///
+    /// The result is a distinct function item: its data-model handle is rebuilt, so identity
+    /// (`fn:deep-equal`, `is`) still distinguishes the wrapper from what it wraps.
+    #[must_use]
+    pub fn with_name(mut self, name: Option<ExpandedName>) -> Self {
+        self.name = name;
+        self.xdm = OnceLock::new();
+        self
+    }
+
     /// Wraps a function item from the [`oxixml_fn`] library.
     #[must_use]
     pub fn from_library(function: FunctionItem) -> Self {
@@ -220,12 +236,18 @@ impl XpathFunction {
     /// # Errors
     ///
     /// [`XPathErrorCode::Xpty0004`] when the number of arguments is not the function's arity,
-    /// plus whatever the implementation raises.
+    /// [`XPathErrorCode::Xpdy0130`] when the call nests past what
+    /// [`EvaluationLimits`](crate::EvaluationLimits) allows, plus whatever the implementation
+    /// raises.
     pub fn call(
         &self,
         context: &DynamicContext,
         arguments: &[XpathValue],
     ) -> XPathResult<XpathValue> {
+        // A function item's implementation is opaque: an inline function re-enters the
+        // evaluator, but a host-supplied one may recurse without ever passing through it, so the
+        // call itself takes a level of the shared budget.
+        let _guard = crate::eval::CallGuard::enter()?;
         if arguments.len() != self.arity {
             return Err(XPathError::type_error(format!(
                 "{} expects {} argument(s) but was given {}",
@@ -241,7 +263,14 @@ impl XpathFunction {
                 for argument in arguments {
                     converted.push(argument.clone().into_sequence()?);
                 }
-                let result = function.call(context.fn_context(), &converted)?;
+                // Reaching a library function through a function item is a *dynamic* call, and
+                // the call site is published around it for the same reasons dispatch publishes
+                // it around a static one — see [`crate::InvocationKind`].
+                let result = crate::context::with_call_site(
+                    context.focus(),
+                    crate::context::InvocationKind::Dynamic,
+                    || function.call(context.fn_context(), &converted),
+                )?;
                 Ok(XpathValue::from(result))
             }
             Kind::Map(map) => {
@@ -254,6 +283,17 @@ impl XpathFunction {
             }
             Kind::Array(array) => {
                 let index = require_single_atomic(&arguments[0], "an array position")?;
+                // `array:get`'s parameter is declared `xs:integer`, so the function conversion
+                // rules cast an `xs:untypedAtomic` argument to it — which is what an atomized
+                // node from an unvalidated document is.
+                let index = if index.atomic_type() == oxixml_infoset::AtomicType::UntypedAtomic {
+                    oxixml_infoset::AtomicValue::parse(
+                        oxixml_infoset::AtomicType::Integer,
+                        &index.string_value(),
+                    )?
+                } else {
+                    index
+                };
                 // F&O 3.1 §17.3: an integer that names no member is *out of bounds*
                 // (`FOAY0001`), which is not the same condition as a key that is not an integer
                 // at all (`XPTY0004`).
@@ -359,17 +399,25 @@ impl XpathFunction {
     }
 }
 
+/// The single atomic value an argument of `map:get` or `array:get` reduces to.
+///
+/// XDM makes a map the function `map:get($map, $key as xs:anyAtomicType)` and an array
+/// `array:get($array, $position as xs:integer)`, so the *function conversion rules* apply to the
+/// argument — which begins by atomizing it. `$index(isbn)` therefore looks a key up by the
+/// value of the node, not by the node (QT3 `UseCaseR31-009`).
 fn require_single_atomic(
     value: &XpathValue,
     what: &str,
 ) -> XPathResult<oxixml_infoset::AtomicValue> {
-    match value.as_slice() {
-        [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] => Ok(atomic.clone()),
-        _ => Err(XPathError::new(
+    if let [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] = value.as_slice() {
+        return Ok(atomic.clone());
+    }
+    value.atomize_at_most_one(what)?.ok_or_else(|| {
+        XPathError::new(
             XPathErrorCode::Xpty0004,
             format!("{what} must be exactly one atomic value"),
-        )),
-    }
+        )
+    })
 }
 
 impl fmt::Debug for XpathFunction {

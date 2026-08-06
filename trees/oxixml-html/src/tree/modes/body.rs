@@ -177,7 +177,12 @@ impl TreeBuilder<'_> {
                     return Action::Done;
                 }
                 if let Some(parent) = self.document.parent(body) {
-                    let _ = self.document.remove_child(parent, body);
+                    let result = self.document.remove_child(parent, body);
+                    debug_assert!(
+                        result.is_ok(),
+                        "`parent` was just looked up as `body`'s own parent on the line above, \
+                         so `body` is a child of `parent` at this exact point: {result:?}"
+                    );
                 }
                 self.open.truncate(1);
                 self.insert_html_element(&tag);

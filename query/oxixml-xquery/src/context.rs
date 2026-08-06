@@ -436,6 +436,7 @@ pub struct DynamicQueryContext {
     pub(crate) implicit_timezone: Option<TimezoneOffset>,
     pub(crate) collations: Vec<Arc<dyn Collation>>,
     pub(crate) decimal_formats: Vec<(Option<ExpandedName>, DecimalFormat)>,
+    pub(crate) stack_size: Option<usize>,
 }
 
 impl DynamicQueryContext {
@@ -471,6 +472,38 @@ impl DynamicQueryContext {
     pub fn with_document_resolver(mut self, resolver: Arc<dyn DocumentResolver>) -> Self {
         self.resolver = Some(resolver);
         self
+    }
+
+    /// Declares the stack of the thread the query will be executed on.
+    ///
+    /// A call to a declared function recurses on the native stack, and running out of it aborts
+    /// the whole process — an outcome no caller and no `try`/`catch` can intercept. The
+    /// evaluator therefore measures the stack it has consumed and raises `XPDY0130` while there
+    /// is still room, which it can only do against a figure the caller supplies: nothing in the
+    /// standard library reports how much stack a thread was given.
+    ///
+    /// The default is [`DEFAULT_STACK_SIZE`](crate::DEFAULT_STACK_SIZE), the 2 MiB
+    /// `std::thread::spawn` hands a new thread. A caller on a process's main thread, or on a
+    /// thread spawned with room for deep recursion on purpose, says so here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xquery::DynamicQueryContext;
+    ///
+    /// let context = DynamicQueryContext::new().with_stack_size(64 * 1024 * 1024);
+    /// assert_eq!(context.stack_size(), Some(64 * 1024 * 1024));
+    /// ```
+    #[must_use]
+    pub const fn with_stack_size(mut self, bytes: usize) -> Self {
+        self.stack_size = Some(bytes);
+        self
+    }
+
+    /// The stack the caller declared, if any.
+    #[must_use]
+    pub const fn stack_size(&self) -> Option<usize> {
+        self.stack_size
     }
 
     /// Replaces the [`FnContext`] the function library evaluates against.

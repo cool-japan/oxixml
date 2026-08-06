@@ -79,6 +79,15 @@ impl<T: Deref<Target = str>> Iri<T> {
     /// See the caveats on [`IriRef::parse_unchecked`](crate::IriRef::parse_unchecked): only use
     /// this when `iri` is already known-valid and absolute.
     ///
+    /// # Panics
+    ///
+    /// Not on this call itself, which always succeeds -- but every `Iri` is assumed to be
+    /// absolute, so [`scheme`](Self::scheme) unconditionally `.expect()`s one. If `iri` turns
+    /// out not to have a scheme (or otherwise isn't a valid absolute IRI), the value it
+    /// produces here is well-formed enough to *store*, but calling `scheme()` on it -- or
+    /// anything else relying on absoluteness -- panics later, possibly far from this call site.
+    /// Use [`parse`](Self::parse) instead unless `iri` is already known-valid and absolute.
+    ///
     /// # Examples
     ///
     /// ```

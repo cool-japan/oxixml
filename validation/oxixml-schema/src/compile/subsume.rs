@@ -17,20 +17,47 @@
 //!
 //! # Why the decision is exact
 //!
-//! *Unique Particle Attribution* (§3.8.6.4) makes the members of an `all` group
-//! pairwise disjoint, so every element information item is attributed to
-//! exactly one member, and the language of the group is precisely
+//! *Unique Particle Attribution* (§3.8.6.4) makes the attribution of an item to
+//! a member of an `all` group a function of the item's **name** alone — XSD 1.1
+//! makes wildcards *weak*, so a name an element declaration member declares
+//! goes to that member and never to a wildcard member, and the remaining
+//! wildcard members are pairwise disjoint. So the language of the group is
+//! precisely
 //!
 //! > every sequence in which, for each member `j`, the number of items
 //! > attributed to `j` lies in `[min_j, max_j]`.
 //!
-//! That is a *box* in count space, and a set is contained in a box exactly when
-//! each of its coordinates is — the coordinates are independent. So it is
-//! enough to compute, for the restricting particle `R`, the least and greatest
-//! number of items `R` can put into each member of `B`, which
-//! [`counts`] does exactly by structural recursion.
+//! Membership is therefore decided coordinate by coordinate, and a set of
+//! sequences is contained in the language exactly when, for each `j`, *every*
+//! count the restriction can produce for `j` lies in `[min_j, max_j]`. Since
+//! the target is an interval, only the least and the greatest such count
+//! matter, and [`counts`] computes both by structural recursion over the
+//! restricting particle.
+//!
+//! The one thing that recursion has to be careful about is a **wildcard leaf**,
+//! whose items do not all go to one member: it produces names, and each name is
+//! attributed on its own. [`leaf_distribution`] therefore answers, per member,
+//! whether *every* name the leaf can produce is attributed there
+//! ([`Reach::Always`]), only *some* are ([`Reach::Sometimes`]), or none is
+//! ([`Reach::Never`]) — which is exactly what turns the leaf's own occurrence
+//! range into a per-member one. Two consequences are easy to get wrong and are
+//! what the fixtures below are about:
+//!
+//! * a wildcard leaf reaching a member only *sometimes* can contribute **none**
+//!   of its items there, however large its own `minOccurs` is — that is why
+//!   `saxonData/All/all244` (a restricting wildcard straddling two base
+//!   members, so neither is guaranteed the five items one of them requires) and
+//!   `saxonData/Wild/wild069` (a restricting wildcard that the base would
+//!   sometimes attribute to an element declaration, leaving its own wildcard
+//!   member with nothing) are both invalid restrictions;
+//! * a wildcard leaf does not compete for the names its **own** siblings
+//!   declare, because within the restriction those names are attributed to the
+//!   sibling element particle — without that, `saxonData/Wild/wild030` and
+//!   `wild047` would be reported as widening a member that they leave alone.
 
 use std::collections::BTreeSet;
+
+use oxixml_qname::ExpandedName;
 
 use crate::components::{
     Compositor, MaxOccurs, ModelGroup, NamespaceConstraint, Particle, Term, Wildcard,
@@ -94,12 +121,8 @@ pub(crate) fn all_restriction(
         }
         _ => derived.clone(),
     };
-    let mut indeterminate = vec![false; members.len()];
-    let vector = counts(schema, derived, &members, what, &mut indeterminate)?;
+    let vector = counts(schema, derived, &members, &[], what)?;
     for (index, member) in members.iter().enumerate() {
-        if indeterminate.get(index).copied().unwrap_or(false) {
-            continue;
-        }
         let (min, max) = vector.get(index).copied().unwrap_or(ZERO);
         // Each member's own range must be respected, whether or not the base
         // group as a whole is optional: an emptiable base group does not let
@@ -158,45 +181,41 @@ fn flatten<'a>(group: &'a ModelGroup, members: &mut Vec<Member<'a>>) -> Result<(
 /// The least and greatest number of items `particle` can contribute to each
 /// member of the base group.
 ///
+/// `siblings` holds the names the model group `particle` is written in already
+/// attributes to an element particle of its own, which a wildcard leaf
+/// therefore never sees.
+///
 /// Errors when a leaf of `particle` matches no member at all: the restriction
 /// then accepts an element the base does not.
 fn counts(
     schema: &Schema,
     particle: &Particle,
     members: &[Member<'_>],
+    siblings: &[ExpandedName],
     what: &str,
-    indeterminate: &mut [bool],
 ) -> Result<Vec<Range>, SchemaError> {
     let mut vector = vec![ZERO; members.len()];
     match &particle.term {
         Term::Element(_) | Term::Wildcard(_) => {
-            match leaf_member(schema, &particle.term, members, what)? {
-                Routing::Exact(index) => {
-                    if let Some(slot) = vector.get_mut(index) {
-                        *slot = (particle.min_occurs, particle.max_occurs);
-                    }
-                }
-                // The leaf is a wildcard whose names the base group splits
-                // between several members. Which member takes which item then
-                // depends on how much room each member has left — a flow
-                // problem this module does not solve — so those members are
-                // left undecided and accepted, as the module's opening note
-                // says (`saxonData/Wild/wild030`, `wild047`, `wild050`).
-                Routing::Spread(indices) => {
-                    for index in indices {
-                        if let Some(slot) = indeterminate.get_mut(index) {
-                            *slot = true;
-                        }
-                    }
-                }
+            let reach = leaf_distribution(schema, &particle.term, members, siblings, what)?;
+            for (slot, reach) in vector.iter_mut().zip(reach) {
+                *slot = match reach {
+                    Reach::Never => ZERO,
+                    // A member the leaf reaches only sometimes may receive
+                    // every item it produces, or none of them: the names that
+                    // would have gone elsewhere are the leaf's to choose.
+                    Reach::Sometimes => (0, particle.max_occurs),
+                    Reach::Always => (particle.min_occurs, particle.max_occurs),
+                };
             }
             return Ok(vector);
         }
         Term::Group(group) => {
+            let declared = declared_names(schema, group);
             let children: Vec<Vec<Range>> = group
                 .particles
                 .iter()
-                .map(|child| counts(schema, child, members, what, indeterminate))
+                .map(|child| counts(schema, child, members, &declared, what))
                 .collect::<Result<_, _>>()?;
             match group.compositor {
                 Compositor::Sequence | Compositor::All => {
@@ -233,27 +252,73 @@ fn counts(
     Ok(vector)
 }
 
-/// Which member (or members) of the base group can govern a leaf of the
-/// restriction.
-enum Routing {
-    /// Every item the leaf matches goes to this one member.
-    Exact(usize),
-    /// The items are split between these members, name by name, so each may
-    /// take between none and all of them.
-    Spread(Vec<usize>),
+/// How many of a leaf's items one member of the base group can be given.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reach {
+    /// None: no name the leaf produces is attributed to this member.
+    Never,
+    /// Some: the leaf can send every item here, or none at all.
+    Sometimes,
+    /// All: every name the leaf produces is attributed to this member.
+    Always,
 }
 
-/// Which member of the base group governs a leaf of the restriction.
+/// The names a model group of the *restriction* attributes to an element
+/// particle of its own, and which a wildcard in the same group therefore never
+/// sees.
+///
+/// An element particle matches its whole substitution group, so the members of
+/// one are named here beside the declaration's own name.
+fn declared_names(schema: &Schema, group: &ModelGroup) -> Vec<ExpandedName> {
+    let mut names = Vec::new();
+    for particle in &group.particles {
+        if let Term::Element(element) = &particle.term {
+            let declaration = schema.element_declaration(*element);
+            names.push(declaration.name.clone());
+            for candidate in &declaration.substitutable_by {
+                names.push(schema.element_declaration(*candidate).name.clone());
+            }
+        }
+    }
+    names
+}
+
+/// Whether `wildcard`, written beside `siblings`, can produce `name`.
+fn admits(
+    schema: &Schema,
+    wildcard: &Wildcard,
+    name: &ExpandedName,
+    siblings: &[ExpandedName],
+) -> bool {
+    if siblings.contains(name) {
+        return false;
+    }
+    let defined = wildcard.disallowed.defined
+        && schema
+            .find_element(name.namespace(), name.local_name())
+            .is_some();
+    wildcard.matches(name.namespace(), name.local_name(), defined)
+}
+
+/// How a leaf of the restriction distributes over the members of the base
+/// group.
 ///
 /// XSD 1.1 §3.8.6.4 makes wildcards *weak*, so an element declaration member is
 /// preferred over a wildcard member — the same order the validator attributes
 /// items in.
-fn leaf_member(
+///
+/// # Errors
+///
+/// Reports the leaf as widening the base when the base group has no member at
+/// all for some name the leaf can produce.
+fn leaf_distribution(
     schema: &Schema,
     term: &Term,
     members: &[Member<'_>],
+    siblings: &[ExpandedName],
     what: &str,
-) -> Result<Routing, SchemaError> {
+) -> Result<Vec<Reach>, SchemaError> {
+    let mut reach = vec![Reach::Never; members.len()];
     match term {
         Term::Element(element) => {
             let name = &schema.element_declaration(*element).name;
@@ -272,27 +337,38 @@ fn leaf_member(
                 if let Term::Element(base) = members[index].term {
                     check_declaration(schema, *element, *base, what)?;
                 }
-                return Ok(Routing::Exact(index));
+                reach[index] = Reach::Always;
+                return Ok(reach);
             }
             let admitted = members.iter().position(|member| match member.term {
-                Term::Wildcard(wildcard) => wildcard.matches(
-                    name.namespace(),
-                    name.local_name(),
-                    schema
-                        .find_element(name.namespace(), name.local_name())
-                        .is_some(),
-                ),
+                Term::Wildcard(wildcard) => admits(schema, wildcard, name, &[]),
                 _ => false,
             });
-            admitted.map(Routing::Exact).ok_or_else(|| {
-                SchemaError::new(
+            let Some(index) = admitted else {
+                return Err(SchemaError::new(
                     "rcase-Recurse.2",
                     format!("{what}: the base `all` group has no counterpart for `{name}`"),
-                )
-            })
+                ));
+            };
+            reach[index] = Reach::Always;
+            Ok(reach)
         }
         Term::Wildcard(wildcard) => {
-            let admitted = members.iter().position(|member| match member.term {
+            // Weak wildcards: a name the restricting wildcard can produce goes
+            // to a base *element* member whenever one declares it, so that
+            // member takes some of the items and the base's own wildcard
+            // member can end up with none (`saxonData/Wild/wild069`).
+            let mut declared = false;
+            for (index, member) in members.iter().enumerate() {
+                if let Term::Element(element) = member.term {
+                    let name = &schema.element_declaration(*element).name;
+                    if admits(schema, wildcard, name, siblings) {
+                        reach[index] = Reach::Sometimes;
+                        declared = true;
+                    }
+                }
+            }
+            let covering = members.iter().position(|member| match member.term {
                 Term::Wildcard(base) => {
                     base.namespace.is_superset_of(&wildcard.namespace)
                         && rank(base) <= rank(wildcard)
@@ -300,12 +376,11 @@ fn leaf_member(
                 }
                 _ => false,
             });
-            let Some(admitted) = admitted else {
+            let Some(covering) = covering else {
                 // No single base member covers the wildcard, but several
                 // together may: `##local` plus `notNamespace="##local"` is
-                // every namespace there is. The items are then split between
-                // them by name, so all of them are left undecided
-                // (`saxonData/Wild/wild049`).
+                // every namespace there is. Each of them then takes the names
+                // that fall to it, and may take none (`saxonData/Wild/wild049`).
                 let together: Vec<usize> = members
                     .iter()
                     .enumerate()
@@ -330,31 +405,34 @@ fn leaf_member(
                     &wildcard.namespace,
                 );
                 if together.len() > 1 && covered {
-                    return Ok(Routing::Spread(together));
+                    for index in together {
+                        reach[index] = Reach::Sometimes;
+                    }
+                    return Ok(reach);
                 }
                 return Err(SchemaError::new(
                     "rcase-Recurse.2",
                     format!("{what}: the base `all` group has no wildcard that covers this one"),
                 ));
             };
-            // Weak wildcards again: a name the restricting wildcard admits is
-            // attributed to a base *element* member whenever one declares it,
-            // so those members can take some of the items too and the wildcard
-            // member can end up with none (`saxonData/Wild/wild069`).
-            let mut spread = vec![admitted];
-            for (index, member) in members.iter().enumerate() {
-                if let Term::Element(element) = member.term {
-                    let name = &schema.element_declaration(*element).name;
-                    if wildcard.namespace.allows(name.namespace()) {
-                        spread.push(index);
-                    }
-                }
-            }
-            Ok(if spread.len() == 1 {
-                Routing::Exact(admitted)
+            // The covering member takes everything the base does not attribute
+            // elsewhere first: to a declaration of its own, or — for a base
+            // group whose wildcards overlap, which UPA no longer forbids in
+            // 1.1 — to another wildcard member (`saxonData/All/all244`).
+            let shared = declared
+                || members.iter().enumerate().any(|(index, member)| {
+                    index != covering
+                        && matches!(
+                            member.term,
+                            Term::Wildcard(base) if base.namespace.intersects(&wildcard.namespace)
+                        )
+                });
+            reach[covering] = if shared {
+                Reach::Sometimes
             } else {
-                Routing::Spread(spread)
-            })
+                Reach::Always
+            };
+            Ok(reach)
         }
         Term::Group(_) => Err(SchemaError::new(
             "rcase-Recurse.2",

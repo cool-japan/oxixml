@@ -817,18 +817,13 @@ fn output_0710_against_the_real_suite_file() {
 }
 
 #[test]
-fn result_document_1006_against_the_real_suite_file_honesty_check() {
-    // Honesty check: `current-output-uri()` (Fix 2) is registered and correct on its own, but
-    // this specific case is not fixed by it. `<t:variable name="base-out"
-    // select="current-output-uri()"/>` at the top level (before any `xsl:result-document` is
-    // open) is `()` — this processor has no principal-output-URI to report, matching Fix 2's
-    // documented "empty sequence when unknown" — so `href="{$base-out}"` on the *nested*
-    // `xsl:result-document` becomes `href=""`, which names the *principal* result rather than
-    // repeating the outer one's URI. Duplicate detection therefore never triggers: the
-    // transformation just succeeds. The suite expects `XTRE1495` or `XTDE1490` (a real
-    // processor knows its own principal-output URI, so the nested `href=""` collides with it);
-    // matching that needs principal-output-URI awareness this library-oriented processor does
-    // not have, which is a separate, deeper piece of work than registering the function.
+fn result_document_1006_against_the_real_suite_file() {
+    // `<t:variable name="base-out" select="current-output-uri()"/>` at the top level — before
+    // any `xsl:result-document` is open — is `()`, since this processor has no principal-output
+    // URI to report. `href="{$base-out}"` on the *nested* `xsl:result-document` therefore reads
+    // as `href=""`, which names the principal result destination. The enclosing template has
+    // already written `<out>` there directly, so the two final result trees share the principal
+    // URI: XSLT 3.0 §23.1's `XTDE1490`, which is one of the two codes the catalogue accepts.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
         return;
     };
@@ -841,16 +836,8 @@ fn result_document_1006_against_the_real_suite_file_honesty_check() {
     let source =
         Tree::parse_str("<!-- A required but useless input XML doc for a transformation --><doc/>")
             .expect("suite source parses");
-    // Measured (2026): succeeds instead of raising the suite's expected XTRE1495/XTDE1490.
-    let transformation = compiled
+    let error = compiled
         .transform(&source.root())
-        .unwrap_or_else(|error| panic!("expected success (the gap is a missing error): {error}"));
-    assert!(
-        transformation.as_str().contains("<out"),
-        "{}",
-        transformation.as_str()
-    );
-    // The nested `href=""` folded into the outer "one.xml" instead of colliding with it, so
-    // there is exactly one secondary result rather than the two duplicate-detection would see.
-    assert_eq!(transformation.secondary_results().len(), 1);
+        .expect_err("two final result trees share the principal result URI");
+    assert_eq!(error.code(), Some("XTDE1490"));
 }

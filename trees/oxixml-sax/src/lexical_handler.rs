@@ -47,16 +47,20 @@ pub trait LexicalHandler {
         Ok(())
     }
 
-    /// Called before an entity reference is expanded. Never called by this
-    /// crate's [`XMLReader`](crate::XMLReader), which does not expand general
-    /// entities — see
-    /// [`ContentHandler::skipped_entity`](crate::ContentHandler::skipped_entity).
+    /// Called before a general entity reference is expanded, bracketing the
+    /// [`characters`](crate::ContentHandler::characters) call (or calls) its
+    /// replacement text produces.
+    ///
+    /// As in SAX2, the five predefined entities and character references are not
+    /// reported this way: they are simply part of the character data. An entity
+    /// this reader cannot expand is reported through
+    /// [`ContentHandler::skipped_entity`](crate::ContentHandler::skipped_entity)
+    /// instead, and produces no `start_entity`/`end_entity` pair.
     fn start_entity(&mut self, _name: &str) -> Result<(), SaxError> {
         Ok(())
     }
 
-    /// Called after an entity reference has been expanded. Never called by this
-    /// crate's [`XMLReader`](crate::XMLReader); see
+    /// Called after a general entity reference has been expanded; see
     /// [`start_entity`](Self::start_entity).
     fn end_entity(&mut self, _name: &str) -> Result<(), SaxError> {
         Ok(())

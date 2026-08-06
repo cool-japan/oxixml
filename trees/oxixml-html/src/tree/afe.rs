@@ -62,10 +62,51 @@ impl TreeBuilder<'_> {
 
     /// "Push onto the list of active formatting elements", including the
     /// Noah's Ark clause that keeps at most three equal entries.
+    ///
+    /// Also enforces [`crate::ParseOptions::max_depth`], the same ceiling
+    /// [`TreeBuilder::insert_element`] enforces on the stack
+    /// of open elements, and the same way: by checking the ceiling *first*
+    /// and only doing any further work when under it. That ordering matters
+    /// here, not just for symmetry with [`TreeBuilder::insert_element`] --
+    /// the Noah's Ark scan below is itself an `O(length)` walk (as is
+    /// [`Self::last_marker`], which it needs first), so running it
+    /// unconditionally on every call, the way an earlier version of this
+    /// function did, would cost `O(length)` per formatting start tag for as
+    /// long as a document keeps nesting past the ceiling -- exactly the
+    /// `depth * max_depth` blow-up this ceiling exists to prevent, just
+    /// relocated to this function instead of removed. Checking the ceiling
+    /// first makes every call past it `O(1)`, at the cost of also giving up
+    /// Noah's Ark's own pruning once at the ceiling (a duplicate that would
+    /// otherwise have been swapped out for a fresher entry is left in
+    /// place); that is not a loss of spec fidelity beyond what is already
+    /// documented here, since [`TreeBuilder::insert_element`]'s own
+    /// documentation already establishes that nothing past the ceiling is
+    /// tracked with full fidelity, and the two costs are inherently coupled
+    /// -- deciding whether to prune requires the same scan that is too
+    /// expensive to repeat unconditionally.
+    ///
+    /// A document that opens enormously many *differently-attributed*
+    /// formatting elements defeats Noah's Ark (which only bounds repeats of
+    /// the *same* name and attributes) without ever growing the stack of
+    /// open elements past its own ceiling, since a formatting element that
+    /// stopped being tracked as open there would otherwise still reach this
+    /// function unconditionally; the ceiling check above is what keeps that
+    /// case bounded too.
     pub(crate) fn push_formatting_element(&mut self, id: NodeId, tag: Tag) {
+        if self.formatting.len() >= self.max_depth {
+            if !self.formatting_max_depth_exceeded {
+                self.formatting_max_depth_exceeded = true;
+                self.error(codes::MAX_DEPTH_EXCEEDED);
+            }
+            return;
+        }
         let start = self.last_marker().map_or(0, |index| index + 1);
         let mut equal = Vec::new();
         for index in start..self.formatting.len() {
+            #[cfg(test)]
+            {
+                self.noah_ark_comparisons += 1;
+            }
             if let FormatEntry::Element {
                 tag: candidate_tag, ..
             } = &self.formatting[index]
@@ -107,7 +148,24 @@ impl TreeBuilder<'_> {
     }
 
     /// "Reconstruct the active formatting elements".
+    ///
+    /// Once [`TreeBuilder::max_depth`] has been reached, this becomes a
+    /// no-op: reconstruction's whole job is to re-open a formatting element
+    /// at its exact former position in the tree, which is precisely the
+    /// structural fidelity [`TreeBuilder::insert_element`]'s
+    /// documentation already gives up past that ceiling. Skipping it there
+    /// is not just consistent with that trade-off, it is load-bearing:
+    /// without it, every entry at the tail of the list of active formatting
+    /// elements that fell off the (now frozen) stack of open elements has to
+    /// be rewound past and recreated on *every subsequent call*, and that
+    /// tail only ever grows once the stack has stopped tracking new
+    /// elements — an unbounded document would otherwise make this function
+    /// itself cost O(depth) per call, the same class of blow-up
+    /// [`TreeBuilder::max_depth`] exists to prevent elsewhere.
     pub(crate) fn reconstruct_formatting_elements(&mut self) {
+        if self.max_depth_exceeded {
+            return;
+        }
         let Some(last) = self.formatting.last() else {
             return;
         };
@@ -117,9 +175,14 @@ impl TreeBuilder<'_> {
             FormatEntry::Element { .. } => {}
         }
 
-        // Rewind to the first entry that is a marker or still open.
+        // Rewind to the first entry that is a marker or still open. Bounded
+        // to `max_depth` steps as defence in depth: the stack of open
+        // elements can hold at most that many entries, so a well-formed
+        // list of active formatting elements never needs to rewind further
+        // than that to find one of them (or a marker).
         let mut index = self.formatting.len() - 1;
-        while index > 0 {
+        let mut steps = 0usize;
+        while index > 0 && steps < self.max_depth {
             let previous = index - 1;
             let stop = match &self.formatting[previous] {
                 FormatEntry::Marker => true,
@@ -129,6 +192,7 @@ impl TreeBuilder<'_> {
                 break;
             }
             index = previous;
+            steps += 1;
         }
 
         // Advance, recreating each entry.
@@ -260,7 +324,15 @@ impl TreeBuilder<'_> {
                 }
 
                 // Step 4.13.8.
-                let _ = self.document.append_child(replacement, last_node);
+                let result = self.document.append_child(replacement, last_node);
+                debug_assert!(
+                    result.is_ok(),
+                    "`replacement` was just created detached two lines above, and `last_node` \
+                     is either `furthest_id` (open on the stack, so a real element already in \
+                     this document) or an earlier iteration's `replacement` -- either way a \
+                     plain element that cannot be an ancestor of the brand-new `replacement`, so \
+                     this can only fail if oxixml_dom's own invariants are broken: {result:?}"
+                );
                 last_node = replacement;
             }
 
@@ -272,9 +344,23 @@ impl TreeBuilder<'_> {
             let replacement = self.create_detached_html_element(&formatting_tag);
             let children: Vec<NodeId> = self.document.children(furthest_id).collect();
             for child in children {
-                let _ = self.document.append_child(replacement, child);
+                let result = self.document.append_child(replacement, child);
+                debug_assert!(
+                    result.is_ok(),
+                    "`replacement` was just created detached above and `child` is currently a \
+                     child of `furthest_id` (snapshotted right before this loop), so moving it \
+                     under the new, still-childless-of-its-own `replacement` cannot form a cycle \
+                     or violate a kind constraint (an element's allowed children are exactly a \
+                     document fragment's): {result:?}"
+                );
             }
-            let _ = self.document.append_child(furthest_id, replacement);
+            let result = self.document.append_child(furthest_id, replacement);
+            debug_assert!(
+                result.is_ok(),
+                "`replacement` now holds `furthest_id`'s former children (moved above), not \
+                 `furthest_id` itself, so `furthest_id` adopting `replacement` as a new child \
+                 cannot create a cycle: {result:?}"
+            );
 
             // Step 4.18.
             if let Some(index) = self.formatting_index_of(formatting_id) {
@@ -303,5 +389,58 @@ impl TreeBuilder<'_> {
             );
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::parse::ParseOptions;
+
+    /// Pins [`TreeBuilder::push_formatting_element`]'s cost directly rather
+    /// than through wall-clock time, the way `tests/api.rs`'s sibling
+    /// regression test for this same fix has to: on a heavily loaded shared
+    /// machine, wall-clock time for even a cheap, correctly-bounded
+    /// operation can vary by an order of magnitude from one run to the
+    /// next, but this count cannot.
+    ///
+    /// Before this function checked its ceiling first, every one of these
+    /// `depth` distinctly-attributed `<b>` elements ran a full Noah's Ark
+    /// scan over the (frozen, at-the-ceiling) list once the ceiling was
+    /// first reached, costing `O(depth * max_depth)` comparisons overall
+    /// (roughly 1.2 million at this depth); after, the scan is skipped
+    /// entirely once frozen, so the only comparisons are the ramp-up to the
+    /// ceiling, bounded by `O(max_depth^2)` regardless of `depth`.
+    #[test]
+    fn push_formatting_element_does_not_scan_once_the_ceiling_is_frozen() {
+        let depth = 5_000;
+        let mut source = String::with_capacity(depth * 14);
+        for i in 0..depth {
+            source.push_str(&format!("<b class=\"{i}\">"));
+        }
+
+        let max_depth = ParseOptions::DEFAULT_MAX_DEPTH;
+        let mut builder = TreeBuilder::new(&source, false, max_depth);
+        builder.run();
+
+        // Generous even for the bounded cost: the ramp-up to the ceiling is
+        // itself a triangular sum of at most `max_depth` comparisons, i.e.
+        // `O(max_depth^2)`, plus slack for `depth` itself. A regression back
+        // to scanning unconditionally costs `depth * max_depth`, which
+        // overshoots this bound by well over an order of magnitude at this
+        // depth.
+        let bound = depth + max_depth * max_depth;
+        assert!(
+            builder.noah_ark_comparisons <= bound,
+            "push_formatting_element performed {} Noah's Ark comparisons for {depth} \
+             distinctly-attributed formatting elements (bound {bound}); expected the scan to \
+             stop once the list of active formatting elements reaches its ceiling",
+            builder.noah_ark_comparisons
+        );
+        assert!(
+            builder.formatting_max_depth_exceeded,
+            "test premise: {depth} distinctly-attributed elements must actually reach the \
+             {max_depth}-entry ceiling for this to exercise the frozen state at all"
+        );
     }
 }

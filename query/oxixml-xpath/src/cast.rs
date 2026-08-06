@@ -281,7 +281,25 @@ fn numeric_to_numeric(value: &AtomicValue, target: AtomicType) -> XPathResult<At
                         target,
                     )?
                 }
-                _ => return Err(XPathError::type_error("a numeric value is required")),
+                other => {
+                    // A value that overflowed the fixed width casts through its exact decimal
+                    // string, exactly as the fixed forms above do; the re-parse then promotes the
+                    // target if it, too, needs arbitrary precision.
+                    if let Some(integer) = other.as_big_integer() {
+                        integer.to_string()
+                    } else if let Some(decimal) = other.as_big_decimal() {
+                        if to_integer {
+                            decimal
+                                .truncate()
+                                .ok_or_else(|| too_large(value, target))?
+                                .to_string()
+                        } else {
+                            decimal.to_string()
+                        }
+                    } else {
+                        return Err(XPathError::type_error("a numeric value is required"));
+                    }
+                }
             };
             parse(target, &lexical, value).map_err(|error| {
                 // F&O 3.1 §19.1: a numeric value whose magnitude is outside the range of
@@ -546,6 +564,27 @@ mod tests {
         assert_eq!(casted("1", AtomicType::Integer, AtomicType::Decimal)?, "1");
         assert!(casted("INF", AtomicType::Double, AtomicType::Integer).is_err());
         assert!(casted("NaN", AtomicType::Double, AtomicType::Decimal).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn casts_between_the_arbitrary_precision_numerics() -> XPathResult<()> {
+        let big = "99999999999999999999999999";
+        // A big integer casts to decimal and back, and to double (lossily).
+        assert_eq!(casted(big, AtomicType::Integer, AtomicType::Decimal)?, big);
+        assert_eq!(
+            casted(big, AtomicType::Integer, AtomicType::Double)?,
+            "1.0E26"
+        );
+        // A big decimal casts to integer by truncating towards zero.
+        assert_eq!(
+            casted(
+                "123456789012345678901234567890.9",
+                AtomicType::Decimal,
+                AtomicType::Integer
+            )?,
+            "123456789012345678901234567890"
+        );
         Ok(())
     }
 

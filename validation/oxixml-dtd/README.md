@@ -17,7 +17,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-dtd = "0.1.0"
+oxixml-dtd = "0.1.1"
 ```
 
 ## Example
@@ -60,7 +60,7 @@ Xerces or libxml2 to parse and validate the DTD half of XML 1.0.
 
 Gated against the [W3C XML Conformance Test Suite](https://www.w3.org/XML/Test/) (`xmlconf`) via
 `tests/w3c_xmlconf.rs` whenever `OXIXML_XML_SUITES_DIR` points at a checkout. Last measured:
-**831/831** applicable DTD cases passed, with 0 known divergences.
+**933/933** applicable DTD cases passed, with 0 known divergences.
 
 ## License
 

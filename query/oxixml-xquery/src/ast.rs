@@ -209,6 +209,9 @@ pub(crate) struct PathStep {
     pub(crate) descendant: bool,
     /// `true` when the step was reached through `!` rather than `/`.
     pub(crate) simple_map: bool,
+    /// `true` when the step is an axis step on one of the five reverse axes, whose predicates
+    /// number the nodes from the context node outwards rather than in document order.
+    pub(crate) reverse: bool,
     /// The step's expression, without its predicates.
     pub(crate) base: Syntax,
     pub(crate) predicates: Vec<Syntax>,

@@ -11,6 +11,7 @@ use super::{Context, Transformer};
 use crate::compile::Grouping;
 use crate::error::XsltResult;
 use oxixml_infoset::{AtomicValue, Item, Sequence};
+use oxixml_xsd::TimezoneOffset;
 use std::sync::Arc;
 
 impl Transformer {
@@ -64,6 +65,7 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
         let size = population.len();
+        let implicit_timezone = self.runtime.fn_context.implicit_timezone();
         let mut order: Vec<Vec<AtomicValue>> = Vec::new();
         let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
         for (offset, item) in population.into_iter().enumerate() {
@@ -75,7 +77,7 @@ impl Transformer {
                 let key = atomics(&keys);
                 match order
                     .iter()
-                    .position(|candidate| keys_equal(candidate, &key, collation))
+                    .position(|candidate| keys_equal(candidate, &key, collation, implicit_timezone))
                 {
                     Some(index) => {
                         if let Some((_, members)) = groups.get_mut(index) {
@@ -97,15 +99,14 @@ impl Transformer {
                 let identity = vec![atomic.clone()];
                 if seen
                     .iter()
-                    .any(|candidate| keys_equal(candidate, &identity, collation))
+                    .any(|candidate| keys_equal(candidate, &identity, collation, implicit_timezone))
                 {
                     continue;
                 }
                 seen.push(identity.clone());
-                match order
-                    .iter()
-                    .position(|candidate| keys_equal(candidate, &identity, collation))
-                {
+                match order.iter().position(|candidate| {
+                    keys_equal(candidate, &identity, collation, implicit_timezone)
+                }) {
                     Some(index) => {
                         if let Some((_, members)) = groups.get_mut(index) {
                             members.push(item.clone());
@@ -130,6 +131,7 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
         let size = population.len();
+        let implicit_timezone = self.runtime.fn_context.implicit_timezone();
         let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
         let mut previous: Option<Vec<AtomicValue>> = None;
         for (offset, item) in population.into_iter().enumerate() {
@@ -156,7 +158,7 @@ impl Transformer {
             };
             match (&previous, groups.last_mut()) {
                 (Some(previous), Some((_, members)))
-                    if keys_equal(previous, &identity, collation) =>
+                    if keys_equal(previous, &identity, collation, implicit_timezone) =>
                 {
                     members.push(item);
                 }
@@ -180,11 +182,12 @@ impl Transformer {
         let mut current: Vec<Item> = Vec::new();
         let dynamic = self.pattern_context_for(context);
         for item in population {
-            let matched = match &item {
-                Item::Node(node) => pattern.matches(node, &dynamic)?,
-                Item::Atomic(value) => pattern.matches_atomic(value, &dynamic)?,
-                _ => false,
-            };
+            // XSLT 3.0 §18.4: a pattern is evaluated with the captured substrings of
+            // `fn:regex-group` empty, whatever `xsl:analyze-string` is in force around it.
+            let matched = self.without_regex_groups(|_| match &item {
+                Item::Node(node) => pattern.matches(node, &dynamic),
+                other => pattern.matches_item(other, &dynamic),
+            })?;
             if starting {
                 if matched && !current.is_empty() {
                     groups.push((Sequence::empty(), std::mem::take(&mut current)));
@@ -213,58 +216,69 @@ fn atomics(keys: &Sequence) -> Vec<AtomicValue> {
 
 /// Whether two grouping keys are the same.
 ///
-/// [XSLT 3.0 §14.2](https://www.w3.org/TR/xslt-30/#grouping) compares key values with the
-/// `eq` operator under the collation in force, with `xs:untypedAtomic` treated as a string, so
-/// numbers compare by value and strings by the collation — a case-blind collation puts `Milan`
-/// and `milan` in one group.
+/// [XSLT 3.0 §14.2](https://www.w3.org/TR/xslt-30/#grouping) compares key values "using the
+/// `fn:deep-equal` function with the collation in use", which is the `eq` operator with
+/// `xs:untypedAtomic` treated as a string and two `NaN` values counted equal. Comparing by
+/// value rather than by lexical form is what puts two `xs:dateTime` values written in different
+/// time zones — or two `xs:QName` values written with different prefixes — in one group, and it
+/// is also what makes the comparison follow XPath's numeric type promotion: an `xs:float` and
+/// an `xs:decimal` are compared as `xs:float`, not as two `xs:double`s.
 fn keys_equal(
     left: &[AtomicValue],
     right: &[AtomicValue],
     collation: &Arc<dyn oxixml_fn::Collation>,
+    implicit_timezone: TimezoneOffset,
 ) -> bool {
     left.len() == right.len()
         && left
             .iter()
             .zip(right.iter())
-            .all(|(a, b)| values_equal(a, b, collation))
+            .all(|(a, b)| values_equal(a, b, collation, implicit_timezone))
 }
 
 fn values_equal(
     left: &AtomicValue,
     right: &AtomicValue,
     collation: &Arc<dyn oxixml_fn::Collation>,
+    implicit_timezone: TimezoneOffset,
 ) -> bool {
-    if left.atomic_type().is_numeric() && right.atomic_type().is_numeric() {
-        // XSLT 3.0 §14.2 groups by `fn:deep-equal` semantics, under which two `NaN` values are
-        // the same grouping key even though `NaN eq NaN` is false.
-        if left.is_nan() && right.is_nan() {
-            return true;
-        }
-        return match (left.as_f64(), right.as_f64()) {
-            (Some(a), Some(b)) => a == b,
-            _ => false,
-        };
+    // `fn:deep-equal` counts two `NaN` values equal even though `NaN eq NaN` is false.
+    if left.is_nan() && right.is_nan() {
+        return true;
     }
-    if left.atomic_type().is_numeric() != right.atomic_type().is_numeric() {
-        return false;
+    // A collation decides string comparison and nothing else, so it is applied through the
+    // collation object the instruction resolved — which knows tailorings a URI-driven lookup
+    // inside the value comparison need not.
+    if is_string_like(left) && is_string_like(right) {
+        return collation.equal(&left.string_value(), &right.string_value());
     }
-    collation.equal(&left.string_value(), &right.string_value())
+    // Two values of unrelated types are `XPTY0004` under `eq`; `fn:deep-equal` reports them as
+    // simply different, which is what puts them in separate groups.
+    oxixml_infoset::atomic_equal_in_context(left, right, None, Some(implicit_timezone))
+        .unwrap_or(false)
+}
+
+/// Whether `eq` compares a value as a string, which is true of `xs:string`, `xs:anyURI`,
+/// `xs:untypedAtomic` and their restrictions, and of nothing else.
+fn is_string_like(value: &AtomicValue) -> bool {
+    oxixml_infoset::atomic_equal(value, &AtomicValue::string(value.string_value())).unwrap_or(false)
 }
 
 impl Transformer {
     /// A dynamic context for matching a pattern against a node, sharing the engine's globals.
     pub(crate) fn pattern_context_for(&self, context: &Context) -> oxixml_xpath::DynamicContext {
-        let mut dynamic =
-            oxixml_xpath::DynamicContext::new(std::sync::Arc::clone(&self.runtime.pattern_static))
-                .with_fn_context(self.runtime.fn_context.clone());
+        // The globals are already bound on the context the runtime shares, which is built over
+        // the very static context a pattern is evaluated against — see
+        // [`crate::run::Runtime::globals_context`].
+        let mut dynamic = self
+            .runtime
+            .globals_bound_context()
+            .with_fn_context(self.runtime.fn_context.clone());
         if let Some(item) = &context.item {
             dynamic = dynamic.with_context_item(item.clone());
         }
         if let Some(resolver) = &self.runtime.xpath_resolver {
             dynamic = dynamic.with_document_resolver(std::sync::Arc::clone(resolver));
-        }
-        for (name, value) in self.runtime.globals.borrow().iter() {
-            dynamic = dynamic.with_variable_name(name.clone(), value.clone());
         }
         for (name, value) in context.bindings.visible().into_iter().rev() {
             dynamic = dynamic.with_variable_name(name.clone(), value.clone());
@@ -285,7 +299,12 @@ mod tests {
     fn numeric_keys_compare_by_value() {
         let one = vec![AtomicValue::integer(1_i64)];
         let also_one = vec![AtomicValue::double(1.0)];
-        assert!(keys_equal(&one, &also_one, &codepoint()));
+        assert!(keys_equal(
+            &one,
+            &also_one,
+            &codepoint(),
+            TimezoneOffset::UTC
+        ));
     }
 
     #[test]
@@ -293,7 +312,12 @@ mod tests {
         let collation = codepoint();
         let left = vec![AtomicValue::string("a"), AtomicValue::string("bc")];
         let right = vec![AtomicValue::string("ab"), AtomicValue::string("c")];
-        assert!(!keys_equal(&left, &right, &collation));
-        assert!(keys_equal(&left, &left.clone(), &collation));
+        assert!(!keys_equal(&left, &right, &collation, TimezoneOffset::UTC));
+        assert!(keys_equal(
+            &left,
+            &left.clone(),
+            &collation,
+            TimezoneOffset::UTC
+        ));
     }
 }

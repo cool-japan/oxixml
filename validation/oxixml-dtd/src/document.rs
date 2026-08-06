@@ -147,6 +147,16 @@ impl DocumentValidator {
         self
     }
 
+    /// How much of the expansion budget the last call to
+    /// [`validate_str`](Self::validate_str) (or a `_with_base` variant) consumed, across *both*
+    /// the DTD and the document's content — the same combined total
+    /// [`DtdParser::budget`](crate::DtdParser::budget) reports for the parser this validator
+    /// drives internally.
+    #[must_use]
+    pub fn budget(&self) -> Budget {
+        self.parser.budget()
+    }
+
     /// Validates `xml`.
     ///
     /// # Errors
@@ -176,18 +186,28 @@ impl DocumentValidator {
         if standalone.is_some() {
             options.standalone = standalone;
         }
-        let errors = {
+        // The content phase continues spending the *same* budget the DTD phase already
+        // charged against, rather than starting over with a fresh full allowance — otherwise
+        // the two phases would each silently get their own complete budget, doubling (or, with
+        // more phases, multiplying) the total an attacker could spend before either one ever
+        // reports `EntityExpansionLimit`.
+        let (errors, spent) = {
             let mut run = Run {
                 validator: Validator::new(&dtd, options),
                 dtd: &dtd,
-                budget: self.limits.budget(),
+                budget: self.parser.budget(),
                 entity_stack: Vec::new(),
                 standalone: options.standalone,
                 resolver: self.parser.resolver_mut(),
             };
             run.feed(xml, true)?;
-            run.validator.finish()
+            (run.validator.finish(), run.budget)
         };
+        // Written back so that `self.parser.budget()` — and so
+        // [`DtdParser::budget`](crate::DtdParser::budget) for anyone driving this validator and
+        // then inspecting the parser directly — reports the combined DTD-and-content total,
+        // matching what it already claims to track.
+        self.parser.set_budget(spent);
         Ok(ValidationReport {
             dtd,
             errors,
@@ -222,6 +242,13 @@ impl DocumentValidator {
                     return Ok((dtd, standalone));
                 }
                 Event::Start(_) | Event::Empty(_) | Event::Eof => {
+                    // A document with no document type declaration never calls
+                    // `parse_doctype_with_base`, which is otherwise what resets
+                    // `self.parser`'s budget for this call. Reset it here instead, so that
+                    // a `DocumentValidator` reused across several documents never lets a
+                    // doctype-less document silently inherit — and validate its own content
+                    // against — whatever budget an *earlier* call happened to leave behind.
+                    self.parser.set_budget(self.limits.budget());
                     return Ok((Dtd::new(), standalone));
                 }
                 _ => {}
@@ -435,6 +462,52 @@ mod tests {
         )?;
         assert!(report.is_valid());
         assert_eq!(report.dtd().name(), Some("a"));
+        Ok(())
+    }
+
+    #[test]
+    fn budget_reports_the_dtd_and_content_expansion_combined() -> Result<(), Error> {
+        let mut validator = DocumentValidator::new();
+        validator.validate_str(
+            r#"<!DOCTYPE a [
+                 <!ELEMENT a (#PCDATA)>
+                 <!ENTITY default_bomb "aaaa">
+                 <!ATTLIST a attr CDATA "&default_bomb;">
+                 <!ENTITY content_bomb "bbbbbb">
+               ]><a>&content_bomb;</a>"#,
+        )?;
+        let budget = validator.budget();
+        // One expansion while normalizing the `<!ATTLIST>` default (4 characters) and one while
+        // validating the document's content (6 characters): both phases' cost must show up in
+        // the same total.
+        assert_eq!(budget.expansions(), 2);
+        assert_eq!(budget.expanded_size(), 10);
+        Ok(())
+    }
+
+    #[test]
+    fn a_doctype_less_document_does_not_inherit_a_reused_validators_earlier_budget()
+    -> Result<(), Error> {
+        // `read_prolog` only resets `self.parser`'s budget by way of
+        // `parse_doctype_with_base`, which a document with no `<!DOCTYPE …>` never calls. A
+        // `DocumentValidator` is explicitly reusable across several `validate_str` calls
+        // (`&mut self`, not `self`), so the second, doctype-less call here must still see a
+        // fresh budget rather than silently continuing to spend the first call's.
+        let mut validator = DocumentValidator::new();
+        validator.validate_str(
+            r#"<!DOCTYPE a [
+                 <!ELEMENT a (#PCDATA)>
+                 <!ENTITY bomb "aaaaaaaaaa">
+               ]><a>&bomb;</a>"#,
+        )?;
+        assert_eq!(validator.budget().expanded_size(), 10);
+
+        // No document type declaration at all, and no entity references, so this call's own
+        // expansion cost is genuinely zero — `budget()` must reflect exactly that, not the
+        // ten characters the previous call already spent.
+        validator.validate_str("<a>plain text, no entities</a>")?;
+        assert_eq!(validator.budget().expansions(), 0);
+        assert_eq!(validator.budget().expanded_size(), 0);
         Ok(())
     }
 

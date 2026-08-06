@@ -16,6 +16,8 @@
 use std::error::Error;
 use std::fmt;
 
+use crate::x509::CertificateError;
+
 /// The result type used throughout `oxixml-dsig`.
 pub type DsigResult<T> = Result<T, DsigError>;
 
@@ -77,6 +79,14 @@ pub enum DsigError {
     /// RSA modulus of zero, a `KeyInfoReference` cycle.
     Key(String),
 
+    /// An X.509 certificate could not be read, or a certification path from it
+    /// to a trust anchor could not be validated.
+    ///
+    /// The [`CertificateError`] inside names the rule that was broken and the
+    /// certificate that broke it; it is boxed because it is much larger than
+    /// the other variants and far rarer.
+    Certificate(Box<CertificateError>),
+
     /// A DOM operation failed; the message comes from [`oxixml_dom`].
     Dom(String),
 
@@ -103,6 +113,7 @@ impl fmt::Display for DsigError {
             Self::Transform(message) => write!(f, "transform failed: {message}"),
             Self::NoKey(message) => write!(f, "no verification key: {message}"),
             Self::Key(message) => write!(f, "malformed key material: {message}"),
+            Self::Certificate(error) => write!(f, "certificate rejected: {error}"),
             Self::Dom(message) => write!(f, "DOM error: {message}"),
             Self::Policy(message) => write!(f, "rejected by policy: {message}"),
         }

@@ -10,5 +10,6 @@ pub(crate) mod lint;
 pub(crate) mod query;
 mod rdf_format;
 pub(crate) mod sparql;
+pub(crate) mod svg;
 pub(crate) mod transform;
 pub(crate) mod validate;

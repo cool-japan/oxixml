@@ -9,7 +9,7 @@
 //! The checks live apart from the compiler proper because they are exhaustive over the
 //! vocabulary rather than driven by what the engine happens to need.
 
-use crate::compile::{XsltVersion, is_stylesheet_element, xslt_local_name};
+use crate::compile::{is_stylesheet_element, xslt_local_name};
 use crate::content::{BreakPosition, Model, child_break_position, is_extension_element, model_of};
 use crate::error::{XsltError, XsltResult};
 use crate::names::XSLT_NAMESPACE;
@@ -202,7 +202,9 @@ const ELEMENTS: &[(&str, &[&str], &[&str])] = &[
     ("preserve-space", &["elements"], &[]),
     ("processing-instruction", &["name"], &["select"]),
     ("result-document", &[], RESULT_DOCUMENT_ATTRIBUTES),
-    ("sequence", &[], &["select", "as"]),
+    // XSLT 2.0 let `xsl:sequence` carry an `as` attribute; XSLT 3.0 §5.7.3 withdrew it, leaving
+    // the type check to the construct the sequence is written into (function-1018).
+    ("sequence", &[], &["select"]),
     (
         "sort",
         &[],
@@ -301,6 +303,7 @@ const RESULT_DOCUMENT_ATTRIBUTES: &[&str] = &[
 /// `(attribute, permitted values)` for the attributes whose value space is a closed set and
 /// which are not attribute value templates.
 const ENUMERATIONS: &[(&str, &[&str])] = &[
+    ("cache", YES_NO),
     ("composite", YES_NO),
     ("copy-accumulators", YES_NO),
     ("copy-namespaces", YES_NO),
@@ -369,8 +372,7 @@ const YES_NO: &[&str] = &["yes", "no", "true", "false", "1", "0"];
 ///
 /// `XTSE0090` for an attribute the element may not carry, `XTSE0010` for a required attribute
 /// that is missing, `XTSE0020` for a value outside a closed set.
-pub(crate) fn validate_module(element: &NodeRef, version: XsltVersion) -> XsltResult<()> {
-    let _ = version;
+pub(crate) fn validate_module(element: &NodeRef) -> XsltResult<()> {
     // A stylesheet written for a later version than this processor implements is read in
     // forwards-compatible mode, where an unrecognized attribute is ignored rather than
     // rejected — so nothing is checked there.
@@ -530,9 +532,51 @@ fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<(
     if matches!(model, Model::Unchecked) {
         return Ok(());
     }
+    check_on_empty_is_last(element)?;
     for child in element.children() {
         if child.node_kind() == NodeKind::Element {
             walk(&child, extensions)?;
+        }
+    }
+    Ok(())
+}
+
+/// `xsl:on-empty` supplies what to write when the *whole* containing sequence constructor turns
+/// out to be empty, so it can only be judged once everything else has been evaluated:
+/// [XSLT 3.0 §17.2](https://www.w3.org/TR/xslt-30/#on-empty) requires it to come last, and makes
+/// a sibling after it a static error. The suite pins each shape the rule catches — an
+/// instruction after it (on-empty-003, on-empty-004), significant text after it (on-empty-007),
+/// and an `xsl:on-non-empty` after it (on-non-empty-013), whose own description is "on-empty
+/// must come last".
+///
+/// `xsl:fallback` is exempt for the same reason it is exempt from
+/// [`walk_breaks`](fn@walk_breaks): it is never part of the sequence constructor of an
+/// instruction this processor implements.
+///
+/// # Errors
+///
+/// `XTSE0010`.
+fn check_on_empty_is_last(element: &NodeRef) -> XsltResult<()> {
+    let mut seen = false;
+    for child in element.children() {
+        match child.node_kind() {
+            NodeKind::Element => {
+                if seen && xslt_local_name(&child) != Some("fallback") {
+                    return Err(XsltError::stat1c(
+                        "XTSE0010",
+                        "`xsl:on-empty` must be the last thing in its sequence constructor",
+                    ));
+                }
+                seen |= xslt_local_name(&child) == Some("on-empty");
+            }
+            NodeKind::Text if seen && !crate::compile::is_xml_whitespace(&child.string_value()) => {
+                return Err(XsltError::stat1c(
+                    "XTSE0010",
+                    "`xsl:on-empty` must be the last thing in its sequence constructor, and text \
+                     that is not whitespace follows it",
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
@@ -651,6 +695,12 @@ fn validate_element(element: &NodeRef, local: &str) -> XsltResult<()> {
             }
         }
     }
+    if local == "function" {
+        check_override_agreement(element)?;
+    }
+    if local == "param" {
+        check_function_parameter(element)?;
+    }
     for name in required.iter() {
         let present = element.attributes().into_iter().any(|attribute| {
             attribute.node_name().is_some_and(|found| {
@@ -663,6 +713,100 @@ fn validate_element(element: &NodeRef, local: &str) -> XsltResult<()> {
                 format!("`xsl:{local}` requires an attribute named `{name}`"),
             ));
         }
+    }
+    Ok(())
+}
+
+/// The value of the unprefixed XSLT attribute `name`, if the element carries it literally — a
+/// shadow attribute or an attribute value template holds an expression, not a value, and only the
+/// computed result can be judged.
+fn literal_attribute(element: &NodeRef, name: &str) -> Option<String> {
+    element.attributes().into_iter().find_map(|attribute| {
+        let found = attribute.node_name()?;
+        (found.namespace().is_none() && found.local_name() == name)
+            .then(|| attribute.string_value())
+            .filter(|value| !value.contains('{'))
+    })
+}
+
+/// The truth value of a boolean XSLT attribute — `yes`, `true` and `1` against `no`, `false`
+/// and `0` ([XSLT 3.0 §3.5](https://www.w3.org/TR/xslt-30/#attribute-values)).
+pub(crate) fn boolean_value(value: &str) -> Option<bool> {
+    match value.trim() {
+        "yes" | "true" | "1" => Some(true),
+        "no" | "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// `xsl:function` may carry the XSLT 2.0 spelling `override` beside the 3.0
+/// `override-extension-function`, of which it is a synonym — but only saying the same thing
+/// twice. [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions) keeps the older
+/// name "for backwards compatibility" and the suite's function-0116 pins that `yes` beside `true`
+/// is accepted, while function-0117 pins that `1` beside `no` is not.
+///
+/// # Errors
+///
+/// `XTSE0020` when both attributes are present with opposite values.
+fn check_override_agreement(element: &NodeRef) -> XsltResult<()> {
+    let Some(new_name) = literal_attribute(element, "override-extension-function") else {
+        return Ok(());
+    };
+    let Some(old_name) = literal_attribute(element, "override") else {
+        return Ok(());
+    };
+    let (Some(new_value), Some(old_value)) = (boolean_value(&new_name), boolean_value(&old_name))
+    else {
+        // A value outside the boolean vocabulary is rejected by the enumeration check instead.
+        return Ok(());
+    };
+    if new_value != old_value {
+        return Err(XsltError::stat1c(
+            "XTSE0020",
+            "`override` is a synonym for `override-extension-function`, so `xsl:function` may \
+             not carry both with opposite values",
+        ));
+    }
+    Ok(())
+}
+
+/// The parameters of a stylesheet function are positional arguments the call always supplies, so
+/// [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions) leaves an `xsl:param`
+/// within `xsl:function` no room to say otherwise: it may not be optional and it may not be
+/// tunnelled. Only the values that *contradict* that are rejected — the suite pins each of the
+/// three readings, `required="yes"` merely restating what already holds (function-0119b),
+/// `required="no"` denying it (function-0120b) and `tunnel="yes"` asking for a channel a call
+/// does not have (error-0020j).
+///
+/// # Errors
+///
+/// `XTSE0020`.
+fn check_function_parameter(element: &NodeRef) -> XsltResult<()> {
+    let Some(parent) = element.parent() else {
+        return Ok(());
+    };
+    if xslt_local_name(&parent) != Some("function") {
+        return Ok(());
+    }
+    if literal_attribute(element, "required")
+        .and_then(|value| boolean_value(&value))
+        .is_some_and(|required| !required)
+    {
+        return Err(XsltError::stat1c(
+            "XTSE0020",
+            "an `xsl:param` of an `xsl:function` may not specify `required=\"no\"`: every \
+             argument of a stylesheet function is supplied by the call",
+        ));
+    }
+    if literal_attribute(element, "tunnel")
+        .and_then(|value| boolean_value(&value))
+        .is_some_and(|tunnel| tunnel)
+    {
+        return Err(XsltError::stat1c(
+            "XTSE0020",
+            "an `xsl:param` of an `xsl:function` may not specify `tunnel=\"yes\"`: a function \
+             call supplies its arguments positionally, with no tunnel channel",
+        ));
     }
     Ok(())
 }
@@ -683,7 +827,7 @@ mod tests {
     fn check(source: &str) -> XsltResult<()> {
         let tree = Tree::parse_str(source)?;
         let element = tree.document_element().expect("an element");
-        validate_module(&element, XsltVersion::V30)
+        validate_module(&element)
     }
 
     #[test]

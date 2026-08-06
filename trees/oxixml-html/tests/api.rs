@@ -358,6 +358,26 @@ fn enormous_nesting_does_not_overflow_the_stack() {
     drop(parsed);
 }
 
+#[test]
+fn dump_tree_does_not_overflow_the_stack_on_deep_nesting() {
+    // dump_node/dump_element used to recurse one native stack frame per DOM
+    // level, the same class of bug write_tree's own doc comment describes
+    // for the HTML serializer: a document this deep aborted the process
+    // with a stack overflow before dump_tree adopted the same explicit
+    // work-list write_tree already used.
+    const DEPTH: usize = 8_000;
+    let mut source = String::from("<!DOCTYPE html><html><body>");
+    source.push_str(&"<div>".repeat(DEPTH));
+    source.push('x');
+    source.push_str(&"</div>".repeat(DEPTH));
+    source.push_str("</body></html>");
+
+    let parsed = parse_document(&source);
+    let dumped = dump_tree(&parsed);
+    assert_eq!(dumped.matches("<div>\n").count(), DEPTH);
+    assert!(dumped.contains("\"x\"\n"));
+}
+
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 // Regression: HTML § 13.3 fragment serialization, and depth robustness
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -417,4 +437,176 @@ fn a_deeply_nested_document_parses_and_serializes() {
     assert_eq!(serialized.matches("<div>").count(), DEPTH);
     assert_eq!(serialized.matches("</div>").count(), DEPTH);
     assert!(serialized.contains("x"));
+}
+
+#[test]
+fn unmatched_end_tags_over_deep_non_special_nesting_do_not_blow_up() {
+    // any_other_end_tag() used to scan the *entire* stack of open elements
+    // for every end tag that does not match anything open, so a document
+    // that nests deeply in non-"special" (e.g. formatting) elements and then
+    // closes with a name that never matches cost time proportional to
+    // depth * end-tag-count. ParseOptions::DEFAULT_MAX_DEPTH bounds the
+    // stack -- and therefore that scan -- to a constant regardless of how
+    // deep the source claims to nest.
+    //
+    // "a" is a formatting element, so `</a>` (never opened) reaches
+    // adoption_agency() first, which itself falls back to the same scan
+    // once it fails its own fast check -- exactly the reported shape. This
+    // is a correctness check: `depth` only needs to be safely past the
+    // ceiling to exercise the bounded path, not large enough to make a
+    // regression's cost observable on the wall clock, which is not a
+    // reliable signal on a shared, variably-loaded machine.
+    let depth = 2_000;
+    let end_tags = 200;
+    let mut source = String::with_capacity(depth * 6 + end_tags * 4);
+    source.push_str(&"<b><i>".repeat(depth));
+    source.push_str(&"</a>".repeat(end_tags));
+
+    let parsed = parse_document(&source);
+
+    // This exercised real tree construction (rather than short-circuiting
+    // on something else entirely) and actually reached the depth ceiling,
+    // since `depth` is well past it.
+    assert!(
+        parsed
+            .errors()
+            .iter()
+            .any(|e| e.code() == oxixml_html::error::codes::MAX_DEPTH_EXCEEDED)
+    );
+}
+
+#[test]
+fn max_depth_defaults_to_the_documented_ceiling_and_is_configurable() {
+    assert_eq!(
+        ParseOptions::new().max_depth(),
+        ParseOptions::DEFAULT_MAX_DEPTH
+    );
+    assert_eq!(ParseOptions::new().with_max_depth(10).max_depth(), 10);
+}
+
+#[test]
+fn ordinary_depth_never_reaches_the_default_max_depth_ceiling() {
+    // A document nested one level short of the default ceiling must parse
+    // exactly as it always did: the limit exists for pathological depth, not
+    // for anything a real document could plausibly reach.
+    let depth = ParseOptions::DEFAULT_MAX_DEPTH - 4; // headroom for html/body already on the stack
+    let mut source = String::from("<!DOCTYPE html><html><body>");
+    source.push_str(&"<div>".repeat(depth));
+    source.push('x');
+    source.push_str(&"</div>".repeat(depth));
+    source.push_str("</body></html>");
+
+    let parsed = parse_document(&source);
+    assert!(
+        !parsed
+            .errors()
+            .iter()
+            .any(|e| e.code() == oxixml_html::error::codes::MAX_DEPTH_EXCEEDED),
+        "a document safely under the default ceiling must not trip it"
+    );
+    let serialized = serialize(&parsed);
+    assert_eq!(serialized.matches("<div>").count(), depth);
+    assert_eq!(serialized.matches("</div>").count(), depth);
+}
+
+#[test]
+fn exceeding_max_depth_is_reported_once_and_keeps_parsing() {
+    let depth = 300;
+    let mut source = String::from("<!DOCTYPE html><html><body>");
+    source.push_str(&"<div>".repeat(depth));
+    source.push('x');
+    source.push_str(&"</div>".repeat(depth));
+    source.push_str("</body></html>");
+
+    let options = ParseOptions::new().with_max_depth(10);
+    let parsed = parse_document_with(&source, &options);
+
+    let exceeded_count = parsed
+        .errors()
+        .iter()
+        .filter(|e| e.code() == oxixml_html::error::codes::MAX_DEPTH_EXCEEDED)
+        .count();
+    assert_eq!(
+        exceeded_count, 1,
+        "the ceiling must be reported once, not once per element past it"
+    );
+
+    // Parsing kept going rather than stopping cold: every div element is
+    // still created and inserted (see insert_element's documentation for
+    // why), so the content is not lost even though the tracked nesting
+    // stopped growing.
+    let document = parsed.document();
+    let div_count = document
+        .get_elements_by_tag_name_ns(document.root(), Some(HTML_NAMESPACE), "div")
+        .count();
+    assert_eq!(div_count, depth);
+    assert!(dump_tree(&parsed).contains("\"x\""));
+}
+
+#[test]
+fn differently_attributed_formatting_elements_do_not_blow_up_the_formatting_list() {
+    // Noah's Ark only bounds repeats of the *same* name and attributes, so
+    // opening enormously many *differently*-attributed formatting elements
+    // defeats it without ever growing the stack of open elements past
+    // ParseOptions::DEFAULT_MAX_DEPTH: an element no longer tracked as open
+    // there was still pushed onto the list of active formatting elements
+    // unconditionally, so that list -- which the Noah's Ark scan and
+    // adoption_agency's lookup both walk -- could still grow without bound
+    // and reproduce the same depth * end-tag-count blowup through a
+    // different piece of state.
+    //
+    // This is a correctness check on the depth ceiling itself; the
+    // performance property (that push_formatting_element's own Noah's Ark
+    // scan stops running once the ceiling freezes the list, rather than
+    // continuing to cost O(max_depth) per subsequent element) is pinned by
+    // a deterministic comparison-count regression test next to
+    // push_formatting_element itself, not by wall-clock time here, which is
+    // not a reliable signal on a shared, variably-loaded machine.
+    let depth = 2_000;
+    let end_tags = 200;
+    let mut source = String::with_capacity(depth * 20 + end_tags * 4);
+    for i in 0..depth {
+        source.push_str(&format!("<b class=\"{i}\">"));
+    }
+    source.push_str(&"</a>".repeat(end_tags));
+
+    let parsed = parse_document(&source);
+
+    assert!(
+        parsed
+            .errors()
+            .iter()
+            .any(|e| e.code() == oxixml_html::error::codes::MAX_DEPTH_EXCEEDED)
+    );
+}
+
+#[test]
+fn markers_do_not_need_the_same_cap_as_formatting_elements() {
+    // Unlike formatting elements, a marker (pushed directly by `applet`,
+    // `object`, `marquee`, `template`, `td`, `th` and `caption`, bypassing
+    // push_formatting_element's cap entirely) never makes a lookup slow: the
+    // Noah's Ark scan and formatting_entry_named both only ever look *since
+    // the last marker*, so a marker can only shrink that window, never grow
+    // it, regardless of how many of them accumulate -- markers therefore
+    // never need push_formatting_element's own ceiling.
+    //
+    // `applet` is still an ordinary open element in its own right, though,
+    // so it is `self.open`'s ceiling (unrelated to markers) this correctness
+    // check actually exercises: `depth` only needs to be safely past it.
+    let depth = 2_000;
+    let end_tags = 200;
+    let mut source = String::with_capacity(depth * 20 + end_tags * 4);
+    for i in 0..depth {
+        source.push_str(&format!("<applet name=\"{i}\">"));
+    }
+    source.push_str(&"</a>".repeat(end_tags));
+
+    let parsed = parse_document(&source);
+
+    assert!(
+        parsed
+            .errors()
+            .iter()
+            .any(|e| e.code() == oxixml_html::error::codes::MAX_DEPTH_EXCEEDED)
+    );
 }

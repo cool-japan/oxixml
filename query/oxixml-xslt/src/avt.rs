@@ -63,13 +63,41 @@ pub(crate) fn parse(value: &str) -> XsltResult<Vec<AvtPiece>> {
 }
 
 /// Reads the expression that starts at `start`, returning it and the index just past its `}`.
+///
+/// Three constructs of the embedded expression hide a brace from the scan, and all three are the
+/// expression's own lexical rules rather than the template's: a string literal, a nested
+/// `{`…`}` (a map constructor, an inline function body), and an
+/// [XPath comment](https://www.w3.org/TR/xpath-31/#comments), whose `(:`…`:)` delimiters nest and
+/// whose content is not tokenized at all. The suite writes each of them: `cvt-024` puts a `}` in
+/// a string literal, `cvt-022` a map constructor, and `cvt-023`
+/// `{(:implausible } :) 'Rings'}` — a `}` inside a comment, which used to end the expression and
+/// leave the real terminator looking like the stray `}` of `XTSE0370`.
 fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usize)> {
     let mut depth = 1_usize;
     let mut index = start;
     let mut expression = String::new();
     let mut quote: Option<char> = None;
+    // Nesting depth of `(:`…`:)`; zero outside a comment.
+    let mut comment = 0_usize;
     while index < characters.len() {
         let character = characters[index];
+        if comment > 0 {
+            expression.push(character);
+            if character == '(' && characters.get(index + 1) == Some(&':') {
+                comment += 1;
+                expression.push(':');
+                index += 2;
+                continue;
+            }
+            if character == ':' && characters.get(index + 1) == Some(&')') {
+                comment -= 1;
+                expression.push(')');
+                index += 2;
+                continue;
+            }
+            index += 1;
+            continue;
+        }
         match quote {
             Some(open) => {
                 expression.push(character);
@@ -84,6 +112,13 @@ fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usi
                 }
             }
             None => match character {
+                '(' if characters.get(index + 1) == Some(&':') => {
+                    comment = 1;
+                    expression.push('(');
+                    expression.push(':');
+                    index += 2;
+                    continue;
+                }
                 '\'' | '"' => {
                     quote = Some(character);
                     expression.push(character);
@@ -176,6 +211,28 @@ mod tests {
         assert_eq!(
             parse("{map{'a':1}?a}")?,
             vec![AvtPiece::Expression("map{'a':1}?a".to_owned())]
+        );
+        Ok(())
+    }
+
+    /// `cvt-023`: a `}` inside an XPath comment is part of the comment, and the comment's own
+    /// delimiters nest.
+    #[test]
+    fn braces_inside_an_xpath_comment_are_ignored() -> XsltResult<()> {
+        assert_eq!(
+            parse("{(:implausible } :) 'Rings'}")?,
+            vec![AvtPiece::Expression(
+                "(:implausible } :) 'Rings'".to_owned()
+            )]
+        );
+        assert_eq!(
+            parse("{(: a (: } :) b :)1}")?,
+            vec![AvtPiece::Expression("(: a (: } :) b :)1".to_owned())]
+        );
+        // A comment opener inside a string literal is text, not a comment.
+        assert_eq!(
+            parse("{'(:'}")?,
+            vec![AvtPiece::Expression("'(:'".to_owned())]
         );
         Ok(())
     }

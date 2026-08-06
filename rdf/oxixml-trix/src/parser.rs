@@ -103,7 +103,7 @@ impl TriXParser {
         }
     }
 
-    /// Parses a TriX document from a byte slice (or `&str`).    /// Parses a TriX document from a byte slice (or `&str`).
+    /// Parses a TriX document from a byte slice (or `&str`).
     pub fn for_slice(self, slice: &(impl AsRef<[u8]> + ?Sized)) -> SliceTriXParser<'_> {
         SliceTriXParser {
             inner: InternalTriXParser::new(slice.as_ref()),
@@ -156,8 +156,6 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderTriXParser<R> {
 }
 
 /// Parses a TriX document from a byte slice.
-///
-/// Can be built using [`TriXParser::for_slice`]./// Parses a TriX document from a byte slice.
 ///
 /// Can be built using [`TriXParser::for_slice`].
 #[must_use]
@@ -325,13 +323,19 @@ impl<R: BufRead> InternalTriXParser<R> {
     }
 
     fn on_eof(&mut self) -> Result<(), TriXParseError> {
+        // Set unconditionally, before any of the checks below can return early: the
+        // parser is done reading input either way (there is no more input to read),
+        // so every path -- success or error -- must leave `finished` set. Otherwise
+        // the next `next_quad()` call would re-enter `step()`, read `Event::Eof`
+        // again, and call `on_eof()` again, forever re-producing the same `Err` and
+        // never reaching the `if self.finished { return Ok(None); }` fast path.
+        self.finished = true;
         if !self.started {
             return Err(self.err("missing document element: expected the root <TriX> element"));
         }
         if !self.stack.is_empty() {
             return Err(self.err("unexpected end of file: an element was not closed"));
         }
-        self.finished = true;
         Ok(())
     }
 

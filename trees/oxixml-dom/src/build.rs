@@ -19,7 +19,19 @@
 //!
 //! The reader reports every `&…;` as its own event. Character references and the
 //! five predefined entities are always replaced by the characters they stand
-//! for. What happens to the rest is decided by [`EntityPolicy`].
+//! for. What happens to the rest is decided by [`EntityPolicy`]: an entity
+//! declared in the internal subset is replaced by its replacement text, with the
+//! character and general entity references *inside* that text resolved in turn,
+//! following the two-phase rules of
+//! [XML 1.0 §4.4](https://www.w3.org/TR/xml/#entproc): a character reference in
+//! an `EntityValue` is resolved where the entity is *declared*, a general entity
+//! reference where it is *used*. A recursive entity is rejected with
+//! [`BuildError::EntityExpansion`] rather than followed, as is one whose
+//! expansion would exceed the depth, count or size limits that bound a
+//! "billion laughs" declaration. An entity whose replacement text contains
+//! markup cannot be spliced into the tree as character data, so — like an
+//! undeclared one — it is kept as an
+//! [`EntityReference`](crate::NodeKind::EntityReference) node.
 //!
 //! # Example
 //!
@@ -51,6 +63,7 @@ use std::io::BufRead;
 
 use oxixml_xml::XmlVersion;
 use oxixml_xml::encoding::EncodingError;
+use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::Event;
 use oxixml_xml::events::attributes::Attribute;
 use oxixml_xml::name::ResolveResult;
@@ -58,13 +71,18 @@ use oxixml_xml::reader::{DEFAULT_MAX_ELEMENT_DEPTH, NsReader};
 
 use crate::document::Document;
 use crate::dtd::{Declaration, parse_doctype, scan_internal_subset};
+use crate::entity::{ExpandError, Expander, Limit, MAX_ENTITY_DEPTH};
 use crate::error::{BuildError, DomError};
-use crate::names::XMLNS_NAMESPACE;
+use crate::external::{ExternalEntity, ExternalEntityResolver};
+use crate::names::{XMLNS_NAMESPACE, first_restricted_char};
 use crate::node::NodeId;
 
-/// The maximum depth to which nested entity references are expanded inside an
-/// attribute value, as a guard against the "billion laughs" expansion attack.
-const MAX_ENTITY_DEPTH: usize = 16;
+/// The maximum depth to which an external parsed general entity may reference
+/// further external entities.
+///
+/// Each level is a separate retrieval, so this bounds both the recursion and the
+/// number of files one document can pull in through a single reference.
+pub const MAX_EXTERNAL_ENTITY_DEPTH: usize = 16;
 
 /// What to do with a general entity reference that is not one of the five
 /// predefined ones.
@@ -202,10 +220,41 @@ pub fn parse_str(text: &str) -> Result<Document, BuildError> {
 ///
 /// See [`parse_str`].
 pub fn parse_str_with(text: &str, options: &BuilderOptions) -> Result<Document, BuildError> {
+    parse_str_inner(text, options, None)
+}
+
+/// Parses a whole document held in memory, retrieving external parsed general
+/// entities through `resolver`.
+///
+/// Without a resolver — which is what every other entry point uses — an `&name;`
+/// declared as `<!ENTITY name SYSTEM "…">` is left in the tree as an
+/// [`EntityReference`](crate::NodeKind::EntityReference) node, since a
+/// non-validating processor need not retrieve it. With one, the entity's content
+/// is parsed and spliced into the tree in place of the reference; see
+/// [`crate::external`].
+///
+/// # Errors
+///
+/// See [`parse_str`]. A resolver that fails is reported as
+/// [`BuildError::EntityExpansion`]; a resolver that returns `Ok(None)` leaves
+/// the reference alone.
+pub fn parse_str_with_resolver(
+    text: &str,
+    options: &BuilderOptions,
+    resolver: &mut dyn ExternalEntityResolver,
+) -> Result<Document, BuildError> {
+    parse_str_inner(text, options, Some(resolver))
+}
+
+fn parse_str_inner(
+    text: &str,
+    options: &BuilderOptions,
+    resolver: Option<&mut dyn ExternalEntityResolver>,
+) -> Result<Document, BuildError> {
     let mut reader = NsReader::from_str(text);
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
-    let mut builder = StreamBuilder::new(options.clone());
+    let mut builder = StreamBuilder::new(options.clone(), resolver);
     loop {
         let event = reader.read_event()?;
         if !builder.handle(&reader, event)? {
@@ -233,10 +282,32 @@ pub fn parse_reader_with<R: BufRead>(
     reader: R,
     options: &BuilderOptions,
 ) -> Result<Document, BuildError> {
+    parse_reader_inner(reader, options, None)
+}
+
+/// Parses a whole document from a buffered UTF-8 reader, retrieving external
+/// parsed general entities through `resolver`.
+///
+/// # Errors
+///
+/// See [`parse_str_with_resolver`].
+pub fn parse_reader_with_resolver<R: BufRead>(
+    reader: R,
+    options: &BuilderOptions,
+    resolver: &mut dyn ExternalEntityResolver,
+) -> Result<Document, BuildError> {
+    parse_reader_inner(reader, options, Some(resolver))
+}
+
+fn parse_reader_inner<R: BufRead>(
+    reader: R,
+    options: &BuilderOptions,
+    resolver: Option<&mut dyn ExternalEntityResolver>,
+) -> Result<Document, BuildError> {
     let mut reader = NsReader::from_reader(reader);
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
-    let mut builder = StreamBuilder::new(options.clone());
+    let mut builder = StreamBuilder::new(options.clone(), resolver);
     let mut buffer = Vec::new();
     loop {
         let event = reader.read_event_into(&mut buffer)?;
@@ -295,8 +366,14 @@ impl DocumentBuilder {
     /// Creates a builder with explicit options.
     #[must_use]
     pub fn with_options(options: BuilderOptions) -> Self {
+        let mut doc = Document::new();
+        if let Some(version) = options.xml_version {
+            // A forced version governs the `Char` production from the very first
+            // node, even before — or without — an XML declaration.
+            doc.set_char_version(version);
+        }
         Self {
-            doc: Document::new(),
+            doc,
             stack: Vec::new(),
             pending_text: String::new(),
             options,
@@ -316,6 +393,12 @@ impl DocumentBuilder {
     }
 
     /// Records the contents of the XML declaration.
+    ///
+    /// The declared version normally selects the `Char` production the document
+    /// applies; a version forced through
+    /// [`BuilderOptions::with_xml_version`] outranks it, so that the declaration
+    /// is still reproduced verbatim on serialization while the caller's choice
+    /// governs validation.
     pub fn set_declaration(
         &mut self,
         version: Option<&str>,
@@ -323,6 +406,9 @@ impl DocumentBuilder {
         standalone: Option<bool>,
     ) {
         self.doc.set_xml_version(version);
+        if let Some(forced) = self.options.xml_version {
+            self.doc.set_char_version(forced);
+        }
         self.doc.set_encoding(encoding);
         self.doc.set_standalone(standalone);
     }
@@ -551,19 +637,38 @@ impl DocumentBuilder {
 }
 
 /// Drives a [`DocumentBuilder`] from [`oxixml_xml`] events.
-struct StreamBuilder {
+struct StreamBuilder<'resolver> {
     builder: DocumentBuilder,
     entities: HashMap<String, String>,
+    /// `name -> (public id, system id)` for every external *parsed* general
+    /// entity declared in the internal subset.
+    external_entities: HashMap<String, (Option<String>, String)>,
+    /// Supplied by the caller to retrieve those entities; without one they stay
+    /// unresolved, which is what a non-validating processor is allowed to do.
+    resolver: Option<&'resolver mut dyn ExternalEntityResolver>,
+    /// The external entities currently being spliced, innermost last: an entity
+    /// that reaches itself again is a well-formedness violation.
+    open_external: Vec<String>,
+    expander: Expander,
     version: XmlVersion,
     saw_document_element: bool,
 }
 
-impl StreamBuilder {
-    fn new(options: BuilderOptions) -> Self {
+impl<'resolver> StreamBuilder<'resolver> {
+    fn new(
+        options: BuilderOptions,
+        resolver: Option<&'resolver mut dyn ExternalEntityResolver>,
+    ) -> Self {
         let version = options.xml_version.unwrap_or(XmlVersion::Implicit1_0);
+        let mut expander = Expander::default();
+        expander.set_version(version);
         Self {
             builder: DocumentBuilder::with_options(options),
             entities: HashMap::new(),
+            external_entities: HashMap::new(),
+            resolver,
+            open_external: Vec::new(),
+            expander,
             version,
             saw_document_element: false,
         }
@@ -597,18 +702,35 @@ impl StreamBuilder {
                 };
                 if self.builder.options.xml_version.is_none() {
                     self.version = decl.xml_version()?;
+                    self.expander.set_version(self.version);
                 }
                 self.builder
                     .set_declaration(Some(&version), encoding.as_deref(), standalone);
             }
             Event::DocType(text) => {
-                let body = decode_text(&text)?;
+                let body = decode_text(&text, self.version)?;
+                // The prolog is part of the `document` production too, so a
+                // restricted character written literally in the internal subset
+                // is fatal there as well — and would otherwise reach a text node
+                // or an attribute value through an entity's replacement text.
+                self.reject_restricted(&body)?;
                 let doctype = parse_doctype(&body);
                 if let Some(subset) = doctype.internal_subset.as_deref() {
-                    for declaration in scan_internal_subset(subset) {
+                    for declaration in scan_internal_subset(subset, self.version) {
                         match declaration {
                             Declaration::Entity { name, value } => {
-                                self.entities.insert(name, value);
+                                // XML 1.0 §4.2: when an entity is declared more
+                                // than once, the *first* declaration binds.
+                                self.entities.entry(name).or_insert(value);
+                            }
+                            Declaration::ExternalEntity {
+                                name,
+                                public_id,
+                                system_id,
+                            } => {
+                                self.external_entities
+                                    .entry(name)
+                                    .or_insert((public_id, system_id));
                             }
                             Declaration::IdAttribute { element, attribute } => {
                                 self.builder.declare_id_attribute(&element, &attribute);
@@ -632,21 +754,27 @@ impl StreamBuilder {
             }
             Event::End(_) => self.builder.push_element_end()?,
             Event::Text(text) => {
-                let text = decode_text(&text)?;
+                let text = decode_text(&text, self.version)?;
+                self.reject_restricted(&text)?;
                 self.builder.push_text(&text);
             }
             Event::CData(cdata) => {
-                let text =
-                    normalize_line_endings(&cdata.decode().map_err(oxixml_xml::Error::from)?);
+                let text = normalize_line_endings(
+                    &cdata.decode().map_err(oxixml_xml::Error::from)?,
+                    self.version,
+                );
+                self.reject_restricted(&text)?;
                 self.builder.push_cdata(&text)?;
             }
             Event::Comment(comment) => {
-                let text = decode_text(&comment)?;
+                let text = decode_text(&comment, self.version)?;
+                self.reject_restricted(&text)?;
                 self.builder.push_comment(&text)?;
             }
             Event::PI(pi) => {
                 let target = decode_owned(pi.target())?;
-                let data = normalize_line_endings(&decode_owned(pi.content())?);
+                let data = normalize_line_endings(&decode_owned(pi.content())?, self.version);
+                self.reject_restricted(&data)?;
                 self.builder
                     .push_processing_instruction(&target, data.trim_start())?;
             }
@@ -663,31 +791,245 @@ impl StreamBuilder {
         Ok(true)
     }
 
+    /// Retrieves an external parsed general entity and splices its content into
+    /// the tree in place of the reference. Returns whether it did.
+    ///
+    /// The replacement text is parsed as `content`
+    /// ([XML 1.0 §4.3.2](https://www.w3.org/TR/xml/#wf-entities)): it may hold
+    /// markup, several top-level elements or none at all. Its element and
+    /// attribute names are resolved in the namespace scope of the *reference*,
+    /// as [Namespaces in XML](https://www.w3.org/TR/xml-names/) requires, which
+    /// is arranged by re-declaring the bindings in force here around it.
+    fn splice_external_entity(&mut self, name: &str) -> Result<bool, BuildError> {
+        if self.resolver.is_none() {
+            return Ok(false);
+        }
+        if self.open_external.iter().any(|open| open == name) {
+            return Err(BuildError::EntityExpansion {
+                name: name.to_owned(),
+                detail: format!(
+                    "the external general entity `&{name};` refers to itself, which XML 1.0 forbids"
+                ),
+            });
+        }
+        if self.open_external.len() >= MAX_EXTERNAL_ENTITY_DEPTH {
+            return Err(BuildError::EntityExpansion {
+                name: name.to_owned(),
+                detail: format!(
+                    "expanding the external general entity `&{name};` would exceed the maximum \
+                     external entity nesting depth of {MAX_EXTERNAL_ENTITY_DEPTH}"
+                ),
+            });
+        }
+        let Some((public_id, system_id)) = self.external_entities.get(name) else {
+            return Ok(false);
+        };
+        let request = ExternalEntity {
+            name,
+            public_id: public_id.as_deref(),
+            system_id,
+        };
+        let resolved = match self.resolver.as_mut() {
+            Some(resolver) => resolver.resolve(&request),
+            None => return Ok(false),
+        };
+        let text = match resolved {
+            Ok(Some(text)) => text,
+            Ok(None) => return Ok(false),
+            Err(error) => {
+                return Err(BuildError::EntityExpansion {
+                    name: name.to_owned(),
+                    detail: error.to_string(),
+                });
+            }
+        };
+        self.expander
+            .charge_external_entity(name, text.len())
+            .map_err(|error| BuildError::EntityExpansion {
+                name: error.name().to_owned(),
+                detail: error.to_string(),
+            })?;
+
+        // A byte-order mark is an encoding signature rather than content
+        // ([XML 1.0 §4.3.3](https://www.w3.org/TR/xml/#charencoding)), and a
+        // `TextDecl` may only appear at the very start of an external entity and
+        // is not part of its content either.
+        let content = strip_text_declaration(text.strip_prefix('\u{FEFF}').unwrap_or(&text));
+        let source = self.wrap_in_scope(content);
+        self.open_external.push(name.to_owned());
+        let result = self.splice_content(&source);
+        self.open_external.pop();
+        result.map(|()| true)
+    }
+
+    /// Wraps `content` in an element carrying every namespace binding in force
+    /// at the current position, so that the sub-parse resolves prefixes exactly
+    /// as the surrounding document would.
+    fn wrap_in_scope(&self, content: &str) -> String {
+        let mut out = String::with_capacity(content.len() + 64);
+        out.push_str("<e");
+        let mut declared: Vec<Option<String>> = Vec::new();
+        let document = self.builder.document();
+        let mut chain: Vec<NodeId> = match self.builder.current_element() {
+            Some(element) => std::iter::once(element)
+                .chain(document.ancestors(element))
+                .collect(),
+            None => Vec::new(),
+        };
+        // Innermost first, so the first binding seen for a prefix is the one in
+        // force; an outer redeclaration of the same prefix is then skipped.
+        chain.dedup();
+        for element in chain {
+            for (prefix, namespace) in document.namespace_declarations(element) {
+                let key = prefix.map(str::to_owned);
+                if declared.contains(&key) {
+                    continue;
+                }
+                out.push(' ');
+                match &key {
+                    Some(prefix) => {
+                        out.push_str("xmlns:");
+                        out.push_str(prefix);
+                    }
+                    None => out.push_str("xmlns"),
+                }
+                out.push_str("=\"");
+                push_attribute_escaped(&mut out, namespace);
+                out.push('"');
+                declared.push(key);
+            }
+        }
+        out.push('>');
+        out.push_str(content);
+        out.push_str("</e>");
+        out
+    }
+
+    /// Parses `source` — an element wrapping an entity's content — and appends
+    /// everything inside the wrapper to the tree at the current position.
+    fn splice_content(&mut self, source: &str) -> Result<(), BuildError> {
+        /// Reported for entity text that closes the wrapper this method put
+        /// around it, which no `content` production can do.
+        const UNBALANCED: BuildError = BuildError::Dom(DomError::InvalidState {
+            detail: "the replacement text of an external entity is not balanced content",
+        });
+
+        let mut reader = NsReader::from_str(source);
+        reader.config_mut().check_well_formedness = self.builder.options.check_well_formedness;
+        reader.config_mut().max_element_depth = self.builder.options.max_element_depth;
+        // `0` while the wrapper has not been opened (or after it closed), `1`
+        // inside it, deeper for each element of the entity's own content.
+        let mut depth = 0_usize;
+        let mut closed = false;
+        loop {
+            let event = reader.read_event()?;
+            if closed && !matches!(event, Event::Eof) {
+                return Err(UNBALANCED);
+            }
+            match event {
+                Event::Eof => break,
+                // The wrapper itself is not content: only what it contains is.
+                Event::Start(_) if depth == 0 => depth = 1,
+                Event::End(_) if depth == 1 => {
+                    depth = 0;
+                    closed = true;
+                }
+                Event::Start(_) | Event::Empty(_) => {
+                    if !matches!(event, Event::Empty(_)) {
+                        depth += 1;
+                    }
+                    self.handle(&reader, event)?;
+                }
+                Event::End(_) => {
+                    depth = depth.checked_sub(1).ok_or(UNBALANCED)?;
+                    self.handle(&reader, event)?;
+                }
+                // A declaration or a document type declaration inside an
+                // entity is not content and must not touch the document's own.
+                Event::Decl(_) | Event::DocType(_) => {}
+                other if depth == 0 => {
+                    // Character data before the wrapper opened cannot happen:
+                    // the wrapper is the first thing written.
+                    let _ = other;
+                    return Err(UNBALANCED);
+                }
+                other => {
+                    self.handle(&reader, other)?;
+                }
+            }
+        }
+        if !closed {
+            return Err(BuildError::Dom(DomError::InvalidState {
+                detail: "an external entity ended while an element was still open",
+            }));
+        }
+        Ok(())
+    }
+
+    /// Rejects a `RestrictedChar` that appears *literally* in the document.
+    ///
+    /// XML 1.1 subtracts those characters from the `document` production —
+    /// `document ::= ( prolog element Misc* ) - ( Char* RestrictedChar Char* )`
+    /// — so they may only be named by a character reference. The distinction is
+    /// one of provenance, which is visible here and nowhere later: by the time
+    /// the character data is coalesced into a text node, a `#x7` written as
+    /// `&#x7;` and one written literally look the same.
+    ///
+    /// Under XML 1.0 there are no restricted characters, so this never fires.
+    fn reject_restricted(&self, text: &str) -> Result<(), BuildError> {
+        match first_restricted_char(text, self.version) {
+            Some(character) => Err(BuildError::RestrictedCharacter { character }),
+            None => Ok(()),
+        }
+    }
+
     fn push_entity(&mut self, name: &str) -> Result<(), BuildError> {
         if let Some(text) = resolve_predefined(name) {
             self.builder.push_text(text);
             return Ok(());
         }
-        match self.builder.options.entity_policy {
-            EntityPolicy::Keep => self.builder.push_entity_reference(name),
-            EntityPolicy::Resolve => match self.entities.get(name) {
-                Some(value) => {
-                    let value = value.clone();
-                    self.builder.push_text(&value);
-                    Ok(())
-                }
-                None => self.builder.push_entity_reference(name),
-            },
-            EntityPolicy::Strict => match self.entities.get(name) {
-                Some(value) => {
-                    let value = value.clone();
-                    self.builder.push_text(&value);
-                    Ok(())
-                }
-                None => Err(BuildError::UnknownEntity {
+        if self.builder.options.entity_policy == EntityPolicy::Keep {
+            return self.builder.push_entity_reference(name);
+        }
+        if !self.entities.contains_key(name)
+            && self.external_entities.contains_key(name)
+            && self.splice_external_entity(name)?
+        {
+            return Ok(());
+        }
+        match self.expander.expand(name, &self.entities) {
+            Ok(text) => {
+                self.builder.push_text(&text);
+                Ok(())
+            }
+            // An entity this crate cannot turn into character data — undeclared
+            // (possibly external, or declared in an external subset that is never
+            // read) or holding markup — keeps its reference in the tree, so that
+            // serializing the document writes it back out unchanged.
+            Err(ExpandError::Undeclared { .. }) => match self.builder.options.entity_policy {
+                EntityPolicy::Strict => Err(BuildError::UnknownEntity {
                     name: name.to_owned(),
                 }),
+                EntityPolicy::Keep | EntityPolicy::Resolve => {
+                    self.builder.push_entity_reference(name)
+                }
             },
+            Err(error @ ExpandError::Markup { .. }) => match self.builder.options.entity_policy {
+                EntityPolicy::Strict => Err(BuildError::EntityExpansion {
+                    name: error.name().to_owned(),
+                    detail: error.to_string(),
+                }),
+                EntityPolicy::Keep | EntityPolicy::Resolve => {
+                    self.builder.push_entity_reference(name)
+                }
+            },
+            // Recursion is a well-formedness violation and an exhausted budget
+            // means the document is trying to expand without bound: neither may
+            // be papered over by keeping the reference.
+            Err(error) => Err(BuildError::EntityExpansion {
+                name: error.name().to_owned(),
+                detail: error.to_string(),
+            }),
         }
     }
 
@@ -704,19 +1046,68 @@ impl StreamBuilder {
         for attribute in start.attributes() {
             let attribute: Attribute<'_> = attribute.map_err(oxixml_xml::Error::from)?;
             let name = decode_owned(attribute.key.0)?;
+            // The *raw* value is the only place an attribute's provenance is
+            // still visible: `&#x7;` is five characters here and one character
+            // after normalization. A literal restricted character is a fatal
+            // error under XML 1.1 exactly as it is in content.
+            if let Ok(raw) = std::str::from_utf8(&attribute.value) {
+                self.reject_restricted(raw)?;
+            }
             let entities = &self.entities;
+            let expander = &mut self.expander;
+            // The budget is charged from inside the resolver because
+            // `normalized_value_with` walks the nested references itself: it is
+            // the only point at which each occurrence — including the ones it
+            // reaches recursively — is visible. Refusing to resolve is how a
+            // spent budget is signalled, which surfaces as an `Escape` error and
+            // is turned back into the right diagnosis below.
+            let mut over_budget: Option<String> = None;
             let value = attribute
                 .normalized_value_with(self.version, MAX_ENTITY_DEPTH, |entity| {
-                    resolve_predefined(entity).or_else(|| entities.get(entity).map(String::as_str))
+                    if let Some(text) = resolve_predefined(entity) {
+                        return Some(text);
+                    }
+                    let text = entities.get(entity)?;
+                    if over_budget.is_some()
+                        || !expander.charge_attribute_expansion(entity, text.len())
+                    {
+                        over_budget.get_or_insert_with(|| entity.to_owned());
+                        return None;
+                    }
+                    Some(text.as_str())
                 })
                 .map_err(|error| match error {
-                    oxixml_xml::Error::Escape(_) => {
+                    // The expansion ran past `MAX_ENTITY_DEPTH`, which only a
+                    // recursive or pathologically nested declaration does; it is
+                    // the same condition `push_entity` reports for content, and
+                    // is not an *unknown* entity.
+                    oxixml_xml::Error::Escape(EscapeError::TooManyNestedEntities) => {
                         let raw = String::from_utf8_lossy(&attribute.value);
-                        BuildError::UnknownEntity {
-                            name: first_unresolvable_entity(&raw, entities)
-                                .unwrap_or_else(|| name.clone()),
+                        let entity = first_general_entity(&raw).unwrap_or_else(|| name.clone());
+                        BuildError::EntityExpansion {
+                            detail: format!(
+                                "expanding the general entity `&{entity};` would exceed {}",
+                                Limit::Depth
+                            ),
+                            name: entity,
                         }
                     }
+                    oxixml_xml::Error::Escape(_) => match over_budget.take() {
+                        Some(entity) => BuildError::EntityExpansion {
+                            detail: format!(
+                                "expanding the general entity `&{entity};` would exceed the \
+                                 limits on entity expansion"
+                            ),
+                            name: entity,
+                        },
+                        None => {
+                            let raw = String::from_utf8_lossy(&attribute.value);
+                            BuildError::UnknownEntity {
+                                name: first_unresolvable_entity(&raw, entities)
+                                    .unwrap_or_else(|| name.clone()),
+                            }
+                        }
+                    },
                     other => BuildError::Xml(other),
                 })?
                 .into_owned();
@@ -760,9 +1151,13 @@ fn decode_owned(bytes: &[u8]) -> Result<String, BuildError> {
     }
 }
 
-fn decode_text(text: &oxixml_xml::events::BytesText<'_>) -> Result<String, BuildError> {
+fn decode_text(
+    text: &oxixml_xml::events::BytesText<'_>,
+    version: XmlVersion,
+) -> Result<String, BuildError> {
     Ok(normalize_line_endings(
         &text.decode().map_err(oxixml_xml::Error::from)?,
+        version,
     ))
 }
 
@@ -783,27 +1178,67 @@ fn local_name_of(qualified_name: &str) -> &str {
 /// end-of-line normalization: both the two-character sequence `#xD #xA` and any
 /// `#xD` not followed by `#xA` are translated to a single `#xA`.
 ///
+/// [XML 1.1 §2.11](https://www.w3.org/TR/xml11/#sec-line-ends) extends the set:
+/// `#xD #x85`, a lone `#x85` (NEL) and `#x2028` (LINE SEPARATOR) become `#xA`
+/// as well. Neither version touches a character *reference* to one of those code
+/// points — normalization happens to the entity's characters before parsing, and
+/// a reference is not yet a character at that point.
+///
 /// This is a parsing-time obligation ("all line breaks MUST have been normalized
 /// on input"), so every character-data-bearing event has to pass through here —
 /// otherwise the DOM disagrees with the Infoset/XDM tree built from the same
 /// bytes, and a later serialization escapes the stray `#xD` permanently.
-fn normalize_line_endings(text: &str) -> String {
-    if !text.contains('\r') {
+fn normalize_line_endings(text: &str, version: XmlVersion) -> String {
+    let xml11 = matches!(version, XmlVersion::Explicit1_1);
+    let breaks_a_line = |ch: char| ch == '\r' || (xml11 && matches!(ch, '\u{85}' | '\u{2028}'));
+    if !text.contains(breaks_a_line) {
         return text.to_owned();
     }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\r' {
-            if chars.peek() == Some(&'\n') {
+            // `#xD #xA` and, in XML 1.1, `#xD #x85` are single line ends.
+            if chars.peek() == Some(&'\n') || (xml11 && chars.peek() == Some(&'\u{85}')) {
                 let _ = chars.next();
             }
+            out.push('\n');
+        } else if breaks_a_line(ch) {
             out.push('\n');
         } else {
             out.push(ch);
         }
     }
     out
+}
+
+/// Removes the `TextDecl` an external parsed entity may begin with
+/// ([XML 1.0 §4.3.1](https://www.w3.org/TR/xml/#sec-TextDecl)), which declares
+/// the entity's own version and encoding and is not part of its content.
+fn strip_text_declaration(text: &str) -> &str {
+    let Some(rest) = text.strip_prefix("<?xml") else {
+        return text;
+    };
+    // `<?xmlfoo?>` is a processing instruction, not a text declaration.
+    if !rest.starts_with([' ', '\t', '\r', '\n']) {
+        return text;
+    }
+    match rest.find("?>") {
+        Some(end) => &rest[end + "?>".len()..],
+        None => text,
+    }
+}
+
+/// Appends `value` to `out` escaped for use inside a double-quoted attribute.
+fn push_attribute_escaped(out: &mut String, value: &str) {
+    for ch in value.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '"' => out.push_str("&quot;"),
+            other => out.push(other),
+        }
+    }
 }
 
 fn resolve_predefined(name: &str) -> Option<&'static str> {
@@ -820,18 +1255,29 @@ fn resolve_predefined(name: &str) -> Option<&'static str> {
 /// Returns the name of the first general entity reference in `raw` that neither
 /// is predefined nor was declared in the internal subset.
 fn first_unresolvable_entity(raw: &str, entities: &HashMap<String, String>) -> Option<String> {
+    general_entities(raw).find(|name| !entities.contains_key(name.as_str()))
+}
+
+/// Returns the name of the first general entity reference in `raw` that is not
+/// one of the five predefined ones.
+fn first_general_entity(raw: &str) -> Option<String> {
+    general_entities(raw).next()
+}
+
+/// Iterates over the names of the general entity references in `raw`, skipping
+/// character references and the five predefined entities.
+fn general_entities(raw: &str) -> impl Iterator<Item = String> + '_ {
     let mut rest = raw;
-    while let Some(start) = rest.find('&') {
-        rest = &rest[start + 1..];
-        let Some(end) = rest.find(';') else { break };
-        let name = &rest[..end];
-        rest = &rest[end + 1..];
-        if name.starts_with('#') || resolve_predefined(name).is_some() {
-            continue;
+    std::iter::from_fn(move || {
+        loop {
+            let start = rest.find('&')?;
+            rest = &rest[start + 1..];
+            let end = rest.find(';')?;
+            let name = &rest[..end];
+            rest = &rest[end + 1..];
+            if !name.starts_with('#') && resolve_predefined(name).is_none() {
+                return Some(name.to_owned());
+            }
         }
-        if !entities.contains_key(name) {
-            return Some(name.to_owned());
-        }
-    }
-    None
+    })
 }

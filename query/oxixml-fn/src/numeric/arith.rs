@@ -22,7 +22,7 @@
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::numeric::round::round_f64_half_up;
-use oxixml_infoset::{AtomicData, AtomicType, AtomicValue};
+use oxixml_infoset::{AtomicData, AtomicType, AtomicValue, BigDecimal, BigInteger};
 use oxixml_xsd::{
     Date, DateTime, DayTimeDuration, Decimal, Double, Float, Integer, Time, YearMonthDuration,
 };
@@ -75,6 +75,8 @@ fn num_kind(data: &AtomicData) -> Option<NumKind> {
         AtomicData::Decimal(_) => NumKind::Decimal,
         AtomicData::Float(_) => NumKind::Float,
         AtomicData::Double(_) => NumKind::Double,
+        _ if data.as_big_integer().is_some() => NumKind::Integer,
+        _ if data.as_big_decimal().is_some() => NumKind::Decimal,
         _ => return None,
     })
 }
@@ -87,13 +89,38 @@ fn to_decimal(data: &AtomicData) -> Option<Decimal> {
     }
 }
 
+/// The exact value of any integer/decimal payload — of either width — as a [`BigDecimal`], for
+/// the arbitrary-precision decimal arithmetic that a fixed-width overflow promotes into.
+fn to_big_decimal(data: &AtomicData) -> Option<BigDecimal> {
+    match data {
+        AtomicData::Integer(value) => Some(BigDecimal::from_fixed(Decimal::from(*value))),
+        AtomicData::Decimal(value) => Some(BigDecimal::from_fixed(*value)),
+        _ => {
+            if let Some(value) = data.as_big_integer() {
+                Some(BigDecimal::from_big_integer(value.clone()))
+            } else {
+                data.as_big_decimal().cloned()
+            }
+        }
+    }
+}
+
+/// The value of an integer payload — of either width — as a [`BigInteger`].
+fn to_big_integer(data: &AtomicData) -> Option<BigInteger> {
+    match data {
+        AtomicData::Integer(value) => Some(BigInteger::from(*value)),
+        _ => data.as_big_integer().cloned(),
+    }
+}
+
 fn to_float(data: &AtomicData) -> Option<Float> {
     Some(match data {
         AtomicData::Integer(value) => Float::from(*value),
         AtomicData::Decimal(value) => Float::from(*value),
         AtomicData::Float(value) => *value,
         AtomicData::Double(value) => Float::from(*value),
-        _ => return None,
+        // A big value routes through the same `f64 → Double → Float` step an `xs:double` takes.
+        _ => Float::from(Double::from(data.as_f64()?)),
     })
 }
 
@@ -103,7 +130,7 @@ fn to_double(data: &AtomicData) -> Option<Double> {
         AtomicData::Decimal(value) => Double::from(*value),
         AtomicData::Float(value) => Double::from(*value),
         AtomicData::Double(value) => *value,
-        _ => return None,
+        _ => Double::from(data.as_f64()?),
     })
 }
 
@@ -204,19 +231,29 @@ pub fn arithmetic(op: ArithOp, left: &AtomicValue, right: &AtomicValue) -> FnRes
 pub fn unary_minus(value: &AtomicValue) -> FnResult<AtomicValue> {
     let value = promote_untyped(value)?;
     let data = match value.data() {
-        AtomicData::Integer(number) => {
-            AtomicData::Integer(number.checked_neg().ok_or_else(overflow)?)
-        }
-        AtomicData::Decimal(number) => {
-            AtomicData::Decimal(number.checked_neg().ok_or_else(overflow)?)
-        }
+        // Negating `i64::MIN` (or the most negative fixed decimal) overflows the fixed width, so
+        // it promotes rather than erroring — `xs:integer` and `xs:decimal` are unbounded.
+        AtomicData::Integer(number) => match number.checked_neg() {
+            Some(negated) => AtomicData::Integer(negated),
+            None => AtomicData::from_big_integer(BigInteger::from(*number).neg()),
+        },
+        AtomicData::Decimal(number) => match number.checked_neg() {
+            Some(negated) => AtomicData::Decimal(negated),
+            None => AtomicData::from_big_decimal(BigDecimal::from_fixed(*number).neg()),
+        },
         AtomicData::Float(number) => AtomicData::Float(-*number),
         AtomicData::Double(number) => AtomicData::Double(-*number),
-        _ => {
-            return Err(FnError::new(
-                FnErrorCode::Xpty0004,
-                format!("unary `-` is not defined for {}", value.atomic_type()),
-            ));
+        other => {
+            if let Some(number) = other.as_big_integer() {
+                AtomicData::from_big_integer(number.neg())
+            } else if let Some(number) = other.as_big_decimal() {
+                AtomicData::from_big_decimal(number.neg())
+            } else {
+                return Err(FnError::new(
+                    FnErrorCode::Xpty0004,
+                    format!("unary `-` is not defined for {}", value.atomic_type()),
+                ));
+            }
         }
     };
     label(data)
@@ -251,6 +288,8 @@ fn label(data: AtomicData) -> FnResult<AtomicValue> {
         AtomicData::DateTime(_) => AtomicType::DateTime,
         AtomicData::Date(_) => AtomicType::Date,
         AtomicData::Time(_) => AtomicType::Time,
+        _ if data.as_big_integer().is_some() => AtomicType::Integer,
+        _ if data.as_big_decimal().is_some() => AtomicType::Decimal,
         _ => {
             return Err(FnError::new(
                 FnErrorCode::Xpty0004,
@@ -275,82 +314,179 @@ fn numeric_arithmetic(
     }
 }
 
-fn integer_operand(data: &AtomicData) -> FnResult<Integer> {
-    match data {
-        AtomicData::Integer(value) => Ok(*value),
-        _ => Err(FnError::new(
-            FnErrorCode::Xpty0004,
-            "an xs:integer operand was expected",
-        )),
+fn integer_arithmetic(op: ArithOp, left: &AtomicData, right: &AtomicData) -> FnResult<AtomicValue> {
+    // Two fixed-width integers take the `i64` path unchanged; only an overflow, or an operand
+    // that is already arbitrary-precision, falls through to the big path.
+    if let (AtomicData::Integer(a), AtomicData::Integer(b)) = (left, right) {
+        if let Some(result) = fixed_integer_op(op, *a, *b)? {
+            return label(result);
+        }
     }
+    big_integer_arithmetic(op, left, right)
 }
 
-fn integer_arithmetic(op: ArithOp, left: &AtomicData, right: &AtomicData) -> FnResult<AtomicValue> {
-    let a = integer_operand(left)?;
-    let b = integer_operand(right)?;
+/// The fixed-width `xs:integer` operators. `Ok(None)` reports that the exact result overflowed the
+/// `i64` and the caller must retry at arbitrary precision; `Err` is a genuine error (division by
+/// zero), which no promotion can rescue.
+fn fixed_integer_op(op: ArithOp, a: Integer, b: Integer) -> FnResult<Option<AtomicData>> {
     let zero = Integer::from(0_i64);
-    let data = match op {
-        ArithOp::Add => AtomicData::Integer(a.checked_add(b).ok_or_else(overflow)?),
-        ArithOp::Subtract => AtomicData::Integer(a.checked_sub(b).ok_or_else(overflow)?),
-        ArithOp::Multiply => AtomicData::Integer(a.checked_mul(b).ok_or_else(overflow)?),
+    Ok(match op {
+        ArithOp::Add => a.checked_add(b).map(AtomicData::Integer),
+        ArithOp::Subtract => a.checked_sub(b).map(AtomicData::Integer),
+        ArithOp::Multiply => a.checked_mul(b).map(AtomicData::Integer),
         ArithOp::Divide => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            AtomicData::Decimal(
-                Decimal::from(a)
-                    .checked_div(Decimal::from(b))
-                    .ok_or_else(overflow)?,
-            )
+            Decimal::from(a)
+                .checked_div(Decimal::from(b))
+                .map(AtomicData::Decimal)
         }
         ArithOp::IntegerDivide => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            AtomicData::Integer(a.checked_div(b).ok_or_else(overflow)?)
+            a.checked_div(b).map(AtomicData::Integer)
         }
         ArithOp::Modulus => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            AtomicData::Integer(a.checked_rem(b).ok_or_else(overflow)?)
+            a.checked_rem(b).map(AtomicData::Integer)
+        }
+    })
+}
+
+/// The `xs:integer` operators at arbitrary precision, demoting each result back to the fixed width
+/// when it fits. A result past [`oxixml_support::bigint::BigUint::MAX_BITS`] is the only overflow
+/// that survives here, and it becomes `FOAR0002`.
+fn big_integer_arithmetic(
+    op: ArithOp,
+    left: &AtomicData,
+    right: &AtomicData,
+) -> FnResult<AtomicValue> {
+    let missing = || FnError::new(FnErrorCode::Xpty0004, "an xs:integer operand was expected");
+    let a = to_big_integer(left).ok_or_else(missing)?;
+    let b = to_big_integer(right).ok_or_else(missing)?;
+    let data = match op {
+        ArithOp::Add => AtomicData::from_big_integer(a.checked_add(&b).ok_or_else(overflow)?),
+        ArithOp::Subtract => AtomicData::from_big_integer(a.checked_sub(&b).ok_or_else(overflow)?),
+        ArithOp::Multiply => AtomicData::from_big_integer(a.checked_mul(&b).ok_or_else(overflow)?),
+        // Integer division yields a decimal, so it shares the decimal promotion path.
+        ArithOp::Divide => return decimal_arithmetic(op, left, right),
+        ArithOp::IntegerDivide => {
+            if b.is_zero() {
+                return Err(division_by_zero());
+            }
+            AtomicData::from_big_integer(a.div_rem(&b).ok_or_else(overflow)?.0)
+        }
+        ArithOp::Modulus => {
+            if b.is_zero() {
+                return Err(division_by_zero());
+            }
+            AtomicData::from_big_integer(a.div_rem(&b).ok_or_else(overflow)?.1)
         }
     };
     label(data)
 }
 
 fn decimal_arithmetic(op: ArithOp, left: &AtomicData, right: &AtomicData) -> FnResult<AtomicValue> {
-    let missing = || FnError::new(FnErrorCode::Xpty0004, "an xs:decimal operand was expected");
-    let a = to_decimal(left).ok_or_else(missing)?;
-    let b = to_decimal(right).ok_or_else(missing)?;
+    if let Some(result) = fixed_decimal_op(op, left, right)? {
+        return label(result);
+    }
+    big_decimal_arithmetic(op, left, right)
+}
+
+/// The fixed-width `xs:decimal` operators, like [`fixed_integer_op`]. `Ok(None)` means either an
+/// operand is already arbitrary-precision or the exact result overflowed the fixed decimal, both
+/// of which the caller retries at arbitrary precision.
+fn fixed_decimal_op(
+    op: ArithOp,
+    left: &AtomicData,
+    right: &AtomicData,
+) -> FnResult<Option<AtomicData>> {
+    let (Some(a), Some(b)) = (to_decimal(left), to_decimal(right)) else {
+        return Ok(None);
+    };
     let zero = Decimal::from(0_i64);
-    let data = match op {
-        ArithOp::Add => AtomicData::Decimal(a.checked_add(b).ok_or_else(overflow)?),
-        ArithOp::Subtract => AtomicData::Decimal(a.checked_sub(b).ok_or_else(overflow)?),
-        ArithOp::Multiply => AtomicData::Decimal(a.checked_mul(b).ok_or_else(overflow)?),
+    Ok(match op {
+        ArithOp::Add => a.checked_add(b).map(AtomicData::Decimal),
+        ArithOp::Subtract => a.checked_sub(b).map(AtomicData::Decimal),
+        ArithOp::Multiply => a.checked_mul(b).map(AtomicData::Decimal),
         ArithOp::Divide => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            AtomicData::Decimal(a.checked_div(b).ok_or_else(overflow)?)
+            a.checked_div(b).map(AtomicData::Decimal)
         }
         ArithOp::IntegerDivide => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            let quotient = a.checked_div(b).ok_or_else(overflow)?;
-            let truncated = if quotient.is_negative() {
-                quotient.checked_ceil().ok_or_else(overflow)?
-            } else {
-                quotient.checked_floor().ok_or_else(overflow)?
-            };
-            AtomicData::Integer(Integer::try_from(truncated).map_err(|_| overflow())?)
+            fixed_decimal_integer_divide(a, b)
         }
         ArithOp::Modulus => {
             if b == zero {
                 return Err(division_by_zero());
             }
-            AtomicData::Decimal(a.checked_rem(b).ok_or_else(overflow)?)
+            a.checked_rem(b).map(AtomicData::Decimal)
+        }
+    })
+}
+
+/// The fixed-width part of `xs:decimal idiv`: truncate the quotient towards zero into an
+/// `xs:integer`, reporting any overflow along the way as `None` so the caller promotes.
+///
+/// The quotient is taken *exactly*, never by truncating the result of `div`. `Decimal` is a
+/// fixed-point type that keeps `value × 10¹⁸` in an `i128` — the encoding
+/// [`Decimal::to_be_bytes`] hands out — so the exact quotient of two decimals is the quotient of
+/// those two scaled integers, and `i128` division already truncates towards zero, which is what
+/// `idiv` asks for. Dividing first and truncating afterwards is *not* the same operation:
+/// `op:numeric-divide` rounds half-to-even at the eighteenth fractional digit, so a quotient a
+/// hair below an integer — `1999999999999999999.999999999999999999 idiv 1000000000000000000` —
+/// rounds up to that integer and then floors one too high.
+fn fixed_decimal_integer_divide(a: Decimal, b: Decimal) -> Option<AtomicData> {
+    let scaled_dividend = i128::from_be_bytes(a.to_be_bytes());
+    let scaled_divisor = i128::from_be_bytes(b.to_be_bytes());
+    // `checked_div` also covers `i128::MIN / -1`, whose quotient is one past `i128::MAX`; the
+    // caller retries that at arbitrary precision.
+    let quotient = scaled_dividend.checked_div(scaled_divisor)?;
+    i64::try_from(quotient)
+        .ok()
+        .map(|quotient| AtomicData::Integer(Integer::from(quotient)))
+}
+
+/// The `xs:decimal` operators at arbitrary precision, demoting on fit. A result past
+/// [`oxixml_support::bigint::BigUint::MAX_BITS`] becomes `FOAR0002`.
+fn big_decimal_arithmetic(
+    op: ArithOp,
+    left: &AtomicData,
+    right: &AtomicData,
+) -> FnResult<AtomicValue> {
+    let missing = || FnError::new(FnErrorCode::Xpty0004, "an xs:decimal operand was expected");
+    let a = to_big_decimal(left).ok_or_else(missing)?;
+    let b = to_big_decimal(right).ok_or_else(missing)?;
+    let data = match op {
+        ArithOp::Add => AtomicData::from_big_decimal(a.checked_add(&b).ok_or_else(overflow)?),
+        ArithOp::Subtract => AtomicData::from_big_decimal(a.checked_sub(&b).ok_or_else(overflow)?),
+        ArithOp::Multiply => AtomicData::from_big_decimal(a.checked_mul(&b).ok_or_else(overflow)?),
+        ArithOp::Divide => {
+            if b.is_zero() {
+                return Err(division_by_zero());
+            }
+            AtomicData::from_big_decimal(a.checked_div(&b).ok_or_else(overflow)?)
+        }
+        ArithOp::IntegerDivide => {
+            if b.is_zero() {
+                return Err(division_by_zero());
+            }
+            AtomicData::from_big_integer(a.checked_integer_divide(&b).ok_or_else(overflow)?)
+        }
+        ArithOp::Modulus => {
+            if b.is_zero() {
+                return Err(division_by_zero());
+            }
+            AtomicData::from_big_decimal(a.checked_rem(&b).ok_or_else(overflow)?)
         }
     };
     label(data)
@@ -828,6 +964,78 @@ mod tests {
             let result = integer_divide(&AtomicValue::integer(a), &AtomicValue::integer(b))?;
             assert_eq!(result.string_value(), expected, "{a} idiv {b}");
         }
+        Ok(())
+    }
+
+    /// `idiv` truncates the *exact* quotient, so a dividend a hair below a multiple of the
+    /// divisor still answers the smaller integer. Taking `div` first would round the quotient
+    /// half-to-even at the eighteenth fractional digit and hand the truncation an integer that
+    /// the exact quotient never reaches (QT3 `op/numeric-integer-divide`).
+    #[test]
+    fn idiv_truncates_the_exact_quotient_not_the_rounded_one() -> FnResult<()> {
+        let cases = [
+            (
+                "1999999999999999999.999999999999999999",
+                "1000000000000000000",
+                "1",
+            ),
+            (
+                "-1999999999999999999.999999999999999999",
+                "1000000000000000000",
+                "-1",
+            ),
+            (
+                "1999999999999999999.999999999999999999",
+                "-1000000000000000000",
+                "-1",
+            ),
+            (
+                "-1999999999999999999.999999999999999999",
+                "-1000000000000000000",
+                "1",
+            ),
+            ("0.999999999999999999", "1", "0"),
+            ("-0.999999999999999999", "1", "0"),
+            ("2.999999999999999999", "1.5", "1"),
+            ("-2.999999999999999999", "1.5", "-1"),
+        ];
+        for (a, b, expected) in cases {
+            let result = integer_divide(
+                &parse(AtomicType::Decimal, a),
+                &parse(AtomicType::Decimal, b),
+            )?;
+            assert_eq!(result.atomic_type(), AtomicType::Integer, "{a} idiv {b}");
+            assert_eq!(result.string_value(), expected, "{a} idiv {b}");
+        }
+        // `div` still rounds at the eighteenth fractional digit, which is what it is defined to
+        // do; the two operators simply do not share a code path any more.
+        assert_eq!(
+            divide(
+                &parse(
+                    AtomicType::Decimal,
+                    "1999999999999999999.999999999999999999"
+                ),
+                &parse(AtomicType::Decimal, "1000000000000000000"),
+            )?
+            .string_value(),
+            "2"
+        );
+        Ok(())
+    }
+
+    /// A quotient too wide for the fixed-width `xs:integer` is promoted to arbitrary precision
+    /// rather than silently truncated to the fixed width.
+    #[test]
+    fn idiv_promotes_a_quotient_past_the_fixed_width_integer() -> FnResult<()> {
+        let quotient = integer_divide(
+            &parse(AtomicType::Decimal, "99999999999999999999.5"),
+            &parse(AtomicType::Decimal, "0.000000000000000001"),
+        )?;
+        assert_eq!(quotient.atomic_type(), AtomicType::Integer);
+        assert_eq!(
+            quotient.string_value(),
+            "99999999999999999999500000000000000000"
+        );
         Ok(())
     }
 

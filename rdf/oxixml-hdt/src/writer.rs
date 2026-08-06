@@ -73,7 +73,7 @@ impl HdtWriter {
         ControlInformation::new(ControlInfoType::Global, GLOBAL_FORMAT).write(&mut out);
         self.header.write(&mut out);
         dictionary.write(&mut out);
-        bitmap_triples.write(&mut out);
+        bitmap_triples.write(&mut out)?;
 
         writer.write_all(&out)?;
         Ok(())

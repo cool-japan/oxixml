@@ -3,7 +3,7 @@
 //! Both share the 64-bit compression function over 1024-bit blocks, differing in the initial
 //! hash value and the number of output words retained.
 
-use super::Digest;
+use super::{Digest, LengthError};
 
 /// Block size in bytes (shared by SHA-384 and SHA-512).
 const BLOCK_SIZE: usize = 128;
@@ -243,8 +243,15 @@ impl Digest for Sha512 {
     }
 
     #[inline]
-    fn digest_into(self, out: &mut [u8]) {
+    fn digest_into(self, out: &mut [u8]) -> Result<(), LengthError> {
+        if out.len() < 64 {
+            return Err(LengthError {
+                expected: 64,
+                actual: out.len(),
+            });
+        }
         out[..64].copy_from_slice(&self.finalize());
+        Ok(())
     }
 }
 
@@ -300,8 +307,15 @@ impl Digest for Sha384 {
     }
 
     #[inline]
-    fn digest_into(self, out: &mut [u8]) {
+    fn digest_into(self, out: &mut [u8]) -> Result<(), LengthError> {
+        if out.len() < 48 {
+            return Err(LengthError {
+                expected: 48,
+                actual: out.len(),
+            });
+        }
         out[..48].copy_from_slice(&self.finalize());
+        Ok(())
     }
 }
 
@@ -447,5 +461,29 @@ mod tests {
             "09330c33f71147e83d192fc782cd1b4753111b173b3b05d22fa08086e3b0f712\
              fcc7c71a557e2db966c3e9fa91746039"
         );
+    }
+
+    #[test]
+    fn sha512_digest_into_reports_undersized_buffer_instead_of_panicking() {
+        let mut hasher = Sha512::new();
+        hasher.update(b"abc");
+        let mut short = [0u8; 63]; // OUTPUT_SIZE is 64.
+        let err = hasher
+            .digest_into(&mut short)
+            .expect_err("63 bytes is one short of Sha512::OUTPUT_SIZE");
+        assert_eq!(err.expected, 64);
+        assert_eq!(err.actual, 63);
+    }
+
+    #[test]
+    fn sha384_digest_into_reports_undersized_buffer_instead_of_panicking() {
+        let mut hasher = Sha384::new();
+        hasher.update(b"abc");
+        let mut short = [0u8; 47]; // OUTPUT_SIZE is 48.
+        let err = hasher
+            .digest_into(&mut short)
+            .expect_err("47 bytes is one short of Sha384::OUTPUT_SIZE");
+        assert_eq!(err.expected, 48);
+        assert_eq!(err.actual, 47);
     }
 }

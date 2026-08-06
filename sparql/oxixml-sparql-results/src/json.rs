@@ -330,15 +330,20 @@ impl<R: Read> ReaderJsonSolutionsParser<R> {
         &mut self,
     ) -> Result<Option<Vec<Option<Term>>>, QueryResultsParseError> {
         match &mut self.inner {
-            JsonInnerSolutions::Reader(reader) => loop {
-                let event = self.json_parser.parse_next()?;
-                if event == JsonEvent::Eof {
+            JsonInnerSolutions::Reader(reader) => {
+                if reader.is_poisoned() {
                     return Ok(None);
                 }
-                if let Some(result) = reader.parse_event(event)? {
-                    return Ok(Some(result));
+                loop {
+                    let event = self.json_parser.parse_next()?;
+                    if event == JsonEvent::Eof {
+                        return Ok(None);
+                    }
+                    if let Some(result) = reader.parse_event(event)? {
+                        return Ok(Some(result));
+                    }
                 }
-            },
+            }
             JsonInnerSolutions::Iterator(iter) => Ok(iter.next()?),
         }
     }
@@ -397,15 +402,20 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderJsonSolutionsParser<R> {
         &mut self,
     ) -> Result<Option<Vec<Option<Term>>>, QueryResultsParseError> {
         match &mut self.inner {
-            JsonInnerSolutions::Reader(reader) => loop {
-                let event = self.json_parser.parse_next().await?;
-                if event == JsonEvent::Eof {
+            JsonInnerSolutions::Reader(reader) => {
+                if reader.is_poisoned() {
                     return Ok(None);
                 }
-                if let Some(result) = reader.parse_event(event)? {
-                    return Ok(Some(result));
+                loop {
+                    let event = self.json_parser.parse_next().await?;
+                    if event == JsonEvent::Eof {
+                        return Ok(None);
+                    }
+                    if let Some(result) = reader.parse_event(event)? {
+                        return Ok(Some(result));
+                    }
                 }
-            },
+            }
             JsonInnerSolutions::Iterator(iter) => Ok(iter.next()?),
         }
     }
@@ -460,15 +470,20 @@ impl SliceJsonSolutionsParser<'_> {
         &mut self,
     ) -> Result<Option<Vec<Option<Term>>>, QueryResultsSyntaxError> {
         match &mut self.inner {
-            JsonInnerSolutions::Reader(reader) => loop {
-                let event = self.json_parser.parse_next()?;
-                if event == JsonEvent::Eof {
+            JsonInnerSolutions::Reader(reader) => {
+                if reader.is_poisoned() {
                     return Ok(None);
                 }
-                if let Some(result) = reader.parse_event(event)? {
-                    return Ok(Some(result));
+                loop {
+                    let event = self.json_parser.parse_next()?;
+                    if event == JsonEvent::Eof {
+                        return Ok(None);
+                    }
+                    if let Some(result) = reader.parse_event(event)? {
+                        return Ok(Some(result));
+                    }
                 }
-            },
+            }
             JsonInnerSolutions::Iterator(iter) => iter.next(),
         }
     }
@@ -663,6 +678,7 @@ impl JsonInnerReader {
                                 JsonBufferedSolutionsIterator {
                                     mapping,
                                     bindings: take(&mut self.solutions).into_iter(),
+                                    poisoned: false,
                                 },
                             ),
                         }))
@@ -737,6 +753,7 @@ impl JsonInnerReader {
                                 state: JsonInnerSolutionsParserState::BeforeSolution,
                                 mapping,
                                 new_bindings: Vec::new(),
+                                poisoned: false,
                             }),
                         }))
                     } else {
@@ -847,6 +864,16 @@ struct JsonInnerSolutionsParser {
     state: JsonInnerSolutionsParserState,
     mapping: HashMap<OxString, usize>,
     new_bindings: Vec<Option<Term>>,
+    /// Set once [`Self::parse_event_inner`] has returned an error.
+    ///
+    /// The JSON grammar arms below assume the tokenizer position matches `self.state`; once an
+    /// error is returned, the tokenizer has already moved past the token that caused it (a
+    /// variable name whose value has not been read yet, for example), so `self.state` no longer
+    /// describes what comes next. Rather than feed the following tokens into that stale state —
+    /// which can hit an `unreachable!()` for a perfectly well-formed later solution — every call
+    /// after the first error is fused to `Ok(None)`, exactly like a [`FusedIterator`](
+    /// std::iter::FusedIterator) that has already returned its terminal value.
+    poisoned: bool,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -861,7 +888,28 @@ enum JsonInnerSolutionsParserState {
 }
 
 impl JsonInnerSolutionsParser {
+    /// Whether a previous call already failed: from then on every call is a fused no-op, since
+    /// the underlying JSON tokenizer is left positioned mid-value with no way to resynchronize
+    /// `self.state` to it.
+    fn is_poisoned(&self) -> bool {
+        self.poisoned
+    }
+
     fn parse_event(
+        &mut self,
+        event: JsonEvent<'_>,
+    ) -> Result<Option<Vec<Option<Term>>>, QueryResultsSyntaxError> {
+        if self.poisoned {
+            return Ok(None);
+        }
+        let result = self.parse_event_inner(event);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn parse_event_inner(
         &mut self,
         event: JsonEvent<'_>,
     ) -> Result<Option<Vec<Option<Term>>>, QueryResultsSyntaxError> {
@@ -920,6 +968,23 @@ impl JsonInnerSolutionsParser {
     }
 }
 
+/// The deepest a chain of RDF-1.2 embedded triple terms (`{"type":"triple","value":{...,
+/// "object":<nested triple term>}}`) may nest.
+///
+/// [`JsonInnerTermReader::read_event`] parses nested triple terms iteratively — see
+/// [`JsonInnerTermReader::frames`] — so this bound is not needed to keep *this parser's* call
+/// stack shallow. It exists because the [`Term::Triple`] value the parse produces is still walked
+/// by natively recursive `Clone`/`Hash`/`PartialEq` implementations and compiler-generated `Drop`
+/// glue in `oxixml-model`, which this crate cannot itself guard: capping the depth here is the
+/// only lever available to keep those *later* operations within a safe native stack depth.
+/// Matches the workspace-wide ceiling for structural/RDF document nesting.
+///
+/// Not exposed as `pub`: the `json` module itself is private (SPARQL results callers only ever
+/// see the format-agnostic [`crate::QueryResultsParser`]), so re-declaring this one constant
+/// `pub` would not actually make it reachable from outside the crate.
+#[cfg(feature = "rdf-12")]
+const MAX_TRIPLE_TERM_DEPTH: usize = 256;
+
 #[derive(Default)]
 struct JsonInnerTermReader {
     state: JsonInnerTermReaderState,
@@ -935,6 +1000,45 @@ struct JsonInnerTermReader {
     predicate: Option<Term>,
     #[cfg(feature = "rdf-12")]
     object: Option<Term>,
+    /// One saved frame per RDF-1.2 triple term this reader is currently suspended inside of while
+    /// it parses a nested `"subject"`/`"predicate"`/`"object"` value, innermost last.
+    ///
+    /// This single reader's scratch fields above are reused for every nesting level in turn:
+    /// entering a nested value saves the enclosing triple's fields into a [`Frame`] (see
+    /// [`JsonInnerTermReader::read_event`]'s `InValue` arm) and resets `state` to
+    /// [`JsonInnerTermReaderState::Start`] to parse the nested term from scratch; completing a
+    /// term pops its frame, if any, and restores it. `read_event` therefore costs one native call
+    /// per JSON token regardless of nesting depth — never one native call per nesting level — so
+    /// [`MAX_TRIPLE_TERM_DEPTH`] only has to bound the size of the resulting term tree, not this
+    /// parser's own recursion.
+    #[cfg(feature = "rdf-12")]
+    frames: Vec<Frame>,
+}
+
+/// A suspended, enclosing RDF-1.2 triple term's scratch state, saved by
+/// [`JsonInnerTermReader::read_event`] while a nested `"subject"`/`"predicate"`/`"object"` value
+/// is parsed using the same reader's fields, and restored once that nested value completes.
+#[cfg(feature = "rdf-12")]
+struct Frame {
+    /// Which of the enclosing triple's slots the nested term being parsed will fill in once it
+    /// completes.
+    slot: TripleSlot,
+    term_type: Option<TermType>,
+    value: Option<OxString>,
+    lang: Option<OxString>,
+    direction: Option<BaseDirection>,
+    datatype: Option<NamedNode>,
+    subject: Option<Term>,
+    predicate: Option<Term>,
+    object: Option<Term>,
+}
+
+/// Which slot of an RDF-1.2 triple term a nested value belongs to.
+#[cfg(feature = "rdf-12")]
+enum TripleSlot {
+    Subject,
+    Predicate,
+    Object,
 }
 
 #[derive(Default)]
@@ -950,12 +1054,6 @@ enum JsonInnerTermReaderState {
     Datatype,
     #[cfg(feature = "rdf-12")]
     InValue,
-    #[cfg(feature = "rdf-12")]
-    Subject(Box<JsonInnerTermReader>),
-    #[cfg(feature = "rdf-12")]
-    Predicate(Box<JsonInnerTermReader>),
-    #[cfg(feature = "rdf-12")]
-    Object(Box<JsonInnerTermReader>),
 }
 
 enum TermType {
@@ -967,6 +1065,116 @@ enum TermType {
 }
 
 impl JsonInnerTermReader {
+    /// Builds the [`Term`] described by this reader's scratch fields once its enclosing JSON
+    /// object has fully closed (an `EndObject` event in [`JsonInnerTermReaderState::Middle`]).
+    ///
+    /// Used identically for the top-level term of a binding and, when RDF-1.2 triple terms are
+    /// nested, for each inner `"subject"`/`"predicate"`/`"object"` value in turn: see
+    /// [`JsonInnerTermReader::frames`] for how the same scratch fields are reused, rather than
+    /// recursed into, at every nesting level.
+    fn finish_term(&mut self) -> Result<Term, QueryResultsSyntaxError> {
+        match self.term_type.take() {
+            None => Err(QueryResultsSyntaxError::msg(
+                "Term serialization must have a 'type' key",
+            )),
+            Some(TermType::Uri) => Ok(NamedNode::new(self.value.take().ok_or_else(|| {
+                QueryResultsSyntaxError::msg("uri serialization must have a 'value' key")
+            })?)
+            .map_err(|e| QueryResultsSyntaxError::msg(format!("Invalid uri value: {e}")))?
+            .into()),
+            Some(TermType::BNode) => Ok(BlankNode::new(self.value.take().ok_or_else(|| {
+                QueryResultsSyntaxError::msg("bnode serialization must have a 'value' key")
+            })?)
+            .map_err(|e| QueryResultsSyntaxError::msg(format!("Invalid bnode value: {e}")))?
+            .into()),
+            Some(TermType::Literal) => {
+                let value = self.value.take().ok_or_else(|| {
+                    QueryResultsSyntaxError::msg("literal serialization must have a 'value' key")
+                })?;
+                Ok(if let Some(lang) = self.lang.take() {
+                    #[cfg(feature = "rdf-12")]
+                    if let Some(direction) = self.direction.take() {
+                        if let Some(datatype) = &self.datatype {
+                            if datatype.as_ref() != rdf::DIR_LANG_STRING {
+                                return Err(QueryResultsSyntaxError::msg(format!(
+                                    "xml:lang value '{lang}' and its:dir value '{direction}' provided with the datatype {datatype}"
+                                )));
+                            }
+                        }
+                        return Ok(Literal::new_directional_language_tagged_literal(
+                            value,
+                            lang.clone(),
+                            direction,
+                        )
+                        .map_err(|e| {
+                            QueryResultsSyntaxError::msg(format!(
+                                "Invalid xml:lang value '{lang}': {e}"
+                            ))
+                        })?
+                        .into());
+                    }
+                    if let Some(datatype) = &self.datatype {
+                        if datatype.as_ref() != rdf::LANG_STRING {
+                            return Err(QueryResultsSyntaxError::msg(format!(
+                                "xml:lang value '{lang}' provided with the datatype {datatype}"
+                            )));
+                        }
+                    }
+                    Literal::new_language_tagged_literal(value, lang.clone()).map_err(|e| {
+                        QueryResultsSyntaxError::msg(format!(
+                            "Invalid xml:lang value '{lang}': {e}"
+                        ))
+                    })?
+                } else {
+                    #[cfg(feature = "rdf-12")]
+                    if self.direction.take().is_some() {
+                        return Err(QueryResultsSyntaxError::msg(
+                            "its:dir can only be present alongside xml:lang",
+                        ));
+                    }
+                    if let Some(datatype) = self.datatype.take() {
+                        Literal::new_typed_literal(value, datatype)
+                    } else {
+                        Literal::new_simple_literal(value)
+                    }
+                }
+                .into())
+            }
+            #[cfg(feature = "rdf-12")]
+            Some(TermType::Triple) => Ok(Triple::new(
+                match self.subject.take().ok_or_else(|| {
+                    QueryResultsSyntaxError::msg("triple serialization must have a 'subject' key")
+                })? {
+                    Term::NamedNode(subject) => NamedOrBlankNode::from(subject),
+                    Term::BlankNode(subject) => NamedOrBlankNode::from(subject),
+                    Term::Triple(_) => {
+                        return Err(QueryResultsSyntaxError::msg(
+                            "The 'subject' value cannot be a triple term",
+                        ));
+                    }
+                    Term::Literal(_) => {
+                        return Err(QueryResultsSyntaxError::msg(
+                            "The 'subject' value cannot be a literal",
+                        ));
+                    }
+                },
+                if let Term::NamedNode(predicate) = self.predicate.take().ok_or_else(|| {
+                    QueryResultsSyntaxError::msg("triple serialization must have a 'predicate' key")
+                })? {
+                    predicate
+                } else {
+                    return Err(QueryResultsSyntaxError::msg(
+                        "The 'predicate' value must be a uri",
+                    ));
+                },
+                self.object.take().ok_or_else(|| {
+                    QueryResultsSyntaxError::msg("triple serialization must have a 'object' key")
+                })?,
+            )
+            .into()),
+        }
+    }
+
     fn read_event(
         &mut self,
         event: JsonEvent<'_>,
@@ -1000,131 +1208,32 @@ impl JsonInnerTermReader {
                     Ok(None)
                 }
                 JsonEvent::EndObject => {
-                    self.state = JsonInnerTermReaderState::Start;
-                    match self.term_type.take() {
-                        None => Err(QueryResultsSyntaxError::msg(
-                            "Term serialization must have a 'type' key",
-                        )),
-                        Some(TermType::Uri) => Ok(Some(
-                            NamedNode::new(self.value.take().ok_or_else(|| {
-                                QueryResultsSyntaxError::msg(
-                                    "uri serialization must have a 'value' key",
-                                )
-                            })?)
-                            .map_err(|e| {
-                                QueryResultsSyntaxError::msg(format!("Invalid uri value: {e}"))
-                            })?
-                            .into(),
-                        )),
-                        Some(TermType::BNode) => Ok(Some(
-                            BlankNode::new(self.value.take().ok_or_else(|| {
-                                QueryResultsSyntaxError::msg(
-                                    "bnode serialization must have a 'value' key",
-                                )
-                            })?)
-                            .map_err(|e| {
-                                QueryResultsSyntaxError::msg(format!("Invalid bnode value: {e}"))
-                            })?
-                            .into(),
-                        )),
-                        Some(TermType::Literal) => {
-                            let value = self.value.take().ok_or_else(|| {
-                                QueryResultsSyntaxError::msg(
-                                    "literal serialization must have a 'value' key",
-                                )
-                            })?;
-                            Ok(Some(if let Some(lang) = self.lang.take() {
-                                #[cfg(feature = "rdf-12")]
-                                if let Some(direction) = self.direction.take() {
-                                    if let Some(datatype) = &self.datatype {
-                                        if datatype.as_ref() != rdf::DIR_LANG_STRING {
-                                            return Err(QueryResultsSyntaxError::msg(format!(
-                                                "xml:lang value '{lang}' and its:dir value '{direction}' provided with the datatype {datatype}"
-                                            )));
-                                        }
-                                    }
-                                    return Ok(Some(
-                                        Literal::new_directional_language_tagged_literal(
-                                            value,
-                                            lang.clone(),
-                                            direction,
-                                        )
-                                        .map_err(|e| {
-                                            QueryResultsSyntaxError::msg(format!(
-                                                "Invalid xml:lang value '{lang}': {e}"
-                                            ))
-                                        })?
-                                        .into(),
-                                    ));
+                    let term_result = self.finish_term();
+                    #[cfg(feature = "rdf-12")]
+                    if let Some(frame) = self.frames.pop() {
+                        self.term_type = frame.term_type;
+                        self.value = frame.value;
+                        self.lang = frame.lang;
+                        self.direction = frame.direction;
+                        self.datatype = frame.datatype;
+                        self.subject = frame.subject;
+                        self.predicate = frame.predicate;
+                        self.object = frame.object;
+                        return match term_result {
+                            Ok(term) => {
+                                match frame.slot {
+                                    TripleSlot::Subject => self.subject = Some(term),
+                                    TripleSlot::Predicate => self.predicate = Some(term),
+                                    TripleSlot::Object => self.object = Some(term),
                                 }
-                                if let Some(datatype) = &self.datatype {
-                                    if datatype.as_ref() != rdf::LANG_STRING {
-                                        return Err(QueryResultsSyntaxError::msg(format!(
-                                            "xml:lang value '{lang}' provided with the datatype {datatype}"
-                                        )));
-                                    }
-                                }
-                                Literal::new_language_tagged_literal(value, lang.clone()).map_err(|e| {
-                                    QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
-                                })?
-                            } else {
-                                #[cfg(feature = "rdf-12")]
-                                if self.direction.take().is_some() {
-                                    return Err(QueryResultsSyntaxError::msg(
-                                        "its:dir can only be present alongside xml:lang",
-                                    ));
-                                }
-                                if let Some(datatype) = self.datatype.take() {
-                                    Literal::new_typed_literal(value, datatype)
-                                } else {
-                                    Literal::new_simple_literal(value)
-                                }
+                                self.state = JsonInnerTermReaderState::InValue;
+                                Ok(None)
                             }
-                            .into()))
-                        }
-                        #[cfg(feature = "rdf-12")]
-                        Some(TermType::Triple) => Ok(Some(
-                            Triple::new(
-                                match self.subject.take().ok_or_else(|| {
-                                    QueryResultsSyntaxError::msg(
-                                        "triple serialization must have a 'subject' key",
-                                    )
-                                })? {
-                                    Term::NamedNode(subject) => NamedOrBlankNode::from(subject),
-                                    Term::BlankNode(subject) => NamedOrBlankNode::from(subject),
-                                    Term::Triple(_) => {
-                                        return Err(QueryResultsSyntaxError::msg(
-                                            "The 'subject' value cannot be a triple term",
-                                        ));
-                                    }
-                                    Term::Literal(_) => {
-                                        return Err(QueryResultsSyntaxError::msg(
-                                            "The 'subject' value cannot be a literal",
-                                        ));
-                                    }
-                                },
-                                if let Term::NamedNode(predicate) =
-                                    self.predicate.take().ok_or_else(|| {
-                                        QueryResultsSyntaxError::msg(
-                                            "triple serialization must have a 'predicate' key",
-                                        )
-                                    })?
-                                {
-                                    predicate
-                                } else {
-                                    return Err(QueryResultsSyntaxError::msg(
-                                        "The 'predicate' value must be a uri",
-                                    ));
-                                },
-                                self.object.take().ok_or_else(|| {
-                                    QueryResultsSyntaxError::msg(
-                                        "triple serialization must have a 'object' key",
-                                    )
-                                })?,
-                            )
-                            .into(),
-                        )),
+                            Err(e) => Err(e),
+                        };
                     }
+                    self.state = JsonInnerTermReaderState::Start;
+                    term_result.map(Some)
                 }
                 _ => unreachable!("the JSON grammar guarantees the term object's members"),
             },
@@ -1221,16 +1330,37 @@ impl JsonInnerTermReader {
             #[cfg(feature = "rdf-12")]
             JsonInnerTermReaderState::InValue => match event {
                 JsonEvent::ObjectKey(object_key) => {
-                    self.state = match object_key.as_ref() {
-                        "subject" => JsonInnerTermReaderState::Subject(Box::default()),
-                        "predicate" => JsonInnerTermReaderState::Predicate(Box::default()),
-                        "object" => JsonInnerTermReaderState::Object(Box::default()),
+                    let slot = match object_key.as_ref() {
+                        "subject" => TripleSlot::Subject,
+                        "predicate" => TripleSlot::Predicate,
+                        "object" => TripleSlot::Object,
                         _ => {
                             return Err(QueryResultsSyntaxError::msg(format!(
                                 "Unsupported value key: {object_key}"
                             )));
                         }
                     };
+                    // Bounds the *result*, not this parser's own call stack: `read_event` never
+                    // recurses (see `Self::frames`), so this only has to keep the produced
+                    // `Term::Triple` shallow enough for `oxixml-model`'s native Clone/Hash/Drop.
+                    if self.frames.len() >= MAX_TRIPLE_TERM_DEPTH {
+                        return Err(QueryResultsSyntaxError::msg(format!(
+                            "RDF-1.2 triple terms are nested more than {MAX_TRIPLE_TERM_DEPTH} levels deep"
+                        )));
+                    }
+                    self.frames.push(Frame {
+                        slot,
+                        term_type: self.term_type.take(),
+                        value: self.value.take(),
+                        lang: self.lang.take(),
+                        direction: self.direction.take(),
+                        datatype: self.datatype.take(),
+                        subject: self.subject.take(),
+                        predicate: self.predicate.take(),
+                        object: self.object.take(),
+                    });
+                    // Parse the nested term from scratch, reusing this same reader's fields.
+                    self.state = JsonInnerTermReaderState::Start;
                     Ok(None)
                 }
                 JsonEvent::EndObject => {
@@ -1239,30 +1369,6 @@ impl JsonInnerTermReader {
                 }
                 _ => unreachable!("the JSON grammar guarantees the value object's members"),
             },
-            #[cfg(feature = "rdf-12")]
-            JsonInnerTermReaderState::Subject(inner_state) => {
-                if let Some(term) = inner_state.read_event(event)? {
-                    self.state = JsonInnerTermReaderState::InValue;
-                    self.subject = Some(term);
-                }
-                Ok(None)
-            }
-            #[cfg(feature = "rdf-12")]
-            JsonInnerTermReaderState::Predicate(inner_state) => {
-                if let Some(term) = inner_state.read_event(event)? {
-                    self.state = JsonInnerTermReaderState::InValue;
-                    self.predicate = Some(term);
-                }
-                Ok(None)
-            }
-            #[cfg(feature = "rdf-12")]
-            JsonInnerTermReaderState::Object(inner_state) => {
-                if let Some(term) = inner_state.read_event(event)? {
-                    self.state = JsonInnerTermReaderState::InValue;
-                    self.object = Some(term);
-                }
-                Ok(None)
-            }
         }
     }
 }
@@ -1272,10 +1378,26 @@ impl JsonInnerTermReader {
 struct JsonBufferedSolutionsIterator {
     mapping: HashMap<OxString, usize>,
     bindings: std::vec::IntoIter<(Vec<OxString>, Vec<Term>)>,
+    /// Set once [`Self::next`] has returned an error, so this iterator is fused exactly like the
+    /// streaming [`JsonInnerSolutionsParser`]: a caller sees the very same "stop after the first
+    /// `Err`" contract regardless of which key (`head` or `results`) happened to come first in
+    /// the document.
+    poisoned: bool,
 }
 
 impl JsonBufferedSolutionsIterator {
     fn next(&mut self) -> Result<Option<Vec<Option<Term>>>, QueryResultsSyntaxError> {
+        if self.poisoned {
+            return Ok(None);
+        }
+        let result = self.next_inner();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
+    }
+
+    fn next_inner(&mut self) -> Result<Option<Vec<Option<Term>>>, QueryResultsSyntaxError> {
         let Some((variables, values)) = self.bindings.next() else {
             return Ok(None);
         };
@@ -1289,5 +1411,218 @@ impl JsonBufferedSolutionsIterator {
             new_bindings[k] = Some(value);
         }
         Ok(Some(new_bindings))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(feature = "rdf-12")]
+    use super::MAX_TRIPLE_TERM_DEPTH;
+    use crate::format::QueryResultsFormat;
+    use crate::parser::{QueryResultsParser, ReaderQueryResultsParserOutput};
+
+    /// After the streaming JSON solutions reader returns an error, it must behave like a fused
+    /// iterator (every further call returns `None`) instead of feeding the next raw token into
+    /// state left over from the error, which used to hit `unreachable!()` for the perfectly
+    /// well-formed solution after the bad one.
+    fn assert_fused_after_error(json: &str) {
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_reader(json.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        let first = solutions.next().expect("a first item");
+        assert!(first.is_ok(), "the first, well-formed solution: {first:?}");
+        let second = solutions.next().expect("a second item");
+        assert!(second.is_err(), "the malformed solution must fail");
+        // Fused: every call from here on returns `None`, never `Some(Ok(_))` (recovering into the
+        // third, otherwise well-formed solution) nor a panic.
+        assert!(solutions.next().is_none(), "must be fused after the error");
+        assert!(solutions.next().is_none(), "must stay fused");
+
+        // The slice-based reader must behave identically.
+        let crate::parser::SliceQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_slice(json)
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        assert!(solutions.next().expect("a first item").is_ok());
+        assert!(solutions.next().expect("a second item").is_err());
+        assert!(
+            solutions.next().is_none(),
+            "must be fused after the error (slice)"
+        );
+        assert!(solutions.next().is_none(), "must stay fused (slice)");
+    }
+
+    #[test]
+    fn solutions_iterator_is_fused_after_an_undeclared_variable_error() {
+        assert_fused_after_error(
+            r#"{"head":{"vars":["x"]},"results":{"bindings":[
+                {"x":{"type":"uri","value":"http://example.com/1"}},
+                {"y":{"type":"uri","value":"http://example.com/bad"}},
+                {"x":{"type":"uri","value":"http://example.com/2"}}
+            ]}}"#,
+        );
+    }
+
+    /// The same fused contract, but for the *buffered* solutions iterator used when `results`
+    /// happens to come before `head` in the document (a legal but unusual key ordering, see
+    /// [`JsonBufferedSolutionsIterator`]): a caller must see the same "stop after the first
+    /// error" behavior regardless of which internal representation happened to answer `.next()`.
+    #[test]
+    fn buffered_solutions_iterator_is_fused_after_an_undeclared_variable_error() {
+        let json = r#"{"results":{"bindings":[
+                {"x":{"type":"uri","value":"http://example.com/1"}},
+                {"y":{"type":"uri","value":"http://example.com/bad"}},
+                {"x":{"type":"uri","value":"http://example.com/2"}}
+            ]},"head":{"vars":["x"]}}"#;
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_reader(json.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        assert!(solutions.next().expect("a first item").is_ok());
+        assert!(solutions.next().expect("a second item").is_err());
+        assert!(solutions.next().is_none(), "must be fused after the error");
+        assert!(solutions.next().is_none(), "must stay fused");
+    }
+
+    /// The same fused contract for a malformed *term* (an unsupported key inside the term
+    /// object), rather than an undeclared variable: `JsonInnerTermReaderState::Middle` used to
+    /// leave its state unmoved on this error, so the very next token (the bad key's own value)
+    /// hit a second, different `unreachable!()` one level down.
+    #[test]
+    fn solutions_iterator_is_fused_after_a_malformed_term_error() {
+        assert_fused_after_error(
+            r#"{"head":{"vars":["x"]},"results":{"bindings":[
+                {"x":{"type":"uri","value":"http://example.com/1"}},
+                {"x":{"unsupported-key":"z","type":"uri","value":"http://example.com/bad"}},
+                {"x":{"type":"uri","value":"http://example.com/2"}}
+            ]}}"#,
+        );
+    }
+
+    /// Builds a SPARQL JSON results document with a single `?x` binding holding a chain of
+    /// `depth` nested RDF-1.2 triple terms (`{"type":"triple","value":{...,"object":<nested>}}`),
+    /// bottoming out in a plain `uri` term.
+    ///
+    /// Each level opens two braces that are not closed until the level itself does (one for the
+    /// `{"type":"triple",...}` term object, one for its `"value"` object) — the trailing
+    /// `"}".repeat(depth * 2)` below closes exactly those, innermost first.
+    #[cfg(feature = "rdf-12")]
+    fn nested_triple_json(depth: usize) -> String {
+        let mut json = String::from(r#"{"head":{"vars":["x"]},"results":{"bindings":[{"x":"#);
+        for _ in 0..depth {
+            json.push_str(r#"{"type":"triple","value":{"subject":{"type":"uri","value":"http://e/s"},"predicate":{"type":"uri","value":"http://e/p"},"object":"#);
+        }
+        json.push_str(r#"{"type":"uri","value":"http://e/o"}"#);
+        json.push_str(&"}".repeat(depth * 2));
+        json.push_str("}]}}");
+        json
+    }
+
+    /// A chain of deeply nested RDF-1.2 triple terms must be rejected with a bounded syntax
+    /// error rather than crashing the process via unbounded (native-call) recursion.
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn deeply_nested_triple_terms_are_rejected_without_overflowing_the_stack() {
+        let json = nested_triple_json(5_000);
+
+        let output =
+            QueryResultsParser::from_format(QueryResultsFormat::Json).for_reader(json.as_bytes());
+        let ReaderQueryResultsParserOutput::Solutions(solutions) =
+            output.expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        // Draining the (bounded) solutions must never crash; the deeply nested term is expected
+        // to be cleanly rejected once the depth ceiling is hit.
+        let mut saw_err = false;
+        for result in solutions {
+            if result.is_err() {
+                saw_err = true;
+                break;
+            }
+        }
+        assert!(
+            saw_err,
+            "a chain this deep must be rejected, not silently accepted"
+        );
+    }
+
+    /// A chain nested one level past [`MAX_TRIPLE_TERM_DEPTH`] must fail with the documented,
+    /// bounded syntax error naming the limit — not any other error, and not a crash — pinning the
+    /// exact boundary rather than merely "some sufficiently long chain fails".
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn triple_term_nesting_one_past_the_limit_is_rejected_with_the_documented_error() {
+        let json = nested_triple_json(MAX_TRIPLE_TERM_DEPTH + 1);
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_reader(json.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        let err = solutions
+            .next()
+            .expect("one item")
+            .expect_err("nesting one past the limit must be rejected");
+        let message = err.to_string();
+        assert!(
+            message.contains(&MAX_TRIPLE_TERM_DEPTH.to_string()),
+            "the error must name the configured limit: {message}"
+        );
+    }
+
+    /// A nesting depth comfortably inside the ceiling must still parse and produce the expected
+    /// triple term (proving the cap does not reject reasonable RDF-1.2 documents).
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn reasonably_nested_triple_terms_still_parse() {
+        let json = nested_triple_json(10);
+
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_reader(json.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        let solution = solutions
+            .next()
+            .expect("one solution")
+            .expect("it must parse successfully");
+        assert_eq!(solution.len(), 1);
+    }
+
+    /// A chain of exactly [`MAX_TRIPLE_TERM_DEPTH`] levels — right at the boundary, not just
+    /// comfortably under it — must still parse, and the resulting value must be droppable without
+    /// crashing (the depth cap exists precisely to keep `oxixml-model`'s native `Drop`/`Clone`
+    /// glue for [`Term::Triple`] within a safe stack depth, so this is the property that matters).
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn triple_term_nesting_exactly_at_the_limit_parses_and_drops_cleanly() {
+        let json = nested_triple_json(MAX_TRIPLE_TERM_DEPTH);
+        let ReaderQueryResultsParserOutput::Solutions(mut solutions) =
+            QueryResultsParser::from_format(QueryResultsFormat::Json)
+                .for_reader(json.as_bytes())
+                .expect("the head must parse fine")
+        else {
+            panic!("expected solutions");
+        };
+        let solution = solutions
+            .next()
+            .expect("one solution")
+            .expect("nesting exactly at the limit must still parse");
+        assert_eq!(solution.len(), 1);
+        drop(solution);
     }
 }

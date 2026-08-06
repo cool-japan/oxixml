@@ -107,9 +107,12 @@
 //! # What this engine cannot check
 //!
 //! It has no schema, so `element(a, xs:string)` matches only a node that already carries that
-//! type annotation, `schema-element(N)` widens to no substitution group, and a *typed* function
-//! test checks arity alone. Everything else — every axis, every kind test, every operator, the
-//! whole type syntax, and document order — is exact.
+//! type annotation and `schema-element(N)` widens to no substitution group. A *typed* function
+//! test is exact against any item that declares a signature — an inline function, and a
+//! reference to a built-in whose signature the function library records — and falls back to
+//! comparing arity alone for the higher-order, resource and `math:` built-ins, which declare
+//! none. Everything else — every axis, every kind test, every operator, the whole type syntax,
+//! and document order — is exact.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -130,11 +133,15 @@ mod value;
 mod version;
 
 pub use api::{CompiledXPath, XPath};
+pub use builtins::supports_function;
 pub use context::{
-    ARRAY_NAMESPACE, DocumentResolver, DynamicContext, ERR_NAMESPACE, Focus, MAP_NAMESPACE,
-    MATH_NAMESPACE, StaticContext, TextRetrievalError, XSI_NAMESPACE, calling_focus,
+    ARRAY_NAMESPACE, DocumentResolver, DynamicContext, ERR_NAMESPACE, Focus, HostSignatures,
+    InvocationKind, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext, TextRetrievalError,
+    XSI_NAMESPACE, calling_focus, calling_invocation, invoked_through_function_item,
 };
 pub use error::{XPathError, XPathErrorCode, XPathResult};
+pub use eval::operators::MAX_RANGE;
+pub use eval::{CallGuard, DEFAULT_MAX_CALL_DEPTH, DEFAULT_STACK_SIZE, EvaluationLimits};
 pub use function::XpathFunction;
 pub use types::{ItemType, KindTest, NameTest, Occurrence, SequenceType, SingleType};
 pub use value::{XpathItem, XpathValue, atomic_string_value};

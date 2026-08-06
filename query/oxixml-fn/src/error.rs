@@ -126,6 +126,8 @@ error_codes! {
     Fons0004 => "FONS0004",
     /// `FONS0005` — base URI not defined in the static context.
     Fons0005 => "FONS0005",
+    /// `FOQM0006` — no suitable XQuery processor is available to `fn:load-xquery-module`.
+    Foqm0006 => "FOQM0006",
     /// `FORG0001` — invalid value for a cast or constructor.
     Forg0001 => "FORG0001",
     /// `FORG0002` — invalid argument to `fn:resolve-uri`.
@@ -168,17 +170,33 @@ error_codes! {
     Fout1190 => "FOUT1190",
     /// `FOUT1200` — the octets of a text resource cannot be decoded in the stated encoding.
     Fout1200 => "FOUT1200",
+    /// `FOXT0004` — the XSLT transformation `fn:transform` was asked for has been disabled.
+    Foxt0004 => "FOXT0004",
     /// `SERD0001` — the value cannot be serialized with the output method in force.
     Serd0001 => "SERD0001",
+    /// `SEPM0004` — `doctype-system`, or a `standalone` other than `omit`, was asked for while
+    /// the value being serialized is not a well-formed document: neither can be written without
+    /// exactly one element and no text of its own.
+    Sepm0004 => "SEPM0004",
+    /// `SEPM0009` — `omit-xml-declaration` is `yes` while `standalone` is not `omit`, or while
+    /// `doctype-system` is specified for a version other than `1.0`: the declaration those ask
+    /// for is the one being omitted.
+    Sepm0009 => "SEPM0009",
     /// `SEPM0016` — a serialization parameter has an invalid value.
     Sepm0016 => "SEPM0016",
     /// `SEPM0017` — a serialization parameter, or the element that carries it, is invalid.
     Sepm0017 => "SEPM0017",
+    /// `SEPM0018` — two entries of `use-character-maps` name the same character.
+    Sepm0018 => "SEPM0018",
     /// `SEPM0019` — a serialization parameter is specified more than once.
     Sepm0019 => "SEPM0019",
     /// `SENR0001` — the value being serialized contains an item no output method can write:
     /// an attribute or namespace node with no element to hang from, or a function item.
     Senr0001 => "SENR0001",
+    /// `SERE0006` — the result would contain a character the XML version being written cannot
+    /// represent: a C0 control other than tab, line feed and carriage return is outside XML
+    /// 1.0's `Char` production, and XML 1.1 admits it only as a character reference.
+    Sere0006 => "SERE0006",
     /// `SERE0020` — a number being written by the `json` output method is `NaN` or an infinity,
     /// neither of which JSON has a literal for.
     Sere0020 => "SERE0020",
@@ -190,6 +208,9 @@ error_codes! {
     Sere0022 => "SERE0022",
     /// `SERE0023` — the value cannot be serialized by the `json` output method.
     Sere0023 => "SERE0023",
+    /// `SESU0011` — the `normalization-form` parameter names a Unicode normalization form this
+    /// serializer does not support.
+    Sesu0011 => "SESU0011",
     /// `FOAY0001` — array index out of bounds.
     Foay0001 => "FOAY0001",
     /// `FOAY0002` — negative array length.
@@ -202,6 +223,9 @@ error_codes! {
     Xpty0117 => "XPTY0117",
     /// `XPDY0002` — the context item is absent.
     Xpdy0002 => "XPDY0002",
+    /// `XPDY0130` — an implementation-defined limit has been exceeded; here, a value or a tree
+    /// that nests deeper than a recursive walk over it can afford.
+    Xpdy0130 => "XPDY0130",
     /// `XPST0017` — the expanded name and arity do not match a known function.
     Xpst0017 => "XPST0017",
     /// `XQDY0074` — the name used in a computed constructor is not a valid lexical `QName`.

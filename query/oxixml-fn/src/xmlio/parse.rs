@@ -1,27 +1,53 @@
 //! [`fn:parse-xml`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) and
 //! [`fn:parse-xml-fragment`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml-fragment).
 //!
-//! `fn:parse-xml` is a thin wrapper over [`oxixml_infoset::Tree::parse_str_with`]. The fragment
-//! form needs more: an *external general parsed entity* may contain several top-level elements,
-//! text, comments and processing instructions, which is a shape the in-memory `Tree` builder
-//! rejects because it enforces the one-document-element rule. The fragment is therefore parsed
-//! inside a synthetic wrapper element and then *re-rooted* onto a document node by
-//! `FragmentStore`, a small [`XdmStore`] of its own.
+//! `fn:parse-xml` is [`oxixml_infoset::Tree::parse_str_with`] behind a small [`XdmStore`],
+//! `ParsedDocument`, that hides the tree's *document* URI: the result carries the static base URI
+//! of the call but was never retrieved from a URI of its own. The fragment form needs more: an
+//! *external general parsed entity* may contain several top-level elements, text, comments and
+//! processing instructions, which is a shape the in-memory `Tree` builder rejects because it
+//! enforces the one-document-element rule. The fragment is therefore parsed inside a synthetic
+//! wrapper element and then *re-rooted* onto a document node by `FragmentStore`, a store of its
+//! own.
+//!
+//! # External entities
+//!
+//! [F&O 3.1 §14.10.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) leaves it
+//! implementation-defined whether `fn:parse-xml` retrieves the external entities the text it is
+//! given declares. It does, but only where retrieval cannot reach anything the *caller* could not
+//! already read: the entity is looked for below the directory of the **static base URI**, and
+//! only when that base URI is a `file:` URI. A call with no static base URI, or with an
+//! `http:` one, retrieves nothing at all — an external entity reference then stays the
+//! `FODC0006` it has always been. Within that directory the retrieval is
+//! [`oxixml_infoset::FileEntityResolver`]'s, which refuses an absolute path, a `..` that climbs
+//! out, a host-bearing `file://` authority, every other scheme, and anything past
+//! [`oxixml_infoset::DEFAULT_MAX_ENTITY_BYTES`].
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 use oxixml_infoset::{
-    AtomicValue, DocumentOrderKey, ExpandedName, NodeId, NodeKind, NodeRef, ParseOptions, Sequence,
-    Tree, XdmError, XdmNode, XdmStore, next_tree_id,
+    AtomicValue, DocumentOrderKey, ExpandedName, FileEntityResolver, NodeId, NodeKind, NodeRef,
+    ParseOptions, Sequence, Tree, XdmError, XdmNode, XdmStore, next_tree_id,
 };
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// [`fn:parse-xml`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml): parses a string
 /// as a well-formed XML document and returns its document node.
 ///
+/// `base_uri` is the static base URI of the calling expression, which
+/// [F&O 3.1 §14.7.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) makes the *base*
+/// URI of the result — so that a relative URI written inside the parsed text resolves the way one
+/// written in the calling expression would. The result's `document-uri` property stays **absent**:
+/// the document was constructed from a string rather than retrieved from a URI.
+///
+/// An external entity the text declares is retrieved from the directory of the static base URI,
+/// and only from there — see the [module documentation](self#external-entities).
+///
 /// # Errors
 ///
-/// [`FnErrorCode::Fodc0006`] when the string is not a well-formed document, and
-/// [`FnErrorCode::Fodc0007`] when `base_uri` is not an absolute URI.
+/// [`FnErrorCode::Fodc0006`] when the string is not a well-formed document, an external entity
+/// it declares cannot be retrieved included, and [`FnErrorCode::Fodc0007`] when `base_uri` is not
+/// an absolute URI.
 ///
 /// # Examples
 ///
@@ -29,14 +55,20 @@ use std::sync::Arc;
 /// use oxixml_fn::xmlio::parse_xml;
 /// use oxixml_infoset::{NodeKind, XdmNode};
 ///
-/// let tree = parse_xml("<a><b>text</b></a>", None)?;
-/// assert_eq!(tree.root().node_kind(), NodeKind::Document);
-/// assert_eq!(tree.root().string_value(), "text");
+/// let document = parse_xml("<a><b>text</b></a>", None)?;
+/// assert_eq!(document.node_kind(), NodeKind::Document);
+/// assert_eq!(document.string_value(), "text");
 /// assert!(parse_xml("<a>", None).is_err());
+///
+/// // The base URI is the caller's; the document URI is absent.
+/// let document = parse_xml("<a/>", Some("http://example.com/query.xq"))?;
+/// assert_eq!(document.base_uri().as_deref(), Some("http://example.com/query.xq"));
+/// assert_eq!(document.document_uri(), None);
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
-pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<Tree> {
+pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<NodeRef> {
     let mut options = ParseOptions::default();
+    let mut entity_directory = None;
     if let Some(base_uri) = base_uri {
         if !crate::strings::uri::is_absolute_uri(base_uri) {
             return Err(FnError::new(
@@ -44,14 +76,95 @@ pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<Tree> {
                 format!("`{base_uri}` is not a valid absolute URI"),
             ));
         }
+        // The tree builder seeds the base URI of every node from the document URI, which is the
+        // only way to give the whole tree a base URI to resolve `xml:base` against; the store
+        // built around it then hides the document URI again.
         options = options.document_uri(base_uri);
+        entity_directory = entity_directory_of(base_uri);
     }
-    Tree::parse_str_with(xml, options).map_err(|error| {
+    let parsed = match entity_directory {
+        Some(directory) => {
+            let mut resolver = FileEntityResolver::new(directory);
+            Tree::parse_str_with_resolver(xml, options, &mut resolver)
+        }
+        None => Tree::parse_str_with(xml, options),
+    };
+    let tree = parsed.map_err(|error| {
         FnError::new(
             FnErrorCode::Fodc0006,
             format!("fn:parse-xml: {}", error.message()),
         )
-    })
+    })?;
+    Ok(ParsedDocument::wrap(&tree))
+}
+
+/// The directory that external entities declared inside the parsed text are looked for in: the
+/// one holding the document the static base URI names.
+///
+/// `None` — meaning nothing is retrieved — for every base URI that does not name a file on this
+/// machine: another scheme, a `file://host/…` authority naming another machine, or a URI whose
+/// path has no parent directory at all.
+fn entity_directory_of(base_uri: &str) -> Option<PathBuf> {
+    let (scheme, rest) = base_uri.split_once(':')?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    // A query or fragment is no part of the path.
+    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let path = match path.strip_prefix("//") {
+        // `file:///path` has an empty authority and means "this machine"; `file://host/path`
+        // names another one and is not read.
+        Some(authority_and_path) => {
+            if !authority_and_path.starts_with('/') {
+                return None;
+            }
+            authority_and_path
+        }
+        None => path,
+    };
+    let decoded = percent_decode(path);
+    // `file:///C:/dir/doc.xml` — the drive letter is preceded by the URI path's own separator,
+    // which is not part of the file-system path it denotes.
+    let decoded = match decoded.strip_prefix('/') {
+        Some(rest) if has_drive_prefix(rest) => rest.to_owned(),
+        _ => decoded,
+    };
+    Path::new(&decoded).parent().map(Path::to_path_buf)
+}
+
+/// Whether `path` opens with a `C:` drive specification.
+fn has_drive_prefix(path: &str) -> bool {
+    let mut characters = path.chars();
+    characters.next().is_some_and(|first| first.is_alphabetic())
+        && characters.next() == Some(':')
+        && matches!(characters.next(), Some('/') | Some('\\') | None)
+}
+
+/// Decodes the `%XX` escapes of a URI reference. A malformed escape is left alone rather than
+/// being an error: it is then just a character of the path.
+fn percent_decode(text: &str) -> String {
+    if !text.contains('%') {
+        return text.to_owned();
+    }
+    let bytes = text.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            let high = char::from(bytes[index + 1]).to_digit(16);
+            let low = char::from(bytes[index + 2]).to_digit(16);
+            if let (Some(high), Some(low)) = (high, low) {
+                if let Ok(byte) = u8::try_from(high * 16 + low) {
+                    decoded.push(byte);
+                    index += 3;
+                    continue;
+                }
+            }
+        }
+        decoded.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8(decoded).unwrap_or_else(|_| text.to_owned())
 }
 
 /// [`fn:parse-xml-fragment`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml-fragment):
@@ -145,12 +258,20 @@ fn without_text_declaration(fragment: &str) -> FnResult<&str> {
     };
     let end = rest.find("?>").ok_or_else(malformed)?;
     // The name of each pseudo-attribute is the last word before its `=`, which tolerates the
-    // whitespace XML allows on either side of the equals sign.
+    // whitespace XML allows on either side of the equals sign — the four characters of the `S`
+    // production and no others, so a name run together with the one before it by any other
+    // character is not the name the declaration needs.
     let body = &rest[..end];
     let segments: Vec<&str> = body.split('=').collect();
-    let mut pseudo_attributes = segments[..segments.len().saturating_sub(1)]
-        .iter()
-        .map(|segment| segment.split_whitespace().next_back().unwrap_or_default());
+    let mut pseudo_attributes =
+        segments[..segments.len().saturating_sub(1)]
+            .iter()
+            .map(|segment| {
+                segment
+                    .split([' ', '\t', '\r', '\n'])
+                    .rfind(|word| !word.is_empty())
+                    .unwrap_or_default()
+            });
     let mut next = pseudo_attributes.next();
     if next == Some("version") {
         next = pseudo_attributes.next();
@@ -164,6 +285,100 @@ fn without_text_declaration(fragment: &str) -> FnResult<&str> {
 /// The element name the fragment is wrapped in while it is parsed. It never appears in the
 /// result, because the wrapper's children are re-rooted onto a fresh document node.
 const WRAPPER: &str = "oxixml-parse-xml-fragment";
+
+/// A parsed document seen without its document URI.
+///
+/// [XDM 3.1 §6.1.2](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode) gives a document node
+/// two independent URI properties: `base-uri`, which relative URIs inside the document resolve
+/// against, and `document-uri`, which is the URI the document was *retrieved* from and which
+/// `fn:doc($uri)` must round-trip. `fn:parse-xml` sets the first and leaves the second absent
+/// (QT3 `parse-xml-007` and `parse-xml-011` pin the pair), but the tree builder has a single
+/// document URI that seeds both. This store is that tree with one accessor overridden, so no node
+/// is copied and every other property — including document order, on which node identity and the
+/// `is` operator rest — is the parsed tree's own.
+#[derive(Debug)]
+struct ParsedDocument {
+    tree: Arc<dyn XdmStore>,
+}
+
+impl ParsedDocument {
+    /// The root of `tree`, seen through a store that reports no document URI.
+    fn wrap(tree: &Tree) -> NodeRef {
+        let root = tree.root();
+        let store = Self {
+            tree: Arc::clone(root.store()),
+        };
+        NodeRef::new(Arc::new(store), root.id())
+    }
+}
+
+impl XdmStore for ParsedDocument {
+    fn node_kind(&self, node: NodeId) -> NodeKind {
+        self.tree.node_kind(node)
+    }
+
+    fn node_name(&self, node: NodeId) -> Option<ExpandedName> {
+        self.tree.node_name(node)
+    }
+
+    fn string_value(&self, node: NodeId) -> String {
+        self.tree.string_value(node)
+    }
+
+    fn typed_value(&self, node: NodeId) -> Result<Sequence, XdmError> {
+        self.tree.typed_value(node)
+    }
+
+    fn type_name(&self, node: NodeId) -> Option<ExpandedName> {
+        self.tree.type_name(node)
+    }
+
+    fn nilled(&self, node: NodeId) -> Option<bool> {
+        self.tree.nilled(node)
+    }
+
+    fn parent(&self, node: NodeId) -> Option<NodeId> {
+        self.tree.parent(node)
+    }
+
+    fn children(&self, node: NodeId) -> Vec<NodeId> {
+        self.tree.children(node)
+    }
+
+    fn attributes(&self, node: NodeId) -> Vec<NodeId> {
+        self.tree.attributes(node)
+    }
+
+    fn namespaces(&self, node: NodeId) -> Vec<NodeId> {
+        self.tree.namespaces(node)
+    }
+
+    fn base_uri(&self, node: NodeId) -> Option<String> {
+        self.tree.base_uri(node)
+    }
+
+    fn document_uri(&self, _node: NodeId) -> Option<String> {
+        // The whole point of the wrapper: fn:parse-xml builds a document, it does not retrieve
+        // one, so the document-uri property is absent however the base URI was seeded.
+        None
+    }
+
+    fn document_order_key(&self, node: NodeId) -> DocumentOrderKey {
+        self.tree.document_order_key(node)
+    }
+
+    fn is_id(&self, node: NodeId) -> bool {
+        self.tree.is_id(node)
+    }
+
+    fn is_idref(&self, node: NodeId) -> bool {
+        self.tree.is_idref(node)
+    }
+
+    fn root(&self, node: NodeId) -> NodeId {
+        self.tree.root(node)
+    }
+}
 
 /// One node of a re-rooted fragment. Every property is computed once, at construction time, so
 /// that the store's accessors are plain lookups.
@@ -433,15 +648,29 @@ mod tests {
                 .len(),
             2
         );
+        // XML separates the parts of a declaration with the `S` production and nothing else, so a
+        // no-break space between them does not make two pseudo-attributes out of one.
+        assert!(
+            parse_xml_fragment("<?xml version='1.0'\u{a0}encoding='utf-8'?><a/>", None).is_err(),
+            "only XML white space separates the parts of a text declaration"
+        );
         Ok(())
     }
 
     #[test]
     fn parse_xml_returns_a_document_node() -> FnResult<()> {
-        let tree = parse_xml("<a><b>text</b></a>", None)?;
-        assert_eq!(tree.root().node_kind(), NodeKind::Document);
-        assert_eq!(tree.root().string_value(), "text");
-        assert!(tree.document_element().is_some());
+        let document = parse_xml("<a><b>text</b></a>", None)?;
+        assert_eq!(document.node_kind(), NodeKind::Document);
+        assert_eq!(document.string_value(), "text");
+        assert_eq!(document.parent(), None);
+        let children = document.children();
+        let [element] = children.as_slice() else {
+            return Err(FnError::new(
+                FnErrorCode::Fodc0006,
+                "a document has one document element",
+            ));
+        };
+        assert_eq!(element.node_kind(), NodeKind::Element);
         Ok(())
     }
 
@@ -459,8 +688,71 @@ mod tests {
                 .expect_err("not absolute")
                 .is(FnErrorCode::Fodc0007)
         );
-        let tree = parse_xml("<a/>", Some("http://example.com/doc.xml"))?;
-        assert_eq!(tree.document_uri(), Some("http://example.com/doc.xml"));
+        let document = parse_xml("<a/>", Some("http://example.com/doc.xml"))?;
+        assert_eq!(
+            document.base_uri().as_deref(),
+            Some("http://example.com/doc.xml")
+        );
+        Ok(())
+    }
+
+    /// F&O 3.1 §14.7.1 gives the result the static base URI of the call and leaves its
+    /// `document-uri` absent — the two properties the QT3 pair `parse-xml-007` (`base-uri(…) eq
+    /// static-base-uri()`) and `parse-xml-011` (`document-uri(…)` is empty) pin against each
+    /// other, so that neither can be satisfied by dropping the other.
+    #[test]
+    fn parse_xml_has_a_base_uri_but_no_document_uri() -> FnResult<()> {
+        let document = parse_xml("<a>foo</a>", Some("http://example.com/query.xq"))?;
+        assert_eq!(
+            document.base_uri().as_deref(),
+            Some("http://example.com/query.xq"),
+            "the base URI is the static base URI of the call"
+        );
+        assert_eq!(
+            document.document_uri(),
+            None,
+            "the document was built from a string, not retrieved from a URI"
+        );
+        // Every node of the result agrees, and navigation stays inside the wrapper.
+        let children = document.children();
+        let [element] = children.as_slice() else {
+            return Err(FnError::new(
+                FnErrorCode::Fodc0006,
+                "a document has one document element",
+            ));
+        };
+        assert_eq!(
+            element.base_uri().as_deref(),
+            Some("http://example.com/query.xq")
+        );
+        assert_eq!(element.document_uri(), None);
+        assert_eq!(element.root(), document);
+        assert_eq!(element.parent().as_ref(), Some(&document));
+
+        // The document-uri stays absent when there is no base URI to seed it with either.
+        assert_eq!(parse_xml("<a/>", None)?.document_uri(), None);
+        Ok(())
+    }
+
+    /// An `xml:base` inside the parsed text resolves against the static base URI, which is what
+    /// the base URI has to be seeded through the tree for.
+    #[test]
+    fn parse_xml_resolves_xml_base_against_the_static_base_uri() -> FnResult<()> {
+        let document = parse_xml(
+            r#"<a xml:base="sub/"><b/></a>"#,
+            Some("http://example.com/here/query.xq"),
+        )?;
+        let children = document.children();
+        let [element] = children.as_slice() else {
+            return Err(FnError::new(
+                FnErrorCode::Fodc0006,
+                "a document has one document element",
+            ));
+        };
+        assert_eq!(
+            element.base_uri().as_deref(),
+            Some("http://example.com/here/sub/")
+        );
         Ok(())
     }
 
@@ -543,5 +835,81 @@ mod tests {
                 .any(|node| node.string_value() == "urn:p")
         );
         Ok(())
+    }
+
+    /// F&O 3.1 §14.10.1 leaves external-entity retrieval implementation-defined, and this
+    /// implementation retrieves — from the directory of the static base URI, and only when that
+    /// base URI names a file (QT3 `fn/parse-xml/parse-xml-010`, whose document declares
+    /// `<!ENTITY foo SYSTEM 'parse-xml/foo.entity'>` and expects `<a><bar>baz</bar></a>`).
+    ///
+    /// Both directions are pinned here: with a `file:` base URI the entity contributes its
+    /// nodes, and without one the same document is `FODC0006`, so no caller acquires the ability
+    /// to read a file by accident.
+    #[test]
+    fn an_external_entity_is_retrieved_beside_the_static_base_uri()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let directory = std::env::temp_dir().join(format!(
+            "oxixml-fn-parse-xml-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let entities = directory.join("parse-xml");
+        std::fs::create_dir_all(&entities)?;
+        std::fs::write(entities.join("foo.entity"), "<bar>baz</bar>")?;
+
+        // The case's document, verbatim.
+        let document = concat!(
+            "<!DOCTYPE a [<!ELEMENT a (#PCDATA)>",
+            "<!ENTITY foo SYSTEM 'parse-xml/foo.entity'>]><a>&foo;</a>"
+        );
+        let base_uri = format!("file://{}/parse-xml.xml", directory.display());
+        let parsed = parse_xml(document, Some(&base_uri));
+        let outcome = parsed.map(|node| {
+            crate::xmlio::serialize(
+                &Sequence::from(node),
+                &crate::xmlio::SerializationParameters::default(),
+            )
+        });
+        std::fs::remove_dir_all(&directory).ok();
+        assert_eq!(outcome??, "<a><bar>baz</bar></a>");
+
+        // No static base URI, and a base URI in another scheme, retrieve nothing at all.
+        for base in [None, Some("http://example.com/query.xq")] {
+            let error = parse_xml(document, base).expect_err("no entity may be retrieved");
+            assert!(error.is(FnErrorCode::Fodc0006), "{base:?} gave {error}");
+        }
+        Ok(())
+    }
+
+    /// The entity directory is the *parent* of the file the static base URI names, and only a
+    /// `file:` URI naming this machine has one.
+    #[test]
+    fn only_a_local_file_base_uri_names_an_entity_directory() {
+        assert_eq!(
+            entity_directory_of("file:///suite/fn/parse-xml.xml"),
+            Some(PathBuf::from("/suite/fn"))
+        );
+        // A percent escape in the path is decoded, and `file:/…` is the same as `file:///…`.
+        assert_eq!(
+            entity_directory_of("file:///suite/my%20tests/parse-xml.xml"),
+            Some(PathBuf::from("/suite/my tests"))
+        );
+        assert_eq!(
+            entity_directory_of("file:/suite/fn/parse-xml.xml"),
+            Some(PathBuf::from("/suite/fn"))
+        );
+        // A query or fragment is not part of the path.
+        assert_eq!(
+            entity_directory_of("file:///suite/fn/parse-xml.xml?v=1#top"),
+            Some(PathBuf::from("/suite/fn"))
+        );
+        for elsewhere in [
+            "http://example.com/query.xq",
+            "https://example.com/query.xq",
+            "urn:example:query",
+            "file://elsewhere/suite/fn/parse-xml.xml",
+        ] {
+            assert_eq!(entity_directory_of(elsewhere), None, "{elsewhere}");
+        }
     }
 }

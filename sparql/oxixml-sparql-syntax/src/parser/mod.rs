@@ -437,4 +437,25 @@ impl<'a> Parser<'a> {
     pub(crate) fn leave_recursion(&mut self) {
         self.depth = self.depth.saturating_sub(1);
     }
+
+    /// Leaves `n` nested productions entered through [`Parser::enter_recursion`].
+    ///
+    /// Used by the flat-chain productions (`conditional_or_expression`, `path_sequence`,
+    /// the `UNION` loop, …): a chain of `n + 1` operator-joined elements is folded into a
+    /// left-deep tree `n` levels deep, and every fold level is charged with one
+    /// [`Parser::enter_recursion`] call *before* the operand that grows the tree by that level is
+    /// parsed — never after the whole chain has already been built — so an over-long chain is
+    /// rejected before the oversized tree it would have produced is ever constructed (that tree's
+    /// `Drop`/`Display`/`fmt_sse` are just as natively recursive as this parser's own call stack,
+    /// so a value that is never built is never dropped either). Charging one unit per fold before
+    /// parsing the next operand, rather than checking the total once after collecting every
+    /// operand, also keeps the guard compositional: while a chain's charge is still live, an
+    /// operand that is itself a long chain (or genuinely nested) is checked against the combined
+    /// depth, not against a freshly reset counter.
+    ///
+    /// All `n` charges are released together once the whole chain is folded, so a chain's own
+    /// depth never leaks into whatever the caller parses next.
+    pub(crate) fn leave_recursion_by(&mut self, n: u32) {
+        self.depth = self.depth.saturating_sub(n);
+    }
 }

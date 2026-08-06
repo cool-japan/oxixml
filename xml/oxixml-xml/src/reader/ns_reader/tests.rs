@@ -1,5 +1,6 @@
 //! Tests for the namespace-aware [`NsReader`](crate::reader::NsReader).
 
+use crate::XmlVersion;
 use crate::errors::Error;
 use crate::events::Event;
 use crate::name::{Namespace, NamespaceError, PrefixDeclaration, QName, ResolveResult};
@@ -277,6 +278,104 @@ fn document_deeper_than_default_limit_errors_cleanly() {
             Err(other) => panic!("expected a namespace error, got {other:?}"),
         }
     }
+}
+
+/// A namespace declaration is an attribute, and the namespace name it binds is the attribute's
+/// *normalized* value: [Namespaces in XML §3] takes the namespace name from "the attribute
+/// value", which [XML §3.3.3] normalizes before any application sees it. Reading the same
+/// declaration two ways — through the resolver and through
+/// [`Attribute::normalized_value`](crate::events::attributes::Attribute::normalized_value) —
+/// must therefore give one answer, whatever escapes the author wrote.
+///
+/// The two rules of the algorithm pull in opposite directions and both have to be honoured: a
+/// *white space character* becomes a space, while a *character reference* contributes the
+/// character it names — so a literal line break in the declaration is a space, and `&#x0A;` is
+/// still a line break.
+///
+/// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#ns-decl
+/// [XML §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
+#[test]
+fn a_binding_uses_the_normalized_attribute_value() -> TestResult {
+    for (document, expected) in [
+        (r#"<r xmlns:p="urn:a&#x0A;b"><p:e/></r>"#, "urn:a\nb"),
+        (r#"<r xmlns:p="urn:a&#9;b"><p:e/></r>"#, "urn:a\tb"),
+        ("<r xmlns:p=\"urn:a\r\nb\"><p:e/></r>", "urn:a b"),
+        ("<r xmlns:p=\"urn:a\tb\"><p:e/></r>", "urn:a b"),
+        (r#"<r xmlns:p="urn:a&amp;b"><p:e/></r>"#, "urn:a&b"),
+        (r#"<r xmlns:p="urn:plain"><p:e/></r>"#, "urn:plain"),
+    ] {
+        let mut reader = NsReader::from_str(document);
+        let root = match expect_start(&mut reader) {
+            Event::Start(e) => e,
+            other => panic!("unexpected {:?}", other),
+        };
+        // The declaration read as an ordinary attribute.
+        let declared = root
+            .attributes()
+            .next()
+            .expect("the declaration")
+            .expect("a well-formed attribute")
+            .normalized_value(XmlVersion::Implicit1_0)
+            .expect("a normalizable value")
+            .into_owned();
+        assert_eq!(declared, expected, "in `{document}`");
+
+        // The same declaration read through the prefix it binds.
+        match reader.read_resolved_event()? {
+            (ResolveResult::Bound(namespace), Event::Empty(_)) => {
+                assert_eq!(
+                    std::str::from_utf8(namespace.into_inner()).expect("utf-8"),
+                    declared,
+                    "in `{document}`",
+                );
+            }
+            other => panic!("unexpected {:?}", other),
+        }
+    }
+    Ok(())
+}
+
+/// A declaration naming an entity that only the document declares is bound as it stands.
+///
+/// The resolver knows the five entities the specification predefines and nothing else, so it
+/// cannot finish normalizing such a value — and it does not guess: the raw text is bound, and
+/// the well-formedness check, which does hold the internal subset, resolves the reference when
+/// it compares expanded attribute names. That is what keeps two spellings of one namespace name
+/// from admitting two attributes of the same expanded name, which
+/// [Namespaces in XML §5.3](https://www.w3.org/TR/xml-names11/#uniqAttrs) forbids.
+#[test]
+fn a_declaration_using_a_document_entity_is_left_to_the_reader() -> TestResult {
+    let mut reader = NsReader::from_str(
+        r#"<!DOCTYPE r [<!ENTITY tilde "~">]><r xmlns:p="urn:a&tilde;b"><p:e/></r>"#,
+    );
+    loop {
+        match reader.read_resolved_event()? {
+            (ResolveResult::Bound(namespace), Event::Empty(_)) => {
+                assert_eq!(namespace, Namespace(b"urn:a&tilde;b"));
+                break;
+            }
+            (_, Event::Eof) => panic!("the prefixed element was never reached"),
+            _ => {}
+        }
+    }
+
+    // Two spellings of one namespace name still collide where it counts.
+    let mut checking = NsReader::from_str(
+        r#"<!DOCTYPE foo [<!ENTITY tilde "~">]><foo xmlns:a="urn:~w" xmlns:b="urn:&tilde;w"><bar a:attr="1" b:attr="2"/></foo>"#,
+    );
+    checking.config_mut().check_well_formedness = true;
+    let failure = loop {
+        match checking.read_resolved_event() {
+            Ok((_, Event::Eof)) => panic!("the duplicate expanded name went undetected"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        failure.to_string().contains("more than once"),
+        "unexpected error: {failure}"
+    );
+    Ok(())
 }
 
 /// Raising [`Config::max_element_depth`](crate::reader::Config::max_element_depth)

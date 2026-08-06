@@ -26,6 +26,19 @@ const CANONICAL_PREFIX: &str = "c14n";
 /// The identifier prefix of the temporary issuers created in step 5.2.2.
 const TEMPORARY_PREFIX: &str = "b";
 
+/// The maximum [`Normalizer::hash_n_degree_quads`] recursion depth any *bounded* [`WorkBudget`]
+/// (crate::WorkBudget) (anything less than [`WorkBudget::unlimited`](crate::WorkBudget::unlimited))
+/// ever lets that recursion reach. See that method's doc comment for the full reasoning; in short,
+/// a call at this depth or shallower charges its usual one work unit, exactly as before this
+/// engine tracked depth at all, while a call any deeper charges the caller's entire remaining
+/// budget in one shot, guaranteeing rejection regardless of how large the configured budget is.
+/// This number matches this workspace's usual structural-nesting ceiling (element/DOM trees, DER
+/// structures, and RDF/HTML/SVG document nesting all use the same 256) — chosen because it
+/// comfortably covers every legitimate case this crate has measured (see
+/// [`DEFAULT_WORK_BUDGET`](crate::DEFAULT_WORK_BUDGET)'s doc comment) while still being a depth any
+/// thread's native call stack survives many times over.
+const SAFE_RECURSION_DEPTH: usize = 256;
+
 /// Canonicalizes `quads` with the given options, returning the full [`CanonicalizationResult`].
 ///
 /// `quads` must already be duplicate-free — an RDF dataset is a *set* of quads.
@@ -153,6 +166,7 @@ impl Normalizer {
                     &canonical_issuer,
                     identifier,
                     &temporary_issuer,
+                    1,
                 )?);
             }
             // Step 5.3: code point ordered by hash; ties keep the step 5.2 order.
@@ -240,15 +254,41 @@ impl Normalizer {
     /// [Hash N-Degree Quads](https://www.w3.org/TR/rdf-canon/#hash-nd-quads).
     ///
     /// Returns the issuer that resulted from exploring the shortest gossip path together with the
-    /// N-degree hash of `identifier`.
+    /// N-degree hash of `identifier`. `depth` is this call's own nesting depth: the top-level
+    /// caller in [`Self::run`] passes `1`, and the recursive call in step 5.4.5.1 below passes its
+    /// caller's `depth + 1`.
+    ///
+    /// A call charges one work unit as long as `depth` is no greater than
+    /// [`SAFE_RECURSION_DEPTH`]; a call any deeper charges the *entire remaining budget*, which
+    /// guarantees rejection under any bounded [`WorkBudget`](crate::WorkBudget) no matter its
+    /// magnitude. A flat one-unit charge at every depth (this engine's original behavior) bounds
+    /// only the *combinatorial* cost of the gossip-path search — the permutation charge in step
+    /// 5.4 below already does that — but says nothing about how deep this function's own
+    /// recursion at step 5.4.5.1 may go natively: a *chain*-shaped dataset (each blank node
+    /// related to only the next one, so no permutation ever grows past a handful of choices, and
+    /// the permutation charge never fires) drives native recursion depth directly with the length
+    /// of the chain, and a long enough chain overflows the stack — aborting the process — long
+    /// before a flat charge could ever catch up with any budget worth shipping as a default. See
+    /// [`SAFE_RECURSION_DEPTH`] for why the cutoff is a hard one (charging the whole remaining
+    /// budget) rather than a charge that merely grows with depth: the latter still ties the exact
+    /// maximum native depth to the budget's own magnitude, so a caller raising the budget purely
+    /// for more *permutation* slack would, surprisingly, also permit deeper native recursion.
+    /// [`WorkBudget::unlimited`](crate::WorkBudget::unlimited) still can never be exceeded by any
+    /// charge, by the same saturating-addition argument as [`Self::charge`] — this is still the
+    /// *same* work-budget mechanism, not a second, independently-failable limit; it just charges a
+    /// different amount depending on depth.
     fn hash_n_degree_quads(
         &self,
         canonical_issuer: &IdentifierIssuer,
         identifier: &str,
         issuer: &IdentifierIssuer,
+        depth: usize,
     ) -> Result<(IdentifierIssuer, String)> {
-        // Every invocation of the recursion costs one work unit.
-        self.charge(1)?;
+        self.charge(if depth <= SAFE_RECURSION_DEPTH {
+            1
+        } else {
+            u64::MAX
+        })?;
         let mut issuer = issuer.clone();
 
         // Steps 1 to 3: relate hashes to the blank nodes reachable in one mention.
@@ -306,8 +346,12 @@ impl Normalizer {
                 // Step 5.4.5.
                 for related in recursion_list {
                     // Step 5.4.5.1.
-                    let (result_issuer, result_hash) =
-                        self.hash_n_degree_quads(canonical_issuer, &related, &issuer_copy)?;
+                    let (result_issuer, result_hash) = self.hash_n_degree_quads(
+                        canonical_issuer,
+                        &related,
+                        &issuer_copy,
+                        depth.saturating_add(1),
+                    )?;
                     // Step 5.4.5.2.
                     path.push_str("_:");
                     let issued = issuer_copy.issue(&related).to_owned();

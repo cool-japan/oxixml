@@ -59,6 +59,15 @@ pub enum SchematronError {
         /// The rule id at which the cycle was detected.
         id: String,
     },
+    /// `extends`/inline-`extends` nesting exceeded the depth guard.
+    ///
+    /// Unlike [`ExtendsCycle`](Self::ExtendsCycle), this does not mean a rule extends itself —
+    /// it means a chain of *distinct* rules nested deeper than the guard allows, which is
+    /// exactly as unsafe to leave unbounded as a cycle would be.
+    ExtendsDepth {
+        /// The depth guard that was exceeded.
+        limit: usize,
+    },
     /// An XPath expression embedded in the schema (a context, a test, a `let`, a `value-of`
     /// select, …) failed to compile.
     XPath {
@@ -103,6 +112,13 @@ impl fmt::Display for SchematronError {
             }
             Self::ExtendsCycle { id } => {
                 write!(f, "`extends` forms a cycle at rule `{id}`")
+            }
+            Self::ExtendsDepth { limit } => {
+                write!(
+                    f,
+                    "`extends` nests rules more than {limit} levels deep (this limit is not \
+                     configurable)"
+                )
             }
             Self::XPath { expression, source } => {
                 write!(f, "`{expression}` failed to compile: {source}")

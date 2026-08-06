@@ -23,6 +23,70 @@ pub(crate) struct Piece {
     pub(crate) matched: bool,
 }
 
+/// The string the `select` attribute of `xsl:analyze-string` supplies.
+///
+/// [XSLT 3.0 §15](https://www.w3.org/TR/xslt-30/#analyze-string) gives the attribute the
+/// required type `xs:string`, so the function conversion rules govern it rather than the
+/// string-value-of-a-sequence rule that governs `xsl:value-of`. A node is atomized to an untyped
+/// atomic and cast, which is the ordinary case; but a sequence of more than one item is a type
+/// error (`analyze-string-003` supplies `('red','green','blue')`), and so is an atomic value of
+/// a type the rules do not cast to `xs:string` (`analyze-string-001` supplies the integer `22`).
+///
+/// An empty sequence is treated as the zero-length string, which is what the cardinality of a
+/// stylesheet's own `select=""` amounts to and what every case in the suite that selects a
+/// missing node relies on.
+///
+/// # Errors
+///
+/// `XPTY0004`.
+fn coerce_to_string(value: &oxixml_xpath::XpathValue) -> XsltResult<String> {
+    let mut out: Option<String> = None;
+    for item in value.iter() {
+        if out.is_some() {
+            return Err(XsltError::dynamic(
+                "XPTY0004",
+                "the select attribute of xsl:analyze-string must supply a single string",
+            ));
+        }
+        let text = match item.as_atomic() {
+            // The function conversion rules cast an untyped atomic — which is what atomizing a
+            // node gives — and accept a string or a URI; nothing else reaches `xs:string`.
+            Some(atomic) if !castable_to_string(atomic) => {
+                return Err(XsltError::dynamic(
+                    "XPTY0004",
+                    format!(
+                        "the select attribute of xsl:analyze-string requires xs:string, not {}",
+                        atomic.atomic_type()
+                    ),
+                ));
+            }
+            _ => item.string_value()?,
+        };
+        out = Some(text);
+    }
+    Ok(out.unwrap_or_default())
+}
+
+/// Whether the function conversion rules turn `value` into an `xs:string`.
+fn castable_to_string(value: &oxixml_infoset::AtomicValue) -> bool {
+    use oxixml_infoset::AtomicType;
+    matches!(
+        value.atomic_type(),
+        AtomicType::UntypedAtomic
+            | AtomicType::AnyUri
+            | AtomicType::String
+            | AtomicType::NormalizedString
+            | AtomicType::Token
+            | AtomicType::Language
+            | AtomicType::Nmtoken
+            | AtomicType::Name
+            | AtomicType::Ncname
+            | AtomicType::Id
+            | AtomicType::Idref
+            | AtomicType::Entity
+    )
+}
+
 /// Splits `input` into alternating non-matching and matching pieces.
 ///
 /// A pattern that can match a zero-length string — `a*`, or even the empty pattern itself — is
@@ -100,7 +164,7 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<super::exec::Flow> {
-        let input = self.evaluate_string(select, context, "")?;
+        let input = coerce_to_string(&self.evaluate(select, context)?)?;
         let pattern = self.evaluate_avt(regex, context)?;
         let flags = self.evaluate_avt(flags, context)?;
         // XSLT 3.0 §15 gives `xsl:analyze-string` its own codes for a malformed `regex` and an

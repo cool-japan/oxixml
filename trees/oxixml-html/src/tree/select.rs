@@ -189,7 +189,14 @@ impl TreeBuilder<'_> {
         while let Some(id) = child {
             let next = self.document.next_sibling(id);
             if let Ok(clone) = self.document.clone_node(id, true) {
-                let _ = self.document.append_child(selectedcontent, clone);
+                let result = self.document.append_child(selectedcontent, clone);
+                debug_assert!(
+                    result.is_ok(),
+                    "`clone` is a deep clone just created above, so it is a brand-new node \
+                     distinct from every existing one -- it cannot equal `selectedcontent` or be \
+                     one of its ancestors, and an element's allowed children never depend on \
+                     which specific element it is: {result:?}"
+                );
             }
             child = next;
         }
@@ -201,7 +208,12 @@ impl TreeBuilder<'_> {
     /// "replace all with null", i.e. remove every child.
     fn clear_selectedcontent(&mut self, selectedcontent: NodeId) {
         while let Some(child) = self.document.first_child(selectedcontent) {
-            let _ = self.document.remove_child(selectedcontent, child);
+            let result = self.document.remove_child(selectedcontent, child);
+            debug_assert!(
+                result.is_ok(),
+                "`child` was just looked up as `selectedcontent`'s first child on the line \
+                 above, so it is a child of `selectedcontent` at this exact point: {result:?}"
+            );
         }
     }
 

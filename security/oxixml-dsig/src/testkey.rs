@@ -38,6 +38,35 @@ pub(crate) fn bytes(base64: &str) -> Vec<u8> {
     oxixml_text::base64::base64_decode(base64).expect("the pinned test key is valid base64")
 }
 
+/// Decodes a hexadecimal string, ignoring ASCII whitespace.
+///
+/// The published test vectors for ECDSA, DSA and RSASSA-PSS are all printed in
+/// hexadecimal, so they are transcribed that way rather than converted to
+/// base64, which would make them impossible to check against their source.
+pub(crate) fn hex(text: &str) -> Vec<u8> {
+    let digits: Vec<u32> = text
+        .chars()
+        .filter(|character| !character.is_ascii_whitespace())
+        .map(|character| {
+            character
+                .to_digit(16)
+                .expect("the transcribed vector is hexadecimal")
+        })
+        .collect();
+    assert!(
+        digits.len() % 2 == 0,
+        "a hexadecimal vector has an even number of digits"
+    );
+    digits
+        .chunks(2)
+        .map(|pair| {
+            let high = pair.first().copied().unwrap_or(0);
+            let low = pair.get(1).copied().unwrap_or(0);
+            u8::try_from((high << 4) | low).unwrap_or(0)
+        })
+        .collect()
+}
+
 /// `n` as a big integer.
 pub(crate) fn modulus() -> BigUint {
     BigUint::from_be_bytes(&bytes(MODULUS_BASE64))

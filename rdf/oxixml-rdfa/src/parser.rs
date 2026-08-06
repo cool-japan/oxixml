@@ -41,13 +41,34 @@ const DEFAULT_BASE: &str = "http://example.com/";
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
 #[must_use]
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct RdfaParser {
     base_iri: Option<Iri<String>>,
     host: HostLanguage,
+    max_depth: usize,
+}
+
+impl Default for RdfaParser {
+    fn default() -> Self {
+        Self {
+            base_iri: None,
+            host: HostLanguage::default(),
+            max_depth: Self::DEFAULT_MAX_DEPTH,
+        }
+    }
 }
 
 impl RdfaParser {
+    /// The default ceiling on how many elements deep [`for_document`](Self::for_document) (and
+    /// the parsing entry points built on it) walks the document tree, and — independently,
+    /// restarting the count at each one — how many elements deep it walks an
+    /// `rdf:XMLLiteral`/`rdf:HTML` literal's descendants.
+    ///
+    /// Extraction recurses with one native stack frame per level of document nesting, so an
+    /// unbounded document would otherwise turn an untrusted, modestly-sized input into a
+    /// process-aborting stack overflow. See [`with_max_depth`](Self::with_max_depth) to change it.
+    pub const DEFAULT_MAX_DEPTH: usize = 256;
+
     /// Builds a parser with no base IRI and the [`HostLanguage::Html5`] processing rules.
     #[inline]
     pub fn new() -> Self {
@@ -82,6 +103,27 @@ impl RdfaParser {
         self.host
     }
 
+    /// Sets how many elements deep extraction walks the document tree (and, independently, an
+    /// `rdf:XMLLiteral`/`rdf:HTML` literal's descendants) before giving up rather than recursing
+    /// further. Defaults to [`DEFAULT_MAX_DEPTH`](Self::DEFAULT_MAX_DEPTH).
+    ///
+    /// A document nested deeper than this fails extraction with [`RdfaSyntaxError`] instead of
+    /// being processed, so raise it only for a source you trust to also raise the process stack
+    /// size accordingly. The default assumes a normal process main-thread stack; conversely,
+    /// *lower* it when calling into this crate from a thread you know has a smaller one (a
+    /// worker pool with a small configured `stack_size`, for instance), since the default is not
+    /// calibrated for that.
+    pub const fn with_max_depth(mut self, max_depth: usize) -> Self {
+        self.max_depth = max_depth;
+        self
+    }
+
+    /// The nesting-depth limit this parser will enforce; see
+    /// [`with_max_depth`](Self::with_max_depth).
+    pub const fn max_depth(&self) -> usize {
+        self.max_depth
+    }
+
     fn base(&self) -> Iri<String> {
         self.base_iri
             .clone()
@@ -112,9 +154,12 @@ impl RdfaParser {
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
     /// ```
     pub fn for_document(&self, document: &Document) -> RdfaTriples {
-        RdfaTriples {
-            error: None,
-            inner: Processor::extract(document, self.host, self.base()).into_iter(),
+        match Processor::extract(document, self.host, self.base(), self.max_depth) {
+            Ok(triples) => RdfaTriples {
+                error: None,
+                inner: triples.into_iter(),
+            },
+            Err(error) => RdfaTriples::failed(error.into()),
         }
     }
 

@@ -11,6 +11,20 @@ use crate::names::{FALLBACK_LOCAL_NAME, INCLUDE_LOCAL_NAME, xinclude_local_name}
 use crate::options::XIncludeOptions;
 use crate::xpointer;
 
+/// The greatest depth of plain (non-`xi:include`) element nesting [`process_children`] will
+/// descend through before reporting [`XIncludeError::ElementNestingTooDeep`] instead of
+/// exhausting the native call stack.
+///
+/// `process_children` recurses once per level of *ordinary* element nesting on its way to
+/// finding an `xi:include`, entirely separate from [`XIncludeOptions::max_depth`], which bounds
+/// nested resource *acquisitions* rather than plain element nesting. Every document this crate
+/// actually reads from text is already bounded well below this by the XML reader's own element
+/// nesting cap, so this only guards a [`Document`](oxixml_dom::Document) assembled directly
+/// through its public tree-mutation API (`create_element`/`append_child`), which carries no
+/// depth limit of its own. Matches the workspace-wide ceiling for structural nesting of
+/// DOM-like trees.
+const MAX_ELEMENT_DEPTH: usize = 256;
+
 /// The identity of a currently-open inclusion, used for loop detection: the *include location*
 /// (the resolved, absolute IRI the resource was fetched from — or, for a self-reference, the
 /// including document's own base URI) together with the raw `xpointer` attribute value, exactly
@@ -89,11 +103,20 @@ fn process_document_tree(
         loader,
         options,
     };
-    process_children(doc, doc.root(), &ctx, loop_stack, depth)
+    // `element_depth` starts fresh at 0 for every freshly acquired document: it bounds how
+    // deep *this* call walks into *this* tree, entirely separate from `depth` above (which
+    // bounds the resource-acquisition chain across however many nested documents this ends up
+    // visiting).
+    process_children(doc, doc.root(), &ctx, loop_stack, depth, 0)
 }
 
 /// Walks the children of `parent` in document order, descending into ordinary elements and
 /// dispatching `xi:include`/`xi:fallback` elements found in the [`XINCLUDE_NAMESPACE`].
+///
+/// `element_depth` is how many plain elements this call is nested inside of within the current
+/// document tree, checked against [`MAX_ELEMENT_DEPTH`] before descending any further — separate
+/// from `depth`, which bounds the resource-acquisition chain (see
+/// [`XIncludeOptions::max_depth`]) rather than plain element nesting.
 ///
 /// [`XINCLUDE_NAMESPACE`]: crate::XINCLUDE_NAMESPACE
 fn process_children(
@@ -102,7 +125,11 @@ fn process_children(
     ctx: &DocCtx<'_>,
     loop_stack: &mut Vec<LoopKey>,
     depth: usize,
+    element_depth: usize,
 ) -> Result<(), XIncludeError> {
+    if element_depth > MAX_ELEMENT_DEPTH {
+        return Err(XIncludeError::ElementNestingTooDeep);
+    }
     let children: Vec<NodeId> = doc.children(parent).collect();
     for child in children {
         // A sibling's `xi:include`/`xi:fallback` handling may have already moved or removed
@@ -115,12 +142,14 @@ fn process_children(
         }
         let Some(local) = xinclude_local_name(doc, child) else {
             if doc.kind(child) == Some(NodeKind::Element) {
-                process_children(doc, child, ctx, loop_stack, depth)?;
+                process_children(doc, child, ctx, loop_stack, depth, element_depth + 1)?;
             }
             continue;
         };
         match local {
-            INCLUDE_LOCAL_NAME => handle_include(doc, parent, child, ctx, loop_stack, depth)?,
+            INCLUDE_LOCAL_NAME => {
+                handle_include(doc, parent, child, ctx, loop_stack, depth, element_depth)?
+            }
             FALLBACK_LOCAL_NAME => {
                 return Err(XIncludeError::FallbackOutsideInclude { at: child });
             }
@@ -137,6 +166,11 @@ fn process_children(
 
 /// Reads and validates one `xi:include` element's attributes, resolves its `href`, and dispatches
 /// to text or XML inclusion.
+///
+/// `element_depth` is [`process_children`]'s own, carried through unchanged: resolving this one
+/// `xi:include` costs no *further* plain-element nesting of the surrounding tree, but a failed
+/// resource may fall back to `xi:fallback` content still nested exactly this deep.
+#[allow(clippy::too_many_arguments)]
 fn handle_include(
     doc: &mut Document,
     parent: NodeId,
@@ -144,6 +178,7 @@ fn handle_include(
     ctx: &DocCtx<'_>,
     loop_stack: &mut Vec<LoopKey>,
     depth: usize,
+    element_depth: usize,
 ) -> Result<(), XIncludeError> {
     let href = doc
         .get_attribute(include_id, "href")
@@ -240,6 +275,7 @@ fn handle_include(
             ctx,
             loop_stack,
             depth,
+            element_depth,
         );
     }
 
@@ -269,6 +305,7 @@ fn handle_include(
         ctx,
         loop_stack,
         depth,
+        element_depth,
     );
     loop_stack.pop();
     result
@@ -360,10 +397,21 @@ fn handle_text_include(
     ctx: &DocCtx<'_>,
     loop_stack: &mut Vec<LoopKey>,
     depth: usize,
+    element_depth: usize,
 ) -> Result<(), XIncludeError> {
     let bytes = match ctx.loader.load(location.as_str(), accept, accept_language) {
         Ok(bytes) => bytes,
-        Err(_) => return use_fallback(doc, parent, include_id, ctx, loop_stack, depth),
+        Err(_) => {
+            return use_fallback(
+                doc,
+                parent,
+                include_id,
+                ctx,
+                loop_stack,
+                depth,
+                element_depth,
+            );
+        }
     };
 
     // XInclude 1.0 §4.3: a byte-order mark, when present, identifies the encoding outright;
@@ -374,7 +422,17 @@ fn handle_text_include(
             let encoding = match encoding_attr {
                 Some(label) => match Encoding::for_label(label) {
                     Some(encoding) => encoding,
-                    None => return use_fallback(doc, parent, include_id, ctx, loop_stack, depth),
+                    None => {
+                        return use_fallback(
+                            doc,
+                            parent,
+                            include_id,
+                            ctx,
+                            loop_stack,
+                            depth,
+                            element_depth,
+                        );
+                    }
                 },
                 None => Encoding::Utf8,
             };
@@ -388,10 +446,26 @@ fn handle_text_include(
         .decode_to_string(&bytes[skip..], &mut text, true)
         .is_err()
     {
-        return use_fallback(doc, parent, include_id, ctx, loop_stack, depth);
+        return use_fallback(
+            doc,
+            parent,
+            include_id,
+            ctx,
+            loop_stack,
+            depth,
+            element_depth,
+        );
     }
     if !text.chars().all(oxixml_dom::is_xml_char) {
-        return use_fallback(doc, parent, include_id, ctx, loop_stack, depth);
+        return use_fallback(
+            doc,
+            parent,
+            include_id,
+            ctx,
+            loop_stack,
+            depth,
+            element_depth,
+        );
     }
 
     let text_node = doc.create_text_node(text)?;
@@ -425,6 +499,7 @@ fn handle_xml_include(
     ctx: &DocCtx<'_>,
     loop_stack: &mut Vec<LoopKey>,
     depth: usize,
+    element_depth: usize,
 ) -> Result<(), XIncludeError> {
     if depth + 1 > ctx.options.max_depth() {
         return Err(XIncludeError::MaxDepthExceeded);
@@ -437,7 +512,15 @@ fn handle_xml_include(
         };
         let is_element = |&n: &NodeId| ctx.self_snapshot.kind(n) == Some(NodeKind::Element);
         let Some(selected) = selected.filter(is_element) else {
-            return use_fallback(doc, parent, include_id, ctx, loop_stack, depth);
+            return use_fallback(
+                doc,
+                parent,
+                include_id,
+                ctx,
+                loop_stack,
+                depth,
+                element_depth,
+            );
         };
         let mut extracted = Document::new();
         let imported = extracted.import_node(ctx.self_snapshot, selected, true)?;
@@ -464,7 +547,17 @@ fn handle_xml_include(
                     });
                 }
             },
-            Err(_) => return use_fallback(doc, parent, include_id, ctx, loop_stack, depth),
+            Err(_) => {
+                return use_fallback(
+                    doc,
+                    parent,
+                    include_id,
+                    ctx,
+                    loop_stack,
+                    depth,
+                    element_depth,
+                );
+            }
         };
         process_document_tree(
             &mut parsed,
@@ -482,10 +575,26 @@ fn handle_xml_include(
     };
 
     let Some(target) = target else {
-        return use_fallback(doc, parent, include_id, ctx, loop_stack, depth);
+        return use_fallback(
+            doc,
+            parent,
+            include_id,
+            ctx,
+            loop_stack,
+            depth,
+            element_depth,
+        );
     };
     if acquired.kind(target) != Some(NodeKind::Element) {
-        return use_fallback(doc, parent, include_id, ctx, loop_stack, depth);
+        return use_fallback(
+            doc,
+            parent,
+            include_id,
+            ctx,
+            loop_stack,
+            depth,
+            element_depth,
+        );
     }
 
     // Fixup compares the item's own (acquired) effective base/language to the ones in effect at
@@ -519,6 +628,7 @@ fn use_fallback(
     ctx: &DocCtx<'_>,
     loop_stack: &mut Vec<LoopKey>,
     depth: usize,
+    element_depth: usize,
 ) -> Result<(), XIncludeError> {
     let fallback_children: Vec<NodeId> = doc
         .children(include_id)
@@ -532,7 +642,10 @@ fn use_fallback(
     }
     let fallback = fallback_children[0];
 
-    process_children(doc, fallback, ctx, loop_stack, depth)?;
+    // `xi:fallback` content sits exactly as deep in `doc` as the `xi:include` it replaces, so
+    // this continues from the caller's own `element_depth` rather than resetting to 0 — a chain
+    // of `xi:include`/`xi:fallback` nested inside one another must still be bounded overall.
+    process_children(doc, fallback, ctx, loop_stack, depth, element_depth)?;
 
     let moved: Vec<NodeId> = doc.children(fallback).collect();
     for child in moved {

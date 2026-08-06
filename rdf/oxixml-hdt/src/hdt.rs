@@ -64,7 +64,9 @@ impl Hdt {
     /// # Errors
     ///
     /// Returns an [`HdtError`] if the file does not start with the `$HDT` cookie, any section's
-    /// checksum fails to verify, or the file is structurally malformed or truncated.
+    /// checksum fails to verify, the file is structurally malformed or truncated, or a section
+    /// declares a `format` this crate does not implement (e.g. the alternative `triplesList` or
+    /// `dictionaryPlain` encodings some other HDT tools emit).
     pub fn from_bytes(data: &[u8]) -> Result<Self> {
         let mut pos = 0;
         let global = ControlInformation::read(data, &mut pos, SECTION)?;
@@ -72,6 +74,12 @@ impl Hdt {
             return Err(HdtError::UnexpectedControlType {
                 section: SECTION,
                 found: global.control_type.map_or(0, |type_| type_ as u8),
+            });
+        }
+        if !global.format_matches(GLOBAL_FORMAT) {
+            return Err(HdtError::UnsupportedFormat {
+                section: SECTION,
+                found: global.format.clone(),
             });
         }
         let header = Header::read(data, &mut pos)?;
@@ -230,5 +238,51 @@ mod tests {
     fn from_bytes_rejects_garbage() {
         let error = Hdt::from_bytes(b"not an hdt file at all").expect_err("expected an error");
         assert!(matches!(error, HdtError::InvalidCookie { .. }));
+    }
+
+    /// A file whose global `ControlInformation` declares a `format` this crate does not
+    /// recognize must be rejected with a clear [`HdtError::UnsupportedFormat`] naming the
+    /// offending value, rather than being accepted and later misread by the header/dictionary/
+    /// triples decoders (which assume the declared format).
+    #[test]
+    fn from_bytes_rejects_an_unrecognized_global_format() {
+        let mut buffer = Vec::new();
+        ControlInformation::new(
+            ControlInfoType::Global,
+            "<http://example.com/totally-not-hdt-v1>",
+        )
+        .write(&mut buffer);
+        let error = Hdt::from_bytes(&buffer).expect_err("expected an error");
+        assert!(matches!(
+            error,
+            HdtError::UnsupportedFormat {
+                section: SECTION,
+                ..
+            }
+        ));
+    }
+
+    /// The bracket-vs-bare-IRI leniency (see [`ControlInformation::format_matches`]) applies at
+    /// the global check too: a file is not rejected merely for spelling the format IRI without
+    /// its surrounding angle brackets.
+    #[test]
+    fn from_bytes_accepts_the_bare_global_format() -> Result<()> {
+        let mut bytes = Vec::new();
+        HdtWriter::new().write(&mut bytes, sample_triples())?;
+        // `GLOBAL_FORMAT` is written with angle brackets; replace it with the bare IRI (same
+        // length reasoning does not apply here, so re-serialize the global block from scratch).
+        let mut pos = 0;
+        let mut global = ControlInformation::read(&bytes, &mut pos, SECTION)?;
+        global.format = GLOBAL_FORMAT
+            .trim_start_matches('<')
+            .trim_end_matches('>')
+            .to_owned();
+        let mut rebuilt = Vec::new();
+        global.write(&mut rebuilt);
+        rebuilt.extend_from_slice(&bytes[pos..]);
+
+        let hdt = Hdt::from_bytes(&rebuilt)?;
+        assert_eq!(hdt.len(), sample_triples().len() as u64);
+        Ok(())
     }
 }

@@ -8,8 +8,52 @@
 use super::Context;
 use crate::compile::{ContextItemDecl, ContextItemUse};
 use crate::error::{XsltError, XsltResult};
-use oxixml_infoset::Sequence;
+use oxixml_infoset::{Item, Sequence};
 use oxixml_xpath::XpathValue;
+
+/// Applies the stylesheet's `xsl:global-context-item` declaration to the item the invocation
+/// supplied, returning the *global context item* — the focus every global variable and
+/// parameter is evaluated with.
+///
+/// [XSLT 3.0 §3.13](https://www.w3.org/TR/xslt-30/#global-context-item) reads the same way as
+/// the per-template declaration of §10.1.1, with its own codes: `use="required"` and nothing
+/// supplied is `XTDE3086`, an item outside `as` is `XTTE0590`, and `use="absent"` drops the
+/// item, so that a global variable reading `.` reports an absent focus rather than quietly
+/// seeing the source document.
+///
+/// # Errors
+///
+/// `XTDE3086` for a missing required global context item, `XTTE0590` for one of the wrong type.
+pub(crate) fn apply_global_context_item(
+    declaration: Option<&ContextItemDecl>,
+    supplied: Option<Item>,
+) -> XsltResult<Option<Item>> {
+    let Some(declaration) = declaration else {
+        return Ok(supplied);
+    };
+    if declaration.usage == ContextItemUse::Absent {
+        return Ok(None);
+    }
+    let Some(item) = supplied else {
+        if declaration.usage == ContextItemUse::Required {
+            return Err(XsltError::dynamic(
+                "XTDE3086",
+                "the stylesheet requires a global context item and the invocation supplied none",
+            ));
+        }
+        return Ok(None);
+    };
+    if let Some(required) = &declaration.as_type {
+        let value = XpathValue::from(Sequence::from(item.clone()));
+        if !required.matches(&value) {
+            return Err(XsltError::dynamic(
+                "XTTE0590",
+                "the global context item does not match the type xsl:global-context-item requires",
+            ));
+        }
+    }
+    Ok(Some(item))
+}
 
 /// Applies a template's `xsl:context-item` declaration to the context it is about to run in.
 ///

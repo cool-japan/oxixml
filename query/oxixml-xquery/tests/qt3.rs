@@ -947,9 +947,12 @@ fn evaluate_case(
     };
     // `fn:trace` writes to standard error by default, and the suite calls it hundreds of times.
     let fn_context = FnContext::new().with_trace_sink(Arc::new(CollectingTrace::new()));
+    // Suite queries recurse deeply on purpose, which is why the worker thread has room for it;
+    // the evaluator is told about that room rather than assuming an ordinary thread's 2 MiB.
     let mut context = DynamicQueryContext::new()
         .with_fn_context(fn_context)
         .with_collation(Arc::new(CaseBlindCollation))
+        .with_stack_size(WORKER_STACK)
         .with_document_resolver(Arc::clone(&documents) as Arc<dyn DocumentResolver>);
     for (name, format) in decimal_formats {
         context = context.with_decimal_format(name, format);

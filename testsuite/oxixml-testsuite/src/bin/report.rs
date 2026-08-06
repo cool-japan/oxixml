@@ -33,6 +33,17 @@ fn main() {
     let report = oxixml_testsuite::all_suites();
     print!("{report}");
 
+    // A skip is not a pass, and the table's single `Skipped` column cannot say whether a case was
+    // skipped because the suite declares a dependency this workspace does not implement or
+    // because the runner could not adjudicate it. The breakdown says which, so that the second
+    // kind — a verdict nobody knows — stays visible instead of being averaged away.
+    let skips = report.skip_breakdown();
+    if !skips.is_empty() {
+        println!("\nWhy cases were skipped");
+        println!("----------------------");
+        print!("{skips}");
+    }
+
     println!(
         "\n(discovered and ran in {:.2}s)",
         started.elapsed().as_secs_f64()

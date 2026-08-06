@@ -24,14 +24,17 @@ pub struct GYearMonth {
 }
 
 impl GYearMonth {
-    /// The largest representable `gYearMonth` value.
+    /// The largest `gYearMonth` the internal timeline encoding can hold.
+    ///
+    /// Its year lies past [`MAX_YEAR`](crate::MAX_YEAR), so it is a saturation sentinel
+    /// rather than a value any constructor or lexical form can produce.
     pub const MAX: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(170_141_183_460_469_216_800),
             timezone_offset: Some(TimezoneOffset::MAX),
         },
     };
-    /// The smallest representable `gYearMonth` value.
+    /// The smallest `gYearMonth` the internal timeline encoding can hold; see [`Self::MAX`].
     pub const MIN: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(-170_141_183_460_466_970_400),
@@ -136,11 +139,28 @@ impl TryFrom<DateTime> for GYearMonth {
 }
 
 /// Conversion according to [XPath cast rules](https://www.w3.org/TR/xpath-functions-31/#casting-to-datetimes).
+///
+/// `gYearMonth` always encodes its month using that month's *last* calendar day (see the
+/// type-level doc), so casting a `date` whose own day is earlier in the month moves the
+/// encoded instant forward within it. That re-derivation can leave the representable range —
+/// most plainly for the [`Date::MAX`]/[`Date::MIN`] sentinels, whose years lie past
+/// [`MAX_YEAR`](crate::MAX_YEAR). Rather than making this cast fallible (unlike this file's
+/// other `date`/`dateTime` casts, it mirrors an upstream API that returns `Self` directly), it
+/// saturates towards the end of the range the source lies at, keeping `date`'s exact timezone:
+/// the result still reports the correct [`year`](Self::year) and [`month`](Self::month).
 impl From<Date> for GYearMonth {
     #[inline]
     fn from(date: Date) -> Self {
-        Self::new(date.year(), date.month(), date.timezone_offset())
-            .expect("Casting from xsd:date to xsd:gYearMonth can't fail")
+        Self::new(date.year(), date.month(), date.timezone_offset()).unwrap_or(Self {
+            timestamp: Timestamp {
+                value: if date.year() < 0 {
+                    Self::MIN.timestamp.value
+                } else {
+                    Self::MAX.timestamp.value
+                },
+                timezone_offset: date.timezone_offset(),
+            },
+        })
     }
 }
 
@@ -178,14 +198,17 @@ pub struct GYear {
 }
 
 impl GYear {
-    /// The largest representable `gYear` value.
+    /// The largest `gYear` the internal timeline encoding can hold.
+    ///
+    /// Its year lies past [`MAX_YEAR`](crate::MAX_YEAR), so it is a saturation sentinel
+    /// rather than a value any constructor or lexical form can produce.
     pub const MAX: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(170_141_183_460_461_440_800),
             timezone_offset: Some(TimezoneOffset::MAX),
         },
     };
-    /// The smallest representable `gYear` value.
+    /// The smallest `gYear` the internal timeline encoding can hold; see [`Self::MAX`].
     pub const MIN: Self = Self {
         timestamp: Timestamp {
             value: Decimal::new_from_i128_unchecked(-170_141_183_460_461_700_000),

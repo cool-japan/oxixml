@@ -408,6 +408,128 @@ fn max_depth_guards_a_long_non_repeating_chain() {
     assert!(matches!(err, XIncludeError::MaxDepthExceeded));
 }
 
+/// Builds a hand-assembled [`Document`] — through its own public tree-mutation API, not through
+/// [`build::parse_str`] — nesting `depth` plain `<e>` elements around an `<xi:include>`.
+fn hand_built_deep_document(depth: usize) -> Document {
+    let mut doc = Document::new();
+    let root = doc.create_element("doc").expect("create the root element");
+    let doc_node = doc.root();
+    doc.append_child(doc_node, root)
+        .expect("append the root element to the document");
+    doc.set_attribute_ns(
+        root,
+        Some("http://www.w3.org/2000/xmlns/"),
+        "xmlns:xi",
+        "http://www.w3.org/2001/XInclude",
+    )
+    .expect("declare the xi prefix");
+
+    let mut cursor = root;
+    for _ in 0..depth {
+        let e = doc.create_element("e").expect("create a nested element");
+        doc.append_child(cursor, e)
+            .expect("append the nested element");
+        cursor = e;
+    }
+    let include = doc
+        .create_element_ns(Some("http://www.w3.org/2001/XInclude"), "xi:include")
+        .expect("create xi:include");
+    doc.append_child(cursor, include)
+        .expect("append xi:include at the bottom of the chain");
+    doc.set_attribute(include, "href", "part.xml")
+        .expect("set href");
+    doc
+}
+
+#[test]
+fn a_hand_built_document_nested_too_deeply_is_a_clean_error_not_a_stack_overflow() {
+    // `build::parse_str` bounds element nesting on its own, so this shape is unreachable by
+    // parsing hostile document *text* — but `Document::create_element`/`append_child` is a fully
+    // public API with no depth check of its own, so a caller assembling a `Document` directly
+    // (rather than parsing one) could otherwise still exhaust the native call stack here.
+    let mut doc = hand_built_deep_document(1000);
+    let loader = MapLoader::new().with_text("https://example.com/part.xml", "<p>ok</p>");
+    let err = process_document(&mut doc, "https://example.com/index.xml", &loader)
+        .expect_err("nesting this deep must be rejected");
+    assert!(
+        matches!(err, XIncludeError::ElementNestingTooDeep),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn a_hand_built_document_at_the_element_depth_cap_still_processes() {
+    // The guard must not reject a tree that lands exactly on the cap — only one deeper — and the
+    // resource must still be genuinely included, not merely fail to error. One shallower than
+    // the crash-triggering shape above: the root `<doc>` element itself is one level of nesting
+    // too, so 255 nested `<e>`s plus that root lands the `xi:include` exactly at the cap.
+    let mut doc = hand_built_deep_document(255);
+    let loader = MapLoader::new().with_text("https://example.com/part.xml", "<p>ok</p>");
+    process_document(&mut doc, "https://example.com/index.xml", &loader)
+        .expect("nesting exactly at the cap must still process");
+    let p = first_element_named(&doc, "p");
+    assert_eq!(doc.text_content(p).as_deref(), Some("ok"));
+}
+
+#[test]
+fn the_element_depth_cap_still_applies_inside_fallback_content_reached_from_deep_nesting() {
+    // `xi:fallback` content sits exactly as deep in the tree as the `xi:include` it replaces —
+    // the depth counter must carry through `use_fallback` rather than resetting to 0, or a
+    // failing resource plus deeply nested fallback content would silently bypass the guard.
+    // Nested close to the cap and then padded further *inside* the fallback: if the counter
+    // were wrongly reset, this would process without error; since it is not, it must still be
+    // rejected.
+    let mut doc = Document::new();
+    let root = doc.create_element("doc").expect("create the root element");
+    let doc_node = doc.root();
+    doc.append_child(doc_node, root)
+        .expect("append the root element to the document");
+    doc.set_attribute_ns(
+        root,
+        Some("http://www.w3.org/2000/xmlns/"),
+        "xmlns:xi",
+        "http://www.w3.org/2001/XInclude",
+    )
+    .expect("declare the xi prefix");
+
+    let mut cursor = root;
+    for _ in 0..250 {
+        let e = doc.create_element("e").expect("create a nested element");
+        doc.append_child(cursor, e)
+            .expect("append the nested element");
+        cursor = e;
+    }
+    let include = doc
+        .create_element_ns(Some("http://www.w3.org/2001/XInclude"), "xi:include")
+        .expect("create xi:include");
+    doc.append_child(cursor, include)
+        .expect("append xi:include near the bottom of the chain");
+    doc.set_attribute(include, "href", "missing.xml")
+        .expect("set href to an unreachable resource, forcing xi:fallback");
+    let fallback = doc
+        .create_element_ns(Some("http://www.w3.org/2001/XInclude"), "xi:fallback")
+        .expect("create xi:fallback");
+    doc.append_child(include, fallback)
+        .expect("append xi:fallback inside xi:include");
+
+    let mut fallback_cursor = fallback;
+    for _ in 0..50 {
+        let e = doc
+            .create_element("e")
+            .expect("create a nested fallback element");
+        doc.append_child(fallback_cursor, e)
+            .expect("append the nested fallback element");
+        fallback_cursor = e;
+    }
+
+    let err = process_document(&mut doc, "https://example.com/index.xml", &NullLoader)
+        .expect_err("the combined depth, reached only through xi:fallback, must be rejected");
+    assert!(
+        matches!(err, XIncludeError::ElementNestingTooDeep),
+        "{err:?}"
+    );
+}
+
 // ---------------------------------------------------------------------------------- fatal errors
 
 #[test]

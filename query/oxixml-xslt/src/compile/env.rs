@@ -13,6 +13,7 @@ use oxixml_qname::XML_NAMESPACE;
 use oxixml_xpath::{CompiledXPath, StaticContext, XPath, XPathVersion};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 /// The XSLT version a stylesheet declares.
@@ -133,7 +134,17 @@ pub struct StaticEnv {
     forwards_compatible: bool,
     /// The `xsl:function` declarations the stylesheet makes, discovered before anything is
     /// compiled so that a call can be resolved wherever it is written.
-    user_functions: Arc<Vec<(ExpandedName, usize)>>,
+    user_functions: Arc<Vec<crate::compile::FunctionSignature>>,
+    /// The static variables and parameters of the whole stylesheet, shared by every environment
+    /// derived from the one the compilation started with.
+    ///
+    /// A static variable is a property of the *package*, not of the element it happens to be
+    /// written on ([XSLT 3.0 §9.6](https://www.w3.org/TR/xslt-30/#static-params)), and it is
+    /// bound as the module tree is expanded — long before most environments that need to read it
+    /// exist. Sharing one cell rather than copying the table into each derived environment is
+    /// what lets a shadow attribute deep inside a template see a static parameter declared at
+    /// the top of an imported module.
+    statics: Rc<RefCell<super::statics::StaticBindings>>,
     context: RefCell<Option<Arc<StaticContext>>>,
 }
 
@@ -149,6 +160,7 @@ impl Clone for StaticEnv {
             expand_text: self.expand_text,
             forwards_compatible: self.forwards_compatible,
             user_functions: Arc::clone(&self.user_functions),
+            statics: Rc::clone(&self.statics),
             context: RefCell::new(self.context.borrow().clone()),
         }
     }
@@ -168,12 +180,68 @@ impl StaticEnv {
             expand_text: false,
             forwards_compatible: false,
             user_functions: Arc::new(Vec::new()),
+            statics: Rc::new(RefCell::new(super::statics::StaticBindings::default())),
             context: RefCell::new(None),
         }
     }
 
+    /// A fresh environment for a separately loaded stylesheet module.
+    ///
+    /// An imported or included module starts from its own namespaces, base URI and defaults;
+    /// nothing of the referring module's environment carries over except the table of static
+    /// variables, which [XSLT 3.0 §9.6](https://www.w3.org/TR/xslt-30/#static-params) makes a
+    /// property of the *package* rather than of one module — a static parameter declared in the
+    /// principal module is in scope in everything it imports afterwards, and a declaration in an
+    /// imported module has to be visible to the importing one for `XTSE3450` to be detectable at
+    /// all.
+    pub(crate) fn for_module(&self, version: XsltVersion) -> Self {
+        let mut env = Self::new(version);
+        env.statics = Rc::clone(&self.statics);
+        env
+    }
+
+    /// The static variables and parameters the whole stylesheet declares.
+    ///
+    /// Every environment derived from one shares the table, so a binding made while a module is
+    /// expanded is visible from every element compiled afterwards.
+    pub(crate) fn statics(&self) -> &Rc<RefCell<super::statics::StaticBindings>> {
+        &self.statics
+    }
+
+    /// Binds every static variable into `context`, so that an expression evaluated at compile
+    /// time can read them.
+    pub(crate) fn bind_statics(
+        &self,
+        mut context: oxixml_xpath::DynamicContext,
+    ) -> oxixml_xpath::DynamicContext {
+        for name in self.statics.borrow().names() {
+            let value = self.statics.borrow().value(&name);
+            if let Some(value) = value {
+                context = context.with_variable_name(name, value);
+            }
+        }
+        context
+    }
+
+    /// The value of `name` on `element`, with a shadow attribute — `_name="{$STATIC}"` — taking
+    /// the place of the attribute it names.
+    ///
+    /// # Errors
+    ///
+    /// Every static error expanding the shadow attribute raises.
+    pub(crate) fn shadowed_attribute(
+        &self,
+        element: &oxixml_infoset::NodeRef,
+        name: &str,
+    ) -> XsltResult<Option<String>> {
+        super::statics::shadowed_attribute(element, name, self)
+    }
+
     /// Publishes the stylesheet's `xsl:function` declarations, so that calls to them compile.
-    pub(crate) fn set_user_functions(&mut self, functions: Arc<Vec<(ExpandedName, usize)>>) {
+    pub(crate) fn set_user_functions(
+        &mut self,
+        functions: Arc<Vec<crate::compile::FunctionSignature>>,
+    ) {
         self.user_functions = functions;
         self.invalidate();
     }
@@ -276,6 +344,35 @@ impl StaticEnv {
         }
     }
 
+    /// Drops every binding whose prefix is not among `in_scope`.
+    ///
+    /// A namespace *undeclaration* is invisible in a list of declarations — it is the absence of
+    /// a binding, not a binding to nothing — so an environment built by accumulating
+    /// declarations has to be told which prefixes survived. `in_scope` is the element's whole
+    /// namespace axis, which is exactly that list.
+    pub(crate) fn undeclare_namespaces_absent_from<'a>(
+        &mut self,
+        in_scope: impl IntoIterator<Item = Option<&'a str>>,
+    ) {
+        let kept: Vec<String> = in_scope
+            .into_iter()
+            .map(|prefix| prefix.unwrap_or("").to_owned())
+            .collect();
+        let dropped: Vec<String> = self
+            .namespaces
+            .keys()
+            .filter(|prefix| !kept.contains(prefix))
+            .cloned()
+            .collect();
+        if dropped.is_empty() {
+            return;
+        }
+        for prefix in dropped {
+            self.namespaces.remove(&prefix);
+        }
+        self.invalidate();
+    }
+
     /// Sets `xpath-default-namespace`.
     pub(crate) fn set_default_element_namespace(&mut self, uri: Option<String>) {
         if self.default_element_namespace != uri {
@@ -311,13 +408,40 @@ impl StaticEnv {
     /// Builds the static context, either with every variable reference allowed (`None`) or with
     /// exactly `declared` in scope, so that a reference to anything else is `XPST0008`.
     fn build_context(&self, declared: Option<&[ExpandedName]>) -> Arc<StaticContext> {
+        self.build_context_with(declared, false)
+    }
+
+    /// Builds the static context, optionally restricted to what a *static expression* may see.
+    fn build_context_with(
+        &self,
+        declared: Option<&[ExpandedName]>,
+        restricted: bool,
+    ) -> Arc<StaticContext> {
         // XSLT 1.0 §12 defines `format-number` and `generate-id` itself, independently of
         // whichever XPath version the stylesheet's declared version compiles as — see
         // `StaticContext::with_xslt_functions`. Every XSLT version needs this: a `version="1.0"`
         // module compiles its expressions as XPath 1.0, which predates both functions in F&O.
-        let mut context = StaticContext::new()
-            .with_functions(functions::registry_with(&self.user_functions))
-            .with_xslt_functions();
+        // A static expression sees neither library: §9.7 gives it F&O plus the four availability
+        // functions and nothing else, `format-number` and `generate-id` included only in as far
+        // as F&O itself defines them.
+        let mut context = if restricted {
+            StaticContext::new().with_functions(functions::static_registry().clone())
+        } else {
+            // An `xsl:function` is registered as an opaque closure, so a *reference* to one —
+            // `local:f#2` — would be judged by its arity alone unless the declared types travel
+            // with it. XPath 3.1 §3.6.1 compares parameter and result types too, and
+            // `higher-order-functions-032` … `-034` measure exactly that.
+            let signatures = Arc::clone(&self.user_functions);
+            StaticContext::new()
+                .with_functions(functions::registry_with(&self.user_functions))
+                .with_xslt_functions()
+                .with_host_signatures(Arc::new(move |name, arity| {
+                    signatures
+                        .iter()
+                        .find(|signature| signature.name == *name && signature.arity == arity)
+                        .and_then(|signature| signature.declared.clone())
+                }))
+        };
         context = match declared {
             None => context.with_undeclared_variables(),
             Some(names) => names.iter().fold(context, |context, name| {
@@ -325,7 +449,13 @@ impl StaticEnv {
             }),
         };
         for (prefix, uri) in &self.namespaces {
+            // Binding the empty prefix would set the XPath *default element namespace*, which in
+            // a stylesheet is `[xsl:]xpath-default-namespace` and not this at all. The default
+            // namespace declaration still has to reach the runtime, because
+            // [XSLT 3.0 §5.1](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) expands the
+            // argument of `element-available` with it, so it travels under its own key.
             if prefix.is_empty() {
+                context = context.with_namespace(crate::names::DEFAULT_NAMESPACE_KEY, uri.clone());
                 continue;
             }
             context = context.with_namespace(prefix.clone(), uri.clone());
@@ -377,6 +507,35 @@ impl StaticEnv {
             StaticContext::clone(&self.build_context(Some(declared))),
         )
         .map_err(|error| XsltError::from(error).as_static())
+    }
+
+    /// Compiles a *static expression* — the value of a `[xsl:]use-when` attribute, or the
+    /// `select` of a `static="yes"` variable — against the restricted context
+    /// [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expressions) gives it.
+    ///
+    /// Three of that section's constraints are visible here, and each of them is what a whole
+    /// group of the suite's cases asks about. The in-scope variables are the *static* variables
+    /// declared before this element and nothing else, so a reference to an ordinary stylesheet
+    /// variable is `XPST0008`. The function library is F&O plus the four availability functions,
+    /// so a call to a stylesheet function — or to `current()`, or to `key()` — is `XPST0017`.
+    /// And the context item is absent, so a path expression that needs one is `XPDY0002` when
+    /// the expression is evaluated.
+    ///
+    /// # Errors
+    ///
+    /// `XPST0003`, `XPST0008`, `XPST0017` and friends, re-labelled as static XSLT errors.
+    pub(crate) fn compile_static_expression(&self, text: &str) -> XsltResult<CompiledXPath> {
+        let declared = self.statics.borrow().names();
+        XPath::compile(
+            text,
+            self.version.xpath_version(),
+            StaticContext::clone(&self.build_context_with(Some(&declared), true)),
+        )
+        .map_err(|error| {
+            XsltError::from(error)
+                .contextualize(&format!("in the XPath expression `{}`", text.trim()))
+                .as_static()
+        })
     }
 
     /// Compiles an XPath expression.
@@ -504,6 +663,36 @@ impl StaticEnv {
             }
         }
     }
+}
+
+/// Checks the value an `[xsl:]version` attribute states.
+///
+/// # Errors
+///
+/// `XTSE0110`, which [XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#version) makes a static
+/// error for a value outside the lexical space of `xs:decimal`: the exponent in `error-0110a`'s
+/// `2.0e3` makes it a number to `f64` but not to `xs:decimal`.
+pub(crate) fn check_version_text(text: &str) -> XsltResult<()> {
+    if is_decimal_literal(text.trim()) {
+        return Ok(());
+    }
+    Err(XsltError::stat1c(
+        "XTSE0110",
+        format!("`{text}` is not a version number"),
+    ))
+}
+
+/// Whether `text` is in the lexical space of `xs:decimal`: an optional sign, then digits with
+/// at most one decimal point among them and at least one digit in all.
+fn is_decimal_literal(text: &str) -> bool {
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    let (whole, fraction) = match digits.split_once('.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (digits, ""),
+    };
+    !(whole.is_empty() && fraction.is_empty())
+        && whole.chars().all(|digit| digit.is_ascii_digit())
+        && fraction.chars().all(|digit| digit.is_ascii_digit())
 }
 
 #[cfg(test)]

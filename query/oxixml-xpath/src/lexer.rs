@@ -8,7 +8,7 @@
 //! [lexical states](https://www.w3.org/TR/xpath-31/#extra-grammatical-constraints) describes,
 //! and it is why `child::div`, `a div b` and `div(1)` all tokenize identically here.
 //!
-//! Three lexical decisions *are* made here, because the parser cannot make them:
+//! Four lexical decisions *are* made here, because the parser cannot make them:
 //!
 //! * `-` is an `NCName` character, so `x-1` is one name while `x - 1` and `1-1` are three
 //!   tokens. This follows XPath's own terminal definitions.
@@ -16,6 +16,10 @@
 //!   `Name`,`Colon`,`Star` and `Name`,`ColonColon` respectively.
 //! * `Q{uri}local` and `Q{uri}*` are single tokens, since the braced URI literal has its own
 //!   character rules.
+//! * the *host language* settles whether a `PredefinedEntityRef` or a `CharRef` expands inside a
+//!   string literal and inside a braced URI literal. XPath's grammar has neither; XQuery's has
+//!   both, so an engine compiling query text asks for the XQuery lexis with
+//!   [`crate::StaticContext::with_xquery_host_language`].
 
 use crate::error::{XPathError, XPathResult};
 
@@ -214,15 +218,32 @@ pub(crate) fn is_ncname_char(character: char) -> bool {
             | '\u{203F}'..='\u{2040}')
 }
 
+/// Whether `text` is a complete `NCName` — a name with no colon in it.
+#[must_use]
+pub(crate) fn is_ncname(text: &str) -> bool {
+    let mut characters = text.chars();
+    characters.next().is_some_and(is_ncname_start) && characters.all(is_ncname_char)
+}
+
 /// Tokenizes `source`, skipping whitespace and (possibly nested) `(: … :)` comments.
+///
+/// `references` selects the host language's lexis: with it set, a `PredefinedEntityRef` or a
+/// `CharRef` expands inside a string literal and inside a braced URI literal, as XQuery's
+/// grammar allows and XPath's does not. See
+/// [`crate::StaticContext::with_xquery_host_language`].
 ///
 /// # Errors
 ///
 /// [`XPathErrorCode::Xpst0003`](crate::XPathErrorCode::Xpst0003) for an unterminated string
 /// literal or comment, a malformed number or braced URI literal, or a character that cannot
 /// begin a token.
-pub(crate) fn tokenize(source: &str) -> XPathResult<Vec<Spanned>> {
-    Lexer::new(source).run()
+pub(crate) fn tokenize_with_references(
+    source: &str,
+    references: bool,
+) -> XPathResult<Vec<Spanned>> {
+    let mut lexer = Lexer::new(source);
+    lexer.xquery_lexis = references;
+    lexer.run()
 }
 
 struct Lexer<'a> {
@@ -231,6 +252,8 @@ struct Lexer<'a> {
     offsets: Vec<usize>,
     index: usize,
     tokens: Vec<Spanned>,
+    /// Whether entity and character references expand inside `Q{…}`, as they do in XQuery.
+    xquery_lexis: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -248,6 +271,7 @@ impl<'a> Lexer<'a> {
             offsets,
             index: 0,
             tokens: Vec::new(),
+            xquery_lexis: false,
         }
     }
 
@@ -338,6 +362,13 @@ impl<'a> Lexer<'a> {
                         self.push(offset, Token::Str(value));
                         return Ok(());
                     }
+                }
+                // XQuery 3.1 §A.2.1 admits `PredefinedEntityRef` and `CharRef` inside a string
+                // literal where XPath 3.1 §A.2.1 has neither, so `'a&#x2d;pi'` is `a-pi` in a
+                // query and nine characters in an expression.
+                Some('&') if self.xquery_lexis => {
+                    let resolved = self.reference(offset)?;
+                    value.push_str(&resolved);
                 }
                 Some(character) => {
                     value.push(character);
@@ -444,7 +475,7 @@ impl<'a> Lexer<'a> {
 
     fn braced_name(&mut self, offset: usize) -> XPathResult<()> {
         self.index += 1;
-        let start = self.index;
+        let mut raw = String::new();
         loop {
             match self.peek() {
                 None | Some('{') => {
@@ -454,12 +485,19 @@ impl<'a> Lexer<'a> {
                     ));
                 }
                 Some('}') => break,
-                Some(_) => self.index += 1,
+                // A reference expands to *content*, never to punctuation: an expanded `}` stays
+                // part of the URI rather than closing the literal.
+                Some('&') if self.xquery_lexis => {
+                    raw.push_str(&self.reference(offset)?);
+                }
+                Some(character) => {
+                    raw.push(character);
+                    self.index += 1;
+                }
             }
         }
-        let uri: String = self.chars[start..self.index].iter().collect();
         self.index += 1;
-        let uri = collapse_whitespace(&uri);
+        let uri = collapse_whitespace(&raw);
         if self.peek() == Some('*') {
             self.index += 1;
             self.push(offset, Token::BracedWildcard { uri });
@@ -474,6 +512,62 @@ impl<'a> Lexer<'a> {
         }
         self.push(offset, Token::BracedName { uri, local });
         Ok(())
+    }
+
+    /// Reads one `PredefinedEntityRef` or `CharRef`, with the cursor on its `&`, and returns the
+    /// text it stands for.
+    fn reference(&mut self, offset: usize) -> XPathResult<String> {
+        let start = self.index + 1;
+        let mut end = start;
+        while !matches!(self.chars.get(end), Some(';') | None) {
+            end += 1;
+        }
+        if self.chars.get(end).is_none() {
+            return Err(XPathError::syntax(
+                offset,
+                "the entity or character reference is never closed",
+            ));
+        }
+        let body: String = self.chars[start..end].iter().collect();
+        self.index = end + 1;
+        let resolved = match body.as_str() {
+            "lt" => "<".to_owned(),
+            "gt" => ">".to_owned(),
+            "amp" => "&".to_owned(),
+            "quot" => "\"".to_owned(),
+            "apos" => "'".to_owned(),
+            _ => {
+                let digits = body.strip_prefix('#').ok_or_else(|| {
+                    XPathError::syntax(
+                        offset,
+                        format!("`&{body};` is not a predefined entity reference"),
+                    )
+                })?;
+                let code = match digits.strip_prefix('x') {
+                    Some(hex) if !hex.is_empty() && hex.chars().all(|c| c.is_ascii_hexdigit()) => {
+                        u32::from_str_radix(hex, 16).ok()
+                    }
+                    Some(_) => None,
+                    None if !digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit()) => {
+                        digits.parse::<u32>().ok()
+                    }
+                    None => {
+                        return Err(XPathError::syntax(
+                            offset,
+                            format!("`&{body};` is not a well-formed character reference"),
+                        ));
+                    }
+                };
+                let character = code.and_then(char::from_u32).ok_or_else(|| {
+                    XPathError::syntax(
+                        offset,
+                        format!("`&{body};` does not denote a legal XML character"),
+                    )
+                })?;
+                character.to_string()
+            }
+        };
+        Ok(resolved)
     }
 
     fn punctuation(&mut self, offset: usize, character: char) -> XPathResult<()> {
@@ -549,7 +643,7 @@ mod tests {
     use super::*;
 
     fn lex(source: &str) -> Vec<Token> {
-        tokenize(source)
+        tokenize_with_references(source, false)
             .expect("a well-formed expression")
             .into_iter()
             .map(|spanned| spanned.token)
@@ -622,8 +716,8 @@ mod tests {
                 uri: "urn:x".to_owned()
             }]
         );
-        assert!(tokenize("Q{urn:x").is_err());
-        assert!(tokenize("Q{urn:x}").is_err());
+        assert!(tokenize_with_references("Q{urn:x", false).is_err());
+        assert!(tokenize_with_references("Q{urn:x}", false).is_err());
         // `Qname` is an ordinary name.
         assert_eq!(lex("Qname"), vec![Token::Name("Qname".to_owned())]);
     }
@@ -645,7 +739,7 @@ mod tests {
                 Token::Integer("2".to_owned())
             ]
         );
-        assert!(tokenize("1e").is_err());
+        assert!(tokenize_with_references("1e", false).is_err());
     }
 
     #[test]
@@ -653,7 +747,7 @@ mod tests {
         assert_eq!(lex(r#""a""b""#), vec![Token::Str(r#"a"b"#.to_owned())]);
         assert_eq!(lex("'a''b'"), vec![Token::Str("a'b".to_owned())]);
         assert_eq!(lex("\"it's\""), vec![Token::Str("it's".to_owned())]);
-        assert!(tokenize("\"unterminated").is_err());
+        assert!(tokenize_with_references("\"unterminated", false).is_err());
     }
 
     #[test]
@@ -666,7 +760,7 @@ mod tests {
                 Token::Integer("2".to_owned())
             ]
         );
-        assert!(tokenize("1 (: unterminated").is_err());
+        assert!(tokenize_with_references("1 (: unterminated", false).is_err());
     }
 
     #[test]
@@ -694,7 +788,7 @@ mod tests {
 
     #[test]
     fn offsets_point_at_the_first_character() {
-        let tokens = tokenize("  1 + 2").expect("valid");
+        let tokens = tokenize_with_references("  1 + 2", false).expect("valid");
         assert_eq!(tokens[0].offset, 2);
         assert_eq!(tokens[1].offset, 4);
         assert_eq!(tokens[2].offset, 6);
@@ -702,7 +796,7 @@ mod tests {
 
     #[test]
     fn unknown_characters_are_rejected() {
-        assert!(tokenize("1 ` 2").is_err());
-        assert!(tokenize("\u{a3}").is_err());
+        assert!(tokenize_with_references("1 ` 2", false).is_err());
+        assert!(tokenize_with_references("\u{a3}", false).is_err());
     }
 }

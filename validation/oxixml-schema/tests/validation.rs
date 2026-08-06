@@ -1,6 +1,7 @@
 //! Schema-validity assessment of instance documents.
 
-use oxixml_schema::{Schema, SchemaError, SchemaSet, ValidationOutcome, XsdVersion};
+use oxixml_dom::{Document, NodeId, NodeKind};
+use oxixml_schema::{Schema, SchemaError, SchemaSet, ValidationOutcome, Validity, XsdVersion};
 
 fn schema(text: &str) -> Schema {
     let mut set = SchemaSet::new();
@@ -800,4 +801,305 @@ fn a_field_selecting_an_element_with_complex_content_is_an_error() {
         ),
         Some("cvc-identity-constraint.3")
     );
+}
+
+/// A recursive schema: `a` may nest inside `a` without limit.
+const RECURSIVE: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+     <xs:element name="a">
+       <xs:complexType>
+         <xs:sequence><xs:element ref="a" minOccurs="0"/></xs:sequence>
+       </xs:complexType>
+     </xs:element>
+   </xs:schema>"#;
+
+/// Builds `<a><a>…</a></a>` nested `levels` deep through the DOM's own
+/// mutation API, which is the route that bypasses the parser's nesting cap.
+fn nested_document(levels: usize) -> Document {
+    let mut doc = Document::new();
+    let root = doc.root();
+    let mut parent = root;
+    for _ in 0..levels {
+        let element = doc.create_element("a").expect("an element");
+        doc.append_child(parent, element).expect("a child");
+        parent = element;
+    }
+    doc
+}
+
+fn first_element_child(doc: &Document, node: NodeId) -> NodeId {
+    doc.children(node)
+        .find(|child| doc.kind(*child) == Some(NodeKind::Element))
+        .expect("an element child")
+}
+
+#[test]
+fn a_document_nested_past_the_maximum_depth_is_reported_not_fatal() {
+    // A `Document` assembled through `create_element`/`append_child` never
+    // passes the parser, so nothing else bounds its depth: without a bound of
+    // its own, assessment would recurse once per level and overflow the stack,
+    // which aborts the process rather than raising anything a caller could
+    // catch.
+    let schema = schema(RECURSIVE);
+    let doc = nested_document(20_000);
+    let outcome = schema.validate_document(&doc);
+    assert!(!outcome.valid);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|error| error.code() == "cvc-max-depth"),
+        "expected a depth error, got {:?}",
+        outcome.errors.first().map(ToString::to_string)
+    );
+    // Everything above the cut-off is still assessed, so the PSVI is complete
+    // up to the bound rather than empty.
+    assert_eq!(
+        outcome.psvi.assessed_element_count(),
+        oxixml_schema::validate::MAX_DEPTH
+    );
+}
+
+#[test]
+fn a_document_within_the_maximum_depth_is_assessed_as_usual() {
+    let schema = schema(RECURSIVE);
+    let doc = nested_document(oxixml_schema::validate::MAX_DEPTH);
+    let outcome = schema.validate_document(&doc);
+    assert!(outcome.valid, "{:?}", outcome.errors.first());
+}
+
+#[test]
+fn an_assertion_over_a_document_nested_past_the_maximum_depth_is_reported_not_fatal() {
+    // The XDM view an `xs:assert` is evaluated against is a *copy* of the
+    // subtree, written by its own recursion, so it needs the same bound: an
+    // assertion near the root of a deep document would otherwise walk the whole
+    // depth however early assessment itself stopped.
+    let schema = schema_1_1(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="a">
+               <xs:complexType>
+                 <xs:sequence><xs:element ref="a" minOccurs="0"/></xs:sequence>
+                 <xs:assert test="true()"/>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    let doc = nested_document(20_000);
+    let outcome = schema.validate_document(&doc);
+    assert!(!outcome.valid);
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|error| error.code() == "cvc-assertion"),
+        "expected the view to be refused, got {:?}",
+        outcome.errors.first().map(ToString::to_string)
+    );
+}
+
+#[test]
+fn an_invalid_element_says_so_in_its_own_psvi_entry() {
+    // Part 1 §3.3.4: an element is *valid* only when it is locally valid and
+    // every attribute and element child of it is valid, so the failure below
+    // has to reach the root's own [validity] as well as `n`'s.
+    let schema = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="r">
+               <xs:complexType>
+                 <xs:sequence><xs:element name="n" type="xs:int"/></xs:sequence>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+
+    let good = oxixml_dom::build::parse_str("<r><n>42</n></r>").expect("well-formed");
+    let outcome = schema.validate_document(&good);
+    let root = good.document_element().expect("a root");
+    let child = first_element_child(&good, root);
+    assert!(outcome.valid);
+    assert_eq!(
+        outcome.psvi.element(root).map(|psvi| psvi.validity),
+        Some(Validity::Valid)
+    );
+    assert_eq!(
+        outcome.psvi.element(child).map(|psvi| psvi.validity),
+        Some(Validity::Valid)
+    );
+
+    let bad = oxixml_dom::build::parse_str("<r><n>oops</n></r>").expect("well-formed");
+    let outcome = schema.validate_document(&bad);
+    let root = bad.document_element().expect("a root");
+    let child = first_element_child(&bad, root);
+    assert!(!outcome.valid);
+    assert_eq!(
+        outcome.psvi.element(child).map(|psvi| psvi.validity),
+        Some(Validity::Invalid)
+    );
+    assert_eq!(
+        outcome.psvi.element(root).map(|psvi| psvi.validity),
+        Some(Validity::Invalid),
+        "the failure of a child makes the parent invalid too"
+    );
+}
+
+#[test]
+fn an_identity_constraint_failure_reaches_the_psvi() {
+    // Identity constraints are evaluated after the whole document has been
+    // walked, so their failures have to be attributed to a node explicitly
+    // rather than by where they happened to be raised.
+    let schema = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="r">
+               <xs:complexType>
+                 <xs:sequence>
+                   <xs:element name="i" maxOccurs="unbounded">
+                     <xs:complexType><xs:attribute name="k" type="xs:string"/></xs:complexType>
+                   </xs:element>
+                 </xs:sequence>
+               </xs:complexType>
+               <xs:unique name="u">
+                 <xs:selector xpath="i"/>
+                 <xs:field xpath="@k"/>
+               </xs:unique>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    let doc = oxixml_dom::build::parse_str(r#"<r><i k="x"/><i k="x"/></r>"#).expect("well-formed");
+    let outcome = schema.validate_document(&doc);
+    assert_eq!(code(&outcome), Some("cvc-identity-constraint.4.1"));
+    let root = doc.document_element().expect("a root");
+    let duplicate = doc
+        .children(root)
+        .filter(|child| doc.kind(*child) == Some(NodeKind::Element))
+        .nth(1)
+        .expect("a second `i`");
+    assert_eq!(
+        outcome.psvi.element(duplicate).map(|psvi| psvi.validity),
+        Some(Validity::Invalid)
+    );
+    assert_eq!(
+        outcome.psvi.element(root).map(|psvi| psvi.validity),
+        Some(Validity::Invalid)
+    );
+}
+
+#[test]
+fn a_dangling_idref_reaches_the_psvi() {
+    let schema = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="r">
+               <xs:complexType>
+                 <xs:sequence>
+                   <xs:element name="i">
+                     <xs:complexType><xs:attribute name="ref" type="xs:IDREF"/></xs:complexType>
+                   </xs:element>
+                 </xs:sequence>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    let doc = oxixml_dom::build::parse_str(r#"<r><i ref="nowhere"/></r>"#).expect("well-formed");
+    let outcome = schema.validate_document(&doc);
+    assert_eq!(code(&outcome), Some("cvc-id.1"));
+    let root = doc.document_element().expect("a root");
+    let item = first_element_child(&doc, root);
+    assert_eq!(
+        outcome.psvi.element(item).map(|psvi| psvi.validity),
+        Some(Validity::Invalid)
+    );
+    assert_eq!(
+        outcome.psvi.element(root).map(|psvi| psvi.validity),
+        Some(Validity::Invalid)
+    );
+}
+
+#[test]
+fn the_psvi_records_the_union_member_type_that_accepted_a_value() {
+    // The *[member type definition]* property: without it a caller cannot tell
+    // which branch of a union governed the value it is looking at.
+    let union = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:simpleType name="u">
+               <xs:union memberTypes="xs:int xs:date"/>
+             </xs:simpleType>
+             <xs:element name="v">
+               <xs:complexType>
+                 <xs:simpleContent>
+                   <xs:extension base="u">
+                     <xs:attribute name="w" type="u"/>
+                   </xs:extension>
+                 </xs:simpleContent>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    let doc = oxixml_dom::build::parse_str(r#"<v w="2001-01-01">42</v>"#).expect("well-formed");
+    let outcome = union.validate_document(&doc);
+    assert!(outcome.valid, "{:?}", outcome.errors.first());
+    let root = doc.document_element().expect("a root");
+    assert_eq!(
+        outcome.psvi.element(root).and_then(|psvi| psvi.member_type),
+        union.builtin("int")
+    );
+    let attribute = doc.attributes(root).next().expect("an attribute");
+    assert_eq!(
+        outcome
+            .psvi
+            .attribute(attribute)
+            .and_then(|psvi| psvi.member_type),
+        union.builtin("date")
+    );
+    // A value whose type is not a union has no member type at all.
+    let plain = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="n" type="xs:int"/>
+           </xs:schema>"#,
+    );
+    let doc = oxixml_dom::build::parse_str("<n>42</n>").expect("well-formed");
+    let outcome = plain.validate_document(&doc);
+    let root = doc.document_element().expect("a root");
+    assert_eq!(
+        outcome.psvi.element(root).and_then(|psvi| psvi.member_type),
+        None
+    );
+}
+
+#[test]
+fn an_abstract_substitution_group_member_does_not_match_under_1_0() {
+    // XSD 1.0's *actual* substitution group leaves an abstract member out, so
+    // a particle referring to the head does not match that name and the local
+    // declaration of the same name is free to (`wgData/sg/upa.xsd`, whose
+    // instances `e1.xml` and `e1token.xml` are valid under 1.0 for exactly this
+    // reason). Attributing the element to the abstract global declaration
+    // instead would report it as abstract and reject a valid document.
+    let competing = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="e" type="xs:string"/>
+             <xs:element name="e1" substitutionGroup="e" abstract="true"/>
+             <xs:element name="test">
+               <xs:complexType>
+                 <xs:choice>
+                   <xs:element ref="e"/>
+                   <xs:element name="e1" type="xs:string"/>
+                 </xs:choice>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    let outcome = competing.validate_str("<test><e1>hello</e1></test>");
+    assert!(outcome.valid, "{:?}", outcome.errors.first());
+    assert!(competing.validate_str("<test><e>hello</e></test>").valid);
+    // An element that names the abstract declaration where *nothing else* can
+    // match it is still rejected.
+    let alone = schema(
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:element name="e" type="xs:string"/>
+             <xs:element name="e1" substitutionGroup="e" abstract="true"/>
+             <xs:element name="test">
+               <xs:complexType>
+                 <xs:sequence><xs:element ref="e"/></xs:sequence>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#,
+    );
+    assert!(!alone.validate_str("<test><e1>hello</e1></test>").valid);
 }

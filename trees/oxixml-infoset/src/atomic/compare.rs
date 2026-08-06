@@ -1,9 +1,11 @@
 //! Cross-type comparison of atomic values: the XPath `eq`/`lt` operators, the map-key
 //! relation `op:same-key`, and the collations they consult.
 
+use super::bignum::BigDecimal;
 use super::types::AtomicType;
 use super::value::{AtomicData, AtomicValue};
 use crate::error::{ErrorCode, XdmError};
+use oxixml_support::bigint::BigUint;
 use oxixml_xsd::{Decimal, Double, Duration, Float, TimezoneOffset};
 use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
@@ -319,8 +321,12 @@ fn binary_family(atomic_type: AtomicType) -> AtomicType {
 
 /// Compares two numeric payloads after promoting them to their least common type, per
 /// [XPath 3.1 §B.1](https://www.w3.org/TR/xpath-31/#promotion).
+///
+/// This is the `eq`/`lt` relation, so it *promotes*: an `xs:integer` or `xs:decimal` (of either
+/// width) compared with an `xs:double` is rounded to that double first. The exact,
+/// non-promoting relation the map-key rule needs is [`same_key`], not this.
 fn compare_numeric(left: &AtomicData, right: &AtomicData) -> Option<Ordering> {
-    use AtomicData::{Decimal as Dec, Double as Dbl, Integer as Int};
+    use AtomicData::{Decimal as Dec, Double as Dbl, Float as Flt, Integer as Int};
     match (left, right) {
         (Int(a), Int(b)) => Some(a.cmp(b)),
         (Int(a), Dec(b)) => Some(Decimal::from(*a).cmp(b)),
@@ -331,18 +337,37 @@ fn compare_numeric(left: &AtomicData, right: &AtomicData) -> Option<Ordering> {
             let b = to_double(right)?;
             a.partial_cmp(&b)
         }
-        _ => {
+        (Flt(_), _) | (_, Flt(_)) => {
             let a = to_float(left)?;
             let b = to_float(right)?;
             a.partial_cmp(&b)
         }
+        // Every remaining pair is drawn from the exact tower (`xs:integer`/`xs:decimal`, either
+        // width) with at least one arbitrary-precision operand: compare them exactly, since no
+        // float promotion is involved to impose a rounding.
+        _ => Some(numeric_to_exact(left)?.cmp(&numeric_to_exact(right)?)),
     }
+}
+
+/// The exact value of an `xs:integer`/`xs:decimal` payload — of either width — as a
+/// [`BigDecimal`], for the exact comparisons the map-key rule and the arbitrary-precision `eq`/
+/// `lt` paths need. Returns [`None`] for a payload that is not an exact-tower member.
+fn numeric_to_exact(data: &AtomicData) -> Option<BigDecimal> {
+    Some(match data {
+        AtomicData::Integer(value) => BigDecimal::from_fixed(Decimal::from(*value)),
+        AtomicData::Decimal(value) => BigDecimal::from_fixed(*value),
+        AtomicData::BigInteger(value) => BigDecimal::from_big_integer(value.clone()),
+        AtomicData::BigDecimal(value) => value.clone(),
+        _ => return None,
+    })
 }
 
 fn to_double(data: &AtomicData) -> Option<Double> {
     Some(match data {
         AtomicData::Integer(value) => Double::from(*value),
         AtomicData::Decimal(value) => Double::from(*value),
+        AtomicData::BigInteger(value) => Double::from(value.to_f64()),
+        AtomicData::BigDecimal(value) => Double::from(value.to_f64()),
         AtomicData::Float(value) => Double::from(*value),
         AtomicData::Double(value) => *value,
         _ => return None,
@@ -353,6 +378,10 @@ fn to_float(data: &AtomicData) -> Option<Float> {
     Some(match data {
         AtomicData::Integer(value) => Float::from(*value),
         AtomicData::Decimal(value) => Float::from(*value),
+        // Route through the same `f64 → Double → Float` step an `xs:double` takes, so a big
+        // value and the double it equals round to a bit-identical `xs:float`.
+        AtomicData::BigInteger(value) => Float::from(Double::from(value.to_f64())),
+        AtomicData::BigDecimal(value) => Float::from(Double::from(value.to_f64())),
         AtomicData::Float(value) => *value,
         AtomicData::Double(value) => Float::from(*value),
         _ => return None,
@@ -399,10 +428,7 @@ fn widen_duration(data: &AtomicData) -> Option<Duration> {
 pub fn same_key(left: &AtomicValue, right: &AtomicValue) -> bool {
     let (a, b) = (left.data(), right.data());
     if a.is_numeric() && b.is_numeric() {
-        if a.is_nan() || b.is_nan() {
-            return a.is_nan() && b.is_nan();
-        }
-        return compare_numeric(a, b) == Some(Ordering::Equal);
+        return same_key_numeric(a, b);
     }
     // The three duration types share one value space, so `op:duration-equal` — and with it the
     // same-key relation — crosses the family: `xs:duration("P1Y")` and
@@ -434,19 +460,120 @@ pub fn same_key(left: &AtomicValue, right: &AtomicValue) -> bool {
     }
 }
 
+/// The map-key relation on two numeric payloads: **exact** value equality, unlike the promoting
+/// [`compare_numeric`] that `eq` uses.
+///
+/// The distinction is observable exactly where it must be: `xs:integer 9223372036854775809` and
+/// the `xs:double` it *rounds* to are different keys, even though `eq` — which promotes the
+/// integer to that double — would call them equal. `NaN` is its own key; the two zeros are one.
+fn same_key_numeric(a: &AtomicData, b: &AtomicData) -> bool {
+    if a.is_nan() || b.is_nan() {
+        return a.is_nan() && b.is_nan();
+    }
+    // The common map keys — two fixed-width integers, or decimals — are compared directly, so a
+    // map that never leaves those types keeps its former allocation-free path. Anything that
+    // brings in a float, double or arbitrary-precision value takes the exact route below.
+    use AtomicData::{Decimal as Dec, Integer as Int};
+    match (a, b) {
+        (Int(x), Int(y)) => return x == y,
+        (Dec(x), Dec(y)) => return x == y,
+        (Int(x), Dec(y)) => return Decimal::from(*x) == *y,
+        (Dec(x), Int(y)) => return *x == Decimal::from(*y),
+        _ => {}
+    }
+    match (exact_key(a), exact_key(b)) {
+        (Some(x), Some(y)) => x == y,
+        _ => false,
+    }
+}
+
+/// The exact value of a numeric payload as a map key: a finite value carries its exact decimal;
+/// the two infinities are their own keys, distinct from every finite value and from each other.
+#[derive(PartialEq)]
+enum ExactKey {
+    /// A finite value, exactly.
+    Finite(BigDecimal),
+    /// Positive infinity (only an `xs:double`/`xs:float` can be).
+    PosInf,
+    /// Negative infinity.
+    NegInf,
+}
+
+/// The [`ExactKey`] of a numeric payload, or [`None`] for a non-numeric one. `NaN` must have been
+/// handled by the caller.
+fn exact_key(data: &AtomicData) -> Option<ExactKey> {
+    match data {
+        AtomicData::Integer(_) | AtomicData::Decimal(_) => {
+            Some(ExactKey::Finite(numeric_to_exact(data)?))
+        }
+        AtomicData::BigInteger(_) | AtomicData::BigDecimal(_) => {
+            Some(ExactKey::Finite(numeric_to_exact(data)?))
+        }
+        AtomicData::Double(value) => f64_exact_key(f64::from(*value)),
+        AtomicData::Float(value) => f64_exact_key(f64::from(f32::from(*value))),
+        _ => None,
+    }
+}
+
+/// The [`ExactKey`] of a finite-or-infinite `f64` (an `f32` is widened losslessly first).
+fn f64_exact_key(value: f64) -> Option<ExactKey> {
+    if value == f64::INFINITY {
+        Some(ExactKey::PosInf)
+    } else if value == f64::NEG_INFINITY {
+        Some(ExactKey::NegInf)
+    } else {
+        Some(ExactKey::Finite(BigDecimal::from_f64_exact(value)?))
+    }
+}
+
+/// Hashes a numeric value whose magnitude is past the `f64` range: an arbitrary-precision value
+/// on its exact magnitude (so distinct huge keys land in distinct buckets), and a genuine
+/// infinity on its sign. `as_f64` is the payload's already-computed (non-finite) double.
+fn hash_beyond_double(data: &AtomicData, as_f64: f64, hasher: &mut impl Hasher) {
+    match data {
+        AtomicData::BigInteger(value) => {
+            hash_exact_magnitude(value.is_negative(), value.magnitude(), 0, hasher);
+        }
+        AtomicData::BigDecimal(value) => {
+            hash_exact_magnitude(
+                value.is_negative(),
+                value.unscaled().magnitude(),
+                value.scale(),
+                hasher,
+            );
+        }
+        // A genuine `±∞` (an `xs:double`/`xs:float`); its sign keeps the two apart, and the tag
+        // keeps both apart from every finite big magnitude above.
+        _ => {
+            "\u{0}inf".hash(hasher);
+            as_f64.is_sign_positive().hash(hasher);
+        }
+    }
+}
+
+/// Hashes an arbitrary-precision value on its canonical `(sign, magnitude, scale)`, so that a
+/// [`AtomicData::BigInteger`] and a numerically equal [`AtomicData::BigDecimal`] — one key — hash
+/// identically.
+fn hash_exact_magnitude(negative: bool, magnitude: &BigUint, scale: u32, hasher: &mut impl Hasher) {
+    "\u{0}big".hash(hasher);
+    negative.hash(hasher);
+    magnitude.to_be_bytes().hash(hasher);
+    scale.hash(hasher);
+}
+
 /// A hash that is *consistent* with [`same_key`]: whenever `same_key(a, b)` holds,
 /// `same_key_hash(a) == same_key_hash(b)`.
 ///
-/// Cross-type numeric keys make this subtler than it looks. `same_key` compares a numeric pair
-/// after promoting it to the least type both belong to ([XPath 3.1 §B.1](https://www.w3.org/TR/xpath-31/#promotion)),
-/// so `xs:integer 1`, `xs:decimal 1.0` and `xs:double 1.0E0` are one key — and so are
-/// `xs:integer 16777217` and `xs:float 1.6777216E7`, which are compared *as* `xs:float`, the
-/// type in which 2²⁴+1 is not representable. The hash therefore goes through the coarsest
-/// rounding that promotion can impose, `xs:float`, falling back to the `xs:double` rounding for
-/// the values that rounding loses — an infinity or a zero — where promotion never reaches
-/// `xs:float` anyway. The rounding may of course make *unequal* values collide, which is
-/// exactly what a hash bucket is allowed to do: [`crate::XdmMap`] confirms every candidate with
-/// [`same_key`].
+/// Cross-type numeric keys make this subtler than it looks. Two numeric values are one key when
+/// they are the same *value*, so `xs:integer 1`, `xs:decimal 1.0` and `xs:double 1.0E0` hash
+/// alike, and so must an `xs:integer` and the `xs:double` it is exactly equal to — including the
+/// large ones that only `xs:float` rounding, not the value, would merge. The hash therefore keys
+/// on the coarsest float rounding, `xs:float`, which any two equal values share; where that
+/// rounding is an infinity or a zero it falls through to the exact `xs:double`. A big value
+/// beyond even the double range would all round to `±∞` there, funnelling unboundedly many
+/// distinct keys into one bucket, so those are hashed on their exact magnitude instead. Unequal
+/// values may of course still collide, which is all a bucket asks: [`crate::XdmMap`] confirms
+/// every candidate with [`same_key`].
 ///
 /// Date and time keys are hashed through their position on the timeline, matching the
 /// normalization `same_key` compares them by, so `2020-01-01T00:00:00Z` and
@@ -464,16 +591,18 @@ pub fn same_key_hash(value: &AtomicValue) -> u64 {
             if as_f32.is_finite() && as_f32 != 0.0 {
                 as_f32.to_bits().hash(&mut hasher);
             } else {
-                // Two values that are one key always round to the same `xs:float`, so they
-                // always take the same branch here. Among the values this branch sees — those
-                // whose float rounding is an infinity or a zero — being one key additionally
-                // implies being equal as `xs:double`: an `xs:integer` or `xs:decimal` is
-                // neither infinite nor (except for zero itself) rounded away, so the pair can
-                // only be two `xs:float`/`xs:double` values, which `same_key` compares as
-                // `xs:double`. Hashing them through it keeps the finer distinction between
-                // large or tiny doubles. Normalize -0.0 to 0.0: the two zeros are one key.
-                let as_f64 = data.as_f64().unwrap_or(0.0) + 0.0;
-                as_f64.to_bits().hash(&mut hasher);
+                // The float rounding is an infinity or a zero. Two values that are one key share
+                // it, so they reach here together; hash the exact `xs:double` when it is finite
+                // (this keeps large or tiny doubles, and every fixed-width integer and decimal,
+                // apart). When even the double is non-finite the value is either a genuine
+                // infinity or an arbitrary-precision magnitude past the double range: hash those
+                // exactly, so distinct huge keys do not all collapse onto `±∞`'s bucket.
+                let as_f64 = data.as_f64().unwrap_or(0.0);
+                if as_f64.is_finite() {
+                    (as_f64 + 0.0).to_bits().hash(&mut hasher);
+                } else {
+                    hash_beyond_double(data, as_f64, &mut hasher);
+                }
             }
         }
         return hasher.finish();
@@ -612,28 +741,36 @@ mod tests {
     /// Whatever `same_key` joins, `same_key_hash` must not put in two buckets — otherwise a
     /// hashed map misses the entry entirely.
     #[test]
-    fn same_key_implies_one_hash_across_the_promotion_boundaries() {
-        // 2²⁴+1 has no `xs:float`; XPath promotes the pair to `xs:float` before comparing, so
-        // the two *are* one key even though they differ as `xs:double`.
+    fn same_key_implies_one_hash_across_the_exact_value_boundaries() {
+        use crate::BigInteger;
+
+        // A number ten to the four-hundredth, past even the `xs:double` range, as both an
+        // integer and a decimal — one key, and the pair that exercises the exact-magnitude hash.
+        let ten_pow_400 = {
+            let ten = BigInteger::from_i64(10);
+            let mut value = BigInteger::from_i64(1);
+            for _ in 0..400 {
+                value = value.checked_mul(&ten).expect("well within MAX_BITS");
+            }
+            value
+        };
         let pairs = [
-            (
-                AtomicValue::integer(16_777_217_i64),
-                AtomicValue::float(16_777_216.0_f32),
-            ),
-            (
-                AtomicValue::decimal(16_777_217_i64),
-                AtomicValue::float(16_777_216.0_f32),
-            ),
-            (
-                AtomicValue::integer(-16_777_217_i64),
-                AtomicValue::float(-16_777_216.0_f32),
-            ),
+            // Exactly equal across the tower is one key, whatever type spells it.
             (AtomicValue::integer(1_i64), AtomicValue::float(1.0_f32)),
             (AtomicValue::double(0.0), AtomicValue::double(-0.0)),
             (AtomicValue::integer(0_i64), AtomicValue::float(-0.0_f32)),
             (
                 AtomicValue::float(f32::INFINITY),
                 AtomicValue::double(f64::INFINITY),
+            ),
+            // 2⁶⁴ escapes `i64` but is exact as a double.
+            (
+                AtomicValue::from_big_integer(BigInteger::from_i128(1_i128 << 64)),
+                AtomicValue::double(18_446_744_073_709_551_616.0),
+            ),
+            (
+                AtomicValue::from_big_integer(ten_pow_400.clone()),
+                AtomicValue::from_big_decimal(super::BigDecimal::from_big_integer(ten_pow_400)),
             ),
         ];
         for (left, right) in pairs {
@@ -644,20 +781,53 @@ mod tests {
                 "{left:?} and {right:?} are one key but hash apart"
             );
         }
+
+        // The map-key relation is *exact*, not the promoting `eq`: an integer and the float it
+        // merely rounds to are different keys (QT3 `op:same-key/same-key-026`).
+        assert!(!same_key(
+            &AtomicValue::integer(16_777_217_i64),
+            &AtomicValue::float(16_777_216.0_f32)
+        ));
+    }
+
+    #[test]
+    fn two_distinct_values_past_the_double_range_hash_apart() {
+        use crate::BigInteger;
+
+        // 10^400 and 10^400 + 1: distinct keys, both beyond the double range where a saturating
+        // hash would collapse them together.
+        let ten = BigInteger::from_i64(10);
+        let mut base = BigInteger::from_i64(1);
+        for _ in 0..400 {
+            base = base.checked_mul(&ten).expect("in bounds");
+        }
+        let neighbour = base
+            .checked_add(&BigInteger::from_i64(1))
+            .expect("in bounds");
+        let left = AtomicValue::from_big_integer(base);
+        let right = AtomicValue::from_big_integer(neighbour);
+        assert!(!same_key(&left, &right));
+        assert_ne!(
+            same_key_hash(&left),
+            same_key_hash(&right),
+            "distinct huge keys must not funnel into one bucket"
+        );
     }
 
     /// The map-level consequence of the hash agreeing with the relation.
     #[test]
-    fn a_map_finds_a_key_spelled_in_a_type_that_loses_precision() {
+    fn a_map_finds_a_key_spelled_in_a_different_but_equal_type() {
         let mut map = crate::XdmMap::new();
         map.insert(
-            AtomicValue::integer(16_777_217_i64),
+            AtomicValue::integer(42_i64),
             crate::Sequence::from(AtomicValue::string("found")),
         );
-        assert!(map.contains_key(&AtomicValue::float(16_777_216.0_f32)));
-        assert!(map.contains_key(&AtomicValue::integer(16_777_217_i64)));
-        // A value that is *not* the same key still misses.
-        assert!(!map.contains_key(&AtomicValue::integer(16_777_218_i64)));
+        // The same value spelled as an `xs:double` or `xs:decimal` finds the entry.
+        assert!(map.contains_key(&AtomicValue::double(42.0)));
+        assert!(map.contains_key(&AtomicValue::decimal(42_i64)));
+        assert!(map.contains_key(&AtomicValue::integer(42_i64)));
+        // A different value misses.
+        assert!(!map.contains_key(&AtomicValue::integer(43_i64)));
     }
 
     /// `op:same-key` may not consult the dynamic context, so it uses XML Schema equality, under

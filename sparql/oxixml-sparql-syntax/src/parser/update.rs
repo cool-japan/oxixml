@@ -1,6 +1,7 @@
 //! Update productions: LOAD/CLEAR/DROP/CREATE/ADD/MOVE/COPY, INSERT/DELETE DATA, DELETE WHERE and
 //! the general `Modify` (DELETE/INSERT ... WHERE) operation.
 
+use super::build::fold_graph_patterns;
 use super::{Parser, R, alt};
 use crate::algebra::{GraphPattern, GraphTarget, QueryDataset};
 use crate::term::{
@@ -219,30 +220,31 @@ impl Parser<'_> {
         self.kw("WHERE")?;
         self.ws();
         let quads = self.quad_pattern()?;
-        let pattern = quads
-            .iter()
-            .map(|q| {
-                let bgp = GraphPattern::Bgp {
-                    patterns: vec![TriplePattern::new(
-                        q.subject.clone(),
-                        q.predicate.clone(),
-                        q.object.clone(),
-                    )],
-                };
-                match &q.graph_name {
-                    GraphNamePattern::NamedNode(g) => GraphPattern::Graph {
-                        name: g.clone().into(),
-                        inner: Box::new(bgp),
-                    },
-                    GraphNamePattern::DefaultGraph => bgp,
-                    GraphNamePattern::Variable(g) => GraphPattern::Graph {
-                        name: g.clone().into(),
-                        inner: Box::new(bgp),
-                    },
-                }
-            })
-            .reduce(super::build::new_join)
-            .unwrap_or_default();
+        // One `GraphPattern::Graph`/`Bgp` element per quad, joined into a left-deep tree exactly
+        // like `build_bgp`'s split elements: `fold_graph_patterns` charges the existing recursion
+        // guard once per join level, so a `DELETE WHERE` with a very large quad pattern is rejected
+        // before the oversized tree it would have produced is ever constructed.
+        let elements = quads.iter().map(|q| {
+            let bgp = GraphPattern::Bgp {
+                patterns: vec![TriplePattern::new(
+                    q.subject.clone(),
+                    q.predicate.clone(),
+                    q.object.clone(),
+                )],
+            };
+            match &q.graph_name {
+                GraphNamePattern::NamedNode(g) => GraphPattern::Graph {
+                    name: g.clone().into(),
+                    inner: Box::new(bgp),
+                },
+                GraphNamePattern::DefaultGraph => bgp,
+                GraphNamePattern::Variable(g) => GraphPattern::Graph {
+                    name: g.clone().into(),
+                    inner: Box::new(bgp),
+                },
+            }
+        });
+        let pattern = fold_graph_patterns(self, elements)?;
         let delete = quads
             .into_iter()
             .map(GroundQuadPattern::try_from)

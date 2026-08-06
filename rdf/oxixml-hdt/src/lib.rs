@@ -51,10 +51,10 @@
 //! This crate implements the default, single-order (SPO) `BitmapTriples` layout and the
 //! default `FourSectionDictionary` with "mapping 1" IDs — the combination every mainstream HDT
 //! tool writes and reads. It does not implement the alternative `TriplesList` /
-//! `DictionarySectionPlain` fallbacks, secondary sort-order indexes (PSO/OSP/...), or the
-//! auxiliary `.hdt.index` companion file; queries that do not bind the subject fall back to a
-//! full scan rather than using a secondary index (see [`triples`] for the complexity
-//! characteristics this implies).
+//! `DictionarySectionPlain` fallbacks, or the auxiliary `.hdt.index` companion file other HDT
+//! tools persist to disk; instead, [`triples::BitmapTriples`] builds its own PSO and OSP
+//! secondary indexes purely in memory, lazily, the first time a query needs one (see
+//! [`triples`] for the complexity characteristics and memory cost this implies).
 
 #![deny(missing_docs)]
 

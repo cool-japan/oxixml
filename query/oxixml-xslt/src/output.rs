@@ -16,6 +16,7 @@ use std::collections::BTreeMap;
 /// use oxixml_xslt::OutputMethod;
 ///
 /// assert_eq!(OutputMethod::parse("html"), Some(OutputMethod::Html));
+/// assert_eq!(OutputMethod::parse("json"), Some(OutputMethod::Json));
 /// assert_eq!(OutputMethod::parse("nonesuch"), None);
 /// assert!(OutputMethod::Xhtml.is_xml_like());
 /// ```
@@ -31,17 +32,38 @@ pub enum OutputMethod {
     Xhtml,
     /// Text: only the string values of the text nodes.
     Text,
+    /// JSON, as
+    /// [Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+    /// defines it: the result must be a single map, array, or atomic value.
+    Json,
+    /// The adaptive method of
+    /// [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output),
+    /// which writes every item in the sequence in a form that reflects its own kind.
+    Adaptive,
 }
 
 impl OutputMethod {
     /// Parses the value of the `method` attribute.
+    ///
+    /// [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization) types the attribute as an
+    /// `EQName`, so `Q{}xml` names the same method as `xml`; a name in a namespace would select
+    /// an implementation-defined method, of which this processor provides none.
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
-        match value {
+        let local = match value.strip_prefix("Q{") {
+            None => value,
+            Some(rest) => match rest.split_once('}') {
+                Some(("", local)) => local,
+                _ => return None,
+            },
+        };
+        match local {
             "xml" => Some(Self::Xml),
             "html" => Some(Self::Html),
             "xhtml" => Some(Self::Xhtml),
             "text" => Some(Self::Text),
+            "json" => Some(Self::Json),
+            "adaptive" => Some(Self::Adaptive),
             _ => None,
         }
     }
@@ -60,6 +82,8 @@ impl OutputMethod {
             Self::Html => "html",
             Self::Xhtml => "xhtml",
             Self::Text => "text",
+            Self::Json => "json",
+            Self::Adaptive => "adaptive",
         }
     }
 }
@@ -131,6 +155,22 @@ pub struct OutputProperties {
     pub byte_order_mark: bool,
     /// `html-version` (XSLT 3.0), which decides whether `<!DOCTYPE html>` is written.
     pub html_version: Option<String>,
+    /// `json-node-output-method` — the method a node *inside* a JSON value is serialized with
+    /// before its lexical form is written as a JSON string
+    /// ([Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)).
+    /// It has no effect unless [`method`](Self::method) is `json`.
+    pub json_node_output_method: OutputMethod,
+    /// `allow-duplicate-names` — whether the `json` method accepts two map entries whose keys
+    /// serialize alike rather than raising `SERE0022`.
+    pub allow_duplicate_names: bool,
+    /// `build-tree` — whether the destination's content is normalized into a result tree before
+    /// it is serialized, or handed to the method as the raw sequence it was.
+    ///
+    /// `None` leaves it to the method, which is what
+    /// [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization) specifies: `yes` "if the
+    /// `method` attribute specifies `xml`, `html`, `xhtml`, or `text`, or if it is omitted", and
+    /// `no` for the two methods that write items rather than nodes.
+    pub build_tree: Option<bool>,
 }
 
 impl Default for OutputProperties {
@@ -156,6 +196,9 @@ impl Default for OutputProperties {
             suppress_indentation: Vec::new(),
             byte_order_mark: false,
             html_version: None,
+            json_node_output_method: OutputMethod::Xml,
+            allow_duplicate_names: false,
+            build_tree: None,
         }
     }
 }
@@ -197,7 +240,8 @@ impl OutputProperties {
             Some(value) if !value.is_empty() => value,
             _ => match self.method {
                 OutputMethod::Html | OutputMethod::Xhtml => "text/html",
-                OutputMethod::Text => "text/plain",
+                OutputMethod::Text | OutputMethod::Adaptive => "text/plain",
+                OutputMethod::Json => "application/json",
                 OutputMethod::Xml => "application/xml",
             },
         }
@@ -216,6 +260,36 @@ mod tests {
         assert!(OutputMethod::Xml.is_xml_like());
         assert!(!OutputMethod::Html.is_xml_like());
         assert_eq!(OutputMethod::Xhtml.as_str(), "xhtml");
+    }
+
+    #[test]
+    fn the_json_and_adaptive_methods_are_named_and_classified() {
+        assert_eq!(OutputMethod::parse("json"), Some(OutputMethod::Json));
+        assert_eq!(
+            OutputMethod::parse("adaptive"),
+            Some(OutputMethod::Adaptive)
+        );
+        assert_eq!(OutputMethod::parse("Q{}json"), Some(OutputMethod::Json));
+        assert_eq!(
+            OutputMethod::parse("Q{}adaptive"),
+            Some(OutputMethod::Adaptive)
+        );
+        assert_eq!(OutputMethod::parse("Q{}xml"), Some(OutputMethod::Xml));
+        assert_eq!(OutputMethod::parse("Q{urn:example}mine"), None);
+        assert_eq!(OutputMethod::parse("Q{unterminated"), None);
+        assert!(!OutputMethod::Json.is_xml_like());
+        assert!(!OutputMethod::Adaptive.is_xml_like());
+        assert_eq!(OutputMethod::Json.as_str(), "json");
+        assert_eq!(OutputMethod::Adaptive.as_str(), "adaptive");
+
+        let mut properties = OutputProperties {
+            method: OutputMethod::Json,
+            ..OutputProperties::default()
+        };
+        assert_eq!(properties.effective_media_type(), "application/json");
+        assert_eq!(properties.xml_version(), "1.0");
+        properties.method = OutputMethod::Adaptive;
+        assert_eq!(properties.effective_media_type(), "text/plain");
     }
 
     #[test]

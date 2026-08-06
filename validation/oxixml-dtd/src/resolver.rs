@@ -331,7 +331,30 @@ impl EntityResolver for FilesystemResolver {
                 ))
             })?;
         let absolute = self.root.join(&relative);
-        let bytes = std::fs::read(&absolute)
+        // `locate`/`normalize_relative` above only collapse `.`/`..` *lexically* in the
+        // requested path string; they say nothing about symlinks the filesystem itself might
+        // follow. A `root/escape.dtd` that is a symlink pointing outside `root` would otherwise
+        // be read straight through, silently breaking the "nothing outside root will ever be
+        // read" guarantee. Canonicalizing both sides resolves every symlink (and any remaining
+        // `.`/`..`) at the OS level, so the containment check that follows is real rather than
+        // purely textual — and the root itself must be canonicalized too, not just the target,
+        // since a root that is itself reached through a symlink would otherwise make even a
+        // legitimate, non-hostile request fail the prefix check.
+        let canonical_root = std::fs::canonicalize(&self.root).map_err(|error| {
+            ResolverError::Unavailable(format!(
+                "the resolver root `{}` could not be canonicalized: {error}",
+                self.root.display()
+            ))
+        })?;
+        let canonical_target = std::fs::canonicalize(&absolute)
+            .map_err(|error| ResolverError::Unavailable(error.to_string()))?;
+        if !canonical_target.starts_with(&canonical_root) {
+            return Err(ResolverError::Unavailable(format!(
+                "`{}` resolves outside the resolver root",
+                request.system_id
+            )));
+        }
+        let bytes = std::fs::read(&canonical_target)
             .map_err(|error| ResolverError::Unavailable(error.to_string()))?;
         let text = decode_utf8(&bytes).map_err(ResolverError::Unavailable)?;
         let base = relative.to_string_lossy().replace('\\', "/");
@@ -409,6 +432,87 @@ mod tests {
             resolver.resolve(&request).map(|entity| entity.text),
             Ok("public".to_owned())
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_inside_root_pointing_outside_is_refused_not_followed() {
+        // `locate`/`normalize_relative` only collapse `.`/`..` lexically in the *requested*
+        // path string; a symlink placed inside `root` that points elsewhere on disk bypasses
+        // that check entirely unless the actual read path is also verified against the root
+        // after the OS resolves every symlink.
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "oxixml-dtd-resolver-escape-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let root = base.join("root");
+        let outside = base.join("outside");
+        std::fs::create_dir_all(&root).expect("create the root directory");
+        std::fs::create_dir_all(&outside).expect("create the outside directory");
+        std::fs::write(outside.join("secret.dtd"), "TOP SECRET OUTSIDE ROOT")
+            .expect("write the file outside root");
+        symlink(outside.join("secret.dtd"), root.join("escape.dtd"))
+            .expect("create the escaping symlink");
+
+        let mut resolver = FilesystemResolver::new(&root);
+        let request = ResolveRequest {
+            kind: ExternalKind::Subset,
+            name: None,
+            public_id: None,
+            system_id: "escape.dtd",
+            base: None,
+        };
+        let error = resolver
+            .resolve(&request)
+            .expect_err("a symlink escaping the root must be refused, not followed");
+        assert!(matches!(error, ResolverError::Unavailable(_)), "{error:?}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_symlink_that_stays_inside_root_still_resolves() {
+        // The containment check must reject an escape without also rejecting the common,
+        // entirely legitimate case of a symlink that happens to stay inside the root (shared
+        // DTD directories built by unpacking archives commonly contain exactly this shape).
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "oxixml-dtd-resolver-inroot-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        // Canonicalized up front so the assertions below compare like with like even on a
+        // platform (macOS) where the system temporary directory is itself reached through a
+        // symlink (`/var` -> `/private/var`) — the resolver canonicalizes its own root
+        // internally regardless, so this only sharpens what the test expects.
+        std::fs::create_dir_all(&base).expect("create the base directory");
+        let base = std::fs::canonicalize(&base).expect("canonicalize the base directory");
+        let root = base.join("root");
+        let nested = root.join("nested");
+        std::fs::create_dir_all(&nested).expect("create the nested directory");
+        std::fs::write(nested.join("real.dtd"), "<!ELEMENT a EMPTY>").expect("write the real file");
+        symlink(nested.join("real.dtd"), root.join("alias.dtd"))
+            .expect("create the in-root symlink");
+
+        let mut resolver = FilesystemResolver::new(&root);
+        let request = ResolveRequest {
+            kind: ExternalKind::Subset,
+            name: None,
+            public_id: None,
+            system_id: "alias.dtd",
+            base: None,
+        };
+        let resolved = resolver
+            .resolve(&request)
+            .expect("a symlink that stays inside the root must still resolve");
+        assert_eq!(resolved.text, "<!ELEMENT a EMPTY>");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

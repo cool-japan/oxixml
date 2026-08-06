@@ -5,6 +5,7 @@
 //! by the facets that constrain a derived type's value space (the numeric bounds of
 //! `xs:unsignedShort`, the `NCName` production behind `xs:ID`, and so on).
 
+use super::bignum::{BigInteger, parse_big_decimal, parse_big_integer};
 use super::binary::{decode_base64, decode_hex};
 use super::qname_value::QNameValue;
 use super::types::AtomicType;
@@ -230,9 +231,29 @@ fn map_lexical(atomic_type: AtomicType, lexical: &str) -> Result<AtomicData, Xdm
         AtomicType::Boolean => AtomicData::Boolean(parse_with::<Boolean>(atomic_type, lexical)?),
         AtomicType::Decimal => {
             if atomic_type.is_derived_from(AtomicType::Integer) {
-                AtomicData::Integer(parse_with::<Integer>(atomic_type, lexical)?)
+                // The fixed-width `i64` path is tried first, so an in-range value is byte-for-byte
+                // what it always was. A value that overflows it but is still a valid `xs:integer`
+                // is carried at arbitrary precision (demoting straight back if it happens to fit);
+                // the type's own range facet is enforced afterwards, in `check_facets`.
+                match Integer::from_str(lexical) {
+                    Ok(value) => AtomicData::Integer(value),
+                    Err(fixed_error) => match parse_big_integer(lexical) {
+                        Some(big) => AtomicData::from_big_integer(big),
+                        None => {
+                            return Err(forg0001(atomic_type, lexical, fixed_error.to_string()));
+                        }
+                    },
+                }
             } else {
-                AtomicData::Decimal(parse_with::<Decimal>(atomic_type, lexical)?)
+                match Decimal::from_str(lexical) {
+                    Ok(value) => AtomicData::Decimal(value),
+                    Err(fixed_error) => match parse_big_decimal(lexical) {
+                        Some(big) => AtomicData::from_big_decimal(big),
+                        None => {
+                            return Err(forg0001(atomic_type, lexical, fixed_error.to_string()));
+                        }
+                    },
+                }
             }
         }
         AtomicType::Float => {
@@ -474,21 +495,88 @@ fn check_facets(atomic_type: AtomicType, data: &AtomicData, lexical: &str) -> Re
                 ));
             }
         }
-        _ => {
-            if let AtomicData::Integer(value) = data {
+        _ => match data {
+            AtomicData::Integer(value) => {
                 check_integer_bounds(atomic_type, i64::from(*value), lexical)?;
             }
-        }
+            AtomicData::BigInteger(value) => {
+                check_big_integer_bounds(atomic_type, value, lexical)?;
+            }
+            _ => {}
+        },
+    }
+    Ok(())
+}
+
+/// The `minInclusive`/`maxInclusive` facets of the built-in `xs:integer` restrictions, checked
+/// against an arbitrary-precision value.
+///
+/// This is the path a value that overflowed the fixed width takes. Unlike the fixed-width
+/// [`check_integer_bounds`], it can express `xs:unsignedLong`'s true ceiling of
+/// `18446744073709551615`, so `xs:unsignedLong` accepts its whole range and rejects anything
+/// past it. A bounded type whose range fits an `i64` rejects every big value, since a big value
+/// is by construction outside that range.
+fn check_big_integer_bounds(
+    atomic_type: AtomicType,
+    value: &BigInteger,
+    lexical: &str,
+) -> Result<(), XdmError> {
+    let (min, max): (Option<BigInteger>, Option<BigInteger>) = match atomic_type {
+        AtomicType::NonPositiveInteger => (None, Some(BigInteger::from_i64(0))),
+        AtomicType::NegativeInteger => (None, Some(BigInteger::from_i64(-1))),
+        AtomicType::Long => (
+            Some(BigInteger::from_i64(i64::MIN)),
+            Some(BigInteger::from_i64(i64::MAX)),
+        ),
+        AtomicType::Int => (
+            Some(BigInteger::from_i64(i64::from(i32::MIN))),
+            Some(BigInteger::from_i64(i64::from(i32::MAX))),
+        ),
+        AtomicType::Short => (
+            Some(BigInteger::from_i64(i64::from(i16::MIN))),
+            Some(BigInteger::from_i64(i64::from(i16::MAX))),
+        ),
+        AtomicType::Byte => (
+            Some(BigInteger::from_i64(i64::from(i8::MIN))),
+            Some(BigInteger::from_i64(i64::from(i8::MAX))),
+        ),
+        AtomicType::NonNegativeInteger => (Some(BigInteger::from_i64(0)), None),
+        AtomicType::UnsignedLong => (
+            Some(BigInteger::from_i64(0)),
+            Some(BigInteger::from_i128(i128::from(u64::MAX))),
+        ),
+        AtomicType::UnsignedInt => (
+            Some(BigInteger::from_i64(0)),
+            Some(BigInteger::from_i64(i64::from(u32::MAX))),
+        ),
+        AtomicType::UnsignedShort => (
+            Some(BigInteger::from_i64(0)),
+            Some(BigInteger::from_i64(i64::from(u16::MAX))),
+        ),
+        AtomicType::UnsignedByte => (
+            Some(BigInteger::from_i64(0)),
+            Some(BigInteger::from_i64(i64::from(u8::MAX))),
+        ),
+        AtomicType::PositiveInteger => (Some(BigInteger::from_i64(1)), None),
+        // `xs:integer` itself and anything with no numeric facet is unbounded.
+        _ => (None, None),
+    };
+    if min.is_some_and(|min| *value < min) || max.is_some_and(|max| *value > max) {
+        return Err(forg0001(
+            atomic_type,
+            lexical,
+            "the value is outside the type's range",
+        ));
     }
     Ok(())
 }
 
 /// The `minInclusive`/`maxInclusive` facets of the built-in `xs:integer` restrictions.
 ///
-/// `xs:unsignedLong` nominally reaches `18446744073709551615`; this crate's integers are
-/// [`oxixml_xsd::Integer`], which is an [`i64`], so the effective upper bound here is
-/// [`i64::MAX`] and larger lexical forms are rejected by the `xs:integer` lexical mapping
-/// itself.
+/// `xs:unsignedLong` nominally reaches `18446744073709551615`; a value that large is carried as a
+/// [`AtomicData::BigInteger`] and range-checked by [`check_big_integer_bounds`], so on this
+/// fixed-width path — which only ever sees values that fit an [`i64`] — the type has no reachable
+/// upper bound.
 fn check_integer_bounds(
     atomic_type: AtomicType,
     value: i64,
@@ -583,6 +671,40 @@ mod tests {
                 "{ty} should reject {bad}"
             );
         }
+    }
+
+    #[test]
+    fn a_hundred_digit_integer_round_trips_through_its_string() {
+        let text = "1".to_owned() + &"0".repeat(99);
+        let value = AtomicValue::parse(AtomicType::Integer, &text).expect("parses");
+        assert!(matches!(value.data(), AtomicData::BigInteger(_)));
+        assert_eq!(value.string_value(), text);
+        // string → integer → string is stable.
+        let reparsed = AtomicValue::parse(AtomicType::Integer, &value.string_value()).expect("re");
+        assert_eq!(reparsed, value);
+    }
+
+    #[test]
+    fn overflowing_integers_promote_but_bounded_types_still_reject() {
+        // `xs:integer` and the unbounded restrictions carry the value at arbitrary precision.
+        for ty in [
+            AtomicType::Integer,
+            AtomicType::NonNegativeInteger,
+            AtomicType::PositiveInteger,
+        ] {
+            let value = AtomicValue::parse(ty, "99999999999999999999999999").expect("promotes");
+            assert_eq!(value.string_value(), "99999999999999999999999999");
+        }
+        // `xs:unsignedLong` reaches its true ceiling now that big values exist...
+        assert!(AtomicValue::parse(AtomicType::UnsignedLong, "18446744073709551615").is_ok());
+        assert!(AtomicValue::parse(AtomicType::UnsignedLong, "18446744073709551616").is_err());
+        // ... but a bounded type whose range fits an i64 rejects every overflowing value.
+        assert!(AtomicValue::parse(AtomicType::Long, "9223372036854775808").is_err());
+        // A high-precision decimal overflows the fixed width and is carried exactly.
+        let precise =
+            AtomicValue::parse(AtomicType::Decimal, "9.99999999999999999999999999").expect("ok");
+        assert!(matches!(precise.data(), AtomicData::BigDecimal(_)));
+        assert_eq!(precise.string_value(), "9.99999999999999999999999999");
     }
 
     #[test]

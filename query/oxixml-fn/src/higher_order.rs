@@ -318,8 +318,23 @@ fn require_arity(function: &FunctionItem, arity: usize, what: &str) -> FnResult<
     }
 }
 
-fn require_boolean(result: &Sequence, what: &str) -> FnResult<bool> {
-    match result.as_slice() {
+/// Reads the `xs:boolean` a predicate is declared to return.
+///
+/// `fn:filter`'s `$f` is declared `function(item()) as xs:boolean`, so a function supplied for it
+/// is *coerced* (XPath 3.1 §3.1.5.2): the function conversion rules are applied to what its body
+/// produces, exactly as they are to an argument. That is what lets a predicate return a node —
+/// the node is atomized, and the resulting `xs:untypedAtomic` is cast to `xs:boolean`, so
+/// `filter(1 to 20, function($i) { <a>{1 - ($i mod 2)}</a> })` keeps the even numbers. A value
+/// that survives neither step is `XPTY0004`, and an untyped one whose lexical form is not a
+/// boolean is `FORG0001`.
+pub(crate) fn require_boolean(result: &Sequence, what: &str) -> FnResult<bool> {
+    use crate::signature::{Occurrence, ParamItemType, ParamType, convert_argument};
+    use oxixml_infoset::AtomicType;
+
+    const REQUIRED: ParamType =
+        ParamType::new(ParamItemType::Atomic(AtomicType::Boolean), Occurrence::One);
+    let converted = convert_argument(result, &REQUIRED, what)?;
+    match converted.as_slice() {
         [Item::Atomic(value)] => value.as_bool().ok_or_else(|| {
             FnError::new(
                 FnErrorCode::Xpty0004,
@@ -403,6 +418,71 @@ mod tests {
                 &is_even()
             )?),
             "2,4,6"
+        );
+        Ok(())
+    }
+
+    /// A predicate whose body yields an untyped node: the node is atomized and the resulting
+    /// `xs:untypedAtomic` is cast to `xs:boolean`, so `<a>1</a>` keeps the item and `<a>0</a>`
+    /// drops it.
+    #[test]
+    fn filter_accepts_a_predicate_that_returns_an_untyped_node() -> FnResult<()> {
+        let context = FnContext::new();
+        let keeps_long_words = FunctionItem::anonymous(1, |_, arguments| {
+            let flag = usize::from(first_atomic(arguments, 0).string_value().chars().count() > 3);
+            let tree = oxixml_infoset::Tree::parse_str(&format!("<a>{flag}</a>"))
+                .map_err(|error| FnError::new(FnErrorCode::Xpty0004, error.to_string()))?;
+            let root = tree
+                .document_element()
+                .ok_or_else(|| FnError::new(FnErrorCode::Xpty0004, "no document element"))?;
+            Ok(Sequence::from(root))
+        });
+        let words = Sequence::from_iter(
+            ["red", "green", "blue", "on"]
+                .into_iter()
+                .map(AtomicValue::string),
+        );
+        assert_eq!(
+            rendered(&filter(&context, &words, &keeps_long_words)?),
+            "green,blue"
+        );
+        Ok(())
+    }
+
+    /// A predicate whose result is neither an `xs:boolean` nor untyped data is still
+    /// `XPTY0004`: the conversion rules promote nothing to a boolean.
+    #[test]
+    fn filter_rejects_a_predicate_that_returns_a_number() {
+        let context = FnContext::new();
+        let counts =
+            FunctionItem::anonymous(1, |_, _| Ok(Sequence::from(AtomicValue::integer(1_i64))));
+        let error = filter(&context, &integers(&[1]), &counts).expect_err("not a boolean");
+        assert!(error.is(FnErrorCode::Xpty0004));
+    }
+
+    /// `fn-sort-collation-4`/`-5` and `array-sort-collation-4`/`-5` sort mixed-case words under
+    /// the case-blind collation named by their explicit `$collation` argument.
+    #[test]
+    fn sort_honours_an_explicit_caseblind_collation() -> FnResult<()> {
+        let context = FnContext::new();
+        let words = Sequence::from_iter(
+            ["Red", "green", "blUE", "PINK", "ORanGE"]
+                .into_iter()
+                .map(AtomicValue::string),
+        );
+        assert_eq!(
+            rendered(&sort(
+                &context,
+                &words,
+                Some(crate::collation::CASEBLIND_COLLATION),
+                None
+            )?),
+            "blUE,green,ORanGE,PINK,Red"
+        );
+        // The default collation is untouched: under code points the capitals still lead.
+        assert_eq!(
+            rendered(&sort(&context, &words, None, None)?),
+            "ORanGE,PINK,Red,blUE,green"
         );
         Ok(())
     }

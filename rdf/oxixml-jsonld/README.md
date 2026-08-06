@@ -17,7 +17,7 @@ documentation for the precise gap.
 ## Install
 
 ```sh
-cargo add oxixml-jsonld@0.1.0
+cargo add oxixml-jsonld@0.1.1
 ```
 
 ## Example

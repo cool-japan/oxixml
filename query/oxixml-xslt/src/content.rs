@@ -75,6 +75,14 @@ const ANALYZE_STRING_SLOTS: &[Slot] = &[
 const ATTRIBUTE_SET_SLOTS: &[Slot] = &[many(&["attribute"])];
 const CHARACTER_MAP_SLOTS: &[Slot] = &[many(&["output-character"])];
 const EVALUATE_SLOTS: &[Slot] = &[many(&["with-param"]), many(&["fallback"])];
+/// [XSLT 3.0 §15.1](https://www.w3.org/TR/xslt-30/#element-merge) writes the content of
+/// `xsl:merge` as `(xsl:merge-source+, xsl:merge-action, xsl:fallback*)`, so an `xsl:fallback`
+/// may appear only after the merge action, and nothing else may appear at all.
+const MERGE_SLOTS: &[Slot] = &[
+    many(&["merge-source"]),
+    one(&["merge-action"]),
+    many(&["fallback"]),
+];
 
 /// The content model of an XSLT element, by local name.
 #[must_use]
@@ -141,6 +149,7 @@ pub(crate) fn model_of(local: &str) -> Model {
         "attribute-set" => Model::Ordered(ATTRIBUTE_SET_SLOTS, false),
         "character-map" => Model::Ordered(CHARACTER_MAP_SLOTS, false),
         "evaluate" => Model::Ordered(EVALUATE_SLOTS, false),
+        "merge" => Model::Ordered(MERGE_SLOTS, false),
         "stylesheet" | "transform" => Model::Declarations,
         _ => Model::Unchecked,
     }
@@ -242,8 +251,13 @@ enum Item {
 /// carry something other than whitespace. Comments and processing instructions are ignored,
 /// as [XSLT 3.0 §4.2](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) directs.
 fn items(element: &NodeRef) -> Vec<Item> {
+    items_of(element.children())
+}
+
+/// [`items`], over a list of children a caller has already filtered.
+fn items_of(children: Vec<NodeRef>) -> Vec<Item> {
     let mut out = Vec::new();
-    for child in element.children() {
+    for child in children {
         match child.node_kind() {
             NodeKind::Element => match child.node_name() {
                 Some(name) if name.namespace() == Some(XSLT_NAMESPACE) => {
@@ -381,7 +395,18 @@ fn check_sequence_item(owner: &str, item: &Item) -> XsltResult<()> {
 }
 
 fn check_declarations(element: &NodeRef) -> XsltResult<()> {
-    for item in items(element) {
+    // [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#forwards): an element whose *effective
+    // version* is later than the one this processor implements is read in forwards-compatible
+    // mode, and at the top level that means it is ignored — whatever it is. `forwards-005`
+    // writes `<xsl:value-of select="$x" version="4.0"/>` beside the template declarations of a
+    // 3.0 module: a recognized element in a position 3.0 does not allow, standing for something
+    // a later version does.
+    let admitted: Vec<NodeRef> = element
+        .children()
+        .into_iter()
+        .filter(|child| !forwards_compatible(child))
+        .collect();
+    for item in items_of(admitted) {
         match item {
             Item::Text => {
                 return Err(XsltError::stat1c(
@@ -470,7 +495,11 @@ mod tests {
         assert!(matches!(model_of("if"), Model::Sequence));
         assert!(matches!(model_of("choose"), Model::Ordered(_, false)));
         assert!(matches!(model_of("template"), Model::Ordered(_, true)));
-        assert!(matches!(model_of("merge"), Model::Unchecked));
+        // `xsl:merge` is a documented gap, but its *content model* is checked all the same:
+        // XSLT 3.0 §15.1 puts `xsl:fallback` after the merge action, and a stylesheet that gets
+        // that wrong is `XTSE0010` whether or not the instruction is implemented.
+        assert!(matches!(model_of("merge"), Model::Ordered(_, false)));
+        assert!(matches!(model_of("merge-action"), Model::Unchecked));
     }
 }
 
@@ -697,6 +726,33 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                      `xsl:non-matching-substring`",
                 ))
             }
+        }
+        // XSLT 3.0 §15.1: the content of `xsl:merge` is `(xsl:merge-source+, xsl:merge-action,
+        // xsl:fallback*)`. The ordering — which is what puts a stray `xsl:fallback` before the
+        // action in the wrong place — is the business of `MERGE_SLOTS`; the *number* of each is
+        // checked here, because a slot says nothing about how few of an element there may be.
+        "merge" => {
+            let sources = items(element)
+                .iter()
+                .filter(|item| matches!(item, Item::Xslt("merge-source")))
+                .count();
+            let actions = items(element)
+                .iter()
+                .filter(|item| matches!(item, Item::Xslt("merge-action")))
+                .count();
+            if sources == 0 {
+                return Err(XsltError::stat1c(
+                    "XTSE0010",
+                    "`xsl:merge` needs at least one `xsl:merge-source`",
+                ));
+            }
+            if actions != 1 {
+                return Err(XsltError::stat1c(
+                    "XTSE0010",
+                    "`xsl:merge` needs exactly one `xsl:merge-action`",
+                ));
+            }
+            Ok(())
         }
         // XSLT 3.0 §10.3: a key is computed either by `use` or by a sequence constructor.
         "key" => {

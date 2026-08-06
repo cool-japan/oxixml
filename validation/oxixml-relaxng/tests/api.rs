@@ -245,6 +245,98 @@ fn values_compare_in_the_value_space() -> Result<(), SchemaError> {
 }
 
 #[test]
+fn deeply_nested_parentheses_in_the_compact_syntax_are_a_clean_error_not_a_stack_overflow() {
+    // The compact-syntax parser's pattern/primary productions are mutually recursive with no
+    // depth limit of their own; parenthesised nesting tens of thousands deep used to exhaust
+    // the native call stack (a genuine, uncatchable process abort) instead of failing to parse.
+    let depth = 5_000;
+    let schema = format!(
+        "element root {{ {}text{} }}",
+        "(".repeat(depth),
+        ")".repeat(depth)
+    );
+    let error =
+        RelaxNg::from_compact(&schema).expect_err("pathological pattern nesting must be rejected");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+}
+
+#[test]
+fn deeply_nested_div_blocks_are_a_clean_error_not_a_stack_overflow() {
+    // `div { div { … } }` recurses through `component`/`grammar_content` without ever calling
+    // `pattern` or `primary` — a separate mutually-recursive family from ordinary pattern
+    // nesting, and one a guard placed only on `primary` would miss entirely.
+    let depth = 5_000;
+    let schema = format!("{}{}", "div { ".repeat(depth), "}".repeat(depth));
+    let error =
+        RelaxNg::from_compact(&schema).expect_err("pathological div nesting must be rejected");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+}
+
+#[test]
+fn a_flat_grammar_with_many_non_nested_defines_still_compiles()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The nesting-depth guard must track how deeply constructs are nested inside one another,
+    // not how many of them a document contains in total — a wide, flat grammar is completely
+    // ordinary and must not be mistaken for pathological nesting.
+    let count = 1_000;
+    let mut schema = String::from("start = a0\n");
+    for i in 0..count {
+        schema.push_str(&format!("a{i} = element a{i} {{ text }}\n"));
+    }
+    RelaxNg::from_compact(&schema)?;
+    Ok(())
+}
+
+/// `depth` nested `<element name="a">` elements around a `<text/>` leaf, in the XML syntax —
+/// and the document of `depth` nested `<a>` elements around a text node that matches it.
+fn nested_element_xml(depth: usize) -> (String, String) {
+    let mut schema = format!(r#"<element {RNG} name="a">"#);
+    for _ in 1..depth {
+        schema.push_str(r#"<element name="a">"#);
+    }
+    schema.push_str("<text/>");
+    for _ in 1..depth {
+        schema.push_str("</element>");
+    }
+    schema.push_str("</element>");
+
+    let mut document = "<a>".repeat(depth);
+    document.push('x');
+    document.push_str(&"</a>".repeat(depth));
+    (schema, document)
+}
+
+#[test]
+fn deeply_nested_elements_in_the_xml_syntax_are_a_clean_error_not_a_stack_overflow() {
+    // Unlike the compact-syntax parser (guarded above), the XML syntax's own reader already
+    // bounds raw element nesting — but `xml_syntax::convert`, which turns that already-bounded
+    // DOM tree into this crate's own data model, recurses once per level with no depth guard of
+    // its own, and pays enough stack per level (a cloned namespace map, an attribute list) that
+    // a schema comfortably within the reader's own limit could still exhaust the native stack (a
+    // genuine, uncatchable process abort) before this was fixed.
+    let (schema, _) = nested_element_xml(1_000);
+    let error =
+        RelaxNg::from_xml(&schema).expect_err("pathological element nesting must be rejected");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+}
+
+#[test]
+fn nested_elements_in_the_xml_syntax_at_the_depth_cap_still_compile()
+-> Result<(), Box<dyn std::error::Error>> {
+    // The guard must not reject a schema that lands exactly on the cap — only one deeper — and
+    // the resulting schema must still work, not merely have compiled.
+    let (schema, document) = nested_element_xml(64);
+    let schema = RelaxNg::from_xml(&schema)?;
+    assert!(schema.validate(&document).is_ok());
+
+    let (one_deeper, _) = nested_element_xml(65);
+    let error =
+        RelaxNg::from_xml(&one_deeper).expect_err("one level past the cap must still be rejected");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+    Ok(())
+}
+
+#[test]
 fn qnames_resolve_against_the_instance_context() -> Result<(), SchemaError> {
     let schema = RelaxNg::from_compact(
         r#"namespace ex = "urn:example"
@@ -260,5 +352,23 @@ fn qnames_resolve_against_the_instance_context() -> Result<(), SchemaError> {
             .validate(r#"<r xmlns:p="urn:other">p:target</r>"#)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn validating_a_deeply_recursive_instance_against_a_self_referential_schema_does_not_overflow_the_stack()
+-> Result<(), SchemaError> {
+    // `walk` (validate.rs) recurses once per level of the *instance* document being checked —
+    // independent of how deep the compiled pattern itself is, and unguarded by any depth cap of
+    // this crate's own. A schema that legitimately describes a recursive tree structure
+    // (`tree = element node { tree* }`, an entirely ordinary RELAX NG idiom for validating
+    // things like nested folders or outlines) can be checked against an instance nested
+    // arbitrarily deep, so this confirms that walking stays safe up to the depth the shared XML
+    // reader itself allows, rather than exhausting the native call stack first.
+    let schema = RelaxNg::from_compact("start = tree\ntree = element node { tree* }")?;
+    let depth = 1_000;
+    let mut document = "<node>".repeat(depth);
+    document.push_str(&"</node>".repeat(depth));
+    assert!(schema.validate(&document).is_ok());
     Ok(())
 }

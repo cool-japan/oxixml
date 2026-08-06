@@ -36,6 +36,7 @@ use crate::curie::{
     Prefixes, Reference, Terms, expand_term, initial_prefixes, initial_terms, is_term, resolve_iri,
     safe_curie_or_curie_or_iri, split_values, term_or_curie_or_abs_iri,
 };
+use crate::error::RdfaSyntaxError;
 use crate::host::HostLanguage;
 use crate::literal;
 
@@ -99,6 +100,10 @@ struct EvalContext {
     declared: Rc<BTreeMap<String, String>>,
     terms: Rc<Terms>,
     vocabulary: Option<String>,
+    /// How many elements deep `Processor::process_element` has recursed to reach this context:
+    /// `0` at the document element, incremented by one per recursive call. Bounded by
+    /// `Processor`'s own `max_depth`.
+    depth: usize,
 }
 
 /// The RDFa processor: a document, a host language, and the graph being built.
@@ -113,18 +118,31 @@ pub(crate) struct Processor<'a> {
     seen: HashSet<Triple>,
     counter: u64,
     named_bnodes: HashMap<String, BlankNode>,
+    /// The nesting-depth ceiling; see `EvalContext`'s own `depth`. Set from
+    /// [`RdfaParser::max_depth`](crate::RdfaParser::max_depth) by [`Self::extract`]'s caller.
+    max_depth: usize,
+    /// Set once [`Self::process_element`] or an `rdf:XMLLiteral`/`rdf:HTML` literal serialization
+    /// refuses to descend past `max_depth`, so [`Self::extract`] can report it instead of
+    /// returning a graph silently missing whatever that subtree would have contributed.
+    depth_exceeded: bool,
 }
 
 impl<'a> Processor<'a> {
     /// Runs the whole processing model over `document` and returns the output graph, in the order
     /// the triples were generated and with duplicates removed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`RdfaSyntaxError`] if `document` (or an `rdf:XMLLiteral`/`rdf:HTML` literal inside
+    /// it) is nested more than `max_depth` elements deep.
     pub(crate) fn extract(
         document: &'a Document,
         host: HostLanguage,
         base: Iri<String>,
-    ) -> Vec<Triple> {
+        max_depth: usize,
+    ) -> Result<Vec<Triple>, RdfaSyntaxError> {
         let Some(root) = document.document_element() else {
-            return Vec::new();
+            return Ok(Vec::new());
         };
         let mut processor = Self {
             document,
@@ -135,6 +153,8 @@ impl<'a> Processor<'a> {
             seen: HashSet::new(),
             counter: 0,
             named_bnodes: HashMap::new(),
+            max_depth,
+            depth_exceeded: false,
         };
         let base = processor.document_base(base);
         let context = EvalContext {
@@ -148,12 +168,19 @@ impl<'a> Processor<'a> {
             declared: Rc::new(BTreeMap::new()),
             terms: Rc::new(initial_terms(host.initial_terms())),
             vocabulary: host.default_vocabulary().map(str::to_owned),
+            depth: 0,
         };
         processor.process_element(root, &context);
         if host.is_html() {
             processor.copy_patterns();
         }
-        processor.triples
+        if processor.depth_exceeded {
+            return Err(RdfaSyntaxError::msg(format!(
+                "document nesting exceeds the limit of {max_depth} elements (configurable via \
+                 RdfaParser::with_max_depth)"
+            )));
+        }
+        Ok(processor.triples)
     }
 
     /// Applies the host language's document-level base rule: `<base href="…">` for the HTML
@@ -290,6 +317,14 @@ impl<'a> Processor<'a> {
         reason = "the fourteen steps of RDFa Core §7.5 read as one sequence"
     )]
     fn process_element(&mut self, element: NodeId, context: &EvalContext) {
+        // A depth cap, not a correctness rule: every other check in this function assumes the
+        // element is worth processing at all, so this must be the first thing that runs, before
+        // recursing one native stack frame deeper would even be possible.
+        if context.depth >= self.max_depth {
+            self.depth_exceeded = true;
+            return;
+        }
+
         let document = self.document;
         let attributes = RdfaAttributes::collect(document, element);
         let is_root = element == self.root;
@@ -375,7 +410,8 @@ impl<'a> Processor<'a> {
         }
 
         // A scoped context, so that everything below resolves against this element's own prefixes,
-        // terms, vocabulary and base.
+        // terms, vocabulary and base. Still `context`'s own depth: this context evaluates `element`
+        // itself, one recursive `process_element` call, not a descent into its children.
         let local = EvalContext {
             base: base.clone(),
             parent_subject: context.parent_subject.clone(),
@@ -387,6 +423,7 @@ impl<'a> Processor<'a> {
             declared: Rc::clone(&local_declared),
             terms: Rc::clone(&local_terms),
             vocabulary: vocabulary.clone(),
+            depth: context.depth,
         };
 
         // The `@role` attribute of [Role Attribute 1.0](https://www.w3.org/TR/role-attribute/),
@@ -614,6 +651,7 @@ impl<'a> Processor<'a> {
                 declared: local_declared,
                 terms: local_terms,
                 vocabulary,
+                depth: context.depth + 1,
                 ..context.clone()
             }
         } else {
@@ -633,6 +671,7 @@ impl<'a> Processor<'a> {
                 declared: local_declared,
                 terms: local_terms,
                 vocabulary,
+                depth: context.depth + 1,
             }
         };
         let children: Vec<NodeId> = document.children(element).collect();
@@ -778,11 +817,22 @@ impl<'a> Processor<'a> {
                         .entry(Some(prefix.clone()))
                         .or_insert_with(|| namespace.clone());
                 }
-                let value = literal::xml_literal(self.document, element, &declarations);
+                let Some(value) =
+                    literal::xml_literal(self.document, element, &declarations, self.max_depth)
+                else {
+                    // `element`'s descendants are nested deeper than `max_depth`: reported by
+                    // `Self::extract` rather than risking a truncated, mistagged literal value.
+                    self.depth_exceeded = true;
+                    return None;
+                };
                 return Some(Literal::new_typed_literal(value, rdf::XML_LITERAL).into());
             }
             if self.host.is_html() && iri == rdf::HTML.as_str() {
-                let value = literal::html_literal(self.document, element);
+                let Some(value) = literal::html_literal(self.document, element, self.max_depth)
+                else {
+                    self.depth_exceeded = true;
+                    return None;
+                };
                 return Some(Literal::new_typed_literal(value, rdf::HTML).into());
             }
             let datatype = NamedNode::new(iri).ok()?;

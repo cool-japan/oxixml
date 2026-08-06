@@ -384,6 +384,26 @@ fn prefer_system_does_not_suppress_an_unwrapped_publicid_urn() -> Result<(), Cat
     Ok(())
 }
 
+#[test]
+fn a_publicid_urn_prefix_with_a_multibyte_char_at_the_boundary_does_not_panic()
+-> Result<(), CatalogError> {
+    // `unwrap_publicid` used to slice at a fixed byte offset before checking whether that
+    // offset actually landed on a UTF-8 character boundary. A 12-ASCII-byte prefix (missing its
+    // trailing `:`) immediately followed by `€` (a 3-byte character) puts the 13th byte inside
+    // that character, which must be handled as "not a match", not as a panic.
+    let xml = r#"
+    <catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">
+      <public publicId="-//Example//DTD Foo//EN" uri="foo.dtd"/>
+    </catalog>
+    "#;
+    let catalog = Catalog::parse(xml, "http://example.org/catalog.xml")?;
+    let hostile = "urn:publicid\u{20ac}rest-of-the-system-id";
+    assert_eq!(catalog.resolve_system(hostile), None);
+    assert_eq!(catalog.resolve_uri(hostile), None);
+    assert_eq!(catalog.resolve_public(hostile, None), None);
+    Ok(())
+}
+
 // -------------------------------------------------------- xml:base on rewrite entries
 
 #[test]

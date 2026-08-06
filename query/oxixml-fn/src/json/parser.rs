@@ -8,6 +8,9 @@
 //! The scanner is deliberately *not* a general-purpose JSON reader: it exists to produce the
 //! [`JsonValue`] tree that `fn:parse-json`, `fn:json-doc` and `fn:json-to-xml` share, with the
 //! string handling those functions' `escape`, `fallback` and `duplicates` options prescribe.
+//!
+//! Arrays and objects are scanned by recursive descent, so how deeply they may nest is bounded —
+//! see [`parse`] and [`JsonOptions::max_depth`](crate::json::JsonOptions::max_depth).
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 
@@ -86,25 +89,34 @@ pub enum JsonValue {
     Object(Vec<(String, JsonValue)>),
 }
 
-/// Parses `input` as a complete JSON text.
+/// Parses `input` as a complete JSON text, refusing to nest more than `max_depth` levels deep.
+///
+/// An array or object is scanned by re-entering the value production, so every level of nesting
+/// costs a native stack frame. [RFC 8259 §9](https://www.rfc-editor.org/rfc/rfc8259#section-9)
+/// expressly allows a parser to set a limit on nesting depth; without one, a few tens of
+/// kilobytes of `[[[[…]]]]` overflows the stack, which is a process abort (`SIGABRT`) rather
+/// than a catchable Rust panic — so a host that parses externally supplied JSON text could not
+/// defend against it. Past the ceiling the text is rejected with `FOJS0001` instead.
 ///
 /// # Errors
 ///
-/// [`FnErrorCode::Fojs0001`] for any syntax error and
-/// [`FnErrorCode::Fojs0003`] for a duplicate key under `duplicates=reject`.
+/// [`FnErrorCode::Fojs0001`] for any syntax error, and for a text nesting deeper than
+/// `max_depth`; [`FnErrorCode::Fojs0003`] for a duplicate key under `duplicates=reject`.
 pub fn parse(
     input: &str,
     duplicates: Duplicates,
     policy: &StringPolicy<'_>,
+    max_depth: usize,
 ) -> FnResult<JsonValue> {
     let mut parser = Parser {
         chars: input.chars().collect(),
         position: 0,
         duplicates,
         policy,
+        max_depth,
     };
     parser.skip_whitespace();
-    let value = parser.value()?;
+    let value = parser.value(0)?;
     parser.skip_whitespace();
     if parser.position < parser.chars.len() {
         return Err(syntax("unexpected content after the top-level JSON value"));
@@ -121,6 +133,8 @@ struct Parser<'a> {
     position: usize,
     duplicates: Duplicates,
     policy: &'a StringPolicy<'a>,
+    /// How many arrays and objects may be open at once — see [`parse`].
+    max_depth: usize,
 }
 
 impl Parser<'_> {
@@ -151,10 +165,11 @@ impl Parser<'_> {
         }
     }
 
-    fn value(&mut self) -> FnResult<JsonValue> {
+    /// Scans one value, `depth` structures deep inside the text.
+    fn value(&mut self, depth: usize) -> FnResult<JsonValue> {
         match self.peek() {
-            Some('{') => self.object(),
-            Some('[') => self.array(),
+            Some('{') => self.object(depth),
+            Some('[') => self.array(depth),
             Some('"') => Ok(JsonValue::String(self.string()?)),
             Some('t') => self.keyword("true").map(|()| JsonValue::Bool(true)),
             Some('f') => self.keyword("false").map(|()| JsonValue::Bool(false)),
@@ -174,7 +189,22 @@ impl Parser<'_> {
         Ok(())
     }
 
-    fn array(&mut self) -> FnResult<JsonValue> {
+    /// Refuses to open a structure that would nest past [`Parser::max_depth`].
+    ///
+    /// `depth` is how many arrays and objects already enclose this one, so the structure about
+    /// to be scanned sits at level `depth + 1`.
+    fn enter(&self, depth: usize) -> FnResult<usize> {
+        if depth >= self.max_depth {
+            return Err(syntax(format!(
+                "the JSON text nests more than {} levels deep, which is this parser's configurable limit",
+                self.max_depth
+            )));
+        }
+        Ok(depth + 1)
+    }
+
+    fn array(&mut self, depth: usize) -> FnResult<JsonValue> {
+        let inner = self.enter(depth)?;
         self.expect('[')?;
         let mut members = Vec::new();
         self.skip_whitespace();
@@ -184,7 +214,7 @@ impl Parser<'_> {
         }
         loop {
             self.skip_whitespace();
-            members.push(self.value()?);
+            members.push(self.value(inner)?);
             self.skip_whitespace();
             match self.bump() {
                 Some(',') => {}
@@ -194,7 +224,8 @@ impl Parser<'_> {
         }
     }
 
-    fn object(&mut self) -> FnResult<JsonValue> {
+    fn object(&mut self, depth: usize) -> FnResult<JsonValue> {
+        let inner = self.enter(depth)?;
         self.expect('{')?;
         let mut entries: Vec<(String, JsonValue)> = Vec::new();
         self.skip_whitespace();
@@ -212,7 +243,7 @@ impl Parser<'_> {
             self.expect(':')
                 .map_err(|_| syntax("expected `:` after a JSON object key"))?;
             self.skip_whitespace();
-            let value = self.value()?;
+            let value = self.value(inner)?;
             self.record(&mut entries, key, value)?;
             self.skip_whitespace();
             match self.bump() {
@@ -428,9 +459,15 @@ pub fn is_xml_character(character: char) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::json::JsonOptions;
 
     fn value(input: &str) -> FnResult<JsonValue> {
-        parse(input, Duplicates::UseFirst, &StringPolicy::default())
+        parse(
+            input,
+            Duplicates::UseFirst,
+            &StringPolicy::default(),
+            JsonOptions::DEFAULT_MAX_DEPTH,
+        )
     }
 
     #[test]
@@ -496,12 +533,13 @@ mod tests {
             escape: true,
             fallback: None,
         };
+        let depth = JsonOptions::DEFAULT_MAX_DEPTH;
         assert_eq!(
-            parse("[\"\\r\"]", Duplicates::UseFirst, &policy)?,
+            parse("[\"\\r\"]", Duplicates::UseFirst, &policy, depth)?,
             JsonValue::Array(vec![JsonValue::String("\\r".to_owned())])
         );
         assert_eq!(
-            parse("[\"\\u0025\"]", Duplicates::UseFirst, &policy)?,
+            parse("[\"\\u0025\"]", Duplicates::UseFirst, &policy, depth)?,
             JsonValue::Array(vec![JsonValue::String("%".to_owned())])
         );
         Ok(())
@@ -511,20 +549,63 @@ mod tests {
     fn duplicate_keys_follow_the_option() -> FnResult<()> {
         let source = "{\"a\":1,\"b\":2,\"a\":3}";
         let policy = StringPolicy::default();
-        let JsonValue::Object(first) = parse(source, Duplicates::UseFirst, &policy)? else {
+        let depth = JsonOptions::DEFAULT_MAX_DEPTH;
+        let JsonValue::Object(first) = parse(source, Duplicates::UseFirst, &policy, depth)? else {
             panic!("an object");
         };
         assert_eq!(first.len(), 2);
         assert_eq!(first[0].1, JsonValue::Number(1.0, "1".to_owned()));
-        let JsonValue::Object(last) = parse(source, Duplicates::UseLast, &policy)? else {
+        let JsonValue::Object(last) = parse(source, Duplicates::UseLast, &policy, depth)? else {
             panic!("an object");
         };
         assert_eq!(last[0].1, JsonValue::Number(3.0, "3".to_owned()));
-        let JsonValue::Object(all) = parse(source, Duplicates::Retain, &policy)? else {
+        let JsonValue::Object(all) = parse(source, Duplicates::Retain, &policy, depth)? else {
             panic!("an object");
         };
         assert_eq!(all.len(), 3);
-        assert!(parse(source, Duplicates::Reject, &policy).is_err());
+        assert!(parse(source, Duplicates::Reject, &policy, depth).is_err());
+        Ok(())
+    }
+
+    /// A deeply nested text used to recurse once per level and abort the process with a stack
+    /// overflow; it must now come back as a bounded `FOJS0001`.
+    #[test]
+    fn nesting_past_the_ceiling_is_rejected_rather_than_overflowing_the_stack() -> FnResult<()> {
+        let limit = JsonOptions::DEFAULT_MAX_DEPTH;
+        let at_the_limit = format!("{}{}", "[".repeat(limit), "]".repeat(limit));
+        assert!(value(&at_the_limit).is_ok());
+
+        for over in [limit + 1, 30_000, 200_000] {
+            let source = format!("{}{}", "[".repeat(over), "]".repeat(over));
+            let error = value(&source).expect_err("past the nesting ceiling");
+            assert!(error.is(FnErrorCode::Fojs0001), "{over} levels");
+            assert!(error.to_string().contains(&limit.to_string()), "{over}");
+        }
+
+        // Objects nest through the same production, and the two interleave.
+        let objects = format!("{}1{}", "{\"a\":".repeat(30_000), "}".repeat(30_000));
+        assert!(
+            value(&objects)
+                .expect_err("past the ceiling")
+                .is(FnErrorCode::Fojs0001)
+        );
+        let mixed = format!("{}1{}", "[{\"a\":".repeat(20_000), "}]".repeat(20_000));
+        assert!(
+            value(&mixed)
+                .expect_err("past the ceiling")
+                .is(FnErrorCode::Fojs0001)
+        );
+        Ok(())
+    }
+
+    /// The ceiling travels with the options, so a caller may lower or raise it.
+    #[test]
+    fn the_ceiling_is_configurable() -> FnResult<()> {
+        let policy = StringPolicy::default();
+        assert!(parse("[[[]]]", Duplicates::UseFirst, &policy, 3).is_ok());
+        assert!(parse("[[[]]]", Duplicates::UseFirst, &policy, 2).is_err());
+        assert!(parse("1", Duplicates::UseFirst, &policy, 0).is_ok());
+        assert!(parse("[]", Duplicates::UseFirst, &policy, 0).is_err());
         Ok(())
     }
 }

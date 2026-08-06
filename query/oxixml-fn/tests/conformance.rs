@@ -106,8 +106,12 @@ fn the_test_suite_catalogue_parses_and_navigates() -> Result<(), Box<dyn std::er
     };
 
     let xml = std::fs::read_to_string(qt3.join("catalog.xml"))?;
-    let tree = xmlio::parse_xml(&xml, Some("http://www.w3.org/2010/09/qt-fots-catalog"))?;
-    let catalog = tree.document_element().ok_or("no document element")?;
+    let document = xmlio::parse_xml(&xml, Some("http://www.w3.org/2010/09/qt-fots-catalog"))?;
+    let catalog = document
+        .children()
+        .into_iter()
+        .find(|node| node.node_kind() == NodeKind::Element)
+        .ok_or("no document element")?;
 
     assert_eq!(nodes::local_name(&catalog), "catalog");
     assert_eq!(

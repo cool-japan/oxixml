@@ -69,8 +69,8 @@ mod integer;
 pub use self::boolean::Boolean;
 pub use self::date_time::{
     Date, DateTime, DateTimeOverflowError, GDay, GMonth, GMonthDay, GYear, GYearMonth,
-    InvalidTimezoneError, NowProvider, NowProviderAlreadySetError, ParseDateTimeError, Time,
-    TimezoneOffset, set_now_provider,
+    InvalidTimezoneError, MAX_YEAR, MIN_YEAR, NowProvider, NowProviderAlreadySetError,
+    ParseDateTimeError, Time, TimezoneOffset, set_now_provider,
 };
 pub use self::decimal::{Decimal, ParseDecimalError, TooLargeForDecimalError};
 pub use self::double::Double;

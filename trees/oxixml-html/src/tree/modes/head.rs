@@ -74,7 +74,15 @@ impl TreeBuilder<'_> {
                     self.record_original(node, name);
                 }
                 let root = self.document.root();
-                let _ = self.document.append_child(root, node);
+                let result = self.document.append_child(root, node);
+                debug_assert!(
+                    result.is_ok(),
+                    "append_doctype only ever runs once per parse (the \"initial\" insertion \
+                     mode it is called from always leaves for \"before html\" right after, and \
+                     never returns), and always before any document element exists, so the \
+                     document-type cardinality and ordering constraints cannot be violated: \
+                     {result:?}"
+                );
             }
             Err(_) => self.error(codes::UNREPRESENTABLE_NAME),
         }
@@ -106,7 +114,15 @@ impl TreeBuilder<'_> {
                     crate::tree::insert::plain_attributes(&tag.attributes),
                 );
                 let root = self.document.root();
-                let _ = self.document.append_child(root, element);
+                let result = self.document.append_child(root, element);
+                debug_assert!(
+                    result.is_ok(),
+                    "this is the \"before html\" mode's `html` start-tag branch, which always \
+                     leaves for \"before head\" right after and never returns, so it runs at \
+                     most once per parse -- `element` was just created detached above, and it \
+                     is the only code path that ever appends a document element, so there \
+                     cannot be one here already: {result:?}"
+                );
                 self.open
                     .push(OpenElement::new(element, Namespace::Html, "html"));
                 self.mode = Mode::BeforeHead;
@@ -129,7 +145,15 @@ impl TreeBuilder<'_> {
         };
         let element = self.create_element_for_token(&tag, Namespace::Html, Vec::new());
         let root = self.document.root();
-        let _ = self.document.append_child(root, element);
+        let result = self.document.append_child(root, element);
+        debug_assert!(
+            result.is_ok(),
+            "this is \"before html\"'s implied-`html` fallback, which always leaves for \
+             \"before head\" right after and never returns, so it runs at most once per parse \
+             -- `element` was just created detached above, and the \"html\" start-tag branch \
+             above is the only other code path that ever appends a document element, so \
+             exactly one of the two runs, never both: {result:?}"
+        );
         self.open
             .push(OpenElement::new(element, Namespace::Html, "html"));
         self.mode = Mode::BeforeHead;
@@ -303,8 +327,23 @@ impl TreeBuilder<'_> {
                 self.mode = Mode::InHead;
                 Action::Done
             }
-            Token::Characters(ref text) if crate::tree::is_all_whitespace(text) => {
-                self.dispatch(Mode::InHead, token)
+            Token::Characters(text) => {
+                // "A character token that is one of tab, LF, FF, CR, space"
+                // and "anything else" are separate entries, and the standard's
+                // tokenizer emits one character token per character, so a run
+                // that starts with white space and continues with something
+                // else takes both branches in turn.
+                let (whitespace, rest) = split_whitespace_prefix(&text);
+                if !whitespace.is_empty() {
+                    let _ = self.dispatch(Mode::InHead, Token::Characters(whitespace.to_owned()));
+                }
+                if rest.is_empty() {
+                    return Action::Done;
+                }
+                self.error(codes::UNEXPECTED_CHARACTER);
+                self.open.pop();
+                self.mode = Mode::InHead;
+                Action::Reprocess(Token::Characters(rest.to_owned()))
             }
             Token::Comment(_) | Token::ProcessingInstruction(_) => {
                 self.dispatch(Mode::InHead, token)

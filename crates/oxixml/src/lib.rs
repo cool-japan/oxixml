@@ -25,7 +25,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! oxixml = { version = "0.1.0", features = ["turtle", "xslt"] }
+//! oxixml = { version = "0.1.1", features = ["turtle", "xslt"] }
 //! ```
 //!
 //! or reach for everything at once with `features = ["full"]`. Enabling a feature also enables
@@ -66,6 +66,7 @@
 //! | `sax` | `sax` | `oxixml-sax` | A SAX2-style push (`ContentHandler`) API over `xml`. |
 //! | `infoset` | `infoset` | `oxixml-infoset` | The XDM tree that `xpath`/`xquery`/`xslt`/`schema` evaluate over. |
 //! | `html` | `html` | `oxixml-html` | An HTML5 tokenizer/tree-constructor producing an ordinary `dom` document. |
+//! | `svg` | `svg` | `oxixml-svg` | A typed SVG document model, microsyntax toolkit, geometry engine, builder, and linter, built on `dom`. |
 //!
 //! ## Validation
 //!
@@ -194,6 +195,29 @@
 //! # }
 //! # #[cfg(feature = "dom")]
 //! # dom_example().expect("dom example");
+//! ```
+//!
+//! ## Lint an SVG document (`svg`)
+//!
+//! ```
+//! # #[cfg(feature = "svg")] fn svg_example() -> Result<(), Box<dyn std::error::Error>> {
+//! use oxixml::svg::lint::diagnostic::Severity;
+//! use oxixml::svg::lint::rules::Linter;
+//! use oxixml::svg::tree::document::SvgDocument;
+//!
+//! let doc = SvgDocument::parse_str(
+//!     r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+//!          <rect width="-1" height="10"/>
+//!        </svg>"#,
+//! )?;
+//! assert_eq!(doc.svg_element().local_name(), "svg");
+//!
+//! let diagnostics = Linter::new().lint(doc.document());
+//! assert!(diagnostics.iter().any(|d| d.severity() == Severity::Error));
+//! # Ok(())
+//! # }
+//! # #[cfg(feature = "svg")]
+//! # svg_example().expect("svg example");
 //! ```
 //!
 //! ## Evaluate an XPath (`xpath`)
@@ -576,6 +600,12 @@ pub use oxixml_sparql_syntax as sparql_syntax;
 #[cfg(feature = "support")]
 #[cfg_attr(docsrs, doc(cfg(feature = "support")))]
 pub use oxixml_support as support;
+
+/// A typed SVG document model, microsyntax toolkit, geometry engine, builder, and linter
+/// (`oxixml-svg`), built on [`dom`].
+#[cfg(feature = "svg")]
+#[cfg_attr(docsrs, doc(cfg(feature = "svg")))]
+pub use oxixml_svg as svg;
 
 /// Text codecs shared across the stack (`oxixml-text`): base64, hex, percent-encoding, and
 /// ECMAScript/XSD number formatting.

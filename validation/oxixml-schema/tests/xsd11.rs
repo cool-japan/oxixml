@@ -1281,3 +1281,360 @@ fn an_identity_constraint_reference_is_checked() {
     );
     assert!(compile(&[&with_extra_attribute]).is_err());
 }
+
+/// XSD 1.1 §3.6.6 dropped the 1.0 prohibition on an attribute group referring
+/// to itself (W3C bug 15795): `msData/attributeGroup/attgC010`, `attgC020`,
+/// `attgC031` and `attgD015` are all marked invalid for 1.0 and valid for 1.1.
+#[test]
+fn a_circular_attribute_group_is_permitted_in_1_1() -> Result<(), SchemaError> {
+    const TEXT: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="T" type="test"/>
+        <xs:complexType name="test">
+            <xs:attributeGroup ref="test"/>
+        </xs:complexType>
+        <xs:attributeGroup name="test">
+            <xs:attributeGroup ref="test"/>
+            <xs:attribute name="foo" type="xs:int"/>
+            <xs:attribute name="bar"/>
+        </xs:attributeGroup>
+    </xs:schema>"#;
+    let schema = compile(&[TEXT])?;
+    // The self-reference contributes nothing new; the two direct attributes stay.
+    assert!(schema.validate_str(r#"<T foo="1" bar="x"/>"#).valid);
+    // The `foo` use survived the cycle, so a non-integer value is caught.
+    assert!(!schema.validate_str(r#"<T foo="notint" bar="x"/>"#).valid);
+    // XSD 1.0 still rejects the cycle.
+    let mut one_zero = SchemaSet::new().with_version(XsdVersion::V1_0);
+    one_zero.add_document(None, TEXT)?;
+    assert_eq!(
+        one_zero
+            .compile()
+            .expect_err("XSD 1.0 forbids the cycle")
+            .code(),
+        "src-attribute_group.3"
+    );
+    Ok(())
+}
+
+/// The {attribute uses} of a group in an XSD 1.1 reference cycle are the least
+/// fixed point of the graph, so a complex type that reaches the cycle at either
+/// group requires *every* attribute the cycle contributes — the group entered
+/// second must not be left short of what lies past the back-edge.
+#[test]
+fn an_attribute_group_cycle_contributes_every_use_at_either_entry() -> Result<(), SchemaError> {
+    let schema = compile(&[r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="t1" type="ty1"/>
+        <xs:element name="t2" type="ty2"/>
+        <xs:complexType name="ty1"><xs:attributeGroup ref="A"/></xs:complexType>
+        <xs:complexType name="ty2"><xs:attributeGroup ref="B"/></xs:complexType>
+        <xs:attributeGroup name="A">
+            <xs:attribute name="a1" type="xs:int" use="required"/>
+            <xs:attributeGroup ref="B"/>
+        </xs:attributeGroup>
+        <xs:attributeGroup name="B">
+            <xs:attribute name="b1" type="xs:int" use="required"/>
+            <xs:attributeGroup ref="A"/>
+        </xs:attributeGroup>
+    </xs:schema>"#])?;
+    // Both entries require both attributes, whichever group the type names.
+    assert!(schema.validate_str(r#"<t1 a1="1" b1="2"/>"#).valid);
+    assert!(schema.validate_str(r#"<t2 a1="1" b1="2"/>"#).valid);
+    assert!(
+        !schema.validate_str(r#"<t1 a1="1"/>"#).valid,
+        "`b1` is required through the cycle"
+    );
+    assert!(
+        !schema.validate_str(r#"<t2 b1="2"/>"#).valid,
+        "`a1` is required through the cycle, from the second-entered group"
+    );
+    Ok(())
+}
+
+/// A `choice` restricting a `choice` by keeping a single sequence branch is a
+/// valid restriction under XSD 1.1 (`Particles_w3c/particlesZ023`): once
+/// `simplify` rewrites the one-branch restriction as that branch, the pair
+/// reaches `map_and_sum`, whose 1.0 sum rejects it but whose 1.1 branch does not.
+#[test]
+fn a_choice_keeping_one_sequence_branch_restricts_in_1_1() -> Result<(), SchemaError> {
+    compile(&[
+        r#"<xs:schema targetNamespace="http://myuri" xmlns="http://myuri"
+                    xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element name="A" type="xs:string"/>
+        <xs:element name="B" type="xs:string"/>
+        <xs:complexType name="eleType">
+            <xs:sequence>
+                <xs:element ref="A"/>
+                <xs:element ref="B"/>
+                <xs:choice>
+                    <xs:sequence>
+                        <xs:element name="AAA" minOccurs="0" maxOccurs="unbounded"/>
+                        <xs:element name="BBB" minOccurs="0" maxOccurs="unbounded"/>
+                    </xs:sequence>
+                    <xs:sequence>
+                        <xs:element name="CCC" minOccurs="0" maxOccurs="unbounded"/>
+                    </xs:sequence>
+                </xs:choice>
+            </xs:sequence>
+        </xs:complexType>
+        <xs:complexType name="eleType2">
+            <xs:complexContent>
+                <xs:restriction base="eleType">
+                    <xs:sequence>
+                        <xs:element ref="A"/>
+                        <xs:element ref="B"/>
+                        <xs:choice>
+                            <xs:sequence>
+                                <xs:element name="AAA" minOccurs="0" maxOccurs="unbounded"/>
+                                <xs:element name="BBB" minOccurs="0" maxOccurs="unbounded"/>
+                            </xs:sequence>
+                        </xs:choice>
+                    </xs:sequence>
+                </xs:restriction>
+            </xs:complexContent>
+        </xs:complexType>
+    </xs:schema>"#,
+    ])?;
+    Ok(())
+}
+
+/// The same, keeping one repeated group branch (`Particles_w3c/particlesZ024`),
+/// and narrowing a two-branch group choice to one (`Group_w3c/groupH021v`).
+#[test]
+fn a_choice_narrowed_to_one_group_restricts_in_1_1() -> Result<(), SchemaError> {
+    compile(&[r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:complexType name="A">
+            <xs:choice>
+                <xs:group ref="x" maxOccurs="unbounded"/>
+                <xs:group ref="y" maxOccurs="unbounded"/>
+            </xs:choice>
+        </xs:complexType>
+        <xs:group name="x">
+            <xs:sequence>
+                <xs:element name="x1"/>
+                <xs:element name="x2"/>
+            </xs:sequence>
+        </xs:group>
+        <xs:group name="y">
+            <xs:choice>
+                <xs:element name="y1"/>
+                <xs:element name="y2"/>
+            </xs:choice>
+        </xs:group>
+        <xs:element name="elem">
+            <xs:complexType>
+                <xs:complexContent>
+                    <xs:restriction base="A">
+                        <xs:choice>
+                            <xs:group ref="x" maxOccurs="unbounded"/>
+                        </xs:choice>
+                    </xs:restriction>
+                </xs:complexContent>
+            </xs:complexType>
+        </xs:element>
+    </xs:schema>"#])?;
+    Ok(())
+}
+
+/// An optional `choice` restricting a `choice` that is required once but has an
+/// emptiable branch is a valid restriction under XSD 1.1
+/// (`Additional_w3c/addB118`): the base admits the empty sequence, so a
+/// restriction that may be absent is still contained in it.
+#[test]
+fn an_optional_choice_restricts_an_emptiable_required_choice_in_1_1() -> Result<(), SchemaError> {
+    compile(&[r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:complexType name="restrictionType">
+            <xs:sequence>
+                <xs:element name="f"/>
+                <xs:choice>
+                    <xs:choice minOccurs="1">
+                        <xs:element name="a"/>
+                        <xs:element name="b"/>
+                    </xs:choice>
+                    <xs:sequence minOccurs="0">
+                        <xs:element name="a1"/>
+                        <xs:element name="b1"/>
+                    </xs:sequence>
+                </xs:choice>
+            </xs:sequence>
+        </xs:complexType>
+        <xs:complexType name="complexRestrictionType">
+            <xs:complexContent>
+                <xs:restriction base="restrictionType">
+                    <xs:sequence>
+                        <xs:element name="f"/>
+                        <xs:choice minOccurs="0">
+                            <xs:element name="a"/>
+                            <xs:element name="b"/>
+                        </xs:choice>
+                    </xs:sequence>
+                </xs:restriction>
+            </xs:complexContent>
+        </xs:complexType>
+    </xs:schema>"#])?;
+    Ok(())
+}
+
+/// A restriction that lists a repeated substitution-group choice's members
+/// inline maps onto the base's unbounded group under XSD 1.1
+/// (`Particles_w3c/particlesZ028`): `flatten` splices the base group back in,
+/// and an unbounded base particle may be the image of several consecutive
+/// restriction particles.
+#[test]
+fn an_inline_sequence_maps_onto_a_repeated_group_in_1_1() -> Result<(), SchemaError> {
+    compile(&[r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+        <xs:element abstract="true" name="aba" type="xs:string"/>
+        <xs:element abstract="true" name="abb" type="xs:int"/>
+        <xs:element name="a" substitutionGroup="aba" type="xs:string"/>
+        <xs:element name="b" substitutionGroup="abb" type="xs:int"/>
+        <xs:element name="d" type="xs:anyURI"/>
+        <xs:complexType name="test">
+            <xs:sequence>
+                <xs:group maxOccurs="unbounded" minOccurs="0" ref="abs"/>
+                <xs:element minOccurs="0" ref="d"/>
+            </xs:sequence>
+        </xs:complexType>
+        <xs:complexType name="test4">
+            <xs:complexContent>
+                <xs:restriction base="test">
+                    <xs:sequence>
+                        <xs:sequence minOccurs="1" maxOccurs="1">
+                            <xs:element ref="a"/>
+                            <xs:element ref="b"/>
+                        </xs:sequence>
+                        <xs:element ref="d"/>
+                    </xs:sequence>
+                </xs:restriction>
+            </xs:complexContent>
+        </xs:complexType>
+        <xs:group name="abs">
+            <xs:choice>
+                <xs:element ref="aba"/>
+                <xs:element ref="abb"/>
+            </xs:choice>
+        </xs:group>
+    </xs:schema>"#])?;
+    Ok(())
+}
+
+/// `saxonData/Open/open009`: `mode="suffix"` open content inside an `xs:all`
+/// group. §3.4.2.4 makes the wildcard matches a *suffix* — the content model
+/// must already be satisfied before the first of them, and nothing but further
+/// wildcard matches may follow — which an unordered group has to observe just
+/// as an ordered one does.
+#[test]
+fn open009_suffix_open_content_inside_an_all_group_keeps_its_place() -> Result<(), SchemaError> {
+    let schema = compile(&[&format!(
+        r#"{HEAD}
+             <xs:defaultOpenContent mode="suffix" appliesToEmpty="false">
+               <xs:any namespace="http://open.com/" processContents="lax"/>
+             </xs:defaultOpenContent>
+             <xs:element name="doc">
+               <xs:complexType>
+                 <xs:all>
+                   <xs:element name="a" maxOccurs="2"/>
+                   <xs:element name="b" minOccurs="0"/>
+                   <xs:element name="c" minOccurs="0"/>
+                 </xs:all>
+               </xs:complexType>
+             </xs:element>
+           </xs:schema>"#
+    )])?;
+    const EXTRA: &str = r#"<extra xmlns="http://open.com/">42</extra>"#;
+    // `v1`: the whole model, then the wildcard matches.
+    assert_eq!(
+        code(&schema, &format!("<doc><c/><a/><b/>{EXTRA}{EXTRA}</doc>")),
+        None
+    );
+    // `v2`: the model alone, in any order and with no wildcard match at all.
+    assert_eq!(code(&schema, "<doc><c/><a/><b/><a/></doc>"), None);
+    // `n1`: a content-model element written *after* the suffix has begun.
+    assert_eq!(
+        code(
+            &schema,
+            &format!("<doc><c/><a/><b/>{EXTRA}{EXTRA}<a/></doc>")
+        )
+        .as_deref(),
+        Some("cvc-complex-type.2.4.a")
+    );
+    // `n2`: the suffix begins before the model is satisfied — `a` is required.
+    assert_eq!(
+        code(&schema, &format!("<doc><c/><b/>{EXTRA}{EXTRA}</doc>")).as_deref(),
+        Some("cvc-complex-type.2.4.a")
+    );
+    Ok(())
+}
+
+/// `ibmData/instance_invalid/D4_3_15/d4_3_15ii31` and `d4_3_15ii32`: the XDM
+/// instance an assertion sees is rooted at the **element**, not at a document
+/// node (§3.13.4.2), so `//` — which begins with
+/// `fn:root(.) treat as document-node()` — raises `err:XPDY0050` and leaves
+/// the assertion unsatisfied. That is how the Recommendation keeps an
+/// assertion inside its own subtree; both fixtures are expected invalid even
+/// though the subtree does hold exactly one matching node.
+#[test]
+fn d4_3_15ii31_a_leading_slash_cannot_reach_out_of_the_assertion_subtree() -> Result<(), SchemaError>
+{
+    const ELEMENTS: &str = r#"
+        <xs:element name="root" type="rootType"/>
+        <xs:complexType name="rootType">
+          <xs:sequence>
+            <xs:element name="ele1" type="elementType1" minOccurs="0" maxOccurs="unbounded"/>
+            <xs:element name="ele2" type="elementType2" minOccurs="0" maxOccurs="unbounded"/>
+          </xs:sequence>
+        </xs:complexType>
+        <xs:complexType name="elementType1">
+          <xs:sequence>
+            <xs:element name="subElement1" type="rootType" minOccurs="0" maxOccurs="unbounded"/>
+          </xs:sequence>
+          <xs:attribute name="attr1" type="xs:string"/>
+        </xs:complexType>"#;
+    const INSTANCE: &str = r#"<root>
+          <ele1 attr1="1">
+            <subElement1>
+              <ele2 attr2="3"><subElement2><ele1 attr1="2"/></subElement2></ele2>
+            </subElement1>
+          </ele1>
+        </root>"#;
+    for test in ["count(//ele1) eq 1", "count(//@attr1) eq 1"] {
+        let schema = compile(&[&format!(
+            r#"{HEAD}{ELEMENTS}
+                 <xs:complexType name="elementType2">
+                   <xs:sequence>
+                     <xs:element name="subElement2" type="rootType"
+                                 minOccurs="0" maxOccurs="unbounded"/>
+                   </xs:sequence>
+                   <xs:attribute name="attr2" type="xs:string"/>
+                   <xs:assert test="{test}"/>
+                 </xs:complexType>
+               </xs:schema>"#
+        )])?;
+        assert_eq!(
+            code(&schema, INSTANCE).as_deref(),
+            Some("cvc-assertion"),
+            "`{test}` reached outside the assertion's own subtree"
+        );
+    }
+    // The control: the same counts written *relatively* stay inside the
+    // subtree and are answerable, so the rejection above is about the root of
+    // the fabricated tree and not about the expression failing to match.
+    for test in ["count(.//ele1) eq 1", "count(.//@attr1) eq 1"] {
+        let schema = compile(&[&format!(
+            r#"{HEAD}{ELEMENTS}
+                 <xs:complexType name="elementType2">
+                   <xs:sequence>
+                     <xs:element name="subElement2" type="rootType"
+                                 minOccurs="0" maxOccurs="unbounded"/>
+                   </xs:sequence>
+                   <xs:attribute name="attr2" type="xs:string"/>
+                   <xs:assert test="{test}"/>
+                 </xs:complexType>
+               </xs:schema>"#
+        )])?;
+        assert_eq!(
+            code(&schema, INSTANCE),
+            None,
+            "`{test}` should be satisfied inside the subtree"
+        );
+    }
+    Ok(())
+}

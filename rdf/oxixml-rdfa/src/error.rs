@@ -10,12 +10,15 @@ use std::io;
 /// §7.6](https://www.w3.org/TR/rdfa-core/#processor-status) requires a processor to keep going
 /// after an unresolvable term, prefix or CURIE rather than to stop, so an unresolvable value never
 /// becomes an error here — it simply produces no triple. What *can* fail is getting the document
-/// into the processor in the first place: reading bytes, and establishing a usable base IRI.
+/// into the processor in the first place (reading bytes, establishing a usable base IRI), and a
+/// document nested deeper than [`RdfaParser::max_depth`](crate::RdfaParser::max_depth), which
+/// stops extraction outright rather than walking it with no bound on native stack usage.
 #[derive(Debug)]
 pub enum RdfaParseError {
     /// The input could not be read.
     Io(io::Error),
-    /// The document, or the base IRI supplied for it, is unusable.
+    /// The document, or the base IRI supplied for it, is unusable, or it is nested deeper than
+    /// the configured limit.
     Syntax(RdfaSyntaxError),
 }
 
@@ -58,7 +61,8 @@ impl From<RdfaParseError> for io::Error {
     }
 }
 
-/// A document-level problem that prevents RDFa extraction from starting.
+/// A document-level problem that keeps RDFa extraction from completing: an unusable base IRI, or
+/// a document nested deeper than the configured limit.
 #[derive(Debug)]
 pub struct RdfaSyntaxError {
     message: String,

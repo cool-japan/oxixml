@@ -3,10 +3,11 @@
 
 use std::cmp::Ordering;
 
-use oxixml_regex::Regex;
+use oxixml_regex::{Regex, XsdVersion as RegexXsdVersion};
 
 use crate::components::{Facets, TypeId, Variety};
 use crate::error::SchemaError;
+use crate::names::XsdVersion;
 use crate::schema::Schema;
 use crate::value::{
     ExplicitTimezone, NamespaceContext, Primitive, Value, WhiteSpace, parse_primitive, split_tokens,
@@ -55,7 +56,9 @@ impl std::fmt::Display for SimpleTypeViolation {
 /// The outcome of validating a lexical form against a simple type.
 #[derive(Debug, Clone)]
 pub struct SimpleValue {
-    /// The `whiteSpace`-normalized lexical form.
+    /// The `whiteSpace`-normalized lexical form — for a union, normalized by
+    /// the [`member_type`](Self::member_type) that accepted it, which is the
+    /// only `whiteSpace` a union has (Datatypes §4.3.6).
     pub normalized: String,
     /// The value it denotes.
     pub value: Value,
@@ -123,22 +126,24 @@ fn validate_impl(
         ));
     };
     let facets = &simple.facets;
-    let normalized = facets.white_space.apply(lexical).into_owned();
+    let mut normalized = facets.white_space.apply(lexical).into_owned();
 
     check_patterns(facets, &normalized)?;
 
     let (value, member_type) = match &simple.variety {
         Variety::Absent => (Value::String(normalized.clone()), None),
         Variety::Atomic(primitive) => (
-            parse_primitive(*primitive, &normalized, namespaces).ok_or_else(|| {
-                SimpleTypeViolation::new(
-                    "cvc-datatype-valid.1.2.1",
-                    format!(
-                        "`{normalized}` is not a valid `{}`",
-                        schema.type_name(type_id)
-                    ),
-                )
-            })?,
+            parse_primitive(*primitive, &normalized, namespaces, schema.version()).ok_or_else(
+                || {
+                    SimpleTypeViolation::new(
+                        "cvc-datatype-valid.1.2.1",
+                        format!(
+                            "`{normalized}` is not a valid `{}`",
+                            schema.type_name(type_id)
+                        ),
+                    )
+                },
+            )?,
             None,
         ),
         Variety::List(item) => {
@@ -155,22 +160,39 @@ fn validate_impl(
             (Value::List(items), None)
         }
         Variety::Union(members) => {
+            // Datatypes §4.3.6: `whiteSpace` "does not apply directly" to a
+            // union — "the normalization behavior of union types is controlled
+            // by the value of whiteSpace on that one of the memberTypes against
+            // which the union is successfully validated". Each member is
+            // therefore offered the string as it was written, not the union's
+            // own collapse of it, and the union adopts the accepted member's
+            // normalization as its own. `xs:normalizedString` then keeps a
+            // trailing space that collapsing would have dropped, which is what
+            // makes the `fixed="abcd edfgh "` of `msData/simpleType/stE063`
+            // differ from the instance's `abcd edfgh`.
+            //
+            // The `pattern` facets above are still read against the union's own
+            // normalization: a union's {facets} may carry `pattern`, and that
+            // check is made before any member is tried, so it has no member's
+            // whiteSpace to borrow.
             let mut accepted = None;
             for member in members {
-                if let Ok(result) = validate(schema, *member, &normalized, namespaces) {
-                    accepted = Some((result.value, Some(*member)));
+                if let Ok(result) = validate(schema, *member, lexical, namespaces) {
+                    accepted = Some((result.normalized, result.value, Some(*member)));
                     break;
                 }
             }
-            accepted.ok_or_else(|| {
+            let (member_normalized, value, member_type) = accepted.ok_or_else(|| {
                 SimpleTypeViolation::new(
                     "cvc-datatype-valid.1.2.3",
                     format!(
-                        "`{normalized}` matches no member type of `{}`",
+                        "`{lexical}` matches no member type of `{}`",
                         schema.type_name(type_id)
                     ),
                 )
-            })?
+            })?;
+            normalized = member_normalized;
+            (value, member_type)
         }
     };
 
@@ -408,6 +430,23 @@ fn facet_value_differs(name: &str, base: &Facets, derived: &Facets) -> bool {
     }
 }
 
+/// Selects the regular-expression grammar that goes with a schema version.
+///
+/// The `pattern` facet's language is the one given in the Appendix of the
+/// *Datatypes* part the schema is being assembled under, and the two Appendices
+/// differ: XSD 1.1 accepts a bare `-` as an ordinary character-group member
+/// anywhere (`[a-a-x-x]`, XML Schema Test Suite `reH19`-`reH21`) and treats an
+/// unrecognised `\p{Is…}` block name as matching every character (`\p{IsaA0-a9}`,
+/// `reK88`), where XSD 1.0 rejects both. Written as an explicit match so that
+/// adding a version to either enum is a compile error here rather than a silent
+/// mis-selection.
+const fn regex_version(version: XsdVersion) -> RegexXsdVersion {
+    match version {
+        XsdVersion::V1_0 => RegexXsdVersion::V1_0,
+        XsdVersion::V1_1 => RegexXsdVersion::V1_1,
+    }
+}
+
 /// Applies the facets of one `restriction` step on top of the facets it
 /// inherits from the base type.
 ///
@@ -469,12 +508,13 @@ pub fn apply_facets(
         }
         match name {
             "pattern" => {
-                let regex = Regex::xsd(&facet.value).map_err(|error| {
-                    SchemaError::new(
-                        "src-pattern",
-                        format!("invalid pattern `{}`: {error}", facet.value),
-                    )
-                })?;
+                let regex = Regex::xsd_versioned(&facet.value, regex_version(schema.version()))
+                    .map_err(|error| {
+                        SchemaError::new(
+                            "src-pattern",
+                            format!("invalid pattern `{}`: {error}", facet.value),
+                        )
+                    })?;
                 step_patterns.push(regex);
                 step_pattern_sources.push(facet.value.clone());
             }
@@ -904,5 +944,154 @@ mod tests {
         assert!(!check(&schema, "NCName", "a:b"));
         assert!(check(&schema, "language", "en-GB"));
         assert!(!check(&schema, "language", "-en"));
+    }
+
+    /// The `xs:duration` seconds component needs a digit on each side of its
+    /// decimal point, even though `xs:decimal` itself accepts `12.` and `.5`.
+    /// XSTS `saxonData/Simple/simple086` states the rule against a bare
+    /// `<xs:element name="elem" type="xs:duration"/>`, so this exercises it
+    /// where that test does: through the built-in type's own lexical mapping,
+    /// not through a facet.
+    #[test]
+    fn duration_seconds_fraction_needs_digits_on_both_sides() {
+        let schema = builtin_schema();
+        // simple086.v01.xml
+        assert!(check(&schema, "duration", "PT12H30M12.5S"));
+        // simple086.n01.xml ("trailing '.' not allowed").
+        assert!(!check(&schema, "duration", "PT12H30M12.S"));
+        // simple086.n02.xml ("leading '.' not allowed").
+        assert!(!check(&schema, "duration", "PT12H30M.5S"));
+        // The same lexical space backs `xs:dayTimeDuration` in 1.1.
+        let one_one = SchemaSet::new()
+            .with_version(crate::XsdVersion::V1_1)
+            .compile()
+            .expect("the built-in schema");
+        assert!(check(&one_one, "dayTimeDuration", "PT10M30.5S"));
+        assert!(!check(&one_one, "dayTimeDuration", "PT10M30.S"));
+        assert!(!check(&one_one, "dayTimeDuration", "PT10M.5S"));
+    }
+
+    /// A `pattern` facet is read against the *schema's* version, not against
+    /// one fixed grammar: XSD 1.0's Appendix F confines a bare `-` to the
+    /// first or last member of a character group, and XSD 1.1's Appendix G
+    /// does not. The XML Schema Test Suite pins both directions on one
+    /// pattern — `msData/regex/reH19`-`reH21` (`[a-a-x-x]+`) carry both
+    /// `<expected version="1.0" validity="invalid"/>` and `<expected
+    /// version="1.1" validity="valid"/>` — so a `src-pattern` error here for
+    /// 1.0 and a clean compile for 1.1 is what conformance requires. Driven
+    /// through a whole schema document rather than through `apply_facets`
+    /// directly, so it also covers the version reaching the facet at all.
+    #[test]
+    fn pattern_facet_grammar_follows_the_schema_version() {
+        const DOCUMENT: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="e">
+                <xs:simpleType>
+                  <xs:restriction base="xs:string">
+                    <xs:pattern value="[a-a-x-x]+"/>
+                  </xs:restriction>
+                </xs:simpleType>
+              </xs:element>
+            </xs:schema>"#;
+
+        for (version, expected_valid) in [
+            (crate::XsdVersion::V1_0, false),
+            (crate::XsdVersion::V1_1, true),
+        ] {
+            let mut set = SchemaSet::new().with_version(version);
+            set.add_document(None, DOCUMENT)
+                .expect("the document itself is well-formed");
+            let compiled = set.compile();
+            assert_eq!(
+                compiled.is_ok(),
+                expected_valid,
+                "reH19-reH21 under {version:?}: {compiled:?}"
+            );
+            if let Err(error) = compiled {
+                assert_eq!(error.code(), "src-pattern");
+            }
+        }
+    }
+
+    /// Datatypes §4.3.6: a union borrows its normalization from whichever
+    /// member type accepts the value, so an `xs:normalizedString` member keeps
+    /// a trailing space that the union's own `collapse` would have dropped.
+    /// `msData/simpleType/stE063` turns on exactly that: its `root` is a union
+    /// over `xs:gYearMonth xsd:normalizedString restrictedNotation` with
+    /// `fixed="abcd edfgh "`, and the instance `<root>abcd edfgh</root>` is
+    /// *invalid* — which it can only be if the two normalizations differ.
+    #[test]
+    fn a_union_normalizes_with_the_member_that_accepted_the_value() {
+        const DOCUMENT: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:simpleType name="u">
+                <xs:union memberTypes="xs:gYearMonth xs:normalizedString"/>
+              </xs:simpleType>
+              <xs:simpleType name="n">
+                <xs:union memberTypes="xs:gYearMonth xs:int"/>
+              </xs:simpleType>
+            </xs:schema>"#;
+
+        let mut set = SchemaSet::new();
+        set.add_document(None, DOCUMENT)
+            .expect("the document itself is well-formed");
+        let schema = set.compile().expect("the unions compile");
+        let value = |local: &str, lexical: &str| {
+            let id = schema.find_type(None, local).expect("the named union");
+            validate(&schema, id, lexical, &NamespaceContext::new())
+        };
+
+        let fixed = value("u", "abcd edfgh ").expect("`normalizedString` accepts it");
+        assert_eq!(fixed.normalized, "abcd edfgh ");
+        assert_eq!(fixed.value, Value::String("abcd edfgh ".to_owned()));
+        let instance = value("u", "abcd edfgh").expect("`normalizedString` accepts it too");
+        assert_eq!(instance.normalized, "abcd edfgh");
+        assert_ne!(
+            fixed.value, instance.value,
+            "the trailing space distinguishes the two values"
+        );
+
+        // `normalizedString` is `whiteSpace=\"replace\"`, so a tab becomes a
+        // space and is *not* collapsed away with the one beside it.
+        assert_eq!(
+            value("u", "a\t b")
+                .expect("`normalizedString` accepts it")
+                .normalized,
+            "a  b"
+        );
+
+        // A member that does collapse still collapses: the union defers to the
+        // member, it does not stop normalizing.
+        let integer = value("n", "  12\n").expect("`xs:int` accepts it");
+        assert_eq!(integer.normalized, "12");
+        assert!(value("n", "1 2").is_err());
+    }
+
+    /// The negative half of the rule above: XSD 1.0 restricts *where* a bare
+    /// `-` may stand inside a character group, it does not outlaw it, so a
+    /// pattern the suite accepts unconditionally must still compile under
+    /// both versions. `xs:language`'s own built-in pattern is one such (it
+    /// ends `(-[a-zA-Z0-9]{1,8})*`), and is already exercised for 1.0 by
+    /// [`name_patterns_are_enforced`]; `[a-z-]` is the shape the version
+    /// split comes closest to touching.
+    #[test]
+    fn trailing_hyphen_pattern_compiles_under_both_versions() {
+        const DOCUMENT: &str = r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+              <xs:element name="e">
+                <xs:simpleType>
+                  <xs:restriction base="xs:string">
+                    <xs:pattern value="[a-z-]+"/>
+                  </xs:restriction>
+                </xs:simpleType>
+              </xs:element>
+            </xs:schema>"#;
+
+        for version in [crate::XsdVersion::V1_0, crate::XsdVersion::V1_1] {
+            let mut set = SchemaSet::new().with_version(version);
+            set.add_document(None, DOCUMENT)
+                .expect("the document itself is well-formed");
+            assert!(
+                set.compile().is_ok(),
+                "`[a-z-]+` must stay valid under {version:?}"
+            );
+        }
     }
 }
