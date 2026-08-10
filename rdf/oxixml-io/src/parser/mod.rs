@@ -167,7 +167,8 @@ impl RdfParser {
     ///
     /// Returns an [`IriParseError`] if `base_iri` is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        let base_iri = base_iri.into();
         self.inner = match self.inner {
             RdfParserKind::JsonLd(p, f) => RdfParserKind::JsonLd(p.with_base_iri(base_iri)?, f),
             RdfParserKind::N3(p) => RdfParserKind::N3(p.with_base_iri(base_iri)?),

@@ -360,6 +360,80 @@ impl fmt::Display for OxStr<'_> {
     }
 }
 
+/// Conversion into an owned [`OxString`], accepting borrowed values of any lifetime.
+///
+/// [`OxString`] is an alias for [`OxStr<'static>`], so a plain `impl Into<OxString>` bound only
+/// accepts string slices that live for `'static`. This trait is the bound used by the term
+/// constructors ([`NamedNode::new`](crate::NamedNode::new),
+/// [`Literal::new_typed_literal`](crate::Literal::new_typed_literal), …) so that they accept any
+/// `&str`, exactly like the `impl Into<String>` bounds of their `oxrdf` counterparts.
+///
+/// Borrowed input is copied into a reference-counted buffer; input that is already owned
+/// ([`OxString`], [`String`], [`Box<str>`]) is moved without a new allocation, and an [`OxString`]
+/// that borrows a `'static` slice keeps borrowing it.
+///
+/// ```
+/// use oxixml_model::{NamedNode, OxString};
+///
+/// // A `&str` that is not `'static` is accepted.
+/// let owned = String::from("http://example.com");
+/// let borrowed: &str = &owned;
+/// assert_eq!(NamedNode::new(borrowed)?.as_str(), "http://example.com");
+///
+/// // An `OxString` is moved through unchanged.
+/// assert_eq!(NamedNode::new(OxString::new("http://example.com"))?.as_str(), "http://example.com");
+/// # Result::<_, oxixml_model::IriParseError>::Ok(())
+/// ```
+pub trait IntoOxString {
+    /// Performs the conversion.
+    fn into_ox_string(self) -> OxString;
+}
+
+impl IntoOxString for OxString {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        self
+    }
+}
+
+impl IntoOxString for &str {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        OxString::new_owned(self)
+    }
+}
+
+impl IntoOxString for &String {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        OxString::new_owned(self)
+    }
+}
+
+impl IntoOxString for String {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        OxString::from(self)
+    }
+}
+
+impl IntoOxString for Box<str> {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        OxString::from(String::from(self))
+    }
+}
+
+impl IntoOxString for Cow<'_, str> {
+    #[inline]
+    fn into_ox_string(self) -> OxString {
+        match self {
+            Cow::Borrowed(value) => OxString::new_owned(value),
+            Cow::Owned(value) => OxString::from(value),
+        }
+    }
+}
+
 impl<'a> From<&'a str> for OxStr<'a> {
     #[inline]
     fn from(value: &'a str) -> Self {
@@ -498,5 +572,76 @@ mod tests {
         // `concat` is now a thin wrapper over `try_concat` and must behave identically.
         assert_eq!(OxStr::concat(["ab", "cd"]).as_str(), "abcd");
         assert_eq!(OxStr::new_owned("abc").as_str(), "abc");
+    }
+
+    /// Every input shape accepted by `oxrdf`'s `impl Into<String>` constructor bounds is accepted
+    /// here too, in particular a `&str` that does not live for `'static`.
+    #[test]
+    fn into_ox_string_accepts_every_string_shape() {
+        let owned = String::from("abc");
+        let borrowed: &str = &owned;
+
+        assert_eq!(borrowed.into_ox_string(), "abc");
+        assert_eq!((&owned).into_ox_string(), "abc");
+        assert_eq!(owned.clone().into_ox_string(), "abc");
+        assert_eq!(Box::<str>::from("abc").into_ox_string(), "abc");
+        assert_eq!(Cow::Borrowed(borrowed).into_ox_string(), "abc");
+        assert_eq!(Cow::<str>::Owned(owned).into_ox_string(), "abc");
+        assert_eq!(OxString::new("abc").into_ox_string(), "abc");
+    }
+
+    /// An already-owned [`OxString`] is moved through untouched, so a `'static` slice keeps being
+    /// borrowed instead of being copied into a fresh allocation.
+    #[test]
+    fn into_ox_string_keeps_zero_copy_inputs_borrowed() {
+        assert!(matches!(
+            OxString::new("abc").into_ox_string().0,
+            Repr::Borrowed(_)
+        ));
+        assert!(matches!(
+            String::from("abc").into_ox_string().0,
+            Repr::Shared(_)
+        ));
+    }
+
+    /// The term constructors accept a non-`'static` `&str`, exactly like their `oxrdf`
+    /// counterparts. This is a compile-time property first and a value check second.
+    #[test]
+    fn term_constructors_accept_non_static_str() {
+        let owned = String::from("http://example.com/a");
+        let iri: &str = &owned;
+        let node = crate::NamedNode::new(iri).expect("the IRI is valid");
+        assert_eq!(node.as_str(), "http://example.com/a");
+        assert_eq!(crate::NamedNode::new_unchecked(iri).as_str(), iri);
+
+        let text = String::from("hello");
+        let value: &str = &text;
+        assert_eq!(crate::Literal::new_simple_literal(value).value(), "hello");
+        assert_eq!(
+            crate::Literal::new_typed_literal(value, node).value(),
+            "hello"
+        );
+        assert_eq!(
+            crate::Literal::new_language_tagged_literal(value, "en")
+                .expect("the language tag is valid")
+                .value(),
+            "hello"
+        );
+
+        let id = String::from("b0");
+        let id: &str = &id;
+        assert_eq!(
+            crate::BlankNode::new(id).expect("the id is valid").as_str(),
+            "b0"
+        );
+
+        let name = String::from("v");
+        let name: &str = &name;
+        assert_eq!(
+            crate::Variable::new(name)
+                .expect("the name is valid")
+                .as_str(),
+            "v"
+        );
     }
 }

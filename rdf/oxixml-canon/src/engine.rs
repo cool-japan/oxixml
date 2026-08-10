@@ -520,7 +520,7 @@ impl Normalizer {
         for quad in &self.quads {
             let relabeled = relabel_quad(quad, &map);
             lines.push(format!("{relabeled} .\n"));
-            canonical_dataset.insert(relabeled);
+            canonical_dataset.insert(&relabeled);
         }
         lines.sort_unstable();
         lines.dedup();

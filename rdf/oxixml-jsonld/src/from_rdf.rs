@@ -8,11 +8,15 @@
 //! [§8.5](https://www.w3.org/TR/json-ld11-api/#rdf-to-object-conversion) of the JSON-LD 1.1 API.
 
 use crate::api::JsonLdOptions;
+use crate::context::has_keyword_form;
 use crate::error::{JsonLdErrorCode, JsonLdParseError, JsonLdSyntaxError};
 use crate::to_rdf::RdfDirection;
 use crate::value::{JsonObject, JsonValue};
+use oxixml_iri::Iri;
 use oxixml_model::vocab::xsd;
-use oxixml_model::{GraphName, GraphNameRef, Literal, NamedOrBlankNode, Quad, Term, Triple};
+use oxixml_model::{
+    GraphName, GraphNameRef, Literal, NamedOrBlankNode, Quad, QuadRef, Term, TripleRef,
+};
 use std::collections::HashMap;
 use std::io::{self, Write};
 #[cfg(feature = "async-tokio")]
@@ -636,10 +640,125 @@ fn add_unique(node: &mut JsonObject, key: &str, value: JsonValue) {
     }
 }
 
+/// Builds the `@context` object a serializer's options call for, or `None` when they call for
+/// none.
+///
+/// The layout is `oxjsonld`'s: `@base` first, then one entry per prefix in name order, with the
+/// empty prefix name written as `@vocab`. `oxjsonld` holds its prefixes in a `BTreeMap`, so a name
+/// declared twice keeps only its last IRI; the same happens here.
+fn build_context(base: Option<&str>, prefixes: &[(String, String)]) -> Option<JsonObject> {
+    if base.is_none() && prefixes.is_empty() {
+        return None;
+    }
+    let mut context = JsonObject::new();
+    if let Some(base) = base {
+        context.insert("@base", JsonValue::String(base.to_owned()));
+    }
+    let mut declared: Vec<(&str, &str)> = Vec::with_capacity(prefixes.len());
+    for (name, iri) in prefixes {
+        match declared.iter_mut().find(|(seen, _)| *seen == name.as_str()) {
+            Some(slot) => slot.1 = iri.as_str(),
+            None => declared.push((name.as_str(), iri.as_str())),
+        }
+    }
+    declared.sort_unstable_by(|left, right| left.0.cmp(right.0));
+    for (name, iri) in declared {
+        context.insert(
+            if name.is_empty() { "@vocab" } else { name },
+            JsonValue::String(iri.to_owned()),
+        );
+    }
+    Some(context)
+}
+
+/// Rewrites `iri` relative to `base`, or returns `None` when the shorter form would not read back
+/// as the same IRI.
+///
+/// The guards are `oxjsonld`'s: a relative reference that expansion would take for a blank node
+/// (`_:…`), for an absolute IRI (`scheme://…`) or for a keyword (`@id`) has to stay absolute.
+fn relativize_iri(base: &Iri<String>, iri: &str) -> Option<String> {
+    let target = Iri::parse(iri.to_owned()).ok()?;
+    let relative = base.relativize(&target).ok()?.into_inner();
+    if relative
+        .split_once(':')
+        .is_some_and(|(prefix, suffix)| prefix == "_" || suffix.starts_with("//"))
+        || has_keyword_form(&relative)
+    {
+        return None;
+    }
+    Some(relative)
+}
+
+/// Makes every node identifier in `value` relative to `base`.
+///
+/// Only `@id` is rewritten. Blank node labels are left alone, and so is `@type`: expansion resolves
+/// a type against `@vocab` rather than `@base`, so a relative type would not survive a round trip.
+/// `oxjsonld` draws the same line between its `id_value` and `type_value` helpers.
+fn relativize_ids(value: &mut JsonValue, base: &Iri<String>) {
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                relativize_ids(item, base);
+            }
+        }
+        JsonValue::Object(object) => {
+            for (key, child) in object.iter_mut() {
+                match key {
+                    "@id" => {
+                        if let JsonValue::String(iri) = child
+                            && !iri.starts_with("_:")
+                            && let Some(relative) = relativize_iri(base, iri)
+                        {
+                            *iri = relative;
+                        }
+                    }
+                    "@value" | "@type" | "@language" | "@direction" | "@index" => {}
+                    _ => relativize_ids(child, base),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Runs *fromRdf* over `quads` and lays the result out as the document a serializer writes.
+///
+/// With neither a base IRI nor a prefix declared, this is the bare expanded array the *fromRdf*
+/// algorithm produces. As soon as either is set, the array is wrapped in the
+/// `{"@context": …, "@graph": […]}` envelope `oxjsonld` writes, and node identifiers are made
+/// relative to the base.
+fn serialized_document(
+    quads: &[Quad],
+    base: Option<&str>,
+    prefixes: &[(String, String)],
+) -> Result<JsonValue, JsonLdSyntaxError> {
+    let options = JsonLdOptions {
+        base: base.map(str::to_owned),
+        ..JsonLdOptions::new()
+    };
+    let mut document = from_rdf_quads(quads, &options)?;
+    let Some(context) = build_context(base, prefixes) else {
+        return Ok(document);
+    };
+    if let Some(base) = base
+        && let Ok(base) = Iri::parse(base.to_owned())
+    {
+        relativize_ids(&mut document, &base);
+    }
+    let mut envelope = JsonObject::new();
+    envelope.insert("@context", JsonValue::Object(context));
+    envelope.insert("@graph", document);
+    Ok(JsonValue::Object(envelope))
+}
+
 /// A streaming [JSON-LD](https://www.w3.org/TR/json-ld/) serializer.
 ///
 /// It buffers the fed quads, runs the *fromRdf* algorithm, and writes an expanded JSON-LD document
 /// on [`finish`](WriterJsonLdSerializer::finish).
+///
+/// [`with_prefix`](Self::with_prefix) and [`with_base_iri`](Self::with_base_iri) put an
+/// `@context` on that document and wrap it in a `@graph`, matching `oxjsonld`; see those methods
+/// for the exact shape.
 #[derive(Default)]
 pub struct JsonLdSerializer {
     prefixes: Vec<(String, String)>,
@@ -655,8 +774,30 @@ impl JsonLdSerializer {
 
     /// Registers a prefix.
     ///
-    /// The serializer emits expanded JSON-LD, so prefixes are recorded but do not shorten the
-    /// output; they are accepted for API compatibility.
+    /// Declaring a prefix puts an `@context` on the written document and wraps the nodes in a
+    /// `@graph`, so the output becomes `{"@context": {…}, "@graph": […]}`. The prefix appears as a
+    /// term definition; property keys themselves stay expanded IRIs, which is what `oxjsonld`
+    /// writes too. The empty prefix name is written as `@vocab`.
+    ///
+    /// ```
+    /// use oxixml_jsonld::JsonLdSerializer;
+    /// use oxixml_model::{NamedNodeRef, QuadRef};
+    ///
+    /// let mut serializer = JsonLdSerializer::new()
+    ///     .with_prefix("schema", "http://schema.org/")?
+    ///     .for_writer(Vec::new());
+    /// serializer.serialize_quad(QuadRef::new(
+    ///     NamedNodeRef::new("http://example.com#me")?,
+    ///     NamedNodeRef::new("http://schema.org/name")?,
+    ///     NamedNodeRef::new("http://example.com#name")?,
+    ///     oxixml_model::GraphNameRef::DefaultGraph,
+    /// ))?;
+    /// assert_eq!(
+    ///     serializer.finish()?,
+    ///     br#"{"@context":{"schema":"http://schema.org/"},"@graph":[{"@id":"http://example.com#me","http://schema.org/name":[{"@id":"http://example.com#name"}]}]}"#
+    /// );
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
     ///
     /// # Errors
     ///
@@ -680,6 +821,32 @@ impl JsonLdSerializer {
 
     /// Sets the base IRI.
     ///
+    /// The base is written as `@base` in the document's `@context`, and node identifiers are made
+    /// relative to it, so the output becomes `{"@context": {"@base": …}, "@graph": […]}`. An
+    /// identifier that would read back as something else — a blank node, an absolute IRI or a
+    /// keyword — is left absolute. `@type` is never made relative: expansion resolves a type
+    /// against `@vocab`, not against `@base`.
+    ///
+    /// ```
+    /// use oxixml_jsonld::JsonLdSerializer;
+    /// use oxixml_model::{GraphNameRef, NamedNodeRef, QuadRef};
+    ///
+    /// let mut serializer = JsonLdSerializer::new()
+    ///     .with_base_iri("http://example.com/")?
+    ///     .for_writer(Vec::new());
+    /// serializer.serialize_quad(QuadRef::new(
+    ///     NamedNodeRef::new("http://example.com/s")?,
+    ///     NamedNodeRef::new("http://example.com/p")?,
+    ///     NamedNodeRef::new("http://example.com/o")?,
+    ///     GraphNameRef::DefaultGraph,
+    /// ))?;
+    /// assert_eq!(
+    ///     serializer.finish()?,
+    ///     br#"{"@context":{"@base":"http://example.com/"},"@graph":[{"@id":"s","http://example.com/p":[{"@id":"o"}]}]}"#
+    /// );
+    /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
+    /// ```
+    ///
     /// # Errors
     ///
     /// Returns [`oxixml_iri::IriParseError`] if `base_iri` is not a valid IRI.
@@ -699,6 +866,7 @@ impl JsonLdSerializer {
             writer,
             quads: Vec::new(),
             base: self.base,
+            prefixes: self.prefixes,
         }
     }
 
@@ -717,6 +885,7 @@ impl JsonLdSerializer {
             writer,
             quads: Vec::new(),
             base: self.base,
+            prefixes: self.prefixes,
         }
     }
 }
@@ -728,6 +897,7 @@ pub struct TokioAsyncWriterJsonLdSerializer<W: AsyncWrite + Unpin> {
     writer: W,
     quads: Vec<Quad>,
     base: Option<String>,
+    prefixes: Vec<(String, String)>,
 }
 
 #[cfg(feature = "async-tokio")]
@@ -741,8 +911,8 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonLdSerializer<W> {
         clippy::unused_async,
         reason = "mirrors the upstream async serializer API"
     )]
-    pub async fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
-        self.quads.push(quad.clone());
+    pub async fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
+        self.quads.push(quad.into().into_owned());
         Ok(())
     }
 
@@ -755,9 +925,12 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonLdSerializer<W> {
         clippy::unused_async,
         reason = "mirrors the upstream async serializer API"
     )]
-    pub async fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+    ) -> io::Result<()> {
         self.quads
-            .push(triple.clone().in_graph(GraphName::DefaultGraph));
+            .push(triple.into().into_owned().in_graph(GraphName::DefaultGraph));
         Ok(())
     }
 
@@ -768,11 +941,8 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonLdSerializer<W> {
     /// Returns any I/O error raised by the writer, and an [`io::ErrorKind::InvalidData`] error if
     /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal).
     pub async fn finish(mut self) -> io::Result<W> {
-        let options = JsonLdOptions {
-            base: self.base.clone(),
-            ..JsonLdOptions::new()
-        };
-        let document = from_rdf_quads(&self.quads, &options).map_err(JsonLdParseError::from)?;
+        let document = serialized_document(&self.quads, self.base.as_deref(), &self.prefixes)
+            .map_err(JsonLdParseError::from)?;
         let mut buffer = Vec::new();
         document
             .write_to(&mut buffer)
@@ -782,11 +952,12 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonLdSerializer<W> {
     }
 }
 
-/// A [`JsonLdSerializer`] bound to a [`Write`] target./// A [`JsonLdSerializer`] bound to a [`Write`] target.
+/// A [`JsonLdSerializer`] bound to a [`Write`] target.
 pub struct WriterJsonLdSerializer<W: Write> {
     writer: W,
     quads: Vec<Quad>,
     base: Option<String>,
+    prefixes: Vec<(String, String)>,
 }
 
 impl<W: Write> WriterJsonLdSerializer<W> {
@@ -795,8 +966,8 @@ impl<W: Write> WriterJsonLdSerializer<W> {
     /// # Errors
     ///
     /// Never fails; the signature mirrors the other OxiXML serializers.
-    pub fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
-        self.quads.push(quad.clone());
+    pub fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
+        self.quads.push(quad.into().into_owned());
         Ok(())
     }
 
@@ -805,9 +976,9 @@ impl<W: Write> WriterJsonLdSerializer<W> {
     /// # Errors
     ///
     /// Never fails; the signature mirrors the other OxiXML serializers.
-    pub fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> io::Result<()> {
         self.quads
-            .push(triple.clone().in_graph(GraphName::DefaultGraph));
+            .push(triple.into().into_owned().in_graph(GraphName::DefaultGraph));
         Ok(())
     }
 
@@ -818,11 +989,8 @@ impl<W: Write> WriterJsonLdSerializer<W> {
     /// Returns any I/O error raised by the writer, and an [`io::ErrorKind::InvalidData`] error if
     /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal).
     pub fn finish(mut self) -> io::Result<W> {
-        let options = JsonLdOptions {
-            base: self.base.clone(),
-            ..JsonLdOptions::new()
-        };
-        let document = from_rdf_quads(&self.quads, &options).map_err(JsonLdParseError::from)?;
+        let document = serialized_document(&self.quads, self.base.as_deref(), &self.prefixes)
+            .map_err(JsonLdParseError::from)?;
         document
             .write_to(&mut self.writer)
             .map_err(JsonLdParseError::from)?;

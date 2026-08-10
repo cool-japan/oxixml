@@ -14,20 +14,20 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.1.1** (in development; 0.1.0 released 2026-07-29, first release) — every
+> **Status:** **0.1.2** (0.1.1 released 2026-08-06) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
-> separate effort. 396,372 lines of Rust across 1,114 files in 46 crates; 9,762 tests and 897
-> doc-tests passing with `--all-features` (7,108 and 817 with default features), 0 failures.
-> 0.1.1 breaks compatibility with 0.1.0 deliberately and ships no shims — see
-> [`CHANGELOG.md`](CHANGELOG.md). See [`TODO.md`](TODO.md) for phase-by-phase detail and the
-> published gap list.
+> separate effort. 396,895 lines of Rust across 1,114 files in 46 crates; 9,775 tests and 900
+> doc-tests passing with `--all-features` (7,121 and 818 with default features), 0 failures.
+> 0.1.2 breaks compatibility with 0.1.1 deliberately (`oxrdf`/`oxttl` API parity in
+> `oxixml-model`) — see [`CHANGELOG.md`](CHANGELOG.md). See [`TODO.md`](TODO.md) for
+> phase-by-phase detail and the published gap list.
 
 ## Installation
 
 ```toml
 [dependencies]
-oxixml = "0.1.1"
+oxixml = "0.1.2"
 ```
 
 Every crate in the table below is also published independently; `oxixml` is a facade that

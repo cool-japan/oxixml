@@ -356,12 +356,12 @@ _:b <http://example.com/name> "Bob"@en <http://example.com/graph1> .
 
     let mut from_trix = Dataset::new();
     for quad in TriXParser::new().for_slice(trix) {
-        from_trix.insert(quad?);
+        from_trix.insert(&quad?);
     }
 
     let mut from_nquads = Dataset::new();
     for quad in NQuadsParser::new().for_slice(nquads) {
-        from_nquads.insert(quad?);
+        from_nquads.insert(&quad?);
     }
 
     assert_eq!(from_trix.len(), from_nquads.len());

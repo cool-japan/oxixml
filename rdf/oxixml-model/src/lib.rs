@@ -5,6 +5,39 @@
 //! replacement for [`oxrdf`](https://crates.io/crates/oxrdf), mirroring its public API so that
 //! code written against `oxrdf` ports over by changing only the `use` path.
 //!
+//! # Relationship to `oxrdf`
+//!
+//! The owned/borrowed split follows `oxrdf` exactly, which is what makes the port mechanical:
+//!
+//! * Mutators take borrows — [`Graph::insert`], [`Graph::remove`], [`Graph::contains`],
+//!   [`Dataset::insert`], [`Dataset::remove`], [`Dataset::contains`] and the
+//!   [`GraphViewMut`](dataset::GraphViewMut) equivalents all accept `impl Into<TripleRef<'_>>` /
+//!   `impl Into<QuadRef<'_>>`, so an owned value is passed as `&triple`.
+//! * Readers hand out borrows — [`Graph::iter`] yields [`TripleRef`], [`Dataset::iter`] yields
+//!   [`QuadRef`], and the pattern queries yield [`TripleRef`] / [`TermRef`] / [`NamedNodeRef`] /
+//!   [`NamedOrBlankNodeRef`]. Iterating allocates nothing; call `into_owned()` when an owned
+//!   term is wanted.
+//! * [`vocab`] constants are `Copy` `NamedNodeRef<'static>` values, and [`Literal::datatype`]
+//!   returns a [`NamedNodeRef`].
+//! * The `&str` constructors ([`NamedNode::new`], [`Literal::new_typed_literal`], …) are bound by
+//!   [`IntoOxString`], which accepts every input `oxrdf`'s `impl Into<String>` accepts —
+//!   including a `&str` that does not live for `'static`.
+//!
+//! Three deviations remain, none of which changes a term's meaning:
+//!
+//! * **Source-compatibility.** [`Term`] additionally implements `PartialEq` against
+//!   [`NamedNode`], [`BlankNode`] and [`Literal`], which `oxrdf` does not. `term == named_node`
+//!   therefore needs no conversion, but the inverse costs something: in `term == x.into()` the
+//!   target of `into()` is now ambiguous, so such a comparison must name it —
+//!   `term == Term::from(x)`.
+//! * **String type.** The owned accessors ([`NamedNode::into_string`], [`Literal::into_value`], …)
+//!   return [`OxString`] rather than [`String`]. `OxString` derefs to `str` and converts into a
+//!   [`String`], so only an explicit `let s: String = …` binding needs an added `.into()`.
+//! * **Supersets.** Canonicalization adds the bounded
+//!   [`try_canonicalize`](Dataset::try_canonicalize) family on top of `oxrdf`'s unbounded
+//!   [`canonicalize`](Dataset::canonicalize). `oxrdf`'s methods that are `#[deprecated]` there
+//!   (`is_plain`, `LiteralRef::destruct`) are not provided at all.
+//!
 //! # Terms
 //!
 //! The building blocks of RDF are modelled as owned/borrowed pairs:
@@ -46,14 +79,14 @@ language-tagged strings (`BaseDirection`)."
 //! # Example
 //!
 //! ```
-//! use oxixml_model::{Graph, NamedNode, Triple};
+//! use oxixml_model::{Graph, NamedNodeRef, TripleRef};
 //!
 //! let mut graph = Graph::new();
-//! let ex = NamedNode::new("http://example.com/foo")?;
-//! let triple = Triple::new(ex.clone(), ex.clone(), ex.clone());
-//! graph.insert(triple.clone());
+//! let ex = NamedNodeRef::new("http://example.com/foo")?;
+//! let triple = TripleRef::new(ex, ex, ex);
+//! graph.insert(triple);
 //!
-//! assert!(graph.contains(&triple));
+//! assert!(graph.contains(triple));
 //! assert_eq!(
 //!     graph.to_string(),
 //!     "<http://example.com/foo> <http://example.com/foo> <http://example.com/foo> .\n"
@@ -85,7 +118,7 @@ pub use crate::literal::BaseDirection;
 pub use crate::literal::{Literal, LiteralRef, print_quoted_str};
 pub use crate::named_node::{NamedNode, NamedNodeRef};
 pub use crate::parser::TermParseError;
-pub use crate::string::{OxStr, OxString};
+pub use crate::string::{IntoOxString, OxStr, OxString};
 pub use crate::triple::{
     GraphName, GraphNameRef, NamedOrBlankNode, NamedOrBlankNodeRef, Quad, QuadRef, Term, TermRef,
     Triple, TripleRef, TryFromTermError,

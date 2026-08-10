@@ -20,6 +20,7 @@ use oxixml_turtle::ntriples::TokioAsyncReaderNTriplesParser;
 use oxixml_turtle::trig::TokioAsyncReaderTriGParser;
 use oxixml_turtle::turtle::TokioAsyncReaderTurtleParser;
 use std::error::Error;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use tokio::io::AsyncRead;
 
 /// Builds a [`TokioAsyncReaderQuadParser`] from an already-configured [`RdfParserKind`].
@@ -182,7 +183,12 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderQuadParser<R> {
     /// algorithms rather than on the parser's I/O path.
     pub fn with_document_loader(
         mut self,
-        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>> + 'static,
+        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
     ) -> Self {
         self.inner = match self.inner {
             TokioAsyncReaderQuadParserKind::JsonLd(p) => TokioAsyncReaderQuadParserKind::JsonLd(

@@ -15,7 +15,8 @@ use oxixml_iri::{Iri, IriParseError};
 use oxixml_model::Triple;
 use oxixml_model::vocab::{rdf, xsd};
 use oxixml_model::{
-    BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, OxString, Quad, Term, Variable,
+    BlankNode, GraphName, Literal, NamedNode, NamedNodeRef, NamedOrBlankNode, OxString, Quad, Term,
+    Variable,
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Iter;
@@ -59,6 +60,13 @@ impl From<NamedNode> for N3Term {
     #[inline]
     fn from(node: NamedNode) -> Self {
         Self::NamedNode(node)
+    }
+}
+
+impl From<NamedNodeRef<'_>> for N3Term {
+    #[inline]
+    fn from(node: NamedNodeRef<'_>) -> Self {
+        Self::NamedNode(node.into_owned())
     }
 }
 
@@ -184,7 +192,7 @@ impl From<Quad> for N3Quad {
 /// <bar> a schema:Person ;
 ///     schema:name "Bar" ."#;
 ///
-/// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+/// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
 /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
 /// let mut count = 0;
 /// for triple in N3Parser::new().for_reader(file.as_bytes()) {
@@ -251,8 +259,8 @@ impl N3Parser {
     ///
     /// Returns an error if the given base IRI is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        self.base = Some(Iri::parse(OxString::new_owned(base_iri))?);
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        self.base = Some(Iri::parse(OxString::from(base_iri.into()))?);
         Ok(self)
     }
     /// Registers a namespace prefix so that later prefixed names resolve against it.
@@ -263,12 +271,12 @@ impl N3Parser {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.prefixes.insert(
-            OxString::new_owned(prefix_name),
-            Iri::parse(OxString::new_owned(prefix_iri))?,
+            OxString::from(prefix_name.into()),
+            Iri::parse(OxString::from(prefix_iri.into()))?,
         );
         Ok(self)
     }
@@ -336,7 +344,7 @@ impl N3Parser {
     /// <bar> a schema:Person ;
     ///     schema:name "Bar" ."#;
     ///
-    /// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+    /// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
     /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
     /// let mut count = 0;
     /// for triple in N3Parser::new().for_slice(file) {
@@ -378,7 +386,7 @@ impl N3Parser {
     ///     b" a schema:Person ; schema:name \"Bar\" .",
     /// ];
     ///
-    /// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+    /// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
     /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
     /// let mut count = 0;
     /// let mut parser = N3Parser::new().low_level();
@@ -432,7 +440,7 @@ impl N3Parser {
 /// <bar> a schema:Person ;
 ///     schema:name "Bar" ."#;
 ///
-/// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+/// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
 /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
 /// let mut count = 0;
 /// for triple in N3Parser::new().for_reader(file.as_bytes()) {
@@ -574,7 +582,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderN3Parser<R> {
 /// <bar> a schema:Person ;
 ///     schema:name "Bar" ."#;
 ///
-/// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+/// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
 /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
 /// let mut count = 0;
 /// for triple in N3Parser::new().for_slice(file) {
@@ -677,7 +685,7 @@ impl Iterator for SliceN3Parser<'_> {
 ///     b" a schema:Person ; schema:name \"Bar\" .",
 /// ];
 ///
-/// let rdf_type = N3Term::NamedNode(rdf::TYPE.to_owned());
+/// let rdf_type = N3Term::NamedNode(rdf::TYPE.into_owned());
 /// let schema_person = N3Term::NamedNode(NamedNode::new("http://schema.org/Person")?);
 /// let mut count = 0;
 /// let mut parser = N3Parser::new().low_level();

@@ -1,7 +1,7 @@
 //! RDF [blank nodes](https://www.w3.org/TR/rdf11-concepts/#dfn-blank-node): [`BlankNode`] and
 //! [`BlankNodeRef`].
 
-use crate::string::OxString;
+use crate::string::{IntoOxString, OxString};
 use std::error::Error;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -42,8 +42,8 @@ impl BlankNode {
     ///
     /// In most cases it is more convenient to create a blank node with [`BlankNode::default`],
     /// which produces a random ID that can be easily inlined by stores.
-    pub fn new(id: impl Into<OxString>) -> Result<Self, BlankNodeIdParseError> {
-        let id = id.into();
+    pub fn new(id: impl IntoOxString) -> Result<Self, BlankNodeIdParseError> {
+        let id = id.into_ox_string();
         validate_blank_node_identifier(&id)?;
         Ok(Self::new_unchecked(id))
     }
@@ -56,8 +56,8 @@ impl BlankNode {
     /// [`BlankNode::new`] is a safe version of this constructor and should be used for untrusted
     /// data.
     #[inline]
-    pub fn new_unchecked(id: impl Into<OxString>) -> Self {
-        let id = id.into();
+    pub fn new_unchecked(id: impl IntoOxString) -> Self {
+        let id = id.into_ox_string();
         if let Some(numerical_id) = to_integer_id(&id) {
             Self::new_from_unique_id(numerical_id)
         } else {

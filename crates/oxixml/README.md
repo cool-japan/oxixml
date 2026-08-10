@@ -17,10 +17,10 @@ There is no default feature — enable exactly what you need:
 
 ```toml
 [dependencies]
-oxixml = { version = "0.1.1", features = ["xml", "dom"] }
+oxixml = { version = "0.1.2", features = ["xml", "dom"] }
 
 # or reach for everything at once:
-# oxixml = { version = "0.1.1", features = ["full"] }
+# oxixml = { version = "0.1.2", features = ["full"] }
 ```
 
 ## Usage

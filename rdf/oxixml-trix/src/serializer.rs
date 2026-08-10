@@ -5,7 +5,9 @@ use std::io::{self, Write};
 use tokio::io::{AsyncWrite, AsyncWriteExt};
 
 use oxixml_model::vocab::xsd;
-use oxixml_model::{GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
+use oxixml_model::{
+    GraphName, GraphNameRef, LiteralRef, NamedNodeRef, NamedOrBlankNodeRef, QuadRef, TermRef,
+};
 use oxixml_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use oxixml_xml::writer::Writer;
 
@@ -91,7 +93,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriXSerializer<W> {
     /// # Errors
     ///
     /// Returns an error if the underlying writer fails.
-    pub async fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub async fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
         self.inner.serialize_quad(quad)?;
         self.flush_buffer().await
     }
@@ -121,7 +123,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriXSerializer<W> {
 /// Serializes a TriX document to a [`Write`] implementation.
 ///
 /// Can be built using [`TriXSerializer::for_writer`]. Quads are grouped by graph as they
-/// arrive: consecutive quads sharing a [`graph_name`](Quad::graph_name) are written under a
+/// arrive: consecutive quads sharing a [`graph_name`](oxixml_model::Quad::graph_name) are written under a
 /// single `<graph>` element, while a change of graph closes the current `<graph>` element and
 /// opens a new one (even if that graph name was already seen earlier — TriX allows a dataset's
 /// graph to be split across several `<graph>` elements, each contributing triples to it).
@@ -135,17 +137,18 @@ pub struct WriterTriXSerializer<W: Write> {
 
 impl<W: Write> WriterTriXSerializer<W> {
     /// Serializes an extra quad.
-    pub fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
+        let quad = quad.into();
         self.ensure_started()?;
-        if self.current_graph.as_ref() != Some(&quad.graph_name) {
+        if self.current_graph.as_ref().map(GraphName::as_ref) != Some(quad.graph_name) {
             self.close_graph()?;
-            self.open_graph(&quad.graph_name)?;
+            self.open_graph(quad.graph_name)?;
         }
         self.writer
             .write_event(Event::Start(BytesStart::new("triple")))?;
-        write_named_or_blank(&mut self.writer, &quad.subject)?;
-        write_named(&mut self.writer, &quad.predicate)?;
-        write_term(&mut self.writer, &quad.object)?;
+        write_named_or_blank(&mut self.writer, quad.subject)?;
+        write_named(&mut self.writer, quad.predicate)?;
+        write_term(&mut self.writer, quad.object)?;
         self.writer.write_event(Event::End(BytesEnd::new("triple")))
     }
 
@@ -169,11 +172,11 @@ impl<W: Write> WriterTriXSerializer<W> {
         Ok(())
     }
 
-    fn open_graph(&mut self, name: &GraphName) -> io::Result<()> {
+    fn open_graph(&mut self, name: GraphNameRef<'_>) -> io::Result<()> {
         self.writer
             .write_event(Event::Start(BytesStart::new("graph")))?;
         write_graph_name(&mut self.writer, name)?;
-        self.current_graph = Some(name.clone());
+        self.current_graph = Some(name.into_owned());
         self.graph_open = true;
         Ok(())
     }
@@ -202,23 +205,23 @@ impl WriterTriXSerializer<Vec<u8>> {
 
 fn write_named_or_blank<W: Write>(
     writer: &mut Writer<W>,
-    node: &NamedOrBlankNode,
+    node: NamedOrBlankNodeRef<'_>,
 ) -> io::Result<()> {
     match node {
-        NamedOrBlankNode::NamedNode(n) => write_uri(writer, n.as_str()),
-        NamedOrBlankNode::BlankNode(b) => write_id(writer, b.as_str()),
+        NamedOrBlankNodeRef::NamedNode(n) => write_uri(writer, n.as_str()),
+        NamedOrBlankNodeRef::BlankNode(b) => write_id(writer, b.as_str()),
     }
 }
 
-fn write_named<W: Write>(writer: &mut Writer<W>, node: &NamedNode) -> io::Result<()> {
+fn write_named<W: Write>(writer: &mut Writer<W>, node: NamedNodeRef<'_>) -> io::Result<()> {
     write_uri(writer, node.as_str())
 }
 
-fn write_term<W: Write>(writer: &mut Writer<W>, term: &Term) -> io::Result<()> {
+fn write_term<W: Write>(writer: &mut Writer<W>, term: TermRef<'_>) -> io::Result<()> {
     match term {
-        Term::NamedNode(n) => write_uri(writer, n.as_str()),
-        Term::BlankNode(b) => write_id(writer, b.as_str()),
-        Term::Literal(lit) => write_literal(writer, lit),
+        TermRef::NamedNode(n) => write_uri(writer, n.as_str()),
+        TermRef::BlankNode(b) => write_id(writer, b.as_str()),
+        TermRef::Literal(lit) => write_literal(writer, lit),
         // `Term::Triple` only exists when `oxixml-model` is built with its `rdf-12` feature, which
         // another crate of the build may switch on. TriX has no element for an RDF 1.2 triple
         // term, so the quad is rejected rather than silently written out as something else.
@@ -233,11 +236,11 @@ fn write_term<W: Write>(writer: &mut Writer<W>, term: &Term) -> io::Result<()> {
     }
 }
 
-fn write_graph_name<W: Write>(writer: &mut Writer<W>, name: &GraphName) -> io::Result<()> {
+fn write_graph_name<W: Write>(writer: &mut Writer<W>, name: GraphNameRef<'_>) -> io::Result<()> {
     match name {
-        GraphName::NamedNode(n) => write_uri(writer, n.as_str()),
-        GraphName::BlankNode(b) => write_id(writer, b.as_str()),
-        GraphName::DefaultGraph => Ok(()),
+        GraphNameRef::NamedNode(n) => write_uri(writer, n.as_str()),
+        GraphNameRef::BlankNode(b) => write_id(writer, b.as_str()),
+        GraphNameRef::DefaultGraph => Ok(()),
     }
 }
 
@@ -249,7 +252,7 @@ fn write_id<W: Write>(writer: &mut Writer<W>, value: &str) -> io::Result<()> {
     write_text_element(writer, "id", None, value)
 }
 
-fn write_literal<W: Write>(writer: &mut Writer<W>, literal: &Literal) -> io::Result<()> {
+fn write_literal<W: Write>(writer: &mut Writer<W>, literal: LiteralRef<'_>) -> io::Result<()> {
     if let Some(lang) = literal.language() {
         write_text_element(
             writer,

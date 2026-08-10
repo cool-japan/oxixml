@@ -1,7 +1,7 @@
 //! SPARQL query [variables](https://www.w3.org/TR/sparql11-query/): [`Variable`] and
 //! [`VariableRef`].
 
-use crate::string::OxString;
+use crate::string::{IntoOxString, OxString};
 use std::cmp::Ordering;
 use std::error::Error;
 use std::fmt;
@@ -24,8 +24,8 @@ impl Variable {
     /// Creates a variable name from a unique identifier.
     ///
     /// The variable identifier must be valid according to the SPARQL grammar.
-    pub fn new(name: impl Into<OxString>) -> Result<Self, VariableNameParseError> {
-        let name = name.into();
+    pub fn new(name: impl IntoOxString) -> Result<Self, VariableNameParseError> {
+        let name = name.into_ox_string();
         validate_variable_identifier(&name)?;
         Ok(Self::new_unchecked(name))
     }
@@ -38,8 +38,10 @@ impl Variable {
     /// [`Variable::new`] is a safe version of this constructor and should be used for untrusted
     /// data.
     #[inline]
-    pub fn new_unchecked(name: impl Into<OxString>) -> Self {
-        Self { name: name.into() }
+    pub fn new_unchecked(name: impl IntoOxString) -> Self {
+        Self {
+            name: name.into_ox_string(),
+        }
     }
 
     /// Returns the variable name as a string slice.

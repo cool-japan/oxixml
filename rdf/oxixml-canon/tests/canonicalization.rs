@@ -42,7 +42,7 @@ fn parse(document: &str) -> Result<Vec<Quad>, Box<dyn Error>> {
 fn dataset(document: &str) -> Result<Dataset, Box<dyn Error>> {
     let mut dataset = Dataset::new();
     for quad in parse(document)? {
-        dataset.insert(quad);
+        dataset.insert(&quad);
     }
     Ok(dataset)
 }

@@ -15,6 +15,7 @@ use oxixml_turtle::ntriples::SliceNTriplesParser;
 use oxixml_turtle::trig::SliceTriGParser;
 use oxixml_turtle::turtle::SliceTurtleParser;
 use std::error::Error;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 
 /// Builds a [`SliceQuadParser`] from an already-configured [`RdfParserKind`].
 pub(super) fn build<'a>(
@@ -182,7 +183,12 @@ impl SliceQuadParser<'_> {
     /// See [`ReaderQuadParser::with_document_loader`](crate::ReaderQuadParser::with_document_loader).
     pub fn with_document_loader(
         mut self,
-        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>> + 'static,
+        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
     ) -> Self {
         self.inner = match self.inner {
             SliceQuadParserKind::JsonLd(p) => {

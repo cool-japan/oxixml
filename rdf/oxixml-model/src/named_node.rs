@@ -1,6 +1,6 @@
 //! RDF [IRIs](https://www.w3.org/TR/rdf11-concepts/#dfn-iri): [`NamedNode`] and [`NamedNodeRef`].
 
-use crate::string::OxString;
+use crate::string::{IntoOxString, OxString};
 use oxixml_iri::{Iri, IriParseError};
 use std::cmp::Ordering;
 use std::fmt;
@@ -25,8 +25,8 @@ pub struct NamedNode {
 
 impl NamedNode {
     /// Builds and validates an RDF [IRI](https://www.w3.org/TR/rdf11-concepts/#dfn-iri).
-    pub fn new(iri: impl Into<OxString>) -> Result<Self, IriParseError> {
-        Ok(Self::new_from_iri(Iri::parse(iri.into())?))
+    pub fn new(iri: impl IntoOxString) -> Result<Self, IriParseError> {
+        Ok(Self::new_from_iri(Iri::parse(iri.into_ox_string())?))
     }
 
     #[inline]
@@ -41,8 +41,10 @@ impl NamedNode {
     /// [`NamedNode::new`] is a safe version of this constructor and should be used for untrusted
     /// data and [`NamedNode::new_const_unchecked`] in const contexts on trusted data.
     #[inline]
-    pub fn new_unchecked(iri: impl Into<OxString>) -> Self {
-        Self { iri: iri.into() }
+    pub fn new_unchecked(iri: impl IntoOxString) -> Self {
+        Self {
+            iri: iri.into_ox_string(),
+        }
     }
 
     /// Builds an RDF [IRI](https://www.w3.org/TR/rdf11-concepts/#dfn-iri) from a static string

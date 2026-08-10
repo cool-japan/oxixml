@@ -2,7 +2,10 @@
 //!
 //! The [`Interner`] maps each distinct string to a stable [`Key`] (a `u64` hash with linear
 //! probing on collision), so the [`Dataset`](crate::Dataset) can store fixed-size, `Copy`
-//! encodings of terms in its six sorted indexes and reconstruct the owned terms on demand.
+//! encodings of terms in its six sorted indexes and hand out borrowed terms on demand.
+//!
+//! Decoding borrows straight out of the interner's string table, so iterating a
+//! [`Dataset`](crate::Dataset) or a [`Graph`](crate::Graph) allocates nothing.
 
 use crate::vocab::xsd;
 use crate::*;
@@ -19,12 +22,12 @@ pub struct Interner {
 }
 
 impl Interner {
-    fn get_or_intern(&mut self, value: OxString) -> Key {
-        let mut hash = self.hash(&value);
+    fn get_or_intern(&mut self, value: &str) -> Key {
+        let mut hash = self.hash(value);
         loop {
             match self.string_for_hash.entry(hash) {
                 Entry::Vacant(e) => {
-                    e.insert(value);
+                    e.insert(OxString::new_owned(value));
                     return Key(hash);
                 }
                 Entry::Occupied(e) => {
@@ -53,8 +56,8 @@ impl Interner {
         if hash == u64::MAX { 0 } else { hash }
     }
 
-    fn resolve(&self, key: Key) -> OxString {
-        self.string_for_hash[&key.0].clone()
+    fn resolve(&self, key: Key) -> &str {
+        self.string_for_hash[&key.0].as_str()
     }
 }
 
@@ -81,9 +84,9 @@ pub struct InternedNamedNode {
 }
 
 impl InternedNamedNode {
-    pub fn encoded_into(named_node: NamedNode, interner: &mut Interner) -> Self {
+    pub fn encoded_into(named_node: NamedNodeRef<'_>, interner: &mut Interner) -> Self {
         Self {
-            id: interner.get_or_intern(named_node.into_string()),
+            id: interner.get_or_intern(named_node.as_str()),
         }
     }
 
@@ -93,8 +96,8 @@ impl InternedNamedNode {
         })
     }
 
-    pub fn decode_from(self, interner: &Interner) -> NamedNode {
-        NamedNode::new_unchecked(interner.resolve(self.id))
+    pub fn decode_from(self, interner: &Interner) -> NamedNodeRef<'_> {
+        NamedNodeRef::new_unchecked(interner.resolve(self.id))
     }
 
     pub fn first() -> Self {
@@ -119,16 +122,16 @@ pub enum InternedBlankNode {
 }
 
 impl InternedBlankNode {
-    pub fn encoded_into(blank_node: BlankNode, interner: &mut Interner) -> Self {
+    pub fn encoded_into(blank_node: BlankNodeRef<'_>, interner: &mut Interner) -> Self {
         if let Some(id) = blank_node.unique_id() {
             interner
                 .string_for_blank_node_id
                 .entry(id)
-                .or_insert_with(|| blank_node.into_string());
+                .or_insert_with(|| OxString::new_owned(blank_node.as_str()));
             Self::Number { id }
         } else {
             Self::Other {
-                id: interner.get_or_intern(blank_node.into_string()),
+                id: interner.get_or_intern(blank_node.as_str()),
             }
         }
     }
@@ -146,9 +149,9 @@ impl InternedBlankNode {
         }
     }
 
-    pub fn decode_from(self, interner: &Interner) -> BlankNode {
-        BlankNode::new_unchecked(match self {
-            Self::Number { id } => interner.string_for_blank_node_id[&id].clone(),
+    pub fn decode_from(self, interner: &Interner) -> BlankNodeRef<'_> {
+        BlankNodeRef::new_unchecked(match self {
+            Self::Number { id } => interner.string_for_blank_node_id[&id].as_str(),
             Self::Other { id } => interner.resolve(id),
         })
     }
@@ -185,16 +188,12 @@ pub enum InternedLiteral {
 }
 
 impl InternedLiteral {
-    pub fn encoded_into(literal: Literal, interner: &mut Interner) -> Self {
-        #[cfg(feature = "rdf-12")]
-        let (value, datatype, language, direction) = literal.destruct();
-        #[cfg(not(feature = "rdf-12"))]
-        let (value, datatype, language) = literal.destruct();
-        let value_id = interner.get_or_intern(value);
-        if let Some(language) = language {
+    pub fn encoded_into(literal: LiteralRef<'_>, interner: &mut Interner) -> Self {
+        let value_id = interner.get_or_intern(literal.value());
+        if let Some(language) = literal.language() {
             let language_id = interner.get_or_intern(language);
             #[cfg(feature = "rdf-12")]
-            if let Some(direction) = direction {
+            if let Some(direction) = literal.direction() {
                 return Self::DirectionalLanguageTaggedString {
                     value_id,
                     language_id,
@@ -205,13 +204,13 @@ impl InternedLiteral {
                 value_id,
                 language_id,
             }
-        } else if let Some(datatype) = datatype {
+        } else if literal.datatype() == xsd::STRING {
+            Self::String { value_id }
+        } else {
             Self::TypedLiteral {
                 value_id,
-                datatype: InternedNamedNode::encoded_into(datatype, interner),
+                datatype: InternedNamedNode::encoded_into(literal.datatype(), interner),
             }
-        } else {
-            Self::String { value_id }
         }
     }
 
@@ -247,13 +246,15 @@ impl InternedLiteral {
         })
     }
 
-    pub fn decode_from(&self, interner: &Interner) -> Literal {
+    pub fn decode_from<'a>(&self, interner: &'a Interner) -> LiteralRef<'a> {
         match self {
-            Self::String { value_id } => Literal::new_simple_literal(interner.resolve(*value_id)),
+            Self::String { value_id } => {
+                LiteralRef::new_simple_literal(interner.resolve(*value_id))
+            }
             Self::LanguageTaggedString {
                 value_id,
                 language_id,
-            } => Literal::new_language_tagged_literal_unchecked(
+            } => LiteralRef::new_language_tagged_literal_unchecked(
                 interner.resolve(*value_id),
                 interner.resolve(*language_id),
             ),
@@ -262,7 +263,7 @@ impl InternedLiteral {
                 value_id,
                 language_id,
                 is_ltr,
-            } => Literal::new_directional_language_tagged_literal_unchecked(
+            } => LiteralRef::new_directional_language_tagged_literal_unchecked(
                 interner.resolve(*value_id),
                 interner.resolve(*language_id),
                 if *is_ltr {
@@ -271,7 +272,7 @@ impl InternedLiteral {
                     BaseDirection::Rtl
                 },
             ),
-            Self::TypedLiteral { value_id, datatype } => Literal::new_typed_literal(
+            Self::TypedLiteral { value_id, datatype } => LiteralRef::new_typed_literal(
                 interner.resolve(*value_id),
                 datatype.decode_from(interner),
             ),
@@ -319,12 +320,12 @@ pub enum InternedNamedOrBlankNode {
 }
 
 impl InternedNamedOrBlankNode {
-    pub fn encoded_into(node: NamedOrBlankNode, interner: &mut Interner) -> Self {
+    pub fn encoded_into(node: NamedOrBlankNodeRef<'_>, interner: &mut Interner) -> Self {
         match node {
-            NamedOrBlankNode::NamedNode(node) => {
+            NamedOrBlankNodeRef::NamedNode(node) => {
                 Self::NamedNode(InternedNamedNode::encoded_into(node, interner))
             }
-            NamedOrBlankNode::BlankNode(node) => {
+            NamedOrBlankNodeRef::BlankNode(node) => {
                 Self::BlankNode(InternedBlankNode::encoded_into(node, interner))
             }
         }
@@ -341,10 +342,10 @@ impl InternedNamedOrBlankNode {
         })
     }
 
-    pub fn decode_from(&self, interner: &Interner) -> NamedOrBlankNode {
+    pub fn decode_from<'a>(&self, interner: &'a Interner) -> NamedOrBlankNodeRef<'a> {
         match self {
-            Self::NamedNode(node) => NamedOrBlankNode::NamedNode(node.decode_from(interner)),
-            Self::BlankNode(node) => NamedOrBlankNode::BlankNode(node.decode_from(interner)),
+            Self::NamedNode(node) => NamedOrBlankNodeRef::NamedNode(node.decode_from(interner)),
+            Self::BlankNode(node) => NamedOrBlankNodeRef::BlankNode(node.decode_from(interner)),
         }
     }
 
@@ -372,13 +373,13 @@ pub enum InternedGraphName {
 }
 
 impl InternedGraphName {
-    pub fn encoded_into(node: GraphName, interner: &mut Interner) -> Self {
+    pub fn encoded_into(node: GraphNameRef<'_>, interner: &mut Interner) -> Self {
         match node {
-            GraphName::DefaultGraph => Self::DefaultGraph,
-            GraphName::NamedNode(node) => {
+            GraphNameRef::DefaultGraph => Self::DefaultGraph,
+            GraphNameRef::NamedNode(node) => {
                 Self::NamedNode(InternedNamedNode::encoded_into(node, interner))
             }
-            GraphName::BlankNode(node) => {
+            GraphNameRef::BlankNode(node) => {
                 Self::BlankNode(InternedBlankNode::encoded_into(node, interner))
             }
         }
@@ -396,11 +397,11 @@ impl InternedGraphName {
         })
     }
 
-    pub fn decode_from(&self, interner: &Interner) -> GraphName {
+    pub fn decode_from<'a>(&self, interner: &'a Interner) -> GraphNameRef<'a> {
         match self {
-            Self::DefaultGraph => GraphName::DefaultGraph,
-            Self::NamedNode(node) => GraphName::NamedNode(node.decode_from(interner)),
-            Self::BlankNode(node) => GraphName::BlankNode(node.decode_from(interner)),
+            Self::DefaultGraph => GraphNameRef::DefaultGraph,
+            Self::NamedNode(node) => GraphNameRef::NamedNode(node.decode_from(interner)),
+            Self::BlankNode(node) => GraphNameRef::BlankNode(node.decode_from(interner)),
         }
     }
 
@@ -431,19 +432,20 @@ pub enum InternedTerm {
 }
 
 impl InternedTerm {
-    pub fn encoded_into(term: Term, interner: &mut Interner) -> Self {
+    pub fn encoded_into(term: TermRef<'_>, interner: &mut Interner) -> Self {
         match term {
-            Term::NamedNode(term) => {
+            TermRef::NamedNode(term) => {
                 Self::NamedNode(InternedNamedNode::encoded_into(term, interner))
             }
-            Term::BlankNode(term) => {
+            TermRef::BlankNode(term) => {
                 Self::BlankNode(InternedBlankNode::encoded_into(term, interner))
             }
-            Term::Literal(term) => Self::Literal(InternedLiteral::encoded_into(term, interner)),
+            TermRef::Literal(term) => Self::Literal(InternedLiteral::encoded_into(term, interner)),
             #[cfg(feature = "rdf-12")]
-            Term::Triple(triple) => {
-                Self::Triple(Box::new(InternedTriple::encoded_into(*triple, interner)))
-            }
+            TermRef::Triple(triple) => Self::Triple(Box::new(InternedTriple::encoded_into(
+                triple.as_ref(),
+                interner,
+            ))),
         }
     }
 
@@ -464,15 +466,13 @@ impl InternedTerm {
         })
     }
 
-    pub fn decode_from(&self, interner: &Interner) -> Term {
+    pub fn decode_from<'a>(&self, interner: &'a Interner) -> TermRef<'a> {
         match self {
-            Self::NamedNode(term) => Term::NamedNode(term.decode_from(interner)),
-            Self::BlankNode(term) => Term::BlankNode(term.decode_from(interner)),
-            Self::Literal(term) => Term::Literal(term.decode_from(interner)),
+            Self::NamedNode(term) => TermRef::NamedNode(term.decode_from(interner)),
+            Self::BlankNode(term) => TermRef::BlankNode(term.decode_from(interner)),
+            Self::Literal(term) => TermRef::Literal(term.decode_from(interner)),
             #[cfg(feature = "rdf-12")]
-            Self::Triple(triple) => {
-                Term::Triple(Box::new(interner.triples[triple.as_ref()].clone()))
-            }
+            Self::Triple(triple) => TermRef::Triple(&interner.triples[triple.as_ref()]),
         }
     }
 
@@ -504,13 +504,15 @@ pub struct InternedTriple {
 
 #[cfg(feature = "rdf-12")]
 impl InternedTriple {
-    pub fn encoded_into(triple: Triple, interner: &mut Interner) -> Self {
+    pub fn encoded_into(triple: TripleRef<'_>, interner: &mut Interner) -> Self {
         let interned_triple = Self {
-            subject: InternedNamedOrBlankNode::encoded_into(triple.subject.clone(), interner),
-            predicate: InternedNamedNode::encoded_into(triple.predicate.clone(), interner),
-            object: InternedTerm::encoded_into(triple.object.clone(), interner),
+            subject: InternedNamedOrBlankNode::encoded_into(triple.subject, interner),
+            predicate: InternedNamedNode::encoded_into(triple.predicate, interner),
+            object: InternedTerm::encoded_into(triple.object, interner),
         };
-        interner.triples.insert(interned_triple.clone(), triple);
+        interner
+            .triples
+            .insert(interned_triple.clone(), triple.into_owned());
         interned_triple
     }
 

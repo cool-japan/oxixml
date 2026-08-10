@@ -50,7 +50,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -59,50 +59,50 @@ repository = "https://github.com/cool-japan/oxixml"
 homepage = "https://github.com/cool-japan/oxixml"
 
 [workspace.dependencies]
-oxixml-support = { version = "0.1.1", path = "support/oxixml-support" }
-oxixml-unicode = { version = "0.1.1", path = "support/oxixml-unicode" }
-oxixml-encoding = { version = "0.1.1", path = "support/oxixml-encoding" }
-oxixml-text = { version = "0.1.1", path = "support/oxixml-text" }
-oxixml-regex = { version = "0.1.1", path = "support/oxixml-regex" }
-oxixml-iri = { version = "0.1.1", path = "atoms/oxixml-iri" }
-oxixml-langtag = { version = "0.1.1", path = "atoms/oxixml-langtag" }
-oxixml-xsd = { version = "0.1.1", path = "atoms/oxixml-xsd" }
-oxixml-qname = { version = "0.1.1", path = "atoms/oxixml-qname" }
-oxixml-xml = { version = "0.1.1", path = "xml/oxixml-xml" }
-oxixml-quickxml-compat = { version = "0.1.1", path = "xml/oxixml-quickxml-compat" }
-oxixml-dom = { version = "0.1.1", path = "trees/oxixml-dom" }
-oxixml-sax = { version = "0.1.1", path = "trees/oxixml-sax" }
-oxixml-infoset = { version = "0.1.1", path = "trees/oxixml-infoset" }
-oxixml-html = { version = "0.1.1", path = "trees/oxixml-html" }
-oxixml-svg = { version = "0.1.1", path = "trees/oxixml-svg" }
-oxixml-dtd = { version = "0.1.1", path = "validation/oxixml-dtd" }
-oxixml-schema = { version = "0.1.1", path = "validation/oxixml-schema" }
-oxixml-relaxng = { version = "0.1.1", path = "validation/oxixml-relaxng" }
-oxixml-schematron = { version = "0.1.1", path = "validation/oxixml-schematron" }
-oxixml-catalog = { version = "0.1.1", path = "validation/oxixml-catalog" }
-oxixml-xinclude = { version = "0.1.1", path = "validation/oxixml-xinclude" }
-oxixml-fn = { version = "0.1.1", path = "query/oxixml-fn" }
-oxixml-xpath = { version = "0.1.1", path = "query/oxixml-xpath" }
-oxixml-xquery = { version = "0.1.1", path = "query/oxixml-xquery" }
-oxixml-xslt = { version = "0.1.1", path = "query/oxixml-xslt" }
-oxixml-c14n = { version = "0.1.1", path = "security/oxixml-c14n" }
-oxixml-dsig = { version = "0.1.1", path = "security/oxixml-dsig" }
-oxixml-enc = { version = "0.1.1", path = "security/oxixml-enc" }
-oxixml-fo = { version = "0.1.1", path = "security/oxixml-fo" }
-oxixml-model = { version = "0.1.1", path = "rdf/oxixml-model" }
-oxixml-json = { version = "0.1.1", path = "rdf/oxixml-json" }
-oxixml-turtle = { version = "0.1.1", path = "rdf/oxixml-turtle" }
-oxixml-rdfxml = { version = "0.1.1", path = "rdf/oxixml-rdfxml" }
-oxixml-jsonld = { version = "0.1.1", path = "rdf/oxixml-jsonld" }
-oxixml-rdfa = { version = "0.1.1", path = "rdf/oxixml-rdfa" }
-oxixml-trix = { version = "0.1.1", path = "rdf/oxixml-trix" }
-oxixml-hdt = { version = "0.1.1", path = "rdf/oxixml-hdt" }
-oxixml-canon = { version = "0.1.1", path = "rdf/oxixml-canon" }
-oxixml-io = { version = "0.1.1", path = "rdf/oxixml-io" }
-oxixml-vocab = { version = "0.1.1", path = "rdf/oxixml-vocab" }
-oxixml-sparql-results = { version = "0.1.1", path = "sparql/oxixml-sparql-results" }
-oxixml-sparql-syntax = { version = "0.1.1", path = "sparql/oxixml-sparql-syntax" }
-oxixml = { version = "0.1.1", path = "crates/oxixml" }
+oxixml-support = { version = "0.1.2", path = "support/oxixml-support" }
+oxixml-unicode = { version = "0.1.2", path = "support/oxixml-unicode" }
+oxixml-encoding = { version = "0.1.2", path = "support/oxixml-encoding" }
+oxixml-text = { version = "0.1.2", path = "support/oxixml-text" }
+oxixml-regex = { version = "0.1.2", path = "support/oxixml-regex" }
+oxixml-iri = { version = "0.1.2", path = "atoms/oxixml-iri" }
+oxixml-langtag = { version = "0.1.2", path = "atoms/oxixml-langtag" }
+oxixml-xsd = { version = "0.1.2", path = "atoms/oxixml-xsd" }
+oxixml-qname = { version = "0.1.2", path = "atoms/oxixml-qname" }
+oxixml-xml = { version = "0.1.2", path = "xml/oxixml-xml" }
+oxixml-quickxml-compat = { version = "0.1.2", path = "xml/oxixml-quickxml-compat" }
+oxixml-dom = { version = "0.1.2", path = "trees/oxixml-dom" }
+oxixml-sax = { version = "0.1.2", path = "trees/oxixml-sax" }
+oxixml-infoset = { version = "0.1.2", path = "trees/oxixml-infoset" }
+oxixml-html = { version = "0.1.2", path = "trees/oxixml-html" }
+oxixml-svg = { version = "0.1.2", path = "trees/oxixml-svg" }
+oxixml-dtd = { version = "0.1.2", path = "validation/oxixml-dtd" }
+oxixml-schema = { version = "0.1.2", path = "validation/oxixml-schema" }
+oxixml-relaxng = { version = "0.1.2", path = "validation/oxixml-relaxng" }
+oxixml-schematron = { version = "0.1.2", path = "validation/oxixml-schematron" }
+oxixml-catalog = { version = "0.1.2", path = "validation/oxixml-catalog" }
+oxixml-xinclude = { version = "0.1.2", path = "validation/oxixml-xinclude" }
+oxixml-fn = { version = "0.1.2", path = "query/oxixml-fn" }
+oxixml-xpath = { version = "0.1.2", path = "query/oxixml-xpath" }
+oxixml-xquery = { version = "0.1.2", path = "query/oxixml-xquery" }
+oxixml-xslt = { version = "0.1.2", path = "query/oxixml-xslt" }
+oxixml-c14n = { version = "0.1.2", path = "security/oxixml-c14n" }
+oxixml-dsig = { version = "0.1.2", path = "security/oxixml-dsig" }
+oxixml-enc = { version = "0.1.2", path = "security/oxixml-enc" }
+oxixml-fo = { version = "0.1.2", path = "security/oxixml-fo" }
+oxixml-model = { version = "0.1.2", path = "rdf/oxixml-model" }
+oxixml-json = { version = "0.1.2", path = "rdf/oxixml-json" }
+oxixml-turtle = { version = "0.1.2", path = "rdf/oxixml-turtle" }
+oxixml-rdfxml = { version = "0.1.2", path = "rdf/oxixml-rdfxml" }
+oxixml-jsonld = { version = "0.1.2", path = "rdf/oxixml-jsonld" }
+oxixml-rdfa = { version = "0.1.2", path = "rdf/oxixml-rdfa" }
+oxixml-trix = { version = "0.1.2", path = "rdf/oxixml-trix" }
+oxixml-hdt = { version = "0.1.2", path = "rdf/oxixml-hdt" }
+oxixml-canon = { version = "0.1.2", path = "rdf/oxixml-canon" }
+oxixml-io = { version = "0.1.2", path = "rdf/oxixml-io" }
+oxixml-vocab = { version = "0.1.2", path = "rdf/oxixml-vocab" }
+oxixml-sparql-results = { version = "0.1.2", path = "sparql/oxixml-sparql-results" }
+oxixml-sparql-syntax = { version = "0.1.2", path = "sparql/oxixml-sparql-syntax" }
+oxixml = { version = "0.1.2", path = "crates/oxixml" }
 
 # External crates: allowed ONLY behind off-by-default features (foundation purity).
 serde = { version = "1.0.229", default-features = false, features = ["std"] }

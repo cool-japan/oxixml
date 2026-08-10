@@ -70,7 +70,7 @@ pub use crate::error::{CanonicalizationError, Result};
 pub use crate::options::{CanonicalizationOptions, DEFAULT_WORK_BUDGET, HashAlgorithm, WorkBudget};
 pub use crate::result::CanonicalizationResult;
 
-use oxixml_model::{Dataset, Quad};
+use oxixml_model::{Dataset, Quad, QuadRef};
 use std::collections::HashSet;
 
 /// Canonicalizes `dataset` with the default [`CanonicalizationOptions`] (SHA-256 and the default
@@ -96,7 +96,7 @@ pub fn canonicalize_with(
     dataset: &Dataset,
     options: CanonicalizationOptions,
 ) -> Result<CanonicalizationResult> {
-    engine::canonicalize(dataset.iter().collect(), options)
+    engine::canonicalize(dataset.iter().map(QuadRef::into_owned).collect(), options)
 }
 
 /// Canonicalizes a stream of [`Quad`]s with the default [`CanonicalizationOptions`].

@@ -40,6 +40,25 @@
 //! The harness lives in `tests/jsonld_suite.rs` and finds the suites through the
 //! `OXIXML_TESTSUITE_DIR` environment variable; it reports "skipped" and passes when unset.
 //!
+//! # Serializer output, against `oxjsonld`'s
+//!
+//! [`JsonLdSerializer`] writes the same document shape `oxjsonld` writes. With neither
+//! [`with_base_iri`](JsonLdSerializer::with_base_iri) nor
+//! [`with_prefix`](JsonLdSerializer::with_prefix) set, the output is a bare array of expanded node
+//! objects. As soon as either is set, an `@context` is written and the nodes move into a `@graph`:
+//! `{"@context": {…}, "@graph": […]}`. Inside that context `@base` comes first, then one entry per
+//! prefix in name order, with the empty prefix name written as `@vocab`. Property keys stay
+//! expanded IRIs in both processors: declaring a prefix declares a term, it does not shorten the
+//! keys. Node identifiers are made relative to `@base`; `@type` is not, because expansion resolves
+//! a type against `@vocab` rather than `@base`.
+//!
+//! One difference is forced by the algorithm this crate implements. `oxjsonld` writes a stream of
+//! quads straight out, so it emits `rdf:type` as an ordinary property key
+//! (`"…#type": [{"@id": …}]`). This crate runs the specified *fromRdf* algorithm over a node map,
+//! and that algorithm folds `rdf:type` into the `@type` keyword — `"@type": ["…"]` — unless
+//! [`JsonLdOptions::use_rdf_type`] is set. Both forms expand to exactly the same RDF, and the node
+//! map is what makes `@list` reconstruction and named-graph nesting possible in the first place.
+//!
 //! # Framing
 //!
 //! [JSON-LD Framing](https://www.w3.org/TR/json-ld11-framing/) is **not** implemented; it is a

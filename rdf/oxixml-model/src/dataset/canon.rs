@@ -182,17 +182,17 @@ impl Dataset {
     /// use oxixml_model::dataset::CanonicalizationAlgorithm;
     /// use oxixml_model::*;
     ///
-    /// let iri = NamedNode::new("http://example.com")?;
+    /// let iri = NamedNodeRef::new("http://example.com")?;
     ///
     /// let mut graph1 = Graph::new();
     /// let bnode1 = BlankNode::default();
-    /// graph1.insert(Triple::new(iri.clone(), iri.clone(), bnode1.clone()));
-    /// graph1.insert(Triple::new(bnode1, iri.clone(), iri.clone()));
+    /// graph1.insert(TripleRef::new(iri, iri, &bnode1));
+    /// graph1.insert(TripleRef::new(&bnode1, iri, iri));
     ///
     /// let mut graph2 = Graph::new();
     /// let bnode2 = BlankNode::default();
-    /// graph2.insert(Triple::new(iri.clone(), iri.clone(), bnode2.clone()));
-    /// graph2.insert(Triple::new(bnode2, iri.clone(), iri));
+    /// graph2.insert(TripleRef::new(iri, iri, &bnode2));
+    /// graph2.insert(TripleRef::new(&bnode2, iri, iri));
     ///
     /// assert_ne!(graph1, graph2);
     /// graph1.canonicalize(CanonicalizationAlgorithm::Unstable);
@@ -278,7 +278,7 @@ impl Dataset {
     pub fn canonicalize_blank_nodes(
         &self,
         algorithm: CanonicalizationAlgorithm,
-    ) -> HashMap<BlankNode, BlankNode> {
+    ) -> HashMap<BlankNodeRef<'_>, BlankNode> {
         // See `canonicalize` for why an unlimited budget can never fail.
         self.try_canonicalize_blank_nodes_with_budget(algorithm, u64::MAX)
             .expect("an unlimited work budget can never be exceeded")
@@ -296,7 +296,7 @@ impl Dataset {
     pub fn try_canonicalize_blank_nodes(
         &self,
         algorithm: CanonicalizationAlgorithm,
-    ) -> Result<HashMap<BlankNode, BlankNode>, CanonicalizationError> {
+    ) -> Result<HashMap<BlankNodeRef<'_>, BlankNode>, CanonicalizationError> {
         self.try_canonicalize_blank_nodes_with_budget(
             algorithm,
             DEFAULT_CANONICALIZATION_WORK_BUDGET,
@@ -316,7 +316,7 @@ impl Dataset {
         &self,
         algorithm: CanonicalizationAlgorithm,
         work_budget: u64,
-    ) -> Result<HashMap<BlankNode, BlankNode>, CanonicalizationError> {
+    ) -> Result<HashMap<BlankNodeRef<'_>, BlankNode>, CanonicalizationError> {
         Ok(self
             .canonicalize_interned_blank_nodes(algorithm, work_budget)?
             .into_iter()
@@ -1024,7 +1024,7 @@ impl Dataset {
                         InternedNamedOrBlankNode::NamedNode(_) => s,
                         InternedNamedOrBlankNode::BlankNode(bnode) => {
                             InternedNamedOrBlankNode::BlankNode(InternedBlankNode::encoded_into(
-                                bnode_mapping[&bnode].clone(),
+                                bnode_mapping[&bnode].as_ref(),
                                 &mut self.interner,
                             ))
                         }
@@ -1034,14 +1034,15 @@ impl Dataset {
                         InternedTerm::NamedNode(_) | InternedTerm::Literal(_) => o,
                         InternedTerm::BlankNode(bnode) => {
                             InternedTerm::BlankNode(InternedBlankNode::encoded_into(
-                                bnode_mapping[&bnode].clone(),
+                                bnode_mapping[&bnode].as_ref(),
                                 &mut self.interner,
                             ))
                         }
                         #[cfg(feature = "rdf-12")]
                         InternedTerm::Triple(triple) => {
+                            let mapped = self.map_triple_blank_nodes(&triple, bnode_mapping);
                             InternedTerm::Triple(Box::new(InternedTriple::encoded_into(
-                                self.map_triple_blank_nodes(&triple, bnode_mapping),
+                                mapped.as_ref(),
                                 &mut self.interner,
                             )))
                         }
@@ -1050,7 +1051,7 @@ impl Dataset {
                         InternedGraphName::NamedNode(_) | InternedGraphName::DefaultGraph => g,
                         InternedGraphName::BlankNode(bnode) => {
                             InternedGraphName::BlankNode(InternedBlankNode::encoded_into(
-                                bnode_mapping[&bnode].clone(),
+                                bnode_mapping[&bnode].as_ref(),
                                 &mut self.interner,
                             ))
                         }
@@ -1070,15 +1071,15 @@ impl Dataset {
             subject: if let InternedNamedOrBlankNode::BlankNode(bnode) = &triple.subject {
                 bnode_mapping[bnode].clone().into()
             } else {
-                triple.subject.decode_from(&self.interner)
+                triple.subject.decode_from(&self.interner).into_owned()
             },
-            predicate: triple.predicate.decode_from(&self.interner),
+            predicate: triple.predicate.decode_from(&self.interner).into_owned(),
             object: if let InternedTerm::BlankNode(bnode) = &triple.object {
                 bnode_mapping[bnode].clone().into()
             } else if let InternedTerm::Triple(t) = &triple.object {
                 self.map_triple_blank_nodes(t, bnode_mapping).into()
             } else {
-                triple.object.decode_from(&self.interner)
+                triple.object.decode_from(&self.interner).into_owned()
             },
         }
     }

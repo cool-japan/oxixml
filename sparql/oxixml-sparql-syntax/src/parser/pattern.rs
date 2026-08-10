@@ -613,17 +613,17 @@ impl Parser<'_> {
             return self.mk_err("empty collection");
         }
         self.eat(")")?;
-        let mut current = TermPattern::from(rdf::NIL);
+        let mut current = TermPattern::from(rdf::NIL.into_owned());
         for object in objects.into_iter().rev() {
             let node = TermPattern::from(self.fresh_bnode());
             patterns.push(TripleOrPathPattern::Triple(TriplePattern::new(
                 node.clone(),
-                rdf::FIRST,
+                rdf::FIRST.into_owned(),
                 object,
             )));
             patterns.push(TripleOrPathPattern::Triple(TriplePattern::new(
                 node.clone(),
-                rdf::REST,
+                rdf::REST.into_owned(),
                 current,
             )));
             current = node;
@@ -748,7 +748,7 @@ impl Parser<'_> {
             Err(_) => {
                 self.pos = save;
                 if self.try_a_keyword() {
-                    Ok(NamedNodePattern::NamedNode(rdf::TYPE))
+                    Ok(NamedNodePattern::NamedNode(rdf::TYPE.into_owned()))
                 } else {
                     self.mk_err("expected verb")
                 }
@@ -821,11 +821,19 @@ impl Parser<'_> {
             return self.mk_err("empty collection");
         }
         self.eat(")")?;
-        let mut current = TermPattern::from(rdf::NIL);
+        let mut current = TermPattern::from(rdf::NIL.into_owned());
         for object in objects.into_iter().rev() {
             let node = TermPattern::from(self.fresh_bnode());
-            patterns.push(TriplePattern::new(node.clone(), rdf::FIRST, object));
-            patterns.push(TriplePattern::new(node.clone(), rdf::REST, current));
+            patterns.push(TriplePattern::new(
+                node.clone(),
+                rdf::FIRST.into_owned(),
+                object,
+            ));
+            patterns.push(TriplePattern::new(
+                node.clone(),
+                rdf::REST.into_owned(),
+                current,
+            ));
             current = node;
         }
         Ok(current)
@@ -865,7 +873,7 @@ impl Parser<'_> {
         // NIL must be tried before blank node's '(' handling of collections is not here.
         let save = self.pos;
         if self.nil().is_ok() {
-            return Ok(TermPattern::from(rdf::NIL));
+            return Ok(TermPattern::from(rdf::NIL.into_owned()));
         }
         self.pos = save;
         #[cfg(feature = "sparql-12")]
@@ -1041,7 +1049,7 @@ impl Parser<'_> {
             self.ws();
             self.path_negated_property_set()
         } else if self.try_a_keyword() {
-            Ok(PropertyPathExpression::NamedNode(rdf::TYPE))
+            Ok(PropertyPathExpression::NamedNode(rdf::TYPE.into_owned()))
         } else {
             self.iri().map(PropertyPathExpression::NamedNode)
         }
@@ -1099,7 +1107,7 @@ impl Parser<'_> {
             self.ws();
         }
         if self.try_a_keyword() {
-            Ok((reverse, rdf::TYPE))
+            Ok((reverse, rdf::TYPE.into_owned()))
         } else {
             let iri = self.iri()?;
             Ok((reverse, iri))

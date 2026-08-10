@@ -7,7 +7,7 @@ use crate::line_formats::NQuadsRecognizer;
 use crate::toolkit::TokioAsyncReaderIterator;
 use crate::toolkit::{Parser, ReaderIterator, SliceIterator, TurtleParseError, TurtleSyntaxError};
 use crate::{DEFAULT_MAX_BUFFER_SIZE, MIN_PARALLEL_CHUNK_SIZE};
-use oxixml_model::Triple;
+use oxixml_model::{Triple, TripleRef};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Take, Write};
 use std::path::Path;
@@ -612,7 +612,7 @@ pub struct WriterNTriplesSerializer<W: Write> {
 
 impl<W: Write> WriterNTriplesSerializer<W> {
     /// Writes an extra triple.
-    pub fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> io::Result<()> {
         self.low_level_writer
             .serialize_triple(triple, &mut self.writer)
     }
@@ -641,7 +641,10 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterNTriplesSerializer<W> {
     /// # Errors
     ///
     /// Returns an error if the underlying writer fails.
-    pub async fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+    ) -> io::Result<()> {
         self.low_level_writer
             .serialize_triple(triple, &mut self.buffer)?;
         self.writer.write_all(&self.buffer).await?;
@@ -682,8 +685,12 @@ pub struct LowLevelNTriplesSerializer {}
 
 impl LowLevelNTriplesSerializer {
     /// Writes an extra triple.
-    pub fn serialize_triple(&mut self, triple: &Triple, mut writer: impl Write) -> io::Result<()> {
-        writeln!(writer, "{triple} .")
+    pub fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+        mut writer: impl Write,
+    ) -> io::Result<()> {
+        writeln!(writer, "{} .", triple.into())
     }
 }
 

@@ -322,7 +322,7 @@ impl RuleRecognizer for TriGRecognizer {
                         let root = BlankNode::default();
                         self.cur_subject.push(root.clone().into());
                         self.cur_subject.push(root.into());
-                        self.cur_predicate.push(rdf::FIRST);
+                        self.cur_predicate.push(rdf::FIRST.into());
                         self.stack.push(TriGState::SubjectCollectionPossibleEnd);
                         self.stack.push(TriGState::Object);
                         self.recognize_next(TokenOrLineJump::Token(token), context, results, errors)
@@ -643,7 +643,7 @@ impl RuleRecognizer for TriGRecognizer {
                 // [21] 	predicate 	::= 	iri
                 TriGState::Verb => match token {
                     N3Token::PlainKeyword("a") => {
-                        self.cur_predicate.push(rdf::TYPE);
+                        self.cur_predicate.push(rdf::TYPE.into());
                         self
                     }
                     N3Token::IriRef(iri) => {
@@ -815,7 +815,7 @@ impl RuleRecognizer for TriGRecognizer {
                         self.cur_object.push(root.clone().into());
                         self.emit_quad(results);
                         self.cur_subject.push(root.into());
-                        self.cur_predicate.push(rdf::FIRST);
+                        self.cur_predicate.push(rdf::FIRST.into());
                         self.stack.push(TriGState::ObjectCollectionPossibleEnd);
                         self.stack.push(TriGState::Object);
                         self.recognize_next(TokenOrLineJump::Token(token), context, results, errors)

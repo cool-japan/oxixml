@@ -19,7 +19,7 @@ a downstream renderer's job, not this crate's.
 
 ```toml
 [dependencies]
-oxixml-svg = "0.1.1"
+oxixml-svg = "0.1.2"
 ```
 
 ## Usage

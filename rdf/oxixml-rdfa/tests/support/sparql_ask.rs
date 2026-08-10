@@ -302,7 +302,7 @@ fn eval_expression(expression: &Expression, solution: &Solution, graph: &[Triple
                     _ => None,
                 },
                 "datatype" => match argument(0)? {
-                    Term::Literal(literal) => Some(literal.datatype().clone().into()),
+                    Term::Literal(literal) => Some(literal.datatype().into()),
                     _ => None,
                 },
                 "str" => Some(

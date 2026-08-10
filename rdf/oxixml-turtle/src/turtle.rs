@@ -11,7 +11,7 @@ use crate::trig::TokioAsyncWriterTriGSerializer;
 use crate::trig::{LowLevelTriGSerializer, TriGSerializer, WriterTriGSerializer};
 use crate::{DEFAULT_MAX_BUFFER_SIZE, MIN_PARALLEL_CHUNK_SIZE};
 use oxixml_iri::{Iri, IriParseError};
-use oxixml_model::{OxString, Triple};
+use oxixml_model::{OxString, Triple, TripleRef};
 use std::collections::HashMap;
 use std::collections::hash_map::Iter;
 use std::io::{self, Read, Write};
@@ -98,8 +98,8 @@ impl TurtleParser {
     ///
     /// Returns an error if the given base IRI is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        self.base = Some(Iri::parse(OxString::new_owned(base_iri))?);
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        self.base = Some(Iri::parse(OxString::from(base_iri.into()))?);
         Ok(self)
     }
     /// Registers a namespace prefix so that later prefixed names resolve against it.
@@ -110,12 +110,12 @@ impl TurtleParser {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.prefixes.insert(
-            OxString::new_owned(prefix_name),
-            Iri::parse(OxString::new_owned(prefix_iri))?,
+            OxString::from(prefix_name.into()),
+            Iri::parse(OxString::from(prefix_iri.into()))?,
         );
         Ok(self)
     }
@@ -766,8 +766,8 @@ impl TurtleSerializer {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.inner = self.inner.with_prefix(prefix_name, prefix_iri)?;
         Ok(self)
@@ -796,7 +796,7 @@ impl TurtleSerializer {
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
     /// ```
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
         self.inner = self.inner.with_base_iri(base_iri)?;
         Ok(self)
     }
@@ -904,7 +904,7 @@ pub struct WriterTurtleSerializer<W: Write> {
 
 impl<W: Write> WriterTurtleSerializer<W> {
     /// Writes an extra triple.
-    pub fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> io::Result<()> {
         self.inner.serialize_triple(triple)
     }
 
@@ -930,7 +930,10 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTurtleSerializer<W> {
     /// # Errors
     ///
     /// Returns an error if the underlying writer fails.
-    pub async fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+    ) -> io::Result<()> {
         self.inner.serialize_triple(triple).await
     }
 
@@ -978,7 +981,11 @@ pub struct LowLevelTurtleSerializer {
 
 impl LowLevelTurtleSerializer {
     /// Writes an extra triple.
-    pub fn serialize_triple(&mut self, triple: &Triple, writer: impl Write) -> io::Result<()> {
+    pub fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+        writer: impl Write,
+    ) -> io::Result<()> {
         self.inner.serialize_triple(triple, writer)
     }
 

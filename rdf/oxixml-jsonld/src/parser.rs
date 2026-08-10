@@ -135,9 +135,10 @@ impl JsonLdParser {
     /// # Errors
     ///
     /// Returns [`IriParseError`] if `base_iri` is not a valid IRI.
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        Iri::parse(base_iri)?;
-        self.base = Some(base_iri.to_owned());
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        let base_iri = base_iri.into();
+        Iri::parse(base_iri.as_str())?;
+        self.base = Some(base_iri);
         Ok(self)
     }
 
@@ -198,7 +199,7 @@ impl JsonLdParser {
 struct InnerParser {
     config: JsonLdParser,
     buffer: std::io::Result<Vec<u8>>,
-    loader: Option<Box<dyn DocumentLoader>>,
+    loader: Option<Box<dyn DocumentLoader + Send>>,
     quads: Option<vec::IntoIter<Quad>>,
     prefixes: Vec<(String, String)>,
     base_iri: Option<String>,
@@ -255,9 +256,13 @@ impl InnerParser {
 }
 
 /// Wraps a caller-supplied closure whose error type is the boxed one `oxjsonld` uses.
-fn boxed_error_loader<F>(callback: F) -> impl DocumentLoader + 'static
+///
+/// The `Send` bound is what keeps the parsers themselves `Send`; `oxjsonld` puts the same bound on
+/// its own `LoadDocumentCallback`.
+fn boxed_error_loader<F>(callback: F) -> impl DocumentLoader + Send + 'static
 where
     F: Fn(&str, &LoadDocumentOptions) -> Result<RemoteDocument, Box<dyn Error + Send + Sync>>
+        + Send
         + 'static,
 {
     ClosureLoader::new(move |url: &str, options: &LoadDocumentOptions| {
@@ -289,7 +294,7 @@ pub struct TokioAsyncReaderJsonLdParser<R: AsyncRead + Unpin> {
     /// The running parse state, created once the document has been drained.
     inner: Option<InnerParser>,
     reader: R,
-    loader: Option<Box<dyn DocumentLoader>>,
+    loader: Option<Box<dyn DocumentLoader + Send>>,
 }
 
 #[cfg(feature = "async-tokio")]
@@ -313,6 +318,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderJsonLdParser<R> {
     pub fn with_load_document_callback<F>(mut self, callback: F) -> Self
     where
         F: Fn(&str, &LoadDocumentOptions) -> Result<RemoteDocument, Box<dyn Error + Send + Sync>>
+            + Send
             + 'static,
     {
         self.set_loader(Box::new(boxed_error_loader(callback)));
@@ -320,13 +326,15 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderJsonLdParser<R> {
     }
 
     /// Installs a custom [`DocumentLoader`].
-    pub fn with_loader(mut self, loader: impl DocumentLoader + 'static) -> Self {
+    ///
+    /// The loader must be `Send` so that the parser itself stays `Send`, as `oxjsonld`'s is.
+    pub fn with_loader(mut self, loader: impl DocumentLoader + Send + 'static) -> Self {
         self.set_loader(Box::new(loader));
         self
     }
 
     /// Stores `loader` wherever the parse state currently lives.
-    fn set_loader(&mut self, loader: Box<dyn DocumentLoader>) {
+    fn set_loader(&mut self, loader: Box<dyn DocumentLoader + Send>) {
         if let Some(inner) = self.inner.as_mut() {
             inner.loader = Some(loader);
         } else {
@@ -370,6 +378,7 @@ impl<R: Read> ReaderJsonLdParser<R> {
     pub fn with_load_document_callback<F>(mut self, callback: F) -> Self
     where
         F: Fn(&str, &LoadDocumentOptions) -> Result<RemoteDocument, Box<dyn Error + Send + Sync>>
+            + Send
             + 'static,
     {
         self.inner.loader = Some(Box::new(boxed_error_loader(callback)));
@@ -377,7 +386,9 @@ impl<R: Read> ReaderJsonLdParser<R> {
     }
 
     /// Installs a custom [`DocumentLoader`].
-    pub fn with_loader(mut self, loader: impl DocumentLoader + 'static) -> Self {
+    ///
+    /// The loader must be `Send` so that the parser itself stays `Send`, as `oxjsonld`'s is.
+    pub fn with_loader(mut self, loader: impl DocumentLoader + Send + 'static) -> Self {
         self.inner.loader = Some(Box::new(loader));
         self
     }
@@ -408,6 +419,7 @@ impl SliceJsonLdParser<'_> {
     pub fn with_load_document_callback<F>(mut self, callback: F) -> Self
     where
         F: Fn(&str, &LoadDocumentOptions) -> Result<RemoteDocument, Box<dyn Error + Send + Sync>>
+            + Send
             + 'static,
     {
         self.inner.loader = Some(Box::new(boxed_error_loader(callback)));
@@ -415,7 +427,9 @@ impl SliceJsonLdParser<'_> {
     }
 
     /// Installs a custom [`DocumentLoader`].
-    pub fn with_loader(mut self, loader: impl DocumentLoader + 'static) -> Self {
+    ///
+    /// The loader must be `Send` so that the parser itself stays `Send`, as `oxjsonld`'s is.
+    pub fn with_loader(mut self, loader: impl DocumentLoader + Send + 'static) -> Self {
         self.inner.loader = Some(Box::new(loader));
         self
     }

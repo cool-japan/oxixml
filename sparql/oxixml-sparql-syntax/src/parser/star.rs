@@ -231,7 +231,7 @@ impl Parser<'_> {
         self.eat(">>")?;
         patterns.push(TriplePattern::new(
             reifier.clone(),
-            rdf::REIFIES,
+            rdf::REIFIES.into_owned(),
             TriplePattern::new(subject, predicate, object),
         ));
         Ok(reifier)
@@ -325,7 +325,7 @@ impl Parser<'_> {
             Err(_) => {
                 self.pos = save;
                 if self.try_a_keyword() {
-                    Ok(NamedNodePattern::NamedNode(rdf::TYPE))
+                    Ok(NamedNodePattern::NamedNode(rdf::TYPE.into_owned()))
                 } else {
                     self.mk_err("expected a verb")
                 }
@@ -342,7 +342,7 @@ impl Parser<'_> {
             Err(_) => {
                 self.pos = save;
                 if self.try_a_keyword() {
-                    Ok(rdf::TYPE)
+                    Ok(rdf::TYPE.into_owned())
                 } else {
                     self.mk_err("expected a verb")
                 }
@@ -518,7 +518,7 @@ fn reifies(
 ) -> TriplePattern {
     TriplePattern::new(
         reifier,
-        rdf::REIFIES,
+        rdf::REIFIES.into_owned(),
         TriplePattern::new(subject.clone(), predicate.clone(), object.clone()),
     )
 }

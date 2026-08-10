@@ -7,17 +7,17 @@
 //! let mut dataset = Dataset::default();
 //!
 //! // insertion
-//! let ex = NamedNode::new("http://example.com")?;
-//! let quad = Quad::new(ex.clone(), ex.clone(), ex.clone(), ex.clone());
-//! dataset.insert(quad.clone());
+//! let ex = NamedNodeRef::new("http://example.com")?;
+//! let quad = QuadRef::new(ex, ex, ex, ex);
+//! dataset.insert(quad);
 //!
 //! // simple filter
-//! let results: Vec<_> = dataset.quads_for_subject(&ex).collect();
+//! let results: Vec<_> = dataset.quads_for_subject(ex).collect();
 //! assert_eq!(vec![quad], results);
 //!
 //! // direct access to a dataset graph
-//! let results: Vec<_> = dataset.graph(&ex).iter().collect();
-//! assert_eq!(vec![Triple::new(ex.clone(), ex.clone(), ex)], results);
+//! let results: Vec<_> = dataset.graph(ex).iter().collect();
+//! assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
 //!
 //! // Print
 //! assert_eq!(
@@ -56,17 +56,17 @@ use std::fmt;
 /// let mut dataset = Dataset::default();
 ///
 /// // insertion
-/// let ex = NamedNode::new("http://example.com")?;
-/// let quad = Quad::new(ex.clone(), ex.clone(), ex.clone(), ex.clone());
-/// dataset.insert(quad.clone());
+/// let ex = NamedNodeRef::new("http://example.com")?;
+/// let quad = QuadRef::new(ex, ex, ex, ex);
+/// dataset.insert(quad);
 ///
 /// // simple filter
-/// let results: Vec<_> = dataset.quads_for_subject(&ex).collect();
+/// let results: Vec<_> = dataset.quads_for_subject(ex).collect();
 /// assert_eq!(vec![quad], results);
 ///
 /// // direct access to a dataset graph
-/// let results: Vec<_> = dataset.graph(&ex).iter().collect();
-/// assert_eq!(vec![Triple::new(ex.clone(), ex.clone(), ex)], results);
+/// let results: Vec<_> = dataset.graph(ex).iter().collect();
+/// assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
 #[derive(Debug, Default, Clone)]
@@ -123,11 +123,11 @@ impl Dataset {
     /// use oxixml_model::*;
     ///
     /// let mut dataset = Dataset::default();
-    /// let ex = NamedNode::new("http://example.com")?;
-    /// dataset.insert(Quad::new(ex.clone(), ex.clone(), ex.clone(), ex.clone()));
+    /// let ex = NamedNodeRef::new("http://example.com")?;
+    /// dataset.insert(QuadRef::new(ex, ex, ex, ex));
     ///
-    /// let results: Vec<_> = dataset.graph(&ex).iter().collect();
-    /// assert_eq!(vec![Triple::new(ex.clone(), ex.clone(), ex)], results);
+    /// let results: Vec<_> = dataset.graph(ex).iter().collect();
+    /// assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
     /// ```
     pub fn graph<'a, 'b>(&'a self, graph_name: impl Into<GraphNameRef<'b>>) -> GraphView<'a> {
@@ -147,28 +147,25 @@ impl Dataset {
     /// use oxixml_model::*;
     ///
     /// let mut dataset = Dataset::default();
-    /// let ex = NamedNode::new("http://example.com")?;
+    /// let ex = NamedNodeRef::new("http://example.com")?;
     ///
     /// // We edit and query the dataset http://example.com graph
     /// {
-    ///     let mut graph = dataset.graph_mut(ex.clone());
-    ///     graph.insert(Triple::new(ex.clone(), ex.clone(), ex.clone()));
+    ///     let mut graph = dataset.graph_mut(ex);
+    ///     graph.insert(TripleRef::new(ex, ex, ex));
     ///     let results: Vec<_> = graph.iter().collect();
-    ///     assert_eq!(
-    ///         vec![Triple::new(ex.clone(), ex.clone(), ex.clone())],
-    ///         results
-    ///     );
+    ///     assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
     /// }
     ///
     /// // We have also changed the dataset itself
     /// let results: Vec<_> = dataset.iter().collect();
-    /// assert_eq!(
-    ///     vec![Quad::new(ex.clone(), ex.clone(), ex.clone(), ex.clone())],
-    ///     results
-    /// );
+    /// assert_eq!(vec![QuadRef::new(ex, ex, ex, ex)], results);
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
     /// ```
-    pub fn graph_mut(&mut self, graph_name: impl Into<GraphName>) -> GraphViewMut<'_> {
+    pub fn graph_mut<'a, 'b>(
+        &'a mut self,
+        graph_name: impl Into<GraphNameRef<'b>>,
+    ) -> GraphViewMut<'a> {
         let graph_name = InternedGraphName::encoded_into(graph_name.into(), &mut self.interner);
         GraphViewMut {
             dataset: self,
@@ -189,7 +186,7 @@ impl Dataset {
     pub fn quads_for_subject<'a, 'b>(
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
-    ) -> impl Iterator<Item = Quad> + 'a {
+    ) -> impl Iterator<Item = QuadRef<'a>> + 'a {
         let subject = self
             .encoded_named_or_blank_node(subject)
             .unwrap_or_else(InternedNamedOrBlankNode::impossible);
@@ -230,7 +227,7 @@ impl Dataset {
     pub fn quads_for_predicate<'a, 'b>(
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Quad> + 'a {
+    ) -> impl Iterator<Item = QuadRef<'a>> + 'a {
         let predicate = self
             .encoded_named_node(predicate)
             .unwrap_or_else(InternedNamedNode::impossible);
@@ -271,7 +268,7 @@ impl Dataset {
     pub fn quads_for_object<'a, 'b>(
         &'a self,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = Quad> + 'a {
+    ) -> impl Iterator<Item = QuadRef<'a>> + 'a {
         let object = self
             .encoded_term(object)
             .unwrap_or_else(InternedTerm::impossible);
@@ -313,7 +310,7 @@ impl Dataset {
     pub fn quads_for_graph_name<'a, 'b>(
         &'a self,
         graph_name: impl Into<GraphNameRef<'b>>,
-    ) -> impl Iterator<Item = Quad> + 'a {
+    ) -> impl Iterator<Item = QuadRef<'a>> + 'a {
         let graph_name = self
             .encoded_graph_name(graph_name)
             .unwrap_or_else(InternedGraphName::impossible);
@@ -358,28 +355,23 @@ impl Dataset {
         predicate: Option<NamedNodeRef<'a>>,
         object: Option<TermRef<'a>>,
         graph_name: Option<GraphNameRef<'a>>,
-    ) -> impl Iterator<Item = Quad> + 'a {
+    ) -> impl Iterator<Item = QuadRef<'a>> + 'a {
         let iter: Box<dyn Iterator<Item = _>> = if let Some(subject) = subject {
             Box::new(self.quads_for_subject(subject).filter(move |q| {
                 predicate.as_ref().is_none_or(|p| *p == q.predicate)
-                    && object.as_ref().is_none_or(|o| *o == q.object.as_ref())
-                    && graph_name
-                        .as_ref()
-                        .is_none_or(|g| *g == q.graph_name.as_ref())
+                    && object.as_ref().is_none_or(|o| *o == q.object)
+                    && graph_name.as_ref().is_none_or(|g| *g == q.graph_name)
             }))
         } else if let Some(object) = object {
             Box::new(self.quads_for_object(object).filter(move |q| {
                 predicate.as_ref().is_none_or(|p| *p == q.predicate)
-                    && graph_name
-                        .as_ref()
-                        .is_none_or(|g| *g == q.graph_name.as_ref())
+                    && graph_name.as_ref().is_none_or(|g| *g == q.graph_name)
             }))
         } else if let Some(predicate) = predicate {
-            Box::new(self.quads_for_predicate(predicate).filter(move |q| {
-                graph_name
-                    .as_ref()
-                    .is_none_or(|g| *g == q.graph_name.as_ref())
-            }))
+            Box::new(
+                self.quads_for_predicate(predicate)
+                    .filter(move |q| graph_name.as_ref().is_none_or(|g| *g == q.graph_name)),
+            )
         } else if let Some(graph_name) = graph_name {
             Box::new(self.quads_for_graph_name(graph_name))
         } else {
@@ -408,7 +400,7 @@ impl Dataset {
     }
 
     /// Adds a quad to the dataset.
-    pub fn insert(&mut self, quad: impl Into<Quad>) -> bool {
+    pub fn insert<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> bool {
         let quad = self.encode_quad(quad.into());
         self.insert_encoded(quad)
     }
@@ -470,7 +462,7 @@ impl Dataset {
 
     fn encode_quad(
         &mut self,
-        quad: Quad,
+        quad: QuadRef<'_>,
     ) -> (
         InternedNamedOrBlankNode,
         InternedNamedNode,
@@ -535,8 +527,8 @@ impl Dataset {
             &InternedTerm,
             &InternedGraphName,
         ),
-    ) -> Quad {
-        Quad {
+    ) -> QuadRef<'_> {
+        QuadRef {
             subject: quad.0.decode_from(&self.interner),
             predicate: quad.1.decode_from(&self.interner),
             object: quad.2.decode_from(&self.interner),
@@ -547,8 +539,8 @@ impl Dataset {
     fn decode_spo(
         &self,
         triple: (&InternedNamedOrBlankNode, &InternedNamedNode, &InternedTerm),
-    ) -> Triple {
-        Triple {
+    ) -> TripleRef<'_> {
+        TripleRef {
             subject: triple.0.decode_from(&self.interner),
             predicate: triple.1.decode_from(&self.interner),
             object: triple.2.decode_from(&self.interner),
@@ -562,7 +554,7 @@ impl PartialEq for Dataset {
             return false;
         }
         for q in self {
-            if !other.contains(&q) {
+            if !other.contains(q) {
                 return false;
             }
         }
@@ -573,7 +565,7 @@ impl PartialEq for Dataset {
 impl Eq for Dataset {}
 
 impl<'a> IntoIterator for &'a Dataset {
-    type Item = Quad;
+    type Item = QuadRef<'a>;
     type IntoIter = Iter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -581,7 +573,15 @@ impl<'a> IntoIterator for &'a Dataset {
     }
 }
 
-impl<Q: Into<Quad>> FromIterator<Q> for Dataset {
+impl FromIterator<Quad> for Dataset {
+    fn from_iter<I: IntoIterator<Item = Quad>>(iter: I) -> Self {
+        let mut g = Self::new();
+        g.extend(iter);
+        g
+    }
+}
+
+impl<'a, Q: Into<QuadRef<'a>>> FromIterator<Q> for Dataset {
     fn from_iter<I: IntoIterator<Item = Q>>(iter: I) -> Self {
         let mut g = Self::new();
         g.extend(iter);
@@ -589,7 +589,15 @@ impl<Q: Into<Quad>> FromIterator<Q> for Dataset {
     }
 }
 
-impl<Q: Into<Quad>> Extend<Q> for Dataset {
+impl Extend<Quad> for Dataset {
+    fn extend<I: IntoIterator<Item = Quad>>(&mut self, iter: I) {
+        for q in iter {
+            self.insert(&q);
+        }
+    }
+}
+
+impl<'a, Q: Into<QuadRef<'a>>> Extend<Q> for Dataset {
     fn extend<I: IntoIterator<Item = Q>>(&mut self, iter: I) {
         for q in iter {
             self.insert(q);
@@ -616,11 +624,11 @@ impl fmt::Display for Dataset {
 /// use oxixml_model::*;
 ///
 /// let mut dataset = Dataset::default();
-/// let ex = NamedNode::new("http://example.com")?;
-/// dataset.insert(Quad::new(ex.clone(), ex.clone(), ex.clone(), ex.clone()));
+/// let ex = NamedNodeRef::new("http://example.com")?;
+/// dataset.insert(QuadRef::new(ex, ex, ex, ex));
 ///
-/// let results: Vec<_> = dataset.graph(&ex).iter().collect();
-/// assert_eq!(vec![Triple::new(ex.clone(), ex.clone(), ex)], results);
+/// let results: Vec<_> = dataset.graph(ex).iter().collect();
+/// assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
 #[derive(Clone, Debug)]
@@ -656,14 +664,14 @@ impl<'a> GraphView<'a> {
     pub fn triples_for_subject<'b>(
         &self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.triples_for_interned_subject(self.dataset.encoded_named_or_blank_node(subject))
     }
 
     pub(super) fn triples_for_interned_subject(
         &self,
         subject: Option<InternedNamedOrBlankNode>,
-    ) -> impl Iterator<Item = Triple> + use<'a> {
+    ) -> impl Iterator<Item = TripleRef<'a>> + use<'a> {
         let subject = subject.unwrap_or_else(InternedNamedOrBlankNode::impossible);
         let ds = self.dataset;
         self.dataset
@@ -693,7 +701,7 @@ impl<'a> GraphView<'a> {
         &self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Term> + 'a {
+    ) -> impl Iterator<Item = TermRef<'a>> + 'a {
         self.objects_for_interned_subject_predicate(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_named_node(predicate),
@@ -704,7 +712,7 @@ impl<'a> GraphView<'a> {
         &self,
         subject: Option<InternedNamedOrBlankNode>,
         predicate: Option<InternedNamedNode>,
-    ) -> impl Iterator<Item = Term> + use<'a> {
+    ) -> impl Iterator<Item = TermRef<'a>> + use<'a> {
         let subject = subject.unwrap_or_else(InternedNamedOrBlankNode::impossible);
         let predicate = predicate.unwrap_or_else(InternedNamedNode::impossible);
         let ds = self.dataset;
@@ -727,7 +735,7 @@ impl<'a> GraphView<'a> {
         &self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> Option<Term> {
+    ) -> Option<TermRef<'a>> {
         self.objects_for_subject_predicate(subject, predicate)
             .next()
     }
@@ -737,7 +745,7 @@ impl<'a> GraphView<'a> {
         &self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedNode> + 'a {
+    ) -> impl Iterator<Item = NamedNodeRef<'a>> + 'a {
         self.predicates_for_interned_subject_object(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_term(object),
@@ -748,7 +756,7 @@ impl<'a> GraphView<'a> {
         &self,
         subject: Option<InternedNamedOrBlankNode>,
         object: Option<InternedTerm>,
-    ) -> impl Iterator<Item = NamedNode> + use<'a> {
+    ) -> impl Iterator<Item = NamedNodeRef<'a>> + use<'a> {
         let subject = subject.unwrap_or_else(InternedNamedOrBlankNode::impossible);
         let object = object.unwrap_or_else(InternedTerm::impossible);
         let ds = self.dataset;
@@ -775,14 +783,14 @@ impl<'a> GraphView<'a> {
     pub fn triples_for_predicate<'b>(
         &self,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.triples_for_interned_predicate(self.dataset.encoded_named_node(predicate))
     }
 
     pub(super) fn triples_for_interned_predicate(
         &self,
         predicate: Option<InternedNamedNode>,
-    ) -> impl Iterator<Item = Triple> + use<'a> {
+    ) -> impl Iterator<Item = TripleRef<'a>> + use<'a> {
         let predicate = predicate.unwrap_or_else(InternedNamedNode::impossible);
         let ds = self.dataset;
         self.dataset
@@ -809,7 +817,7 @@ impl<'a> GraphView<'a> {
         &self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedOrBlankNode> + 'a {
+    ) -> impl Iterator<Item = NamedOrBlankNodeRef<'a>> + 'a {
         self.subjects_for_interned_predicate_object(
             self.dataset.encoded_named_node(predicate),
             self.dataset.encoded_term(object),
@@ -820,7 +828,7 @@ impl<'a> GraphView<'a> {
         &self,
         predicate: Option<InternedNamedNode>,
         object: Option<InternedTerm>,
-    ) -> impl Iterator<Item = NamedOrBlankNode> + use<'a> {
+    ) -> impl Iterator<Item = NamedOrBlankNodeRef<'a>> + use<'a> {
         let predicate = predicate.unwrap_or_else(InternedNamedNode::impossible);
         let object = object.unwrap_or_else(InternedTerm::impossible);
         let ds = self.dataset;
@@ -848,7 +856,7 @@ impl<'a> GraphView<'a> {
         &self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> Option<NamedOrBlankNode> {
+    ) -> Option<NamedOrBlankNodeRef<'a>> {
         self.subjects_for_predicate_object(predicate, object).next()
     }
 
@@ -856,14 +864,14 @@ impl<'a> GraphView<'a> {
     pub fn triples_for_object<'b>(
         &self,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.triples_for_interned_object(self.dataset.encoded_term(object))
     }
 
     pub(super) fn triples_for_interned_object(
         &self,
         object: Option<InternedTerm>,
-    ) -> impl Iterator<Item = Triple> + use<'a> {
+    ) -> impl Iterator<Item = TripleRef<'a>> + use<'a> {
         let object = object.unwrap_or_else(InternedTerm::impossible);
         let ds = self.dataset;
         self.dataset
@@ -891,24 +899,24 @@ impl<'a> GraphView<'a> {
         subject: Option<NamedOrBlankNodeRef<'a>>,
         predicate: Option<NamedNodeRef<'a>>,
         object: Option<TermRef<'a>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         let iter: Box<dyn Iterator<Item = _>> = match (subject, predicate, object) {
             (Some(subject), Some(predicate), Some(object)) => {
-                let triple = Triple::new(subject, predicate, object);
-                Box::new(self.contains(&triple).then_some(triple).into_iter())
+                let triple = TripleRef::new(subject, predicate, object);
+                Box::new(self.contains(triple).then_some(triple).into_iter())
             }
             (Some(subject), Some(predicate), None) => Box::new(
                 self.objects_for_subject_predicate(subject, predicate)
-                    .map(move |object| Triple::new(subject, predicate, object)),
+                    .map(move |object| TripleRef::new(subject, predicate, object)),
             ),
             (Some(subject), None, Some(object)) => Box::new(
                 self.predicates_for_subject_object(subject, object)
-                    .map(move |predicate| Triple::new(subject, predicate, object)),
+                    .map(move |predicate| TripleRef::new(subject, predicate, object)),
             ),
             (Some(subject), None, None) => Box::new(self.triples_for_subject(subject)),
             (None, Some(predicate), Some(object)) => Box::new(
                 self.subjects_for_predicate_object(predicate, object)
-                    .map(move |subject| Triple::new(subject, predicate, object)),
+                    .map(move |subject| TripleRef::new(subject, predicate, object)),
             ),
             (None, Some(predicate), None) => Box::new(self.triples_for_predicate(predicate)),
             (None, None, Some(object)) => Box::new(self.triples_for_object(object)),
@@ -951,7 +959,7 @@ impl<'a> GraphView<'a> {
 }
 
 impl<'a> IntoIterator for GraphView<'a> {
-    type Item = Triple;
+    type Item = TripleRef<'a>;
     type IntoIter = GraphViewIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -960,7 +968,7 @@ impl<'a> IntoIterator for GraphView<'a> {
 }
 
 impl<'a> IntoIterator for &GraphView<'a> {
-    type Item = Triple;
+    type Item = TripleRef<'a>;
     type IntoIter = GraphViewIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -987,25 +995,19 @@ impl fmt::Display for GraphView<'_> {
 /// use oxixml_model::*;
 ///
 /// let mut dataset = Dataset::default();
-/// let ex = NamedNode::new("http://example.com")?;
+/// let ex = NamedNodeRef::new("http://example.com")?;
 ///
 /// // We edit and query the dataset http://example.com graph
 /// {
-///     let mut graph = dataset.graph_mut(ex.clone());
-///     graph.insert(Triple::new(ex.clone(), ex.clone(), ex.clone()));
+///     let mut graph = dataset.graph_mut(ex);
+///     graph.insert(TripleRef::new(ex, ex, ex));
 ///     let results: Vec<_> = graph.iter().collect();
-///     assert_eq!(
-///         vec![Triple::new(ex.clone(), ex.clone(), ex.clone())],
-///         results
-///     );
+///     assert_eq!(vec![TripleRef::new(ex, ex, ex)], results);
 /// }
 ///
 /// // We have also changed the dataset itself
 /// let results: Vec<_> = dataset.iter().collect();
-/// assert_eq!(
-///     vec![Quad::new(ex.clone(), ex.clone(), ex.clone(), ex)],
-///     results
-/// );
+/// assert_eq!(vec![QuadRef::new(ex, ex, ex, ex)], results);
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
 #[derive(Debug)]
@@ -1023,7 +1025,7 @@ impl<'a> GraphViewMut<'a> {
     }
 
     /// Adds a triple to the graph.
-    pub fn insert(&mut self, triple: impl Into<Triple>) -> bool {
+    pub fn insert<'b>(&mut self, triple: impl Into<TripleRef<'b>>) -> bool {
         let triple = self.encode_triple(triple.into());
         self.dataset.insert_encoded((
             triple.subject,
@@ -1047,7 +1049,7 @@ impl<'a> GraphViewMut<'a> {
         }
     }
 
-    fn encode_triple(&mut self, triple: Triple) -> InternedTriple {
+    fn encode_triple(&mut self, triple: TripleRef<'_>) -> InternedTriple {
         InternedTriple {
             subject: InternedNamedOrBlankNode::encoded_into(
                 triple.subject,
@@ -1070,7 +1072,7 @@ impl<'a> GraphViewMut<'a> {
     pub fn triples_for_subject<'b>(
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.read()
             .triples_for_interned_subject(self.dataset.encoded_named_or_blank_node(subject))
     }
@@ -1080,7 +1082,7 @@ impl<'a> GraphViewMut<'a> {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Term> + 'a {
+    ) -> impl Iterator<Item = TermRef<'a>> + 'a {
         self.read().objects_for_interned_subject_predicate(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_named_node(predicate),
@@ -1092,7 +1094,7 @@ impl<'a> GraphViewMut<'a> {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> Option<Term> {
+    ) -> Option<TermRef<'a>> {
         self.read().object_for_subject_predicate(subject, predicate)
     }
 
@@ -1101,7 +1103,7 @@ impl<'a> GraphViewMut<'a> {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedNode> + 'a {
+    ) -> impl Iterator<Item = NamedNodeRef<'a>> + 'a {
         self.read().predicates_for_interned_subject_object(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_term(object),
@@ -1112,7 +1114,7 @@ impl<'a> GraphViewMut<'a> {
     pub fn triples_for_predicate<'b>(
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.read()
             .triples_for_interned_predicate(self.dataset.encoded_named_node(predicate))
     }
@@ -1122,7 +1124,7 @@ impl<'a> GraphViewMut<'a> {
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedOrBlankNode> + 'a {
+    ) -> impl Iterator<Item = NamedOrBlankNodeRef<'a>> + 'a {
         self.read().subjects_for_interned_predicate_object(
             self.dataset.encoded_named_node(predicate),
             self.dataset.encoded_term(object),
@@ -1134,7 +1136,7 @@ impl<'a> GraphViewMut<'a> {
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> Option<NamedOrBlankNode> {
+    ) -> Option<NamedOrBlankNodeRef<'a>> {
         self.read().subject_for_predicate_object(predicate, object)
     }
 
@@ -1142,7 +1144,7 @@ impl<'a> GraphViewMut<'a> {
     pub fn triples_for_object<'b>(
         &'a self,
         object: TermRef<'b>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.read()
             .triples_for_interned_object(self.dataset.encoded_term(object))
     }
@@ -1163,7 +1165,15 @@ impl<'a> GraphViewMut<'a> {
     }
 }
 
-impl<T: Into<Triple>> Extend<T> for GraphViewMut<'_> {
+impl Extend<Triple> for GraphViewMut<'_> {
+    fn extend<I: IntoIterator<Item = Triple>>(&mut self, iter: I) {
+        for t in iter {
+            self.insert(&t);
+        }
+    }
+}
+
+impl<'b, T: Into<TripleRef<'b>>> Extend<T> for GraphViewMut<'_> {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         for t in iter {
             self.insert(t);
@@ -1172,7 +1182,7 @@ impl<T: Into<Triple>> Extend<T> for GraphViewMut<'_> {
 }
 
 impl<'a> IntoIterator for &'a GraphViewMut<'a> {
-    type Item = Triple;
+    type Item = TripleRef<'a>;
     type IntoIter = GraphViewIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -1203,8 +1213,8 @@ pub struct Iter<'a> {
     >,
 }
 
-impl Iterator for Iter<'_> {
-    type Item = Quad;
+impl<'a> Iterator for Iter<'a> {
+    type Item = QuadRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner
@@ -1227,8 +1237,8 @@ pub struct GraphViewIter<'a> {
     >,
 }
 
-impl Iterator for GraphViewIter<'_> {
-    type Item = Triple;
+impl<'a> Iterator for GraphViewIter<'a> {
+    type Item = TripleRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner
@@ -1249,8 +1259,8 @@ mod tests {
     fn insert_len_contains_remove() {
         let mut dataset = Dataset::new();
         let quad = Quad::new(ex("s"), ex("p"), ex("o"), ex("g"));
-        assert!(dataset.insert(quad.clone()));
-        assert!(!dataset.insert(quad.clone()));
+        assert!(dataset.insert(&quad));
+        assert!(!dataset.insert(&quad));
         assert_eq!(dataset.len(), 1);
         assert!(dataset.contains(&quad));
         assert!(dataset.remove(&quad));
@@ -1262,10 +1272,11 @@ mod tests {
     fn graph_view_round_trip() {
         let mut dataset = Dataset::default();
         let g = ex("g");
-        dataset.insert(Quad::new(ex("s"), ex("p"), ex("o"), g.clone()));
+        dataset.insert(&Quad::new(ex("s"), ex("p"), ex("o"), g.clone()));
         let view = dataset.graph(&g);
         let triples: Vec<_> = view.iter().collect();
-        assert_eq!(triples, vec![Triple::new(ex("s"), ex("p"), ex("o"))]);
+        let expected = Triple::new(ex("s"), ex("p"), ex("o"));
+        assert_eq!(triples, vec![expected.as_ref()]);
         assert_eq!(view.len(), 1);
         assert!(dataset.graph(GraphNameRef::DefaultGraph).is_empty());
     }
@@ -1273,13 +1284,13 @@ mod tests {
     #[test]
     fn pattern_iteration() {
         let mut dataset = Dataset::new();
-        dataset.insert(Quad::new(
+        dataset.insert(&Quad::new(
             ex("s"),
             ex("p"),
             ex("o1"),
             GraphName::DefaultGraph,
         ));
-        dataset.insert(Quad::new(
+        dataset.insert(&Quad::new(
             ex("s"),
             ex("p"),
             ex("o2"),
@@ -1296,7 +1307,7 @@ mod tests {
     #[test]
     fn display_is_nquads() {
         let mut dataset = Dataset::new();
-        dataset.insert(Quad::new(ex("s"), ex("p"), ex("o"), ex("g")));
+        dataset.insert(&Quad::new(ex("s"), ex("p"), ex("o"), ex("g")));
         assert_eq!(
             dataset.to_string(),
             "<http://example.com/s> <http://example.com/p> <http://example.com/o> \

@@ -17,6 +17,7 @@ use oxixml_turtle::trig::ReaderTriGParser;
 use oxixml_turtle::turtle::ReaderTurtleParser;
 use std::error::Error;
 use std::io::Read;
+use std::panic::{RefUnwindSafe, UnwindSafe};
 
 /// Builds a [`ReaderQuadParser`] from an already-configured [`RdfParserKind`].
 pub(super) fn build<R: Read>(
@@ -252,7 +253,12 @@ impl<R: Read> ReaderQuadParser<R> {
     /// ```
     pub fn with_document_loader(
         mut self,
-        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>> + 'static,
+        loader: impl Fn(&str) -> Result<LoadedDocument, Box<dyn Error + Send + Sync>>
+        + Send
+        + Sync
+        + UnwindSafe
+        + RefUnwindSafe
+        + 'static,
     ) -> Self {
         self.inner = match self.inner {
             ReaderQuadParserKind::JsonLd(p) => {

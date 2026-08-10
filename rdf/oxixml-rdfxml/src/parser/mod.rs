@@ -102,8 +102,8 @@ impl RdfXmlParser {
     ///
     /// Returns an [`IriParseError`] if `base_iri` is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        self.base = Some(Iri::parse(OxString::new_owned(base_iri))?);
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        self.base = Some(Iri::parse(OxString::from(base_iri.into()))?);
         Ok(self)
     }
 

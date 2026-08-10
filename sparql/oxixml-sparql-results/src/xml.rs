@@ -199,7 +199,7 @@ fn write_xml_term<'a>(output: &mut Vec<Event<'a>>, term: &'a Term) -> bool {
                     start.push_attribute(("xmlns:its", "http://www.w3.org/2005/11/its"));
                     start.push_attribute(("its:version", "2.0"));
                 }
-            } else if *literal.datatype() != xsd::STRING {
+            } else if literal.datatype() != xsd::STRING {
                 start.push_attribute(("datatype", literal.datatype().as_str()));
             }
             output.push(Event::Start(start));

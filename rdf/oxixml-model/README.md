@@ -13,22 +13,22 @@ standard RDFC-1.0 dataset-canonicalization algorithm (SHA-256/384).
 ## Install
 
 ```sh
-cargo add oxixml-model@0.1.1
+cargo add oxixml-model@0.1.2
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-model@0.1.1 --features rdf-12
+cargo add oxixml-model@0.1.2 --features rdf-12
 ```
 
 ## Example
 
 ```rust
-use oxixml_model::{Graph, NamedNode, Triple};
+use oxixml_model::{Graph, NamedNodeRef, TripleRef};
 
 let mut graph = Graph::new();
-let ex = NamedNode::new("http://example.com/foo")?;
-let triple = Triple::new(ex.clone(), ex.clone(), ex.clone());
-graph.insert(triple.clone());
+let ex = NamedNodeRef::new("http://example.com/foo")?;
+let triple = TripleRef::new(ex, ex, ex);
+graph.insert(triple);
 
-assert!(graph.contains(&triple));
+assert!(graph.contains(triple));
 assert_eq!(
     graph.to_string(),
     "<http://example.com/foo> <http://example.com/foo> <http://example.com/foo> .\n"
@@ -39,7 +39,8 @@ assert_eq!(
 ## Replaces
 
 The `std`-only, dependency-light replacement for [`oxrdf`](https://crates.io/crates/oxrdf): its
-public API is mirrored so code written against `oxrdf` ports over by changing only the `use` path.
+public API is mirrored so code written against `oxrdf` ports over by changing only the `use` path,
+with three documented deviations noted in the crate documentation.
 
 ## License
 

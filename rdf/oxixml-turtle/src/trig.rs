@@ -9,7 +9,10 @@ use crate::toolkit::TokioAsyncReaderIterator;
 use crate::toolkit::{Parser, ReaderIterator, SliceIterator, TurtleParseError, TurtleSyntaxError};
 use oxixml_iri::{Iri, IriParseError};
 use oxixml_model::vocab::{rdf, xsd};
-use oxixml_model::{GraphName, Literal, NamedNode, NamedOrBlankNode, OxString, Quad, Term, Triple};
+use oxixml_model::{
+    GraphName, GraphNameRef, LiteralRef, NamedNode, NamedNodeRef, NamedOrBlankNode,
+    NamedOrBlankNodeRef, OxString, Quad, QuadRef, TermRef, TripleRef,
+};
 use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::hash_map::Iter;
@@ -99,8 +102,8 @@ impl TriGParser {
     ///
     /// Returns an error if the given base IRI is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        self.base = Some(Iri::parse(OxString::new_owned(base_iri))?);
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        self.base = Some(Iri::parse(OxString::from(base_iri.into()))?);
         Ok(self)
     }
     /// Registers a namespace prefix so that later prefixed names resolve against it.
@@ -111,12 +114,12 @@ impl TriGParser {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.prefixes.insert(
-            OxString::new_owned(prefix_name),
-            Iri::parse(OxString::new_owned(prefix_iri))?,
+            OxString::from(prefix_name.into()),
+            Iri::parse(OxString::from(prefix_iri.into()))?,
         );
         Ok(self)
     }
@@ -702,8 +705,8 @@ impl TriGSerializer {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.prefixes.insert(
             prefix_name.into(),
@@ -736,7 +739,7 @@ impl TriGSerializer {
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
     /// ```
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
         self.base_iri = Some(Iri::parse(base_iri.into())?);
         Ok(self)
     }
@@ -858,12 +861,12 @@ pub struct WriterTriGSerializer<W: Write> {
 
 impl<W: Write> WriterTriGSerializer<W> {
     /// Writes an extra quad.
-    pub fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
         self.low_level_writer.serialize_quad(quad, &mut self.writer)
     }
 
     #[doc(hidden)]
-    pub fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> io::Result<()> {
         self.low_level_writer
             .serialize_triple(triple, &mut self.writer)
     }
@@ -893,7 +896,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriGSerializer<W> {
     /// # Errors
     ///
     /// Returns an error if the underlying writer fails.
-    pub async fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub async fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
         self.low_level_writer
             .serialize_quad(quad, &mut self.buffer)?;
         self.writer.write_all(&self.buffer).await?;
@@ -902,7 +905,10 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriGSerializer<W> {
     }
 
     #[doc(hidden)]
-    pub async fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+    ) -> io::Result<()> {
         self.low_level_writer
             .serialize_triple(triple, &mut self.buffer)?;
         self.writer.write_all(&self.buffer).await?;
@@ -962,36 +968,42 @@ pub struct LowLevelTriGSerializer {
 
 impl LowLevelTriGSerializer {
     /// Writes an extra quad.
-    pub fn serialize_quad(&mut self, quad: &Quad, writer: impl Write) -> io::Result<()> {
+    pub fn serialize_quad<'a>(
+        &mut self,
+        quad: impl Into<QuadRef<'a>>,
+        writer: impl Write,
+    ) -> io::Result<()> {
+        let quad = quad.into();
         self.serialize_quad_parts(
-            &quad.subject,
-            &quad.predicate,
-            &quad.object,
-            &quad.graph_name,
+            quad.subject,
+            quad.predicate,
+            quad.object,
+            quad.graph_name,
             writer,
         )
     }
 
-    pub(crate) fn serialize_triple(
+    pub(crate) fn serialize_triple<'a>(
         &mut self,
-        triple: &Triple,
+        triple: impl Into<TripleRef<'a>>,
         writer: impl Write,
     ) -> io::Result<()> {
+        let triple = triple.into();
         self.serialize_quad_parts(
-            &triple.subject,
-            &triple.predicate,
-            &triple.object,
-            &GraphName::DefaultGraph,
+            triple.subject,
+            triple.predicate,
+            triple.object,
+            GraphNameRef::DefaultGraph,
             writer,
         )
     }
 
     fn serialize_quad_parts(
         &mut self,
-        subject: &NamedOrBlankNode,
-        predicate: &NamedNode,
-        object: &Term,
-        graph_name: &GraphName,
+        subject: NamedOrBlankNodeRef<'_>,
+        predicate: NamedNodeRef<'_>,
+        object: TermRef<'_>,
+        graph_name: GraphNameRef<'_>,
         mut writer: impl Write,
     ) -> io::Result<()> {
         if !self.prelude_written {
@@ -1007,16 +1019,17 @@ impl LowLevelTriGSerializer {
                 )?;
             }
         }
-        if *graph_name == self.current_graph_name {
+        if graph_name == self.current_graph_name.as_ref() {
             if let Some((current_subject, current_predicate)) =
                 self.current_subject_predicate.take()
             {
-                if *subject == current_subject {
-                    if *predicate == current_predicate {
+                if subject == current_subject.as_ref() {
+                    if predicate == current_predicate {
                         self.current_subject_predicate = Some((current_subject, current_predicate));
                         write!(writer, " , {}", self.object(object))
                     } else {
-                        self.current_subject_predicate = Some((current_subject, predicate.clone()));
+                        self.current_subject_predicate =
+                            Some((current_subject, predicate.into_owned()));
                         writeln!(writer, " ;")?;
                         if !self.current_graph_name.is_default_graph() {
                             write!(writer, "\t")?;
@@ -1029,7 +1042,8 @@ impl LowLevelTriGSerializer {
                         )
                     }
                 } else {
-                    self.current_subject_predicate = Some((subject.clone(), predicate.clone()));
+                    self.current_subject_predicate =
+                        Some((subject.into_owned(), predicate.into_owned()));
                     writeln!(writer, " .")?;
                     if !self.current_graph_name.is_default_graph() {
                         write!(writer, "\t")?;
@@ -1043,7 +1057,8 @@ impl LowLevelTriGSerializer {
                     )
                 }
             } else {
-                self.current_subject_predicate = Some((subject.clone(), predicate.clone()));
+                self.current_subject_predicate =
+                    Some((subject.into_owned(), predicate.into_owned()));
                 if !self.current_graph_name.is_default_graph() {
                     write!(writer, "\t")?;
                 }
@@ -1062,15 +1077,15 @@ impl LowLevelTriGSerializer {
             if !self.current_graph_name.is_default_graph() {
                 writeln!(writer, "}}")?;
             }
-            self.current_graph_name = graph_name.clone();
-            self.current_subject_predicate = Some((subject.clone(), predicate.clone()));
+            self.current_graph_name = graph_name.into_owned();
+            self.current_subject_predicate = Some((subject.into_owned(), predicate.into_owned()));
             match &self.current_graph_name {
                 GraphName::NamedNode(g) => {
                     writeln!(
                         writer,
                         "{} {{",
                         TurtleNamedNode {
-                            node: g,
+                            node: g.as_ref(),
                             prefixes: &self.prefixes,
                             base_iri: &self.base_iri,
                         }
@@ -1094,7 +1109,7 @@ impl LowLevelTriGSerializer {
         }
     }
 
-    fn subject<'a>(&'a self, node: &'a NamedOrBlankNode) -> TurtleNamedOrBlankNode<'a> {
+    fn subject<'a>(&'a self, node: NamedOrBlankNodeRef<'a>) -> TurtleNamedOrBlankNode<'a> {
         TurtleNamedOrBlankNode {
             node,
             prefixes: &self.prefixes,
@@ -1102,7 +1117,7 @@ impl LowLevelTriGSerializer {
         }
     }
 
-    fn predicate<'a>(&'a self, named_node: &'a NamedNode) -> TurtlePredicate<'a> {
+    fn predicate<'a>(&'a self, named_node: NamedNodeRef<'a>) -> TurtlePredicate<'a> {
         TurtlePredicate {
             named_node,
             prefixes: &self.prefixes,
@@ -1110,7 +1125,7 @@ impl LowLevelTriGSerializer {
         }
     }
 
-    fn object<'a>(&'a self, term: &'a Term) -> TurtleTerm<'a> {
+    fn object<'a>(&'a self, term: TermRef<'a>) -> TurtleTerm<'a> {
         TurtleTerm {
             term,
             prefixes: &self.prefixes,
@@ -1131,7 +1146,7 @@ impl LowLevelTriGSerializer {
 }
 
 struct TurtleNamedNode<'a> {
-    node: &'a NamedNode,
+    node: NamedNodeRef<'a>,
     prefixes: &'a Vec<(String, String)>,
     base_iri: &'a Option<Iri<String>>,
 }
@@ -1152,14 +1167,14 @@ impl fmt::Display for TurtleNamedNode<'_> {
 }
 
 struct TurtlePredicate<'a> {
-    named_node: &'a NamedNode,
+    named_node: NamedNodeRef<'a>,
     prefixes: &'a Vec<(String, String)>,
     base_iri: &'a Option<Iri<String>>,
 }
 
 impl fmt::Display for TurtlePredicate<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if *self.named_node == rdf::TYPE {
+        if self.named_node == rdf::TYPE {
             f.write_str("a")
         } else {
             TurtleNamedNode {
@@ -1173,7 +1188,7 @@ impl fmt::Display for TurtlePredicate<'_> {
 }
 
 struct TurtleNamedOrBlankNode<'a> {
-    node: &'a NamedOrBlankNode,
+    node: NamedOrBlankNodeRef<'a>,
     prefixes: &'a Vec<(String, String)>,
     base_iri: &'a Option<Iri<String>>,
 }
@@ -1181,19 +1196,19 @@ struct TurtleNamedOrBlankNode<'a> {
 impl fmt::Display for TurtleNamedOrBlankNode<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.node {
-            NamedOrBlankNode::NamedNode(v) => TurtleNamedNode {
+            NamedOrBlankNodeRef::NamedNode(v) => TurtleNamedNode {
                 node: v,
                 prefixes: self.prefixes,
                 base_iri: self.base_iri,
             }
             .fmt(f),
-            NamedOrBlankNode::BlankNode(v) => write!(f, "{v}"),
+            NamedOrBlankNodeRef::BlankNode(v) => write!(f, "{v}"),
         }
     }
 }
 
 struct TurtleTerm<'a> {
-    term: &'a Term,
+    term: TermRef<'a>,
     prefixes: &'a Vec<(String, String)>,
     base_iri: &'a Option<Iri<String>>,
 }
@@ -1201,43 +1216,43 @@ struct TurtleTerm<'a> {
 impl fmt::Display for TurtleTerm<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.term {
-            Term::NamedNode(v) => TurtleNamedNode {
+            TermRef::NamedNode(v) => TurtleNamedNode {
                 node: v,
                 prefixes: self.prefixes,
                 base_iri: self.base_iri,
             }
             .fmt(f),
-            Term::BlankNode(v) => write!(f, "{v}"),
-            Term::Literal(v) => {
+            TermRef::BlankNode(v) => write!(f, "{v}"),
+            TermRef::Literal(v) => {
                 let value = v.value();
                 let datatype = v.datatype();
                 let is_plain = {
                     #[cfg(feature = "rdf-12")]
                     {
-                        *datatype == xsd::STRING
-                            || *datatype == rdf::LANG_STRING
-                            || *datatype == rdf::DIR_LANG_STRING
+                        datatype == xsd::STRING
+                            || datatype == rdf::LANG_STRING
+                            || datatype == rdf::DIR_LANG_STRING
                     }
                     #[cfg(not(feature = "rdf-12"))]
                     {
-                        *datatype == xsd::STRING || *datatype == rdf::LANG_STRING
+                        datatype == xsd::STRING || datatype == rdf::LANG_STRING
                     }
                 };
                 if is_plain {
                     write!(f, "{v}")
                 } else {
                     let datatype = v.datatype();
-                    if *datatype == xsd::BOOLEAN && is_turtle_boolean(value)
-                        || *datatype == xsd::INTEGER && is_turtle_integer(value)
-                        || *datatype == xsd::DECIMAL && is_turtle_decimal(value)
-                        || *datatype == xsd::DOUBLE && is_turtle_double(value)
+                    if datatype == xsd::BOOLEAN && is_turtle_boolean(value)
+                        || datatype == xsd::INTEGER && is_turtle_integer(value)
+                        || datatype == xsd::DECIMAL && is_turtle_decimal(value)
+                        || datatype == xsd::DOUBLE && is_turtle_double(value)
                     {
                         f.write_str(value)
                     } else {
                         write!(
                             f,
                             "{}^^{}",
-                            Literal::new_simple_literal(v.clone().into_value()),
+                            LiteralRef::new_simple_literal(value),
                             TurtleNamedNode {
                                 node: v.datatype(),
                                 prefixes: self.prefixes,
@@ -1248,22 +1263,22 @@ impl fmt::Display for TurtleTerm<'_> {
                 }
             }
             #[cfg(feature = "rdf-12")]
-            Term::Triple(t) => {
+            TermRef::Triple(t) => {
                 write!(
                     f,
                     "<<( {} {} {} )>>",
                     TurtleNamedOrBlankNode {
-                        node: &t.subject,
+                        node: t.subject.as_ref(),
                         prefixes: self.prefixes,
                         base_iri: self.base_iri,
                     },
                     TurtlePredicate {
-                        named_node: &t.predicate,
+                        named_node: t.predicate.as_ref(),
                         prefixes: self.prefixes,
                         base_iri: self.base_iri,
                     },
                     TurtleTerm {
-                        term: &t.object,
+                        term: t.object.as_ref(),
                         prefixes: self.prefixes,
                         base_iri: self.base_iri,
                     }
@@ -1428,7 +1443,7 @@ fn can_be_escaped_in_local_name(c: char) -> bool {
 #[expect(clippy::panic_in_result_fn)]
 mod tests {
     use super::*;
-    use oxixml_model::BlankNode;
+    use oxixml_model::{BlankNode, Literal};
     use std::error::Error;
 
     #[test]

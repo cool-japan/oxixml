@@ -65,6 +65,28 @@ async fn async_serializer_matches_blocking_serializer() -> Result<(), Box<dyn st
     }
     assert_eq!(asynchronous, blocking.finish()?);
 
+    // The `@context` envelope must come out of the asynchronous path identically.
+    let mut serializer = JsonLdSerializer::new()
+        .with_base_iri("http://example.com/")?
+        .with_prefix("schema", "http://schema.org/")?
+        .for_tokio_async_writer(Vec::new());
+    for quad in &quads {
+        serializer.serialize_quad(quad).await?;
+    }
+    let with_context = serializer.finish().await?;
+
+    let mut blocking = JsonLdSerializer::new()
+        .with_base_iri("http://example.com/")?
+        .with_prefix("schema", "http://schema.org/")?
+        .for_writer(Vec::new());
+    for quad in &quads {
+        blocking.serialize_quad(quad)?;
+    }
+    assert_eq!(with_context, blocking.finish()?);
+    assert!(String::from_utf8(with_context)?.starts_with(
+        r#"{"@context":{"@base":"http://example.com/","schema":"http://schema.org/"},"@graph":["#
+    ));
+
     // And the bytes must parse back to the quads we wrote.
     let mut parser = JsonLdParser::new().for_tokio_async_reader(asynchronous.as_slice());
     let mut parsed = Vec::new();

@@ -529,7 +529,7 @@ impl<'a> Processor<'a> {
         if let Some(typed) = typed_resource.clone() {
             if let Some(value) = attributes.type_of {
                 for class in self.types(value, &local) {
-                    self.emit(typed.clone(), rdf::TYPE, class.into());
+                    self.emit(typed.clone(), rdf::TYPE.into_owned(), class.into());
                 }
             }
         }
@@ -711,11 +711,11 @@ impl<'a> Processor<'a> {
         let nodes: Vec<BlankNode> = (0..items.len()).map(|_| self.fresh_bnode()).collect();
         for (index, item) in items.iter().enumerate() {
             let node: NamedOrBlankNode = nodes[index].clone().into();
-            self.emit(node.clone(), rdf::FIRST, item.clone());
+            self.emit(node.clone(), rdf::FIRST.into_owned(), item.clone());
             let rest: Term = nodes
                 .get(index + 1)
                 .map_or_else(|| rdf::NIL.into(), |next| Term::from(next.clone()));
-            self.emit(node, rdf::REST, rest);
+            self.emit(node, rdf::REST.into_owned(), rest);
         }
         self.emit(
             subject.clone(),

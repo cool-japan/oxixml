@@ -95,7 +95,7 @@ impl RdfConverter {
                                 if let Some(object) = self.to_named_or_blank(&type_iri) {
                                     self.push(
                                         subject_term.clone(),
-                                        rdf::TYPE,
+                                        rdf::TYPE.into_owned(),
                                         object.into(),
                                         &graph_term,
                                     );
@@ -251,7 +251,7 @@ impl RdfConverter {
         let subject = NamedOrBlankNode::BlankNode(blank.clone());
         self.push(
             subject.clone(),
-            rdf::VALUE,
+            rdf::VALUE.into_owned(),
             Term::Literal(Literal::new_simple_literal(lexical.to_owned())),
             graph,
         );
@@ -288,13 +288,13 @@ impl RdfConverter {
             // An entry whose object cannot be represented contributes no `rdf:first`, but the
             // list spine (`rdf:rest`) is always emitted.
             if let Some(object) = self.object_to_rdf(item, graph) {
-                self.push(subject.clone(), rdf::FIRST, object, graph);
+                self.push(subject.clone(), rdf::FIRST.into_owned(), object, graph);
             }
             let rest = match bnodes.get(i + 1) {
                 Some(next) => Term::from(next.clone()),
                 None => rdf::NIL.into(),
             };
-            self.push(subject, rdf::REST, rest, graph);
+            self.push(subject, rdf::REST.into_owned(), rest, graph);
         }
         bnodes[0].clone().into()
     }

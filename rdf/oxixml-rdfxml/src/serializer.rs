@@ -3,7 +3,7 @@
 use crate::utils::{is_name_char, is_name_start_char};
 use oxixml_iri::{Iri, IriParseError};
 use oxixml_model::vocab::{rdf, xsd};
-use oxixml_model::{NamedNode, NamedOrBlankNode, Term, Triple};
+use oxixml_model::{NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, TermRef, TripleRef};
 use oxixml_xml::Writer;
 use oxixml_xml::events::{BytesDecl, BytesEnd, BytesStart, BytesText, Event};
 use std::borrow::Cow;
@@ -73,15 +73,15 @@ impl RdfXmlSerializer {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         let prefix_name = prefix_name.into();
         if prefix_name == "oxprefix" {
             return Ok(self); // It is reserved
         }
         self.prefixes
-            .insert(prefix_name, Iri::parse(prefix_iri.to_owned())?.into_inner());
+            .insert(prefix_name, Iri::parse(prefix_iri.into())?.into_inner());
         Ok(self)
     }
 
@@ -116,8 +116,8 @@ impl RdfXmlSerializer {
     ///
     /// Returns an [`IriParseError`] if `base_iri` is not a valid absolute IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
-        self.base_iri = Some(Iri::parse(base_iri.to_owned())?);
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        self.base_iri = Some(Iri::parse(base_iri.into())?);
         Ok(self)
     }
 
@@ -234,7 +234,7 @@ impl<W: Write> WriterRdfXmlSerializer<W> {
     ///
     /// Returns an [`io::Error`] if the underlying writer fails, or if the triple uses an RDF/XML
     /// reserved syntax term as its predicate.
-    pub fn serialize_triple(&mut self, t: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, t: impl Into<TripleRef<'a>>) -> io::Result<()> {
         let mut buffer = Vec::new();
         self.inner.serialize_triple(t, &mut buffer)?;
         self.flush_buffer(&mut buffer)
@@ -293,7 +293,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterRdfXmlSerializer<W> {
     ///
     /// Returns an [`io::Error`] if the underlying writer fails, or if the triple uses an RDF/XML
     /// reserved syntax term as its predicate.
-    pub async fn serialize_triple(&mut self, t: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(&mut self, t: impl Into<TripleRef<'a>>) -> io::Result<()> {
         let mut buffer = Vec::new();
         self.inner.serialize_triple(t, &mut buffer)?;
         self.flush_buffer(&mut buffer).await
@@ -350,15 +350,16 @@ impl InnerRdfXmlWriter {
     /// Turns one triple into XML events.
     fn serialize_triple<'a>(
         &mut self,
-        triple: &'a Triple,
+        triple: impl Into<TripleRef<'a>>,
         output: &mut Vec<Event<'a>>,
     ) -> io::Result<()> {
         if self.current_subject.is_none() {
             self.write_start(output);
         }
 
+        let triple = triple.into();
         // We open a new rdf:Description if useful
-        if self.current_subject.as_ref() != Some(&triple.subject) {
+        if self.current_subject.as_ref().map(NamedOrBlankNode::as_ref) != Some(triple.subject) {
             if self.current_subject.is_some() {
                 output.push(Event::End(
                     self.current_resource_tag
@@ -366,10 +367,10 @@ impl InnerRdfXmlWriter {
                         .map_or_else(|| BytesEnd::new("rdf:Description"), BytesEnd::new),
                 ));
             }
-            self.current_subject = Some(triple.subject.clone());
+            self.current_subject = Some(triple.subject.into_owned());
 
             let (mut description_start, with_type_tag) = if triple.predicate == rdf::TYPE {
-                if let Term::NamedNode(t) = &triple.object {
+                if let TermRef::NamedNode(t) = triple.object {
                     if RESERVED_SYNTAX_TERMS.contains(&t.as_str()) {
                         (BytesStart::new("rdf:Description"), false)
                     } else {
@@ -385,11 +386,13 @@ impl InnerRdfXmlWriter {
             } else {
                 (BytesStart::new("rdf:Description"), false)
             };
-            let (attr_name, attr_value) = match &triple.subject {
-                NamedOrBlankNode::NamedNode(node) => {
+            let (attr_name, attr_value) = match triple.subject {
+                NamedOrBlankNodeRef::NamedNode(node) => {
                     ("rdf:about", relative_iri(node.as_str(), &self.base_iri))
                 }
-                NamedOrBlankNode::BlankNode(node) => ("rdf:nodeID", Cow::Borrowed(node.as_str())),
+                NamedOrBlankNodeRef::BlankNode(node) => {
+                    ("rdf:nodeID", Cow::Borrowed(node.as_str()))
+                }
             };
             push_escaped_attribute(&mut description_start, attr_name, &attr_value)?;
             output.push(Event::Start(description_start));
@@ -397,14 +400,14 @@ impl InnerRdfXmlWriter {
                 return Ok(()); // No need for a value
             }
         }
-        self.write_predicate_object(&triple.predicate, &triple.object, output)
+        self.write_predicate_object(triple.predicate, triple.object, output)
     }
 
     /// Writes one property element.
     fn write_predicate_object<'a>(
         &mut self,
-        predicate: &'a NamedNode,
-        object: &'a Term,
+        predicate: NamedNodeRef<'a>,
+        object: TermRef<'a>,
         output: &mut Vec<Event<'a>>,
     ) -> io::Result<()> {
         if RESERVED_SYNTAX_TERMS.contains(&predicate.as_str()) {
@@ -418,19 +421,19 @@ impl InnerRdfXmlWriter {
         let mut property_open = BytesStart::new(prop_qname.clone());
         push_optional_xmlns(&mut property_open, prop_xmlns)?;
         match object {
-            Term::NamedNode(node) => {
+            TermRef::NamedNode(node) => {
                 let resource = relative_iri(node.as_str(), &self.base_iri);
                 push_escaped_attribute(&mut property_open, "rdf:resource", &resource)?;
                 output.push(Event::Empty(property_open));
             }
-            Term::BlankNode(node) => {
+            TermRef::BlankNode(node) => {
                 push_escaped_attribute(&mut property_open, "rdf:nodeID", node.as_str())?;
                 output.push(Event::Empty(property_open));
             }
-            Term::Literal(literal) => {
+            TermRef::Literal(literal) => {
                 if let Some(language) = literal.language() {
                     push_escaped_attribute(&mut property_open, "xml:lang", language)?;
-                } else if *literal.datatype() != xsd::STRING {
+                } else if literal.datatype() != xsd::STRING {
                     let datatype = relative_iri(literal.datatype().as_str(), &self.base_iri);
                     push_escaped_attribute(&mut property_open, "rdf:datatype", &datatype)?;
                 }
@@ -494,7 +497,7 @@ impl InnerRdfXmlWriter {
     /// Turns an IRI into a QName, adding an inline `xmlns` declaration when needed.
     fn uri_to_qname_and_xmlns<'a>(
         &self,
-        uri: &'a NamedNode,
+        uri: NamedNodeRef<'a>,
     ) -> (Cow<'a, str>, Option<(&'a str, &'a str)>) {
         let (prop_prefix, prop_value) = split_iri(uri.as_str());
         if let Some(prop_prefix) = self.prefixes_by_iri.get(prop_prefix) {
@@ -660,7 +663,7 @@ fn relative_iri<'a>(iri: &'a str, base_iri: &Option<Iri<String>>) -> Cow<'a, str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxixml_model::{BlankNode, Literal, NamedNode};
+    use oxixml_model::{BlankNode, Literal, NamedNode, Term, Triple};
     use std::error::Error;
 
     #[test]

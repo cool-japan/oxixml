@@ -312,22 +312,237 @@ fn the_parser_accepts_a_load_document_callback() -> TestResult {
     Ok(())
 }
 
+/// The parsers must be `Send`, exactly as `oxjsonld`'s are: a consumer that reads a document on a
+/// worker thread moves the parser across the thread boundary.
+#[test]
+fn the_parsers_are_send() -> TestResult {
+    fn assert_send<T: Send>() {}
+
+    assert_send::<JsonLdParser>();
+    assert_send::<oxixml_jsonld::SliceJsonLdParser<'_>>();
+    assert_send::<oxixml_jsonld::ReaderJsonLdParser<&[u8]>>();
+    assert_send::<oxixml_jsonld::ReaderJsonLdParser<std::fs::File>>();
+    #[cfg(feature = "async-tokio")]
+    assert_send::<oxixml_jsonld::TokioAsyncReaderJsonLdParser<&[u8]>>();
+
+    // A parser carrying a custom loader must stay `Send` too — the loader is the part that used
+    // to poison it.
+    let document = br#"{"@context": "http://example.com/context.jsonld",
+                        "@id": "http://example.com/s", "p": "o"}"#;
+    let parser = JsonLdParser::new()
+        .for_reader(document.as_slice())
+        .with_load_document_callback(|url: &str, _options: &LoadDocumentOptions| {
+            Ok(RemoteDocument::new(
+                br#"{"@context": {"p": "http://example.com/p"}}"#.to_vec(),
+                url,
+            ))
+        });
+    let quads = std::thread::spawn(move || parser.collect::<Result<Vec<_>, _>>())
+        .join()
+        .expect("worker thread panicked")?;
+    assert_eq!(quads.len(), 1);
+
+    // The same for `with_loader`.
+    let loader = ClosureLoader::new(|url: &str, _options: &LoadDocumentOptions| {
+        Ok(RemoteDocument::new(
+            br#"{"@context": {"p": "http://example.com/p"}}"#.to_vec(),
+            url,
+        ))
+    });
+    let parser = JsonLdParser::new().for_slice(document).with_loader(loader);
+    assert_send::<oxixml_jsonld::SliceJsonLdParser<'_>>();
+    assert_eq!(parser.collect::<Result<Vec<_>, _>>()?.len(), 1);
+    Ok(())
+}
+
+/// The serializers are `Send` as well, so a dataset can be written from a worker thread.
+#[test]
+fn the_serializers_are_send() {
+    fn assert_send<T: Send>() {}
+
+    assert_send::<JsonLdSerializer>();
+    assert_send::<oxixml_jsonld::WriterJsonLdSerializer<Vec<u8>>>();
+    #[cfg(feature = "async-tokio")]
+    assert_send::<oxixml_jsonld::TokioAsyncWriterJsonLdSerializer<Vec<u8>>>();
+}
+
+/// Serializes `quads` with the options `configure` applies.
+fn serialize_with(
+    quads: &[Quad],
+    configure: impl FnOnce(JsonLdSerializer) -> Result<JsonLdSerializer, Box<dyn std::error::Error>>,
+) -> Result<String, Box<dyn std::error::Error>> {
+    let mut serializer = configure(JsonLdSerializer::new())?.for_writer(Vec::new());
+    for quad in quads {
+        serializer.serialize_quad(quad)?;
+    }
+    Ok(String::from_utf8(serializer.finish()?)?)
+}
+
+/// Parses `document` back with the crate's own parser and returns the quads, sorted so that two
+/// datasets can be compared regardless of the order they came out in.
+fn reparse_sorted(document: &str) -> Result<Vec<String>, Box<dyn std::error::Error>> {
+    let mut quads = JsonLdParser::new()
+        .for_slice(document)
+        .collect::<Result<Vec<_>, _>>()?
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    quads.sort();
+    Ok(quads)
+}
+
+fn sorted(quads: &[Quad]) -> Vec<String> {
+    let mut sorted = quads.iter().map(ToString::to_string).collect::<Vec<_>>();
+    sorted.sort();
+    sorted
+}
+
 #[test]
 fn the_serializer_writes_an_expanded_document() -> TestResult {
     let quads = quads_of(r#"{"@id": "http://example.com/s", "http://example.com/p": "o"}"#)?;
-    let mut serializer = JsonLdSerializer::new()
-        .with_base_iri("http://example.com/")?
-        .with_prefix("ex", "http://example.com/")?
-        .for_writer(Vec::new());
-    for quad in &quads {
-        serializer.serialize_quad(quad)?;
-    }
-    let output = serializer.finish()?;
-    let text = String::from_utf8(output)?;
+    // With no base and no prefix there is no context to write, so the document stays the bare
+    // expanded array the *fromRdf* algorithm produces.
+    let text = serialize_with(&quads, Ok)?;
     assert_eq!(
         text,
         r#"[{"@id":"http://example.com/s","http://example.com/p":[{"@value":"o"}]}]"#
     );
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn a_declared_prefix_becomes_a_context_entry() -> TestResult {
+    let quads = quads_of(r#"{"@id": "http://example.com/s", "http://schema.org/name": "o"}"#)?;
+    let text = serialize_with(&quads, |s| {
+        Ok(s.with_prefix("schema", "http://schema.org/")?)
+    })?;
+    // Same envelope `oxjsonld` writes: the prefix is declared, property keys stay expanded.
+    assert_eq!(
+        text,
+        r#"{"@context":{"schema":"http://schema.org/"},"@graph":[{"@id":"http://example.com/s","http://schema.org/name":[{"@value":"o"}]}]}"#
+    );
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn the_empty_prefix_name_is_written_as_vocab_and_names_are_sorted() -> TestResult {
+    let quads = quads_of(r#"{"@id": "http://example.com/s", "http://schema.org/name": "o"}"#)?;
+    let text = serialize_with(&quads, |s| {
+        Ok(s.with_prefix("zz", "http://example.com/z#")?
+            .with_prefix("", "http://schema.org/")?
+            .with_prefix("aa", "http://example.com/a#")?)
+    })?;
+    assert!(
+        text.starts_with(
+            r#"{"@context":{"@vocab":"http://schema.org/","aa":"http://example.com/a#","zz":"http://example.com/z#"},"@graph":["#
+        ),
+        "{text}"
+    );
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn a_prefix_declared_twice_keeps_its_last_iri() -> TestResult {
+    let quads = quads_of(r#"{"@id": "http://example.com/s", "http://schema.org/name": "o"}"#)?;
+    let text = serialize_with(&quads, |s| {
+        Ok(s.with_prefix("ex", "http://example.com/first#")?
+            .with_prefix("ex", "http://example.com/second#")?)
+    })?;
+    assert!(
+        text.starts_with(r#"{"@context":{"ex":"http://example.com/second#"},"#),
+        "{text}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_base_iri_is_declared_and_identifiers_are_made_relative() -> TestResult {
+    let quads = quads_of(
+        r#"{"@id": "http://example.com/s", "http://example.com/p": {"@id": "http://example.com/o"}}"#,
+    )?;
+    let text = serialize_with(&quads, |s| Ok(s.with_base_iri("http://example.com/")?))?;
+    assert_eq!(
+        text,
+        r#"{"@context":{"@base":"http://example.com/"},"@graph":[{"@id":"s","http://example.com/p":[{"@id":"o"}]}]}"#
+    );
+    // The whole point of relativizing: it has to expand back to exactly the same dataset.
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn a_base_iri_shortens_a_foreign_authority_to_a_network_path() -> TestResult {
+    let quads = quads_of(
+        r#"{"@id": "http://elsewhere.example/s", "http://example.com/p": {"@id": "http://example.com/o"}}"#,
+    )?;
+    let text = serialize_with(&quads, |s| Ok(s.with_base_iri("http://example.com/")?))?;
+    // A different authority under the same scheme relativizes to a network-path reference, which
+    // resolves back to the original IRI. `oxiri` — and so `oxjsonld` — does exactly the same.
+    assert!(text.contains(r#""@id":"//elsewhere.example/s""#), "{text}");
+    assert!(text.contains(r#""@id":"o""#), "{text}");
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn a_base_iri_leaves_a_foreign_scheme_absolute() -> TestResult {
+    let quads = quads_of(
+        r#"{"@id": "urn:uuid:9f1c0f2e-0000-4000-8000-000000000000", "http://example.com/p": "o"}"#,
+    )?;
+    let text = serialize_with(&quads, |s| Ok(s.with_base_iri("http://example.com/")?))?;
+    assert!(
+        text.contains(r#""@id":"urn:uuid:9f1c0f2e-0000-4000-8000-000000000000""#),
+        "{text}"
+    );
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
+    Ok(())
+}
+
+#[test]
+fn a_base_iri_does_not_touch_types_or_blank_nodes() -> TestResult {
+    let quads = quads_of(
+        r#"{"@id": "http://example.com/s", "@type": "http://example.com/Type",
+            "http://example.com/p": [{"@value": "1", "@type": "http://example.com/Datatype"},
+                                     {"@id": "_:b0"}]}"#,
+    )?;
+    let text = serialize_with(&quads, |s| Ok(s.with_base_iri("http://example.com/")?))?;
+    // A type is expanded against `@vocab`, not `@base`, so it has to stay absolute.
+    assert!(
+        text.contains(r#""@type":["http://example.com/Type"]"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#""@type":"http://example.com/Datatype""#),
+        "{text}"
+    );
+    // A blank node label is never an IRI.
+    assert!(text.contains(r#""@id":"_:b0""#), "{text}");
+    assert!(text.contains(r#""@id":"s""#), "{text}");
+    assert_eq!(reparse_sorted(&text)?.len(), quads.len());
+    Ok(())
+}
+
+#[test]
+fn a_base_and_a_prefix_round_trip_together_across_named_graphs() -> TestResult {
+    let quads = quads_of(
+        r#"[{"@id": "http://example.com/g",
+             "@graph": [{"@id": "http://example.com/s", "http://schema.org/name": "o"}]},
+            {"@id": "http://example.com/s2", "http://schema.org/name": {"@id": "http://example.com/o2"}}]"#,
+    )?;
+    let text = serialize_with(&quads, |s| {
+        Ok(s.with_base_iri("http://example.com/")?
+            .with_prefix("schema", "http://schema.org/")?)
+    })?;
+    assert!(
+        text.starts_with(
+            r#"{"@context":{"@base":"http://example.com/","schema":"http://schema.org/"},"@graph":["#
+        ),
+        "{text}"
+    );
+    assert_eq!(reparse_sorted(&text)?, sorted(&quads));
     Ok(())
 }
 

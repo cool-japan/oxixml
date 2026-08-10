@@ -3,6 +3,107 @@
 All notable changes to the OxiXML workspace are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJAPAN branch policy.
 
+## 0.1.2 - 2026-08-10
+
+### Breaking
+
+**`oxrdf` / `oxttl` API parity**
+
+`oxixml-model`'s documentation has always claimed that code written against `oxrdf` ports over by
+changing only the `use` path. It was not true: the crate handed out owned terms where `oxrdf`
+hands out borrows, which broke on the first `for triple in &graph`. These changes close that gap,
+checked against `oxrdf` 0.3.3, `oxttl` 0.2.3, `oxrdfxml` 0.2.3, `oxjsonld` 0.2.5, `oxrdfio` 0.2.5
+and `spargebra` 0.4.6. Every signature below now matches its upstream counterpart.
+
+- `oxixml-model` — **iteration yields borrows.** `Graph::iter`, `IntoIterator for &Graph`,
+  `Dataset::iter`, `IntoIterator for &Dataset`, and every `GraphView` / `GraphViewMut` iterator
+  now yield `TripleRef<'_>` / `QuadRef<'_>` instead of owned `Triple` / `Quad`. The pattern
+  queries follow: `triples_for_subject`/`_predicate`/`_object` and `triples_for_pattern` yield
+  `TripleRef<'_>`, `objects_for_subject_predicate` yields `TermRef<'_>`,
+  `predicates_for_subject_object` yields `NamedNodeRef<'_>`, `subjects_for_predicate_object`
+  yields `NamedOrBlankNodeRef<'_>`, and the singular `object_for_subject_predicate` /
+  `subject_for_predicate_object` return the matching `Option<…Ref<'_>>`. Call `into_owned()` where
+  an owned term is needed. The interning layer now decodes by borrowing from its string table, so
+  iteration allocates nothing at all.
+- `oxixml-model` — **mutators take borrows.** `Graph::insert`, `Dataset::insert` and
+  `GraphViewMut::insert` take `impl Into<TripleRef<'a>>` / `impl Into<QuadRef<'a>>`, matching the
+  `remove` and `contains` they sit next to; an owned value is now passed as `&triple`.
+  `Dataset::graph_mut` takes `impl Into<GraphNameRef<'_>>` rather than `impl Into<GraphName>`, and
+  the blanket `FromIterator`/`Extend` impls are split into an owned pair and a borrowed pair, as
+  upstream has them.
+- `oxixml-model` — **vocabulary constants are borrowed.** `vocab::{rdf, rdfs, xsd, geosparql}`
+  constants are `NamedNodeRef<'static>` (`Copy`) instead of owned `NamedNode`, which is what lets
+  `rdf::TYPE` be passed by value into any `impl Into<NamedNodeRef<'_>>` slot. Code that needs an
+  owned node writes `rdf::TYPE.into_owned()`. (`oxixml-vocab` already used this shape.)
+  Consequently `Literal::datatype` returns `NamedNodeRef<'_>` rather than `&NamedNode`.
+- `oxixml-model` — **`&str` constructors accept any lifetime.** `NamedNode::new`,
+  `NamedNode::new_unchecked`, `BlankNode::new`, `Variable::new`, `Literal::new_simple_literal`,
+  `Literal::new_typed_literal` and the language-tagged constructors are bound by the new
+  `IntoOxString` trait instead of `Into<OxString>`. `OxString` is `OxStr<'static>`, so the old
+  bound rejected any `&str` that did not live for `'static` — the single most common thing a port
+  from `oxrdf`'s `impl Into<String>` would hit. Borrowed input is copied; `OxString` and `String`
+  input is moved without a new allocation, so the existing zero-copy paths are unchanged.
+- `oxixml-model` — `Dataset::canonicalize_blank_nodes` and its `try_` variants return
+  `HashMap<BlankNodeRef<'_>, BlankNode>` instead of `HashMap<BlankNode, BlankNode>`.
+- `oxixml-turtle`, `oxixml-rdfxml`, `oxixml-jsonld`, `oxixml-trix`, `oxixml-io` — **serializers
+  take borrows.** Every `serialize_triple` / `serialize_quad` (blocking, async and low-level)
+  takes `impl Into<TripleRef<'a>>` / `impl Into<QuadRef<'a>>` instead of `&Triple` / `&Quad`.
+  Existing `&owned` call sites keep compiling unchanged. `oxixml-io`'s internal default-graph
+  extraction now returns a `TripleRef` and no longer clones the terms it forwards.
+
+Three deviations from `oxrdf` remain, now stated in `oxixml-model`'s crate documentation rather
+than glossed over. None changes what a term means. `Term` additionally implements `PartialEq`
+against `NamedNode`/`BlankNode`/`Literal`, which makes `term == x.into()` ambiguous and requires
+naming the target as `term == Term::from(x)`; the owned accessors return `OxString` rather than
+`String`; and `oxrdf`'s `#[deprecated]` `is_plain` / `LiteralRef::destruct` are not provided.
+
+**Builder options take `impl Into<String>`**
+
+`with_prefix` and `with_base_iri` took `&str`, where every upstream counterpart takes
+`impl Into<String>`: a `String` built for the occasion could not be moved in, and generic code
+holding one had to borrow it back down. Both now take `impl Into<String>` on `TurtleParser` /
+`TurtleSerializer`, `TriGParser` / `TriGSerializer`, `N3Parser`, `RdfXmlParser` /
+`RdfXmlSerializer`, `JsonLdParser`, and `oxixml-io`'s `RdfParser` / `RdfSerializer`, checked
+against `oxttl` 0.2.3, `oxrdfxml` 0.2.3, `oxrdfio` 0.2.5 and `oxjsonld` 0.2.5.
+`JsonLdSerializer` already had the upstream signature. N-Triples and N-Quads have no notion of a
+prefix in either processor, so neither gains a `with_prefix`.
+
+- `oxixml-io`: `RdfParser::with_document_loader` now requires its closure to be
+  `Send + Sync + UnwindSafe + RefUnwindSafe + 'static`, the bound `oxrdfio` states. It required
+  `'static` alone, which is what let a non-`Send` loader reach the JSON-LD parsers.
+
+**`oxixml-jsonld` parsers are `Send`**
+
+`ReaderJsonLdParser`, `SliceJsonLdParser` and `TokioAsyncReaderJsonLdParser` held their document
+loader as `Box<dyn DocumentLoader>`, so none of them was `Send` and none could be moved onto a
+worker thread — the ordinary way to read a document off the request path. The box is now
+`Box<dyn DocumentLoader + Send>`, and `with_loader` / `with_load_document_callback` require `Send`
+to match. `oxjsonld` puts the same bound on its own `LoadDocumentCallback`; the `DocumentLoader`
+trait itself is unchanged, so a hand-written loader needs no edit unless it is genuinely
+thread-hostile.
+
+### Fixed
+
+- `oxixml-jsonld`: `JsonLdSerializer::with_prefix` and `with_base_iri` were validated, stored, and
+  then ignored — no `@context` was ever written, and the base never reached the output. They now
+  produce the document `oxjsonld` produces: `{"@context": {…}, "@graph": […]}`, with `@base` first
+  and the prefixes in name order (the empty prefix name written as `@vocab`), and node identifiers
+  made relative to the base. Property keys stay expanded IRIs, exactly as upstream leaves them —
+  declaring a prefix declares a term, it does not shorten the keys. `@type` is never made relative,
+  because expansion resolves a type against `@vocab` rather than `@base`. With neither option set
+  the output is unchanged. The one place the two processors genuinely differ — this crate runs the
+  specified *fromRdf* algorithm, which folds `rdf:type` into the `@type` keyword, while `oxjsonld`
+  streams it out as an ordinary property key — is now stated in the crate documentation instead of
+  being left for a reader to discover.
+  `oxixml-io`'s `RdfSerializer` forwards `with_prefix` and `with_base_iri` to the JSON-LD
+  serializer, where `oxrdfio` drops both, so a JSON-LD document written through the umbrella crate
+  carries the `@context` envelope where `oxrdfio` writes a bare array. Dropping a caller's option
+  is the defect being fixed here, so the forwarding stays; both methods now say so.
+- `oxixml-turtle`: `N3Term` gained the `From<NamedNodeRef<'_>>` impl `oxttl` has, so a vocabulary
+  constant can be converted directly. Its `NamedNodeRef` was imported only under the `rdf-12`
+  feature while the impl is unconditional, which stopped the crate compiling in its default
+  configuration; the import is now unconditional too.
+
 ## 0.1.1 - 2026-08-06
 
 A hardening release. It finishes the query/transform tier against its W3C suites, adds a typed

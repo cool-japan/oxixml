@@ -5,7 +5,7 @@ use crate::error::{QueryResultsParseError, QueryResultsSyntaxError, TextPosition
 use oxixml_model::vocab::xsd;
 #[cfg(feature = "rdf-12")]
 use oxixml_model::{BaseDirection, NamedOrBlankNode};
-use oxixml_model::{BlankNode, NamedNode, Term, Variable};
+use oxixml_model::{BlankNode, NamedNode, NamedNodeRef, Term, Variable};
 use oxixml_support::bytes::memchr;
 use std::io::{self, Read, Write};
 use std::str::{self, FromStr};
@@ -316,15 +316,15 @@ fn write_tsv_term(output: &mut String, term: &Term) {
                 }
             } else {
                 let datatype = literal.datatype();
-                if *datatype == xsd::BOOLEAN && is_turtle_boolean(value)
-                    || *datatype == xsd::INTEGER && is_turtle_integer(value)
-                    || *datatype == xsd::DECIMAL && is_turtle_decimal(value)
-                    || *datatype == xsd::DOUBLE && is_turtle_double(value)
+                if datatype == xsd::BOOLEAN && is_turtle_boolean(value)
+                    || datatype == xsd::INTEGER && is_turtle_integer(value)
+                    || datatype == xsd::DECIMAL && is_turtle_decimal(value)
+                    || datatype == xsd::DOUBLE && is_turtle_double(value)
                 {
                     output.push_str(value);
                 } else {
                     write_tsv_quoted_str(output, value);
-                    if *datatype != xsd::STRING {
+                    if datatype != xsd::STRING {
                         output.push_str("^^");
                         write_tsv_named_node(output, datatype);
                     }
@@ -359,9 +359,9 @@ fn write_tsv_term(output: &mut String, term: &Term) {
     }
 }
 
-fn write_tsv_named_node(output: &mut String, node: &NamedNode) {
+fn write_tsv_named_node<'a>(output: &mut String, node: impl Into<NamedNodeRef<'a>>) {
     output.push('<');
-    output.push_str(node.as_str());
+    output.push_str(node.into().as_str());
     output.push('>');
 }
 

@@ -4,7 +4,7 @@
 processing in COOLJAPAN — present and future. Natively: Apache **Xerces + Xalan + FOP** +
 **Saxon** + **Oxigraph**, in one workspace. **Foundation-pure:** 0 external crates in default
 features (serde/tokio only behind off-by-default features). Budget ~200–300k LOC — 0.1.0 shipped
-at 296k lines of Rust, 0.1.1 stands at 396k.
+at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k.
 
 **Key decisions:** bundle the Xerces/Xalan tier from the start · spec depth = 1.0→3.x staircase ·
 lead the processing tier with DOM+XPath+c14n · OxiXML owns syntax/model/validation, execution
@@ -114,7 +114,8 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] tokei/cocomo status snapshot for docs, taken at the 0.1.0 tag: 918 Rust files, 296,319 LoC
   Rust (297,939 total SLoC); COCOMO estimate ~$10.7M / 33.9 months / 28.1 people.
   (At 0.1.1: 1,114 Rust files, 396,372 LoC Rust, 398,021 total SLoC; ~$14.5M / 38.0 months /
-  33.9 people.)
+  33.9 people.) (At 0.1.2: 1,114 Rust files, 396,895 LoC Rust, 398,544 total SLoC; ~$14.5M /
+  38.0 months / 33.9 people.)
 - [x] Final stub sweep: no `todo!`/`unimplemented!`/empty pub fns anywhere (4 quick-xml-heritage FIXME comments in oxixml-xml tracked separately).
 - [x] LICENSE copied into each of the 44 publishable crate dirs (verified packaged via `cargo package --list`). The crates.io `oxixml` 0.0.1 placeholder is superseded by the 0.1.0 release version.
 - [x] Version bump to **0.1.0** (2026-07-29): `[workspace.package] version` + all 44 `[workspace.dependencies]` entries, README install snippets, facade/compat doc snippets, RELEASING.md baseline, CHANGELOG heading, Cargo.lock.
@@ -138,6 +139,40 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] SVG-aware linter (18 diagnostic codes).
 - [x] `oxixml-cli` `svg` subcommand; facade `svg` feature.
 - [x] Gate: W3C SVG 1.1 corpus parse/roundtrip harness green (numbers recorded in `trees/oxixml-svg/README.md`); full workspace gates green.
+
+## Phase 11 — `oxrdf`/`oxttl` API parity (0.1.2)  ✅
+
+- [x] `oxixml-model` — borrowed iteration: `Graph`/`Dataset` iterators and the
+  `triples_for_*`/`objects_for_*`/`predicates_for_*`/`subjects_for_*` pattern queries yield
+  `TripleRef`/`QuadRef`/`TermRef`/`NamedNodeRef`/`NamedOrBlankNodeRef` borrows instead of owned
+  terms; the interning layer decodes by borrowing its string table, so iteration allocates
+  nothing.
+- [x] `oxixml-model` — borrowed mutators: `Graph::insert`, `Dataset::insert`,
+  `GraphViewMut::insert` take `impl Into<TripleRef<'a>>`/`impl Into<QuadRef<'a>>`;
+  `Dataset::graph_mut` takes `impl Into<GraphNameRef<'_>>`; `FromIterator`/`Extend` split into
+  owned and borrowed pairs.
+- [x] `oxixml-model` — `vocab::{rdf, rdfs, xsd, geosparql}` constants are `NamedNodeRef<'static>`
+  (`Copy`); `Literal::datatype` returns `NamedNodeRef<'_>`; `&str` constructors (`NamedNode::new`,
+  `BlankNode::new`, `Variable::new`, the `Literal` constructors) accept any lifetime via a new
+  `IntoOxString` trait; `canonicalize_blank_nodes` returns `HashMap<BlankNodeRef<'_>, BlankNode>`.
+  Checked against `oxrdf` 0.3.3, `oxttl` 0.2.3, `oxrdfxml` 0.2.3, `oxjsonld` 0.2.5, `oxrdfio`
+  0.2.5 and `spargebra` 0.4.6; three intentional deviations from `oxrdf` are now stated in the
+  crate's own documentation.
+- [x] `oxixml-turtle`, `oxixml-rdfxml`, `oxixml-jsonld`, `oxixml-trix`, `oxixml-io` — every
+  `serialize_triple`/`serialize_quad` takes `impl Into<TripleRef<'a>>`/`impl Into<QuadRef<'a>>`;
+  existing `&owned` call sites keep compiling unchanged.
+- [x] Builder options take `impl Into<String>`: `with_prefix`/`with_base_iri` on
+  `TurtleParser`/`-Serializer`, `TriGParser`/`-Serializer`, `N3Parser`, `RdfXmlParser`/
+  `-Serializer`, `JsonLdParser`, and `oxixml-io`'s `RdfParser`/`RdfSerializer`;
+  `RdfParser::with_document_loader`'s closure bound tightened to `Send + Sync + UnwindSafe +
+  RefUnwindSafe + 'static` to match `oxrdfio`.
+- [x] `oxixml-jsonld` — `ReaderJsonLdParser`, `SliceJsonLdParser` and
+  `TokioAsyncReaderJsonLdParser` are `Send` (document loader boxed as
+  `Box<dyn DocumentLoader + Send>`).
+- [x] Fixed: `JsonLdSerializer::with_prefix`/`with_base_iri` were validated and silently ignored;
+  they now emit `@context`/`@base` matching `oxjsonld`'s document shape. Fixed: `oxixml-turtle`'s
+  `N3Term: From<NamedNodeRef<'_>>` import now compiles in the default feature configuration
+  (previously gated under `rdf-12` while the impl itself was unconditional).
 
 ---
 

@@ -5,7 +5,9 @@ use crate::RdfFormat;
 #[cfg(feature = "async-tokio")]
 use oxixml_jsonld::TokioAsyncWriterJsonLdSerializer;
 use oxixml_jsonld::{JsonLdSerializer, WriterJsonLdSerializer};
-use oxixml_model::{GraphName, IriParseError, Quad, Triple};
+#[cfg(test)]
+use oxixml_model::{GraphName, Quad};
+use oxixml_model::{GraphNameRef, IriParseError, QuadRef, TripleRef};
 #[cfg(feature = "async-tokio")]
 use oxixml_rdfxml::TokioAsyncWriterRdfXmlSerializer;
 use oxixml_rdfxml::{RdfXmlSerializer, WriterRdfXmlSerializer};
@@ -28,7 +30,7 @@ use std::io::{self, Write};
 #[cfg(feature = "async-tokio")]
 use tokio::io::AsyncWrite;
 
-/// A format-agnostic builder for serializing RDF [`Quad`]s (or [`Triple`]s).
+/// A format-agnostic builder for serializing RDF [`Quad`](oxixml_model::Quad)s (or [`Triple`](oxixml_model::Triple)s).
 ///
 /// It currently supports every [`RdfFormat`]:
 /// * [JSON-LD](https://www.w3.org/TR/json-ld/) ([`RdfFormat::JsonLd`])
@@ -131,7 +133,13 @@ impl RdfSerializer {
     /// If the format supports it, registers a namespace prefix.
     ///
     /// A no-op for N-Quads, N-Triples, and TriX, none of which has a notion of a namespace
-    /// prefix; JSON-LD records the prefix for API compatibility but always writes expanded IRIs.
+    /// prefix. JSON-LD declares the prefix in the document's `@context`; its property keys stay
+    /// expanded IRIs, as they do in `oxjsonld`.
+    ///
+    /// This is a deliberate deviation from `oxrdfio`, which drops the prefix for JSON-LD rather
+    /// than forwarding it, so a JSON-LD document written here carries a `@context` and a `@graph`
+    /// where `oxrdfio` writes a bare array. The same applies to
+    /// [`with_base_iri`](Self::with_base_iri). Every other format is byte-identical.
     ///
     /// ```
     /// use oxixml_model::vocab::rdf;
@@ -159,8 +167,8 @@ impl RdfSerializer {
     #[inline]
     pub fn with_prefix(
         mut self,
-        prefix_name: &str,
-        prefix_iri: &str,
+        prefix_name: impl Into<String>,
+        prefix_iri: impl Into<String>,
     ) -> Result<Self, IriParseError> {
         self.inner = match self.inner {
             RdfSerializerKind::JsonLd(s) => {
@@ -184,13 +192,16 @@ impl RdfSerializer {
 
     /// If the format supports it, sets a base IRI that written IRIs are made relative to.
     ///
-    /// A no-op for N-Quads, N-Triples, and TriX.
+    /// A no-op for N-Quads, N-Triples, and TriX. For JSON-LD the base is written as `@base` in
+    /// the document's `@context` and node identifiers are made relative to it — a deliberate
+    /// deviation from `oxrdfio`, which drops the base for JSON-LD rather than forwarding it.
     ///
     /// # Errors
     ///
     /// Returns an [`IriParseError`] if `base_iri` is not a valid IRI.
     #[inline]
-    pub fn with_base_iri(mut self, base_iri: &str) -> Result<Self, IriParseError> {
+    pub fn with_base_iri(mut self, base_iri: impl Into<String>) -> Result<Self, IriParseError> {
+        let base_iri = base_iri.into();
         self.inner = match self.inner {
             RdfSerializerKind::JsonLd(s) => RdfSerializerKind::JsonLd(s.with_base_iri(base_iri)?),
             RdfSerializerKind::NQuads(s) => RdfSerializerKind::NQuads(s),
@@ -314,7 +325,7 @@ impl RdfSerializer {
     }
 }
 
-/// Serializes [`Quad`]s (or [`Triple`]s) to a [`AsyncWrite`] implementation.
+/// Serializes [`Quad`](oxixml_model::Quad)s (or [`Triple`](oxixml_model::Triple)s) to a [`AsyncWrite`] implementation.
 ///
 /// Can be built using [`RdfSerializer::for_tokio_async_writer`]. Do not forget to call
 /// [`finish`](Self::finish) to write the last bytes of the file.
@@ -337,14 +348,15 @@ enum TokioAsyncWriterQuadSerializerKind<W: AsyncWrite + Unpin> {
 
 #[cfg(feature = "async-tokio")]
 impl<W: AsyncWrite + Unpin> TokioAsyncWriterQuadSerializer<W> {
-    /// Serializes a [`Quad`].
+    /// Serializes a [`Quad`](oxixml_model::Quad).
     ///
     /// # Errors
     ///
     /// Returns an [`io::ErrorKind::InvalidInput`] error if `quad` is outside the default graph
     /// and the format does not [support datasets](RdfFormat::supports_datasets); otherwise, any
     /// I/O error raised by the underlying writer.
-    pub async fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub async fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
+        let quad = quad.into();
         match &mut self.inner {
             TokioAsyncWriterQuadSerializerKind::JsonLd(serializer) => {
                 serializer.serialize_quad(quad).await
@@ -353,10 +365,10 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterQuadSerializer<W> {
                 serializer.serialize_quad(quad).await
             }
             TokioAsyncWriterQuadSerializerKind::NTriples(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?).await
+                serializer.serialize_triple(to_triple(quad)?).await
             }
             TokioAsyncWriterQuadSerializerKind::RdfXml(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?).await
+                serializer.serialize_triple(to_triple(quad)?).await
             }
             TokioAsyncWriterQuadSerializerKind::TriG(serializer) => {
                 serializer.serialize_quad(quad).await
@@ -365,17 +377,21 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterQuadSerializer<W> {
                 serializer.serialize_quad(quad).await
             }
             TokioAsyncWriterQuadSerializerKind::Turtle(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?).await
+                serializer.serialize_triple(to_triple(quad)?).await
             }
         }
     }
 
-    /// Serializes a [`Triple`] into the default graph.
+    /// Serializes a [`Triple`](oxixml_model::Triple) into the default graph.
     ///
     /// # Errors
     ///
     /// Returns any I/O error raised by the underlying writer.
-    pub async fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub async fn serialize_triple<'a>(
+        &mut self,
+        triple: impl Into<TripleRef<'a>>,
+    ) -> io::Result<()> {
+        let triple = triple.into();
         match &mut self.inner {
             TokioAsyncWriterQuadSerializerKind::JsonLd(serializer) => {
                 serializer.serialize_triple(triple).await
@@ -394,7 +410,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterQuadSerializer<W> {
             }
             TokioAsyncWriterQuadSerializerKind::TriX(serializer) => {
                 serializer
-                    .serialize_quad(&triple.clone().in_graph(GraphName::DefaultGraph))
+                    .serialize_quad(triple.in_graph(GraphNameRef::DefaultGraph))
                     .await
             }
             TokioAsyncWriterQuadSerializerKind::Turtle(serializer) => {
@@ -430,7 +446,7 @@ impl From<RdfFormat> for RdfSerializer {
     }
 }
 
-/// Serializes [`Quad`]s (or [`Triple`]s) to a [`Write`] implementation.
+/// Serializes [`Quad`](oxixml_model::Quad)s (or [`Triple`](oxixml_model::Triple)s) to a [`Write`] implementation.
 ///
 /// Can be built using [`RdfSerializer::for_writer`]. Do not forget to call
 /// [`finish`](Self::finish) to write the last bytes of the file.
@@ -450,37 +466,39 @@ enum WriterQuadSerializerKind<W: Write> {
 }
 
 impl<W: Write> WriterQuadSerializer<W> {
-    /// Serializes a [`Quad`].
+    /// Serializes a [`Quad`](oxixml_model::Quad).
     ///
     /// # Errors
     ///
     /// Returns an [`io::ErrorKind::InvalidInput`] error if `quad` is outside the default graph
     /// and the format does not [support datasets](RdfFormat::supports_datasets); otherwise, any
     /// I/O error raised by the underlying writer.
-    pub fn serialize_quad(&mut self, quad: &Quad) -> io::Result<()> {
+    pub fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
+        let quad = quad.into();
         match &mut self.inner {
             WriterQuadSerializerKind::JsonLd(serializer) => serializer.serialize_quad(quad),
             WriterQuadSerializerKind::NQuads(serializer) => serializer.serialize_quad(quad),
             WriterQuadSerializerKind::NTriples(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?)
+                serializer.serialize_triple(to_triple(quad)?)
             }
             WriterQuadSerializerKind::RdfXml(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?)
+                serializer.serialize_triple(to_triple(quad)?)
             }
             WriterQuadSerializerKind::TriG(serializer) => serializer.serialize_quad(quad),
             WriterQuadSerializerKind::TriX(serializer) => serializer.serialize_quad(quad),
             WriterQuadSerializerKind::Turtle(serializer) => {
-                serializer.serialize_triple(&to_triple(quad)?)
+                serializer.serialize_triple(to_triple(quad)?)
             }
         }
     }
 
-    /// Serializes a [`Triple`] into the default graph.
+    /// Serializes a [`Triple`](oxixml_model::Triple) into the default graph.
     ///
     /// # Errors
     ///
     /// Returns any I/O error raised by the underlying writer.
-    pub fn serialize_triple(&mut self, triple: &Triple) -> io::Result<()> {
+    pub fn serialize_triple<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> io::Result<()> {
+        let triple = triple.into();
         match &mut self.inner {
             WriterQuadSerializerKind::JsonLd(serializer) => serializer.serialize_triple(triple),
             WriterQuadSerializerKind::NQuads(serializer) => serializer.serialize_triple(triple),
@@ -488,7 +506,7 @@ impl<W: Write> WriterQuadSerializer<W> {
             WriterQuadSerializerKind::RdfXml(serializer) => serializer.serialize_triple(triple),
             WriterQuadSerializerKind::TriG(serializer) => serializer.serialize_triple(triple),
             WriterQuadSerializerKind::TriX(serializer) => {
-                serializer.serialize_quad(&triple.clone().in_graph(GraphName::DefaultGraph))
+                serializer.serialize_quad(triple.in_graph(GraphNameRef::DefaultGraph))
             }
             WriterQuadSerializerKind::Turtle(serializer) => serializer.serialize_triple(triple),
         }
@@ -515,18 +533,15 @@ impl<W: Write> WriterQuadSerializer<W> {
     }
 }
 
-/// Extracts `quad`'s underlying [`Triple`], failing if it is not in the default graph.
+/// Extracts `quad`'s underlying [`TripleRef`], failing if it is not in the default graph.
 ///
 /// The formats that need this (N-Triples, RDF/XML, Turtle) cannot represent a graph name at all.
-/// Unlike `oxrdfio`'s equivalent, this returns an owned [`Triple`] rather than a borrow:
-/// `oxixml-model`'s [`Quad`] does not share layout with [`Triple`], so there is no safe way to
-/// reinterpret one as the other without cloning (and this workspace denies `unsafe_code`).
-fn to_triple(quad: &Quad) -> io::Result<Triple> {
+fn to_triple<'a>(quad: QuadRef<'a>) -> io::Result<TripleRef<'a>> {
     if quad.graph_name.is_default_graph() {
-        Ok(Triple {
-            subject: quad.subject.clone(),
-            predicate: quad.predicate.clone(),
-            object: quad.object.clone(),
+        Ok(TripleRef {
+            subject: quad.subject,
+            predicate: quad.predicate,
+            object: quad.object,
         })
     } else {
         Err(io::Error::new(
@@ -549,7 +564,7 @@ mod tests {
             NamedNode::new_unchecked("http://example.com/o"),
             NamedNode::new_unchecked("http://example.com/g"),
         );
-        let error = to_triple(&quad).expect_err("named graph must be rejected");
+        let error = to_triple(quad.as_ref()).expect_err("named graph must be rejected");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
     }
 
@@ -561,8 +576,8 @@ mod tests {
             NamedNode::new_unchecked("http://example.com/o"),
             GraphName::DefaultGraph,
         );
-        let triple = to_triple(&quad)?;
-        assert_eq!(triple.subject, quad.subject);
+        let triple = to_triple(quad.as_ref())?;
+        assert_eq!(triple.subject, quad.subject.as_ref());
         Ok(())
     }
 }

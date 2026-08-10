@@ -7,12 +7,12 @@
 //! let mut graph = Graph::default();
 //!
 //! // insertion
-//! let ex = NamedNode::new("http://example.com")?;
-//! let triple = Triple::new(ex.clone(), ex.clone(), ex.clone());
-//! graph.insert(triple.clone());
+//! let ex = NamedNodeRef::new("http://example.com")?;
+//! let triple = TripleRef::new(ex, ex, ex);
+//! graph.insert(triple);
 //!
 //! // simple filter
-//! let results: Vec<_> = graph.triples_for_subject(&ex).collect();
+//! let results: Vec<_> = graph.triples_for_subject(ex).collect();
 //! assert_eq!(vec![triple], results);
 //!
 //! // Print
@@ -48,12 +48,12 @@ use std::fmt;
 /// let mut graph = Graph::default();
 ///
 /// // insertion
-/// let ex = NamedNode::new("http://example.com")?;
-/// let triple = Triple::new(ex.clone(), ex.clone(), ex.clone());
-/// graph.insert(triple.clone());
+/// let ex = NamedNodeRef::new("http://example.com")?;
+/// let triple = TripleRef::new(ex, ex, ex);
+/// graph.insert(triple);
 ///
 /// // simple filter
-/// let results: Vec<_> = graph.triples_for_subject(&ex).collect();
+/// let results: Vec<_> = graph.triples_for_subject(ex).collect();
 /// assert_eq!(vec![triple], results);
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
@@ -87,7 +87,7 @@ impl Graph {
     pub fn triples_for_subject<'a, 'b>(
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.graph()
             .triples_for_interned_subject(self.dataset.encoded_named_or_blank_node(subject))
     }
@@ -97,7 +97,7 @@ impl Graph {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Term> + 'a {
+    ) -> impl Iterator<Item = TermRef<'a>> + 'a {
         self.graph().objects_for_interned_subject_predicate(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_named_node(predicate),
@@ -109,7 +109,7 @@ impl Graph {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> Option<Term> {
+    ) -> Option<TermRef<'a>> {
         self.graph()
             .objects_for_subject_predicate(subject, predicate)
             .next()
@@ -120,7 +120,7 @@ impl Graph {
         &'a self,
         subject: impl Into<NamedOrBlankNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedNode> + 'a {
+    ) -> impl Iterator<Item = NamedNodeRef<'a>> + 'a {
         self.graph().predicates_for_interned_subject_object(
             self.dataset.encoded_named_or_blank_node(subject),
             self.dataset.encoded_term(object),
@@ -131,7 +131,7 @@ impl Graph {
     pub fn triples_for_predicate<'a, 'b>(
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.graph()
             .triples_for_interned_predicate(self.dataset.encoded_named_node(predicate))
     }
@@ -141,7 +141,7 @@ impl Graph {
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = NamedOrBlankNode> + 'a {
+    ) -> impl Iterator<Item = NamedOrBlankNodeRef<'a>> + 'a {
         self.graph().subjects_for_interned_predicate_object(
             self.dataset.encoded_named_node(predicate),
             self.dataset.encoded_term(object),
@@ -153,7 +153,7 @@ impl Graph {
         &'a self,
         predicate: impl Into<NamedNodeRef<'b>>,
         object: impl Into<TermRef<'b>>,
-    ) -> Option<NamedOrBlankNode> {
+    ) -> Option<NamedOrBlankNodeRef<'a>> {
         self.graph().subject_for_predicate_object(predicate, object)
     }
 
@@ -161,7 +161,7 @@ impl Graph {
     pub fn triples_for_object<'a, 'b>(
         &'a self,
         object: impl Into<TermRef<'b>>,
-    ) -> impl Iterator<Item = Triple> + 'a {
+    ) -> impl Iterator<Item = TripleRef<'a>> + 'a {
         self.graph()
             .triples_for_interned_object(self.dataset.encoded_term(object))
     }
@@ -182,7 +182,7 @@ impl Graph {
     }
 
     /// Adds a triple to the graph.
-    pub fn insert(&mut self, triple: impl Into<Triple>) -> bool {
+    pub fn insert<'a>(&mut self, triple: impl Into<TripleRef<'a>>) -> bool {
         self.graph_mut().insert(triple)
     }
 
@@ -203,17 +203,17 @@ impl Graph {
     /// use oxixml_model::graph::CanonicalizationAlgorithm;
     /// use oxixml_model::*;
     ///
-    /// let iri = NamedNode::new("http://example.com")?;
+    /// let iri = NamedNodeRef::new("http://example.com")?;
     ///
     /// let mut graph1 = Graph::new();
     /// let bnode1 = BlankNode::default();
-    /// graph1.insert(Triple::new(iri.clone(), iri.clone(), bnode1.clone()));
-    /// graph1.insert(Triple::new(bnode1, iri.clone(), iri.clone()));
+    /// graph1.insert(TripleRef::new(iri, iri, &bnode1));
+    /// graph1.insert(TripleRef::new(&bnode1, iri, iri));
     ///
     /// let mut graph2 = Graph::new();
     /// let bnode2 = BlankNode::default();
-    /// graph2.insert(Triple::new(iri.clone(), iri.clone(), bnode2.clone()));
-    /// graph2.insert(Triple::new(bnode2, iri.clone(), iri));
+    /// graph2.insert(TripleRef::new(iri, iri, &bnode2));
+    /// graph2.insert(TripleRef::new(&bnode2, iri, iri));
     ///
     /// assert_ne!(graph1, graph2);
     /// graph1.canonicalize(CanonicalizationAlgorithm::Unstable);
@@ -282,7 +282,7 @@ impl PartialEq for Graph {
 impl Eq for Graph {}
 
 impl<'a> IntoIterator for &'a Graph {
-    type Item = Triple;
+    type Item = TripleRef<'a>;
     type IntoIter = Iter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
@@ -290,7 +290,15 @@ impl<'a> IntoIterator for &'a Graph {
     }
 }
 
-impl<T: Into<Triple>> FromIterator<T> for Graph {
+impl FromIterator<Triple> for Graph {
+    fn from_iter<I: IntoIterator<Item = Triple>>(iter: I) -> Self {
+        let mut g = Self::new();
+        g.extend(iter);
+        g
+    }
+}
+
+impl<'a, T: Into<TripleRef<'a>>> FromIterator<T> for Graph {
     fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut g = Self::new();
         g.extend(iter);
@@ -298,7 +306,13 @@ impl<T: Into<Triple>> FromIterator<T> for Graph {
     }
 }
 
-impl<T: Into<Triple>> Extend<T> for Graph {
+impl Extend<Triple> for Graph {
+    fn extend<I: IntoIterator<Item = Triple>>(&mut self, iter: I) {
+        self.graph_mut().extend(iter)
+    }
+}
+
+impl<'a, T: Into<TripleRef<'a>>> Extend<T> for Graph {
     fn extend<I: IntoIterator<Item = T>>(&mut self, iter: I) {
         self.graph_mut().extend(iter)
     }
@@ -315,8 +329,8 @@ pub struct Iter<'a> {
     inner: GraphViewIter<'a>,
 }
 
-impl Iterator for Iter<'_> {
-    type Item = Triple;
+impl<'a> Iterator for Iter<'a> {
+    type Item = TripleRef<'a>;
 
     fn next(&mut self) -> Option<Self::Item> {
         self.inner.next()
@@ -335,12 +349,12 @@ mod tests {
     fn insert_iter_remove() {
         let mut graph = Graph::new();
         let triple = Triple::new(ex("s"), ex("p"), ex("o"));
-        assert!(graph.insert(triple.clone()));
-        assert!(!graph.insert(triple.clone()));
+        assert!(graph.insert(&triple));
+        assert!(!graph.insert(&triple));
         assert_eq!(graph.len(), 1);
         assert!(graph.contains(&triple));
         let collected: Vec<_> = graph.iter().collect();
-        assert_eq!(collected, vec![triple.clone()]);
+        assert_eq!(collected, vec![triple.as_ref()]);
         assert!(graph.remove(&triple));
         assert!(graph.is_empty());
     }
@@ -361,13 +375,13 @@ mod tests {
         let iri = ex("i");
         let mut graph1 = Graph::new();
         let bnode1 = BlankNode::default();
-        graph1.insert(Triple::new(iri.clone(), iri.clone(), bnode1.clone()));
-        graph1.insert(Triple::new(bnode1, iri.clone(), iri.clone()));
+        graph1.insert(TripleRef::new(&iri, &iri, &bnode1));
+        graph1.insert(TripleRef::new(&bnode1, &iri, &iri));
 
         let mut graph2 = Graph::new();
         let bnode2 = BlankNode::default();
-        graph2.insert(Triple::new(iri.clone(), iri.clone(), bnode2.clone()));
-        graph2.insert(Triple::new(bnode2, iri.clone(), iri));
+        graph2.insert(TripleRef::new(&iri, &iri, &bnode2));
+        graph2.insert(TripleRef::new(&bnode2, &iri, &iri));
 
         assert_ne!(graph1, graph2);
         graph1.canonicalize(CanonicalizationAlgorithm::Unstable);

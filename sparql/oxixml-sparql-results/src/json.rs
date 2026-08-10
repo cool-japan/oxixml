@@ -177,7 +177,7 @@ fn write_json_term<'a>(output: &mut Vec<JsonEvent<'a>>, term: &'a Term) -> bool 
                         .into(),
                     ));
                 }
-            } else if *literal.datatype() != xsd::STRING {
+            } else if literal.datatype() != xsd::STRING {
                 output.push(JsonEvent::ObjectKey("datatype".into()));
                 output.push(JsonEvent::String(literal.datatype().as_str().into()));
             }
