@@ -147,15 +147,24 @@ other 41 stop at
 `failed to prepare local package for uploading / no matching package named 'oxixml-…' found`.
 No crate failed for any other reason.
 
-## Yanking 0.1.0
+## Yanking 0.1.0 — DONE
 
-0.1.1 breaks API and behaviour compatibility with 0.1.0 on purpose and ships no compatibility
+0.1.1 broke API and behaviour compatibility with 0.1.0 on purpose and shipped no compatibility
 shims — the list is the `### Breaking` section at the head of the 0.1.1 entry in
-[`CHANGELOG.md`](CHANGELOG.md). 0.1.0 is therefore to be **yanked** once 0.1.1 is live, so that
-nothing new resolves to it:
+[`CHANGELOG.md`](CHANGELOG.md). 0.1.0 has been **yanked** across all 44 crates that had a 0.1.0
+release (`oxixml-svg` didn't exist yet at 0.1.0 — added in 0.1.1 — so it was never published at
+that version and has nothing to yank). Verified live via the crates.io API on 2026-08-10:
 
 ```bash
-# Only after every 0.1.1 crate is live on crates.io. Maintainer action, one crate at a time.
+curl -s -A "<identifying UA>" https://crates.io/api/v1/crates/<crate>/0.1.0
+# every one of the 44 returns "yanked": true
+```
+
+For reference, this is how a yank is done (already executed, kept here for the next major-breaking
+release):
+
+```bash
+# Maintainer action, one crate at a time.
 cargo yank <crate>@0.1.0
 ```
 
