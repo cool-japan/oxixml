@@ -61,6 +61,7 @@
 use std::collections::HashMap;
 use std::io::BufRead;
 
+use oxixml_support::pos::TextPosition;
 use oxixml_xml::XmlVersion;
 use oxixml_xml::encoding::EncodingError;
 use oxixml_xml::escape::EscapeError;
@@ -76,6 +77,7 @@ use crate::error::{BuildError, DomError};
 use crate::external::{ExternalEntity, ExternalEntityResolver};
 use crate::names::{XMLNS_NAMESPACE, first_restricted_char};
 use crate::node::NodeId;
+use crate::position::{PositionTrackingReader, TextCursor};
 
 /// The maximum depth to which an external parsed general entity may reference
 /// further external entities.
@@ -112,6 +114,7 @@ pub struct BuilderOptions {
     check_well_formedness: bool,
     xml_version: Option<XmlVersion>,
     max_element_depth: usize,
+    record_source_positions: bool,
 }
 
 impl Default for BuilderOptions {
@@ -124,6 +127,7 @@ impl Default for BuilderOptions {
             check_well_formedness: false,
             xml_version: None,
             max_element_depth: DEFAULT_MAX_ELEMENT_DEPTH,
+            record_source_positions: false,
         }
     }
 }
@@ -201,6 +205,53 @@ impl BuilderOptions {
     pub const fn max_element_depth(&self) -> usize {
         self.max_element_depth
     }
+
+    /// Selects whether the parsing functions of this module record where each
+    /// node begins in the source text, for [`Document::source_position`] to
+    /// report. Off by default: the positions live in a table on the document,
+    /// which costs memory that most callers have no use for.
+    ///
+    /// When it is on, [`parse_str_with`], [`parse_reader_with`] and their
+    /// `_with_resolver` variants record, for each node they create:
+    ///
+    /// * for an element, the `<` of its start tag;
+    /// * for a comment, a processing instruction, a CDATA section, an entity
+    ///   reference or the document type declaration, the first character of its
+    ///   markup (the `<` of `<!--`, `<?`, `<![CDATA[` or `<!DOCTYPE`, or the `&`
+    ///   of `&name;`);
+    /// * for a text node, the start of the first thing that contributed
+    ///   character data to it: the first character of the text itself, the `&`
+    ///   of a character or entity reference, or the `<` of a CDATA section merged
+    ///   into it by [`with_cdata_as_text`](Self::with_cdata_as_text) — any
+    ///   leading white space included;
+    /// * for a node that comes from an external parsed entity, the `&` of the
+    ///   reference to that entity.
+    ///
+    /// Attribute nodes and the document node are given no position, and neither
+    /// is anything built by a [`DocumentBuilder`] driven by some other event
+    /// source, which is never told where its events begin.
+    ///
+    /// The recorded [`TextPosition`] is 0-based (see
+    /// [`Document::source_position`](crate::Document::source_position)); its
+    /// `Display`, used below, is 1-based.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuilderOptions, build};
+    ///
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let doc = build::parse_str_with("<?xml version=\"1.0\"?>\n<greeting/>", &options)?;
+    /// let greeting = doc.document_element().expect("a document element");
+    /// let position = doc.source_position(greeting).expect("recorded");
+    /// assert_eq!(position.to_string(), "line 2, column 1");
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_source_positions(mut self, record: bool) -> Self {
+        self.record_source_positions = record;
+        self
+    }
 }
 
 /// Parses a whole document held in memory.
@@ -255,7 +306,15 @@ fn parse_str_inner(
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
     let mut builder = StreamBuilder::new(options.clone(), resolver);
+    let mut cursor = options
+        .record_source_positions
+        .then(|| TextCursor::new(text));
     loop {
+        if let Some(cursor) = cursor.as_mut() {
+            // Where the previous event ended is where this one begins.
+            let position = cursor.position_at(reader.buffer_position());
+            builder.builder.set_event_position(Some(position));
+        }
         let event = reader.read_event()?;
         if !builder.handle(&reader, event)? {
             break;
@@ -304,12 +363,20 @@ fn parse_reader_inner<R: BufRead>(
     options: &BuilderOptions,
     resolver: Option<&mut dyn ExternalEntityResolver>,
 ) -> Result<Document, BuildError> {
-    let mut reader = NsReader::from_reader(reader);
+    let mut reader = NsReader::from_reader(PositionTrackingReader::new(
+        reader,
+        options.record_source_positions,
+    ));
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
     let mut builder = StreamBuilder::new(options.clone(), resolver);
     let mut buffer = Vec::new();
     loop {
+        // The reader consumes exactly the bytes of each event, so what it has
+        // consumed so far ends where this event begins.
+        if let Some(position) = reader.get_ref().position() {
+            builder.builder.set_event_position(Some(position));
+        }
         let event = reader.read_event_into(&mut buffer)?;
         if !builder.handle(&reader, event)? {
             break;
@@ -348,6 +415,11 @@ pub struct DocumentBuilder {
     stack: Vec<NodeId>,
     pending_text: String,
     options: BuilderOptions,
+    /// Where the event now being turned into nodes begins in the source text,
+    /// when the driver records source positions.
+    event_position: Option<TextPosition>,
+    /// Where the first contribution to `pending_text` began.
+    pending_text_position: Option<TextPosition>,
 }
 
 impl Default for DocumentBuilder {
@@ -377,6 +449,8 @@ impl DocumentBuilder {
             stack: Vec::new(),
             pending_text: String::new(),
             options,
+            event_position: None,
+            pending_text_position: None,
         }
     }
 
@@ -433,6 +507,7 @@ impl DocumentBuilder {
         }
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        self.record_event_position(node);
         Ok(node)
     }
 
@@ -452,6 +527,7 @@ impl DocumentBuilder {
         let node = self.doc.create_element_ns(namespace, qualified_name)?;
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        self.record_event_position(node);
         self.stack.push(node);
         Ok(node)
     }
@@ -509,6 +585,9 @@ impl DocumentBuilder {
 
     /// Appends character data to the pending text node.
     pub fn push_text(&mut self, text: &str) {
+        if self.pending_text.is_empty() {
+            self.pending_text_position = self.event_position;
+        }
         self.pending_text.push_str(text);
     }
 
@@ -522,7 +601,7 @@ impl DocumentBuilder {
     /// Returns [`BuildError::Dom`] when the content cannot be represented.
     pub fn push_cdata(&mut self, text: &str) -> Result<(), BuildError> {
         if self.options.cdata_as_text {
-            self.pending_text.push_str(text);
+            self.push_text(text);
             return Ok(());
         }
         self.flush_text()?;
@@ -603,9 +682,23 @@ impl DocumentBuilder {
             .unwrap_or_else(|| self.doc.root())
     }
 
+    /// Sets where the event about to be pushed begins in the source text; the
+    /// nodes the following pushes create are given that position.
+    pub(crate) const fn set_event_position(&mut self, position: Option<TextPosition>) {
+        self.event_position = position;
+    }
+
+    /// Records where the current event began as the source position of `node`.
+    fn record_event_position(&mut self, node: NodeId) {
+        if let Some(position) = self.event_position {
+            self.doc.record_source_position(node, position);
+        }
+    }
+
     fn append(&mut self, node: NodeId) -> Result<(), BuildError> {
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        self.record_event_position(node);
         Ok(())
     }
 
@@ -619,6 +712,7 @@ impl DocumentBuilder {
     /// are reported as [`BuildError::ContentOutsideDocumentElement`] rather than
     /// silently discarded.
     fn flush_text(&mut self) -> Result<(), BuildError> {
+        let position = self.pending_text_position.take();
         if self.pending_text.is_empty() {
             return Ok(());
         }
@@ -632,6 +726,9 @@ impl DocumentBuilder {
         let node = self.doc.create_text_node(text)?;
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        if let Some(position) = position {
+            self.doc.record_source_position(node, position);
+        }
         Ok(())
     }
 }

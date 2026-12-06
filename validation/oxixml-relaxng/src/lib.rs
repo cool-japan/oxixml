@@ -121,7 +121,8 @@ impl RelaxNg {
     /// # Errors
     ///
     /// Returns a [`SchemaError`] when the document is not a correct RELAX NG
-    /// schema.
+    /// schema, located at the schema element where the problem was detected as
+    /// [`SchemaError::position`] describes.
     ///
     /// # Examples
     ///
@@ -189,13 +190,17 @@ impl RelaxNg {
     /// # Errors
     ///
     /// Returns every [`RelaxNgError`] found. The list is never empty when the
-    /// document is invalid.
+    /// document is invalid. Each error carries the line and column of the node
+    /// where validation failed, as [`RelaxNgError::position`] describes; a
+    /// document that is not well-formed yields a single
+    /// [`ValidationErrorKind::NotWellFormed`] error with no position.
     pub fn validate(&self, document: &str) -> Result<(), Vec<RelaxNgError>> {
         let options = oxixml_dom::BuilderOptions::new()
             .with_comments(false)
             .with_processing_instructions(false)
             .with_cdata_as_text(true)
-            .with_well_formedness_checks(true);
+            .with_well_formedness_checks(true)
+            .with_source_positions(true);
         let document = oxixml_dom::build::parse_str_with(document, &options).map_err(|error| {
             vec![RelaxNgError::new(
                 ValidationErrorKind::NotWellFormed,
@@ -209,9 +214,9 @@ impl RelaxNg {
     ///
     /// # Errors
     ///
-    /// Returns every [`RelaxNgError`] found, or a single
-    /// [`ValidationErrorKind::NotWellFormed`] error when the input cannot be read
-    /// or parsed.
+    /// Returns every [`RelaxNgError`] found, each located as by
+    /// [`RelaxNg::validate`], or a single [`ValidationErrorKind::NotWellFormed`]
+    /// error when the input cannot be read or parsed.
     pub fn validate_reader<R: Read>(&self, mut reader: R) -> Result<(), Vec<RelaxNgError>> {
         let mut text = String::new();
         reader.read_to_string(&mut text).map_err(|error| {
@@ -227,16 +232,27 @@ impl RelaxNg {
     ///
     /// # Errors
     ///
-    /// Returns every [`RelaxNgError`] found.
+    /// Returns every [`RelaxNgError`] found. The errors carry positions only
+    /// when the tree was built with
+    /// [`BuilderOptions::with_source_positions`](oxixml_dom::BuilderOptions::with_source_positions)
+    /// turned on, and only for nodes that came from the parsed text; otherwise
+    /// their position is [`Position::UNKNOWN`].
     ///
     /// # Examples
     ///
     /// ```
-    /// use oxixml_relaxng::RelaxNg;
+    /// use oxixml_dom::{BuilderOptions, build};
+    /// use oxixml_relaxng::{Position, RelaxNg};
     ///
     /// let schema = RelaxNg::from_compact("element a { attribute b { xsd:int } }")?;
-    /// let document = oxixml_dom::build::parse_str(r#"<a b="42"/>"#)?;
+    /// let document = build::parse_str(r#"<a b="42"/>"#)?;
     /// assert!(schema.validate_document(&document).is_ok());
+    ///
+    /// // Record source positions to have the errors located.
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let document = build::parse_str_with("<?xml version=\"1.0\"?>\n<a b=\"x\"/>", &options)?;
+    /// let errors = schema.validate_document(&document).expect_err("`x` is not an int");
+    /// assert_eq!(errors[0].position(), Position::new(2, 1));
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
     pub fn validate_document(
@@ -336,7 +352,8 @@ impl RelaxNgBuilder {
     /// # Errors
     ///
     /// Returns a [`SchemaError`] when the document is not a correct RELAX NG
-    /// schema.
+    /// schema, located at the schema element where the problem was detected as
+    /// [`SchemaError::position`] describes.
     pub fn compile_xml(&self, text: &str) -> Result<RelaxNg, SchemaError> {
         let root = xml_syntax::parse_str(text, self.base_uri.as_deref())?;
         self.finish(root)

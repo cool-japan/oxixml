@@ -202,7 +202,28 @@ pub struct StaticContext {
     xslt_functions: bool,
     xquery_host_language: bool,
     host_signatures: Option<HostSignatures>,
+    unknown_function_fallback: Option<UnknownFunctionFallback>,
 }
+
+/// Binds a call to a function that is not in scope to a *fallback error function*, so that the
+/// call compiles and fails only when — and if — it is evaluated.
+///
+/// XPath reports a call to an unknown function as the static error `XPST0017`, and a host
+/// language may relax that.
+/// [XSLT 3.0 §3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0) does so for an expression
+/// processed with XSLT 1.0 behavior, where "any function call for which no implementation is
+/// available (unless it uses the standard function namespace) is bound to a fallback error
+/// function whose effect when evaluated is to raise a dynamic error" — which is what lets a
+/// stylesheet guard a call to a processor-specific extension function with
+/// `function-available()`. The host answers with the error evaluating the call raises, or `None`
+/// to leave the call the static error it otherwise is.
+///
+/// Only a complete static call is bound this way: a named function reference (`ext:f#1`) or a
+/// partial application (`ext:f(?)`) denotes the function item itself, so it stays `XPST0017`.
+/// The fallback is not consulted for a function that *is* in scope, and it does not bring the
+/// function into scope: `fn:function-lookup` still finds nothing.
+pub type UnknownFunctionFallback =
+    Arc<dyn Fn(&ExpandedName, usize) -> Option<XPathError> + Send + Sync>;
 
 /// Supplies the signature a *host-registered* function declares.
 ///
@@ -248,6 +269,7 @@ impl StaticContext {
             xslt_functions: false,
             xquery_host_language: false,
             host_signatures: None,
+            unknown_function_fallback: None,
         }
     }
 
@@ -320,6 +342,58 @@ impl StaticContext {
         arity: usize,
     ) -> Option<(Vec<SequenceType>, SequenceType)> {
         self.host_signatures.as_ref()?(name, arity)
+    }
+
+    /// Installs the fallback a complete call to a function that is not in scope is bound to.
+    ///
+    /// See [`UnknownFunctionFallback`]; without one, every such call is `XPST0017`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::ExpandedName;
+    /// use oxixml_xpath::{StaticContext, XPath, XPathError, XPathErrorCode, XPathVersion};
+    /// use std::sync::Arc;
+    ///
+    /// let context = StaticContext::new()
+    ///     .with_namespace("ext", "urn:ext")
+    ///     .with_unknown_function_fallback(Arc::new(|name: &ExpandedName, _arity: usize| {
+    ///         (name.namespace() == Some("urn:ext"))
+    ///             .then(|| XPathError::new(XPathErrorCode::Foer0000, format!("no `{name}`")))
+    ///     }));
+    ///
+    /// // The call compiles, and only evaluating it fails.
+    /// let guarded = XPath::compile("if (false()) then ext:f() else 1", XPathVersion::XPath31, context.clone())?;
+    /// assert_eq!(guarded.evaluate_without_context()?.len(), 1);
+    /// let failure = XPath::compile("ext:f()", XPathVersion::XPath31, context.clone())?
+    ///     .evaluate_without_context()
+    ///     .expect_err("evaluating the call raises the fallback's error");
+    /// assert_eq!(failure.code(), Some(XPathErrorCode::Foer0000));
+    ///
+    /// // A function the fallback declines, and a reference to a function item, stay XPST0017.
+    /// for text in ["nonesuch()", "ext:f#0"] {
+    ///     let failure = XPath::compile(text, XPathVersion::XPath31, context.clone())
+    ///         .expect_err("a static error");
+    ///     assert_eq!(failure.code(), Some(XPathErrorCode::Xpst0017));
+    /// }
+    /// # Ok::<(), XPathError>(())
+    /// ```
+    #[must_use]
+    pub fn with_unknown_function_fallback(mut self, fallback: UnknownFunctionFallback) -> Self {
+        self.unknown_function_fallback = Some(fallback);
+        self
+    }
+
+    /// The error evaluating a call to `name#arity` raises when the function is not in scope and
+    /// the [`UnknownFunctionFallback`] binds the call; `None` when there is no fallback or it
+    /// declines the name.
+    #[must_use]
+    pub fn unknown_function_fallback(
+        &self,
+        name: &ExpandedName,
+        arity: usize,
+    ) -> Option<XPathError> {
+        self.unknown_function_fallback.as_ref()?(name, arity)
     }
 
     /// Binds a namespace prefix.
@@ -846,13 +920,20 @@ impl DynamicContext {
     }
 
     /// Binds a variable in no namespace.
+    ///
+    /// XPath 1.0 has no empty sequence: the only empty value it knows is the empty node-set. An
+    /// empty `value` bound under [`XPathVersion::XPath10`](crate::XPathVersion::XPath10) is
+    /// therefore read as one — `=`, `!=`, `<`, `<=`, `>` and `>=` against a string or a number
+    /// are false for it, and `boolean()` of it is `false`. A host that means the empty *string*
+    /// binds a zero-length string instead.
     #[must_use]
     pub fn with_variable(self, name: impl Into<String>, value: impl Into<XpathValue>) -> Self {
         let name = ExpandedName::new(None::<String>, name.into());
         self.with_variable_name(name, value)
     }
 
-    /// Binds a variable by its expanded name.
+    /// Binds a variable by its expanded name; an empty `value` is read as
+    /// [`with_variable`](Self::with_variable) describes.
     #[must_use]
     pub fn with_variable_name(mut self, name: ExpandedName, value: impl Into<XpathValue>) -> Self {
         self.bindings = Some(Arc::new(Binding {

@@ -7,8 +7,9 @@ mod navigate;
 mod query;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
+use oxixml_support::pos::TextPosition;
 use oxixml_xml::XmlVersion;
 
 use crate::error::{DomError, DomResult, NotFound};
@@ -107,6 +108,9 @@ pub struct Document {
     /// qualified names declared with the `ID` attribute type.
     id_declarations: HashMap<Option<String>, HashSet<String>>,
     order: RefCell<OrderIndex>,
+    /// Where nodes began in the text the document was parsed from — empty
+    /// unless the builder was asked to record source positions.
+    source_positions: BTreeMap<NodeId, TextPosition>,
 }
 
 impl Default for Document {
@@ -127,6 +131,7 @@ impl Document {
             standalone: None,
             id_declarations: HashMap::new(),
             order: RefCell::new(OrderIndex::default()),
+            source_positions: BTreeMap::new(),
         }
     }
 
@@ -213,6 +218,59 @@ impl Document {
     /// Sets the value reported by [`Self::standalone`].
     pub const fn set_standalone(&mut self, standalone: Option<bool>) {
         self.standalone = standalone;
+    }
+
+    /// Returns where `node` began in the text the document was parsed from.
+    ///
+    /// Positions are recorded only by the [`build`](crate::build) parsing
+    /// functions, and only when
+    /// [`BuilderOptions::with_source_positions`](crate::BuilderOptions::with_source_positions)
+    /// is turned on; that method lists the position each kind of node is given.
+    /// Otherwise this returns `None` for every node. It also returns `None` for
+    /// attribute nodes, for the document node, and for every node created,
+    /// cloned or imported after parsing, since those did not come from the text.
+    /// A parsed node keeps its position when it is moved, and
+    /// [`Document::normalize`] keeps the position of the first of the text nodes
+    /// it merges.
+    ///
+    /// Like every [`TextPosition`], the line, the column (counted in Unicode
+    /// scalar values) and the byte offset are 0-based; its `Display` renders the
+    /// 1-based form. A UTF-8 byte-order mark at the start of the input is not
+    /// counted: it shifts neither lines nor columns, and the byte offset counts
+    /// from the first byte after it, as the reader's own offsets do — add its
+    /// three bytes back before slicing input that begins with one.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuilderOptions, NodeKind, build};
+    ///
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let doc = build::parse_str_with("<list>\n  <item>one</item>\n</list>", &options)?;
+    /// let list = doc.document_element().expect("a document element");
+    /// let item = doc
+    ///     .children(list)
+    ///     .find(|&child| doc.kind(child) == Some(NodeKind::Element))
+    ///     .expect("an item");
+    ///
+    /// let position = doc.source_position(item).expect("recorded");
+    /// assert_eq!((position.line, position.column), (1, 2));
+    /// assert_eq!(position.to_string(), "line 2, column 3");
+    ///
+    /// // Nothing is recorded unless it was asked for.
+    /// let plain = build::parse_str("<list/>")?;
+    /// let list = plain.document_element().expect("a document element");
+    /// assert_eq!(plain.source_position(list), None);
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn source_position(&self, node: NodeId) -> Option<TextPosition> {
+        self.source_positions.get(&node).copied()
+    }
+
+    /// Records where `node` began in the text the document is parsed from.
+    pub(crate) fn record_source_position(&mut self, node: NodeId, position: TextPosition) {
+        self.source_positions.insert(node, position);
     }
 
     // ---------------------------------------------------------------- storage

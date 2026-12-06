@@ -59,6 +59,59 @@ fn code_of(expression: &str) -> Option<XPathErrorCode> {
     }
 }
 
+/// The value of `expression` compiled at `version`, with `document` in focus, as a string; an
+/// error — at compile time or at run time — is rendered as `error: …` so that a table of rows
+/// can name every row that went wrong.
+fn value_at(version: XPathVersion, expression: &str, document: &str) -> String {
+    let outcome = Tree::parse_str(document)
+        .map_err(XPathError::from)
+        .and_then(|tree| {
+            let compiled = XPath::compile(expression, version, StaticContext::new())?;
+            let context = compiled.context_with(tree.root());
+            compiled.evaluate_value_in(&context)
+        });
+    match outcome {
+        Ok(value) => value.to_string(),
+        Err(error) => format!("error: {error}"),
+    }
+}
+
+/// The code `expression` raises when compiled at `version` and evaluated with `document` in
+/// focus, whether at compile time or at run time.
+fn code_at(version: XPathVersion, expression: &str, document: &str) -> Option<XPathErrorCode> {
+    let tree = Tree::parse_str(document).expect("the document parses");
+    match XPath::compile(expression, version, StaticContext::new()) {
+        Err(error) => error.code(),
+        Ok(compiled) => {
+            let context = compiled.context_with(tree.root());
+            compiled.evaluate_value_in(&context).err()?.code()
+        }
+    }
+}
+
+/// Asserts that every `(expression, expected)` row holds at `version` over `document`, naming
+/// *all* the rows that do not rather than stopping at the first.
+fn assert_rows(version: XPathVersion, document: &str, rows: &[(&str, &str)]) {
+    let mismatches: Vec<String> = rows
+        .iter()
+        .filter_map(|(expression, expected)| {
+            let actual = value_at(version, expression, document);
+            (actual != *expected).then(|| {
+                format!(
+                    "{version:?} `{expression}` over `{document}`: expected `{expected}`, \
+                     got `{actual}`"
+                )
+            })
+        })
+        .collect();
+    assert!(
+        mismatches.is_empty(),
+        "{} row(s) differ:\n{}",
+        mismatches.len(),
+        mismatches.join("\n")
+    );
+}
+
 // --- path expressions ------------------------------------------------------------------------
 
 /// `XPTY0019` is the code for an operand of `/` that is not a sequence of nodes, whether the
@@ -135,6 +188,126 @@ fn a_processing_instruction_target_must_be_an_ncname() {
     assert_eq!(
         code_in("a/processing-instruction('prefix:b')", document),
         Some(XPathErrorCode::Xpty0004)
+    );
+}
+
+/// Regression test for cool-japan/oxixml#4. [XPath 1.0 §2.3](https://www.w3.org/TR/xpath-10/#NT-NodeTest)
+/// lets `processing-instruction()` take *a* `Literal` and selects the processing instructions
+/// "that [have] a name equal to the value of the Literal". A literal that is not an `NCName` is
+/// still a `Literal`; it matches nothing, but it is not an error.
+#[test]
+fn issue_4_a_non_ncname_processing_instruction_literal_compiles_in_xpath_10() {
+    // The reporter's expression on the reporter's document.
+    let tree = Tree::parse_str("<a/>").expect("the document parses");
+    let compiled = XPath::compile(
+        "/a/processing-instruction('se:choice')",
+        XPathVersion::XPath10,
+        StaticContext::new(),
+    )
+    .expect("a Literal that is not an NCName still compiles in XPath 1.0");
+    let selected = compiled
+        .evaluate_to_nodes(tree.root())
+        .expect("the expression evaluates");
+    assert!(
+        selected.is_empty(),
+        "`se:choice` names no processing instruction"
+    );
+
+    // Whatever else the literal looks like, it is just a literal.
+    let document = "<a><?foo bar?></a>";
+    assert_rows(
+        XPathVersion::XPath10,
+        document,
+        &[
+            ("count(/a/processing-instruction('se:choice'))", "0"),
+            ("count(/a/processing-instruction(\"se:choice\"))", "0"),
+            ("count(/a/processing-instruction('foo bar'))", "0"),
+            ("count(/a/processing-instruction('1abc'))", "0"),
+            ("count(/a/processing-instruction('-foo'))", "0"),
+            ("count(/a/processing-instruction(''))", "0"),
+            ("count(/a/processing-instruction(' '))", "0"),
+            // The NCName form of the same test still selects, whichever way it is quoted.
+            ("count(/a/processing-instruction('foo'))", "1"),
+            ("count(/a/processing-instruction(\"foo\"))", "1"),
+            ("count(/a/processing-instruction())", "1"),
+        ],
+    );
+}
+
+/// XPath 1.0 §2.3 compares the target with the literal *as written*: nothing is stripped from
+/// either end, so `' foo '` names no processing instruction. XPath 2.0 and later compare it with
+/// `fn:normalize-space(N)` (XPath 3.1 §2.5.5.2), so the same expression selects the `foo`
+/// instruction there — the other half of cool-japan/oxixml#4: the two versions deliberately
+/// disagree about what the literal means.
+#[test]
+fn issue_4_the_processing_instruction_literal_is_compared_verbatim_in_xpath_10_only() {
+    let document = "<a><?foo bar?></a>";
+    let padded = "count(/a/processing-instruction(' foo '))";
+    assert_eq!(value_at(XPathVersion::XPath10, padded, document), "0");
+    for version in [
+        XPathVersion::XPath20,
+        XPathVersion::XPath30,
+        XPathVersion::XPath31,
+    ] {
+        assert_eq!(value_at(version, padded, document), "1", "{version:?}");
+    }
+}
+
+/// XPath 2.0 and later keep requiring an `NCName` (after the whitespace is stripped), and the
+/// error is the type error `XPTY0004` — cool-japan/oxixml#4 must not loosen it.
+#[test]
+fn issue_4_xpath_20_and_later_still_require_an_ncname_literal() {
+    let document = "<a><?foo bar?></a>";
+    for version in [
+        XPathVersion::XPath20,
+        XPathVersion::XPath30,
+        XPathVersion::XPath31,
+    ] {
+        for expression in [
+            "/a/processing-instruction('se:choice')",
+            "/a/processing-instruction(\"se:choice\")",
+            "/a/processing-instruction('1abc')",
+            "/a/processing-instruction('foo bar')",
+            "/a/processing-instruction('')",
+        ] {
+            assert_eq!(
+                code_at(version, expression, document),
+                Some(XPathErrorCode::Xpty0004),
+                "{version:?} {expression}"
+            );
+        }
+    }
+}
+
+/// `fn:normalize-space`, which XPath 3.1 §2.5.5.2 applies to the literal, strips XML whitespace
+/// only — #x20, #x9, #xD and #xA. A no-break space, an ideographic space or any other character
+/// Unicode calls a space is part of the target, which is then not an `NCName`: the test is
+/// `XPTY0004`. Spaces, tabs and line ends around an `NCName` are stripped, and it still selects.
+#[test]
+fn a_processing_instruction_literal_is_stripped_of_xml_whitespace_only() {
+    let document = "<a><?foo?></a>";
+    for literal in [
+        "\u{A0}foo",
+        "foo\u{A0}",
+        "\u{3000}foo",
+        "\u{2003}foo",
+        "\u{85}foo",
+    ] {
+        let expression = format!("/a/processing-instruction('{literal}')");
+        assert_eq!(
+            code_at(XPathVersion::XPath31, &expression, document),
+            Some(XPathErrorCode::Xpty0004),
+            "{expression:?}"
+        );
+    }
+    assert_rows(
+        XPathVersion::XPath31,
+        document,
+        &[
+            ("count(/a/processing-instruction(' foo '))", "1"),
+            ("count(/a/processing-instruction('\tfoo\n'))", "1"),
+            ("count(/a/processing-instruction('\r\n foo \t'))", "1"),
+        ],
     );
 }
 
@@ -278,6 +451,228 @@ fn a_general_comparison_reports_an_incomparable_pair() {
     );
     // A satisfying pair reached first still short-circuits.
     assert_eq!(value_in("(1, 'a') = (1, 2)", "<x/>"), "true");
+}
+
+/// Regression test for cool-japan/oxixml#2: an *empty* node-set satisfies no comparison with a
+/// string, a number or another node-set, `!=` included — [XPath 1.0
+/// §3.4](https://www.w3.org/TR/xpath-10/#booleans) makes the comparison true only if *some node*
+/// of the set satisfies it, and an empty set has none. S1000D BREX rules written `@attr != "…"`
+/// fired on every element that lacked the attribute. The three rows are the reporter's table, and
+/// XPath 3.1 agrees with all of them.
+#[test]
+fn issue_2_not_equal_against_an_empty_node_set_is_false() {
+    let rows = [
+        ("boolean(/a/@x != 'y')", "false"),
+        ("boolean(/a/@x = 'y')", "false"),
+        ("boolean(/a/@x != /a/@z)", "false"),
+    ];
+    assert_rows(XPathVersion::XPath10, "<a/>", &rows);
+    assert_rows(XPathVersion::XPath31, "<a/>", &rows);
+}
+
+/// The same rule for every operator and every operand a node-set can meet: with an empty
+/// node-set on either side no pair exists, so the answer is false — including the cases where
+/// converting the empty set to a string (`""`) or a number (`NaN`) would have made `=` or `!=`
+/// true.
+#[test]
+fn issue_2_an_empty_node_set_satisfies_no_comparison_with_a_scalar_or_a_node_set() {
+    let mut rows: Vec<(String, &str)> = Vec::new();
+    // `/a/@x` and `/a/@z` are empty; `/a` is a one-node set.
+    for operand in ["'y'", "''", "'0'", "0", "1", "/a/@z", "/a"] {
+        for operator in ["=", "!=", "<", "<=", ">", ">="] {
+            rows.push((format!("boolean(/a/@x {operator} {operand})"), "false"));
+            rows.push((format!("boolean({operand} {operator} /a/@x)"), "false"));
+        }
+    }
+    let rows: Vec<(&str, &str)> = rows
+        .iter()
+        .map(|(expression, expected)| (expression.as_str(), *expected))
+        .collect();
+    assert_rows(XPathVersion::XPath10, "<a/>", &rows);
+}
+
+/// A node-set compared with a *boolean* is not existential: [XPath 1.0
+/// §3.4](https://www.w3.org/TR/xpath-10/#booleans) converts the node-set with `boolean()` and
+/// compares the two booleans — as numbers for `<`, `<=`, `>`, `>=` — for all six operators.
+/// An empty node-set is therefore `false()`, which is why `= false()` is *true* where `= 'y'` is
+/// false. XPath 3.1 has only the existential rule, so there the same rows are all false.
+#[test]
+fn issue_2_an_empty_node_set_against_a_boolean_compares_the_two_booleans() {
+    let document = "<a/>";
+    assert_rows(
+        XPathVersion::XPath10,
+        document,
+        &[
+            ("boolean(/a/@x = false())", "true"),
+            ("boolean(/a/@x != true())", "true"),
+            ("boolean(/a/@x = true())", "false"),
+            ("boolean(/a/@x != false())", "false"),
+            ("boolean(/a/@x < true())", "true"),
+            ("boolean(/a/@x < false())", "false"),
+            ("boolean(/a/@x <= true())", "true"),
+            ("boolean(/a/@x <= false())", "true"),
+            ("boolean(/a/@x > true())", "false"),
+            ("boolean(/a/@x > false())", "false"),
+            ("boolean(/a/@x >= true())", "false"),
+            ("boolean(/a/@x >= false())", "true"),
+            // The operands swap sides, and so must the order the booleans are compared in.
+            ("boolean(false() = /a/@x)", "true"),
+            ("boolean(true() != /a/@x)", "true"),
+            ("boolean(true() = /a/@x)", "false"),
+            ("boolean(true() > /a/@x)", "true"),
+            ("boolean(true() < /a/@x)", "false"),
+            ("boolean(true() >= /a/@x)", "true"),
+            ("boolean(true() <= /a/@x)", "false"),
+            ("boolean(false() > /a/@x)", "false"),
+            ("boolean(false() < /a/@x)", "false"),
+            ("boolean(false() >= /a/@x)", "true"),
+            ("boolean(false() <= /a/@x)", "true"),
+        ],
+    );
+    assert_rows(
+        XPathVersion::XPath31,
+        document,
+        &[
+            ("boolean(/a/@x = false())", "false"),
+            ("boolean(/a/@x != true())", "false"),
+        ],
+    );
+}
+
+/// With a non-empty node-set the boolean rule looks at *whether there is a node*, not at what the
+/// nodes say: `@x` is `true()` for `x="0"` and for `x=""` alike, and `@x > true()` is `true() >
+/// true()`, which is false however large `@x` is as a number.
+#[test]
+fn issue_2_a_node_set_against_a_boolean_compares_booleans_whatever_the_nodes_hold() {
+    for document in [r#"<a x="5"/>"#, r#"<a x="0"/>"#, r#"<a x=""/>"#] {
+        assert_rows(
+            XPathVersion::XPath10,
+            document,
+            &[
+                ("boolean(/a/@x = true())", "true"),
+                ("boolean(/a/@x != true())", "false"),
+                ("boolean(/a/@x = false())", "false"),
+                ("boolean(/a/@x != false())", "true"),
+                ("boolean(/a/@x < true())", "false"),
+                ("boolean(/a/@x <= true())", "true"),
+                ("boolean(/a/@x > true())", "false"),
+                ("boolean(/a/@x >= true())", "true"),
+                ("boolean(/a/@x < false())", "false"),
+                ("boolean(/a/@x <= false())", "false"),
+                ("boolean(/a/@x > false())", "true"),
+                ("boolean(/a/@x >= false())", "true"),
+                ("boolean(true() > /a/@x)", "false"),
+                ("boolean(true() >= /a/@x)", "true"),
+                ("boolean(false() < /a/@x)", "true"),
+                ("boolean(false() <= /a/@x)", "true"),
+                ("boolean(false() > /a/@x)", "false"),
+            ],
+        );
+    }
+}
+
+/// The controls: a node-set that is *not* empty is compared as before, existentially, and the
+/// answers agree between XPath 1.0 and XPath 3.1.
+#[test]
+fn issue_2_a_non_empty_node_set_is_still_compared_existentially() {
+    let rows = [
+        ("boolean(/a/@x != 'y')", "true"),
+        ("boolean(/a/@x = '1')", "true"),
+        ("boolean(/a/@x = 1)", "true"),
+        ("boolean(/a/@x != '1')", "false"),
+        ("boolean(/a/@x != 1)", "false"),
+        ("boolean(/a/@x = 'y')", "false"),
+        ("boolean(/a/@x < 2)", "true"),
+        ("boolean(/a/@x > 2)", "false"),
+        ("boolean(/a/@x = /a/@x)", "true"),
+        ("boolean(/a/@x != /a/@x)", "false"),
+    ];
+    assert_rows(XPathVersion::XPath10, r#"<a x="1"/>"#, &rows);
+    assert_rows(XPathVersion::XPath31, r#"<a x="1"/>"#, &rows);
+
+    // Several nodes: one satisfying pair is enough, so `=` and `!=` can both hold.
+    let several = "<a><b>1</b><b>2</b></a>";
+    assert_rows(
+        XPathVersion::XPath10,
+        several,
+        &[
+            ("boolean(/a/b = 1)", "true"),
+            ("boolean(/a/b != 1)", "true"),
+            ("boolean(/a/b = 3)", "false"),
+            ("boolean(/a/b != 3)", "true"),
+            ("boolean(/a/b > 1)", "true"),
+            ("boolean(/a/b < 1)", "false"),
+            ("boolean(/a/b = /a/b)", "true"),
+            ("boolean(/a/b != /a/b)", "true"),
+            ("boolean(/a/b = /a/c)", "false"),
+            ("boolean(/a/b != /a/c)", "false"),
+            ("boolean(/a/c != /a/b)", "false"),
+            ("boolean(/a/b = '2')", "true"),
+            ("boolean(/a/b != '2')", "true"),
+        ],
+    );
+}
+
+/// The functions that answer "nothing" with the zero-length *string* rather than with an empty
+/// node-set keep comparing as that string: the empty value that makes `!=` false is the empty
+/// node-set only, and these never return it.
+#[test]
+fn issue_2_functions_that_answer_a_string_still_compare_as_one() {
+    assert_rows(
+        XPathVersion::XPath10,
+        "<a/>",
+        &[
+            ("boolean(name(/nope) = '')", "true"),
+            ("boolean(local-name(/nope) = '')", "true"),
+            ("boolean(namespace-uri(/nope) = '')", "true"),
+            ("boolean(name() = '')", "true"),
+            ("boolean(string(/nope) = '')", "true"),
+            ("boolean(string(/nope) != 'x')", "true"),
+            ("boolean(normalize-space(/nope) = '')", "true"),
+            ("boolean(substring-before('abc', 'z') = '')", "true"),
+            ("boolean(substring-after('abc', 'z') = '')", "true"),
+            ("boolean(concat(/nope, '') = '')", "true"),
+            ("boolean(translate(/nope, 'a', 'b') = '')", "true"),
+            ("boolean(substring(/nope, 1) = '')", "true"),
+        ],
+    );
+}
+
+/// An empty node-set that arrives through a variable is classified like one that a path
+/// produced: the engine cannot tell where an empty value came from, and XPath 1.0 has no other
+/// empty value. A host that means the empty *string* binds `''` — see
+/// `DynamicContext::with_variable`.
+#[test]
+fn issue_2_an_empty_node_set_bound_to_a_variable_behaves_like_a_path_that_selects_nothing() {
+    use oxixml_xpath::XpathValue;
+
+    let tree = Tree::parse_str("<a/>").expect("the document parses");
+    let rows = [
+        ("boolean($v != 'y')", "false"),
+        ("boolean($v = 'y')", "false"),
+        ("boolean($v = '')", "false"),
+        ("boolean($v != 0)", "false"),
+        ("boolean($v != $v)", "false"),
+        ("boolean($v = false())", "true"),
+        ("boolean($v != true())", "true"),
+        ("boolean($v < true())", "true"),
+    ];
+    for (expression, expected) in rows {
+        let compiled = XPath::compile(
+            expression,
+            XPathVersion::XPath10,
+            StaticContext::new().with_variable("v"),
+        )
+        .expect("the expression compiles");
+        let context = compiled
+            .context_with(tree.root())
+            .with_variable("v", XpathValue::empty());
+        let actual = compiled
+            .evaluate_value_in(&context)
+            .expect("the expression evaluates")
+            .to_string();
+        assert_eq!(actual, expected, "{expression}");
+    }
 }
 
 // --- the supported year range ------------------------------------------------------------

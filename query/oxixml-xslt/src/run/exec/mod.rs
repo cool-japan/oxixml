@@ -225,7 +225,13 @@ impl Transformer {
     /// The value a `select` attribute or a sequence constructor produces.
     ///
     /// Without an `as` attribute the constructor builds a *tree*, which is what XSLT 1.0 calls
-    /// a result tree fragment; with one it builds a sequence.
+    /// a result tree fragment; with one it builds a sequence. With neither a `select` attribute
+    /// nor content there is nothing to build a tree from:
+    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#variable-values) makes the value a
+    /// zero-length string — as XSLT 1.0 §11.2 already did — or, when there is an `as`
+    /// attribute, the empty sequence. That is what an empty `xsl:variable` binds, and what an
+    /// unsupplied `xsl:param` takes as its implicit default
+    /// ([§9.2.2](https://www.w3.org/TR/xslt-30/#default-values-of-parameters)).
     ///
     /// `base` is the static base URI of the binding element, which the tree the constructor
     /// builds takes as its own — [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees).
@@ -244,6 +250,9 @@ impl Transformer {
         match select {
             Some(select) => self.evaluate(select, context),
             None if content.is_empty() && typed => Ok(XpathValue::from(Sequence::empty())),
+            None if content.is_empty() => {
+                Ok(XpathValue::from(oxixml_infoset::AtomicValue::string("")))
+            }
             None if typed => {
                 let (_, sequence) = self.run_to_sequence(content, base, context)?;
                 Ok(XpathValue::from(sequence))

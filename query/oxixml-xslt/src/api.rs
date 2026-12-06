@@ -6,6 +6,7 @@ use crate::output::OutputProperties;
 use crate::resolve::Resolver;
 use crate::run::{Context, Emitter, Transformer, with_runtime};
 use crate::tree::ResultTree;
+use oxixml_fn::FunctionRegistry;
 use oxixml_infoset::{ExpandedName, Item, NodeRef, ParseOptions, Sequence, Tree, XdmNode};
 use oxixml_xpath::XpathValue;
 use oxixml_xsd::TimezoneOffset;
@@ -30,6 +31,7 @@ pub struct StaticOptions {
     base_uri: Option<String>,
     backwards_compatibility: Option<bool>,
     static_parameters: Vec<(ExpandedName, XpathValue)>,
+    functions: Option<Arc<FunctionRegistry>>,
 }
 
 impl StaticOptions {
@@ -165,6 +167,116 @@ impl StaticOptions {
             .iter()
             .map(|(name, value)| (name, value))
     }
+
+    /// Makes the host's own functions — *extension functions* — callable from the stylesheet.
+    ///
+    /// [XSLT 3.0 §24.1](https://www.w3.org/TR/xslt-30/#extension-functions) lets a processor add
+    /// functions to the static context of a stylesheet's expressions. Every function of
+    /// `functions` whose name is in an extension namespace can be called from every XPath
+    /// expression of every module: `select` and `test` attributes, attribute and text value
+    /// templates, the predicates of match patterns, keys, sort and grouping keys, and the
+    /// bodies of `xsl:function`s. So can the *static expressions* of `[xsl:]use-when`, shadow
+    /// attributes and static variables, whose static context
+    /// [§9.7](https://www.w3.org/TR/xslt-30/#static-expression) gives "the set of extension
+    /// functions that are present in the static context of every XPath expression".
+    /// `function-available()`, in its one- and two-argument forms alike, reports them.
+    ///
+    /// An extension function's name "always has a non-null namespace URI, which must not be the
+    /// URI of a reserved namespace" (§24.1) — the
+    /// [reserved namespaces](https://www.w3.org/TR/xslt-30/#reserved-namespaces) being the XSLT
+    /// namespace, `fn:`, `math:`, `map:`, `array:`, `xs:`, `xsi:`, `err:` and `xml:` — so a
+    /// function registered in no namespace or in a reserved one is ignored, and no function of
+    /// the standard library can be replaced.
+    ///
+    /// A function receives its arguments as the stylesheet evaluated them, one sequence per
+    /// argument, with no conversion: a node stays the node itself, and a node it returns is one
+    /// a path can carry on from. Its [`FnContext`](oxixml_fn::FnContext) carries the static base
+    /// URI and the default collation of the call site, and the transformation's implicit
+    /// timezone; the context item at the call site — the node a template is processing, or the
+    /// one a predicate is testing — is read with [`oxixml_xpath::calling_focus`]. An error the
+    /// function returns is raised as a dynamic error under the function's own error code, so
+    /// `xsl:try` and `xsl:catch` can tell one failure from another.
+    ///
+    /// A call binds to an XPath or XSLT built-in first, then to the stylesheet's own
+    /// `xsl:function` of the same name and arity — unless that declaration says
+    /// `override-extension-function="no"` (or `override="no"`, its XSLT 2.0 spelling), for which
+    /// [§10.3.4](https://www.w3.org/TR/xslt-30/#function-visibility-and-overriding) has "the
+    /// other function is used in preference" — and then to the host's function. A registered
+    /// function is called, never deferred, in an expression processed with XSLT 1.0 behavior as
+    /// well: only a call to an extension function nothing implements is bound to the error
+    /// `XTDE1425`.
+    ///
+    /// In an expression processed with XSLT 1.0 behavior, the function's result is read as
+    /// XPath 1.0 reads values, and XPath 1.0 has no empty sequence: an empty sequence the function
+    /// returns is the empty node-set, so `app:empty() = ''` is false for an `app:empty` that
+    /// returns one, and a function that means the empty *string* returns a zero-length string
+    /// instead.
+    ///
+    /// Calling this again replaces the functions supplied before. A stylesheet that
+    /// `fn:transform` compiles while this one runs does not see them.
+    ///
+    /// # Examples
+    ///
+    /// A look-up table published as `app:lookup`, called from a stylesheet that guards the call
+    /// with `function-available()` so that it runs whether or not the host supplies it:
+    ///
+    /// ```
+    /// use oxixml_infoset::{AtomicValue, Sequence, Tree};
+    /// use oxixml_xslt::{FunctionRegistry, StaticOptions, Stylesheet};
+    ///
+    /// let mut functions = FunctionRegistry::new();
+    /// functions.add("urn:app", "lookup", 1, |_context, arguments| {
+    ///     let code = match arguments.first().and_then(Sequence::first) {
+    ///         Some(item) => item.string_value()?,
+    ///         None => String::new(),
+    ///     };
+    ///     let label = match code.as_str() {
+    ///         "kg" => "kilogram",
+    ///         "m" => "metre",
+    ///         _ => "unknown",
+    ///     };
+    ///     Ok(Sequence::from(AtomicValue::string(label)))
+    /// });
+    ///
+    /// let stylesheet = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+    ///                                      xmlns:app="urn:app" exclude-result-prefixes="app">
+    ///     <xsl:output omit-xml-declaration="yes"/>
+    ///     <xsl:template match="unit">
+    ///       <unit code="{@code}">
+    ///         <xsl:value-of select="app:lookup(@code)" use-when="function-available('app:lookup', 1)"/>
+    ///         <xsl:text use-when="not(function-available('app:lookup', 1))">?</xsl:text>
+    ///       </unit>
+    ///     </xsl:template>
+    ///     <xsl:template match="/units"><out><xsl:apply-templates/></out></xsl:template>
+    ///   </xsl:stylesheet>"#;
+    /// let source = Tree::parse_str(r#"<units><unit code="kg"/><unit code="m"/></units>"#)?;
+    ///
+    /// let with_lookup =
+    ///     Stylesheet::compile_str_with(stylesheet, StaticOptions::new().with_functions(functions))?;
+    /// assert_eq!(
+    ///     with_lookup.transform_to_string(&source.root())?,
+    ///     r#"<out><unit code="kg">kilogram</unit><unit code="m">metre</unit></out>"#
+    /// );
+    ///
+    /// // Without the function the guarded call is not compiled at all.
+    /// let without = Stylesheet::compile_str(stylesheet)?;
+    /// assert_eq!(
+    ///     without.transform_to_string(&source.root())?,
+    ///     r#"<out><unit code="kg">?</unit><unit code="m">?</unit></out>"#
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_functions(mut self, functions: FunctionRegistry) -> Self {
+        self.functions = Some(Arc::new(functions));
+        self
+    }
+
+    /// The extension functions [`StaticOptions::with_functions`] supplied, if any.
+    #[must_use]
+    pub fn functions(&self) -> Option<&FunctionRegistry> {
+        self.functions.as_deref()
+    }
 }
 
 /// The compiler.
@@ -232,6 +344,7 @@ impl Stylesheet {
             .or_else(|| root.base_uri());
         let mut compiler = Compiler::new(options.resolver.clone());
         compiler.backwards_compatibility = options.backwards_compatibility();
+        compiler.host_functions = options.functions.clone();
         compiler.static_parameters = options
             .static_parameters
             .iter()

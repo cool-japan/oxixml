@@ -1064,7 +1064,7 @@ impl<'a> Parser<'a> {
                     XPathError::syntax(arity_offset, format!("`{text}` is not a valid arity"))
                 }
             })?;
-            self.check_function_exists(&name, arity, offset)?;
+            self.check_function_exists(&name, arity, offset, false)?;
             return Ok(Expr::NamedFunctionRef { name, arity });
         }
         if self.peek() == Some(&Token::LeftParen) {
@@ -1083,7 +1083,8 @@ impl<'a> Parser<'a> {
         arguments: Vec<Option<Expr>>,
         offset: usize,
     ) -> XPathResult<Expr> {
-        self.check_function_exists(&name, arguments.len(), offset)?;
+        let complete = arguments.iter().all(Option::is_some);
+        self.check_function_exists(&name, arguments.len(), offset, complete)?;
         if arguments.iter().any(Option::is_none) {
             self.require_version(XPathVersion::XPath30, "a partial function application")?;
             return Ok(Expr::PartialCall { name, arguments });
@@ -1301,13 +1302,26 @@ impl<'a> Parser<'a> {
             .map_err(|error| XPathError::syntax(offset, error.message().to_owned()))
     }
 
+    /// `XPST0017` unless `name#arity` is in scope — or, for a complete static call (`deferrable`),
+    /// unless the host binds the call to an [`crate::UnknownFunctionFallback`], whose error is
+    /// then raised only if the call is evaluated. A named function reference or a partial
+    /// application denotes the function item itself, so for those the function has to exist now.
     fn check_function_exists(
         &self,
         name: &ExpandedName,
         arity: usize,
         offset: usize,
+        deferrable: bool,
     ) -> XPathResult<()> {
         if crate::builtins::is_known(self.context, name, arity, self.version) {
+            return Ok(());
+        }
+        if deferrable
+            && self
+                .context
+                .unknown_function_fallback(name, arity)
+                .is_some()
+        {
             return Ok(());
         }
         Err(XPathError::new(

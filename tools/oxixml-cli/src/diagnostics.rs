@@ -48,8 +48,8 @@ pub struct Diagnostic {
 
 impl Diagnostic {
     /// Builds an error-severity diagnostic with no known position and no code — the common case
-    /// for engines (RELAX NG, DTD, Schematron) that report a message and, at best, a node path
-    /// rather than a line and column.
+    /// for engines (DTD, Schematron) that report a message and, at best, a node path rather than
+    /// a line and column. Attach a position with [`Diagnostic::at`] when the engine knows one.
     #[must_use]
     pub fn error(path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {

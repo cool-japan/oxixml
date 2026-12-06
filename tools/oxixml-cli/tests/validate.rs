@@ -109,6 +109,54 @@ fn rnc_happy_path_and_validation_failure() {
     assert!(stdout.contains("error"));
 }
 
+// Regression test for cool-japan/oxixml#8: RELAX NG diagnostics name the line and column of the
+// node where validation failed, for both schema syntaxes.
+#[test]
+fn issue_8_relaxng_diagnostics_carry_line_and_column() {
+    let rng = TempFile::new("validate-rng-position", "rng", RNG_FIXTURE);
+    let rnc = TempFile::new("validate-rnc-position", "rnc", RNC_FIXTURE);
+    let invalid = TempFile::new(
+        "validate-relaxng-position-invalid",
+        "xml",
+        "<?xml version=\"1.0\"?>\n<root>\n  <child/>\n</root>\n",
+    );
+    for (flag, schema) in [("--rng", &rng), ("--rnc", &rnc)] {
+        let (status, stdout, stderr) =
+            run_no_stdin(&["validate", flag, schema.path(), invalid.path()]);
+        assert_eq!(status, 3, "{flag}: {stderr}");
+        let expected = format!(
+            "{}:3:3: error: element `child` is not allowed here",
+            invalid.path()
+        );
+        assert!(stdout.contains(&expected), "{flag}: {stdout}");
+    }
+}
+
+// Regression test for cool-japan/oxixml#8: an error in a RELAX NG schema written in the XML
+// syntax names the line and column of the schema element it was found at, whether the schema
+// is read from a file or from standard input.
+#[test]
+fn issue_8_relaxng_schema_errors_carry_line_and_column() {
+    let text = "<element name=\"root\" xmlns=\"http://relaxng.org/ns/structure/1.0\">\n  <txt/>\n</element>\n";
+    let schema = TempFile::new("validate-rng-schema-position", "rng", text);
+    let instance = TempFile::new("validate-rng-schema-position-instance", "xml", "<root/>");
+    let expected = "schema error: line 2, column 3: [RELAX NG \u{a7}3] `txt` is not a pattern";
+
+    let (status, stdout, stderr) =
+        run_no_stdin(&["validate", "--rng", schema.path(), instance.path()]);
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains(expected), "{stderr}");
+
+    let (status, stdout, stderr) = run(
+        &["validate", "--rng", "-", instance.path()],
+        text.as_bytes(),
+    );
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains(expected), "{stderr}");
+}
+
 #[test]
 fn schematron_happy_path_and_validation_failure() {
     let schema = TempFile::new("validate-sch", "sch", SCHEMATRON_FIXTURE);

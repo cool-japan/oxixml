@@ -3,9 +3,11 @@
 //! the validator only ever walks already-compiled [`oxixml_xpath::CompiledXPath`]s.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use oxixml_xpath::{CompiledXPath, StaticContext, XPath, XPathVersion};
 
+use crate::current;
 use crate::error::{SchematronError, SchematronResult};
 use crate::model::{
     CheckDecl, CheckKind, LetDecl, MessagePart, PatternDecl, RawSchema, RuleDecl, RuleItem,
@@ -75,6 +77,10 @@ impl Schematron {
 /// `"xslt3"` select the corresponding XDM-sequence semantics of XPath 2.0 and XPath 3.0/3.1.
 /// Executing an embedded XSLT sequence constructor — as opposed to compiling its query-binding
 /// expressions as XPath — is out of scope for this crate; see the crate documentation.
+///
+/// The `xslt` bindings (and the default, which is `xslt`) also put XSLT's `current()` function
+/// in scope, which the XPath-only bindings (`xpath`, `xpath2`, `xpath3`, `xpath31` and their
+/// variant spellings) do not; see the crate documentation.
 #[must_use]
 pub fn query_binding_version(binding: Option<&str>) -> XPathVersion {
     match binding.map(str::trim) {
@@ -85,9 +91,24 @@ pub fn query_binding_version(binding: Option<&str>) -> XPathVersion {
     }
 }
 
+/// Whether `binding` puts XSLT's `current()` in scope.
+///
+/// Every binding does but the XPath-only ones. The ISO default, used when `queryBinding` is
+/// absent, is `xslt`, and a value this crate does not recognise is read as that default — the
+/// same fallback [`query_binding_version`] applies — so the question is asked of the XPath-only
+/// spellings, which are the ones that must stay without it. The decision is made on the binding
+/// name rather than on the [`XPathVersion`] it maps to, because the two do not line up:
+/// `xslt2` and `xpath2` are both XPath 2.0.
+fn binding_offers_current(binding: Option<&str>) -> bool {
+    !matches!(
+        binding.map(str::trim),
+        Some("xpath" | "xpath2" | "xpath20" | "xpath3" | "xpath30" | "xpath31" | "xpath3.1")
+    )
+}
+
 /// A compiled `sch:let`, `sch:param`-substituted or not: a name paired with the compiled
 /// expression its value comes from.
-type CompiledLet = (String, CompiledXPath);
+pub(crate) type CompiledLet = (String, CompiledXPath);
 
 /// A registry of rule declarations by id, used to resolve `sch:extends`. Borrowed from the
 /// original, pre-`is-a` [`RawSchema::patterns`] so that `extends` can reach rules inside
@@ -112,7 +133,7 @@ pub(crate) struct CompiledDiagnostic {
 }
 
 /// A compiled `sch:assert` or `sch:report`, with `sch:extends`, role/flag inheritance and its
-/// visible `let` bindings all already resolved.
+/// visible rule-level `let` bindings all already resolved.
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledCheck {
     pub(crate) kind: CheckKind,
@@ -124,8 +145,14 @@ pub(crate) struct CompiledCheck {
     pub(crate) test: CompiledXPath,
     pub(crate) diagnostics: Vec<String>,
     pub(crate) message: Vec<CompiledMessagePart>,
-    /// Every `let` visible at this check's position: schema, phase, pattern and rule bindings,
-    /// in the order they must be bound so that later ones shadow earlier ones of the same name.
+    /// Every rule-level `let` visible at this check's position — the rule's own, and those
+    /// spliced in by `sch:extends` — in the order they must be bound so that later ones shadow
+    /// earlier ones of the same name.
+    ///
+    /// These are the only `let`s evaluated per rule firing, with the rule's context node in
+    /// focus. The schema's, the phase's and the pattern's are evaluated once per validated
+    /// document instead ([`Compiled::globals`], [`CompiledPattern::lets`]), and bound before
+    /// these.
     pub(crate) lets: Vec<CompiledLet>,
 }
 
@@ -147,6 +174,15 @@ pub(crate) struct CompiledRule {
 pub(crate) struct CompiledPattern {
     pub(crate) id: Option<String>,
     pub(crate) title: Option<String>,
+    /// The pattern's own `sch:let` declarations, in declaration order.
+    ///
+    /// Like the schema's and the phase's, a pattern's `let`s are evaluated **once per validated
+    /// document, with the document node as the context item** — not once per rule firing with
+    /// the firing rule's context node, which is what only a `let` *inside a rule* gets
+    /// ([ISO/IEC 19757-3 §5.4.5](https://www.iso.org/standard/55982.html)). They are in scope
+    /// for the rules of this pattern, and may refer to the schema's and the active phase's
+    /// `let`s and to the pattern's earlier ones.
+    pub(crate) lets: Vec<CompiledLet>,
     pub(crate) rules: Vec<CompiledRule>,
 }
 
@@ -162,13 +198,21 @@ pub struct Compiled {
     pub(crate) diagnostics: HashMap<String, CompiledDiagnostic>,
     /// The schema-level and phase-level `sch:let` declarations, in that order.
     ///
-    /// [ISO/IEC 19757-3 §5.4.5](https://www.iso.org/standard/55982.html) makes these *global*
-    /// XSLT variables, so — unlike a pattern's or a rule's `let` — they are evaluated once per
-    /// validation run, with the document root as the context node, and every rule firing then
-    /// sees the same value. They are therefore kept out of [`CompiledRule::checks`] and bound by
-    /// [`Compiled::validate_tree`] instead.
+    /// [ISO/IEC 19757-3 §5.4.5](https://www.iso.org/standard/55982.html) makes every `let` that
+    /// is not inside a rule a *global* XSLT variable, so — unlike a rule's `let` — these are
+    /// evaluated once per validation run, with the document root as the context node, and every
+    /// rule firing then sees the same value. They are therefore kept out of
+    /// [`CompiledRule::checks`] and bound by [`Compiled::validate_tree`] instead. A pattern's
+    /// `let`s are the same kind of variable, scoped to the pattern: see
+    /// [`CompiledPattern::lets`].
     pub(crate) globals: Vec<CompiledLet>,
     pub(crate) patterns: Vec<CompiledPattern>,
+    /// The static context every expression but a rule `context` was compiled against — the one
+    /// whose function library holds `current()` under the `xslt` query bindings — shared by
+    /// the dynamic contexts a validation run evaluates those expressions in.
+    pub(crate) static_context: Arc<StaticContext>,
+    /// The XPath version the schema's `queryBinding` selected.
+    pub(crate) xpath_version: XPathVersion,
 }
 
 impl Compiled {
@@ -197,7 +241,8 @@ impl Compiled {
 }
 
 fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled> {
-    let static_context = build_static_context(&raw);
+    let contexts = build_static_contexts(&raw);
+    let static_context = &contexts.expression;
     let version = query_binding_version(raw.query_binding.as_deref());
 
     let mut rule_registry: RuleRegistry<'_> = HashMap::new();
@@ -256,17 +301,18 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
     };
 
     // Schema- and phase-level `let`s are global variables (§5.4.5): they are *not* folded into
-    // the per-pattern/per-rule bindings, because those are evaluated with the firing rule's
-    // context node in focus and once per firing.
-    let mut globals = compile_lets(&raw.lets, &static_context, version)?;
-    globals.extend(compile_lets(&phase_lets_raw, &static_context, version)?);
+    // the per-rule bindings, because those are evaluated with the firing rule's context node in
+    // focus and once per firing. A pattern's `let`s are global in the same way, and are kept on
+    // the compiled pattern for the same reason.
+    let mut globals = compile_lets(&raw.lets, static_context, version)?;
+    globals.extend(compile_lets(&phase_lets_raw, static_context, version)?);
 
     let mut diagnostics = HashMap::new();
     for diagnostic in &raw.diagnostics {
         diagnostics.insert(
             diagnostic.id.clone(),
             CompiledDiagnostic {
-                message: compile_message(&diagnostic.message, &static_context, version)?,
+                message: compile_message(&diagnostic.message, static_context, version)?,
             },
         );
     }
@@ -276,7 +322,7 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
         patterns.push(compile_pattern(
             pattern,
             &rule_registry,
-            &static_context,
+            &contexts,
             version,
         )?);
     }
@@ -288,15 +334,37 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
         diagnostics,
         globals,
         patterns,
+        static_context: Arc::new(contexts.expression),
+        xpath_version: version,
     })
 }
 
-fn build_static_context(raw: &RawSchema) -> StaticContext {
-    let mut context = StaticContext::new().with_undeclared_variables();
+/// The two static contexts a schema's XPath expressions compile against.
+struct StaticContexts {
+    /// For `rule/@context`. A context is rewritten into a path selected from the document root
+    /// (see [`context_selecting_expression`]), so there is no node being matched for a
+    /// `current()` inside it to name: it gets the schema's namespaces over the plain XPath
+    /// function library, in which `current()` is, as in XSLT 1.0's patterns, not available.
+    pattern: StaticContext,
+    /// For every other expression — `test`, `let`, `select`, `path`, `subject`: the same, plus
+    /// `current()` under the `xslt` query bindings (see [`crate::current`]).
+    expression: StaticContext,
+}
+
+fn build_static_contexts(raw: &RawSchema) -> StaticContexts {
+    let mut pattern = StaticContext::new().with_undeclared_variables();
     for binding in &raw.namespaces {
-        context = context.with_namespace(binding.prefix.clone(), binding.uri.clone());
+        pattern = pattern.with_namespace(binding.prefix.clone(), binding.uri.clone());
     }
-    context
+    let expression = if binding_offers_current(raw.query_binding.as_deref()) {
+        current::with_current(pattern.clone())
+    } else {
+        pattern.clone()
+    };
+    StaticContexts {
+        pattern,
+        expression,
+    }
 }
 
 fn compile_lets(
@@ -350,16 +418,11 @@ fn compile_message(
 fn compile_pattern(
     pattern: &PatternDecl,
     registry: &RuleRegistry<'_>,
-    context: &StaticContext,
+    contexts: &StaticContexts,
     version: XPathVersion,
 ) -> SchematronResult<CompiledPattern> {
-    let mut pattern_lets: Vec<CompiledLet> = Vec::new();
-    for decl in &pattern.lets {
-        pattern_lets.push((
-            decl.name.clone(),
-            compile_expression(&decl.value, context, version)?,
-        ));
-    }
+    let context = &contexts.expression;
+    let pattern_lets = compile_lets(&pattern.lets, context, version)?;
 
     let mut rules = Vec::new();
     for rule in &pattern.rules {
@@ -375,11 +438,13 @@ fn compile_pattern(
                 })?;
         let context_expr = compile_expression(
             &context_selecting_expression(&context_source),
-            context,
+            &contexts.pattern,
             version,
         )?;
 
-        let mut running = pattern_lets.clone();
+        // Only the rule's own `let`s (and those `extends` splices in) are bound per firing; the
+        // pattern's are evaluated once per document, see `CompiledPattern::lets`.
+        let mut running = Vec::new();
         let mut checks = Vec::new();
         let mut chain = Vec::new();
         flatten_rule_body(
@@ -408,6 +473,7 @@ fn compile_pattern(
     Ok(CompiledPattern {
         id: pattern.id.clone(),
         title: pattern.title.clone(),
+        lets: pattern_lets,
         rules,
     })
 }
@@ -746,6 +812,37 @@ mod tests {
         assert_eq!(query_binding_version(Some("xslt")), XPathVersion::XPath10);
         assert_eq!(query_binding_version(Some("xslt2")), XPathVersion::XPath20);
         assert_eq!(query_binding_version(Some("xslt3")), XPathVersion::XPath30);
+    }
+
+    #[test]
+    fn issue_6_only_the_xpath_only_bindings_lack_current() {
+        // The default binding is `xslt`, so an absent `queryBinding` has `current()`.
+        for binding in [
+            None,
+            Some("xslt"),
+            Some("xslt1"),
+            Some("xslt2"),
+            Some("xslt3"),
+            Some(" xslt "),
+        ] {
+            assert!(
+                binding_offers_current(binding),
+                "{binding:?} is an `xslt` binding"
+            );
+        }
+        for binding in [
+            "xpath", "xpath2", "xpath20", "xpath3", "xpath30", "xpath31", "xpath3.1",
+        ] {
+            assert!(
+                !binding_offers_current(Some(binding)),
+                "{binding:?} is an XPath-only binding"
+            );
+        }
+        // `xslt2` and `xpath2` are both XPath 2.0: the version cannot tell them apart.
+        assert_eq!(
+            query_binding_version(Some("xslt2")),
+            query_binding_version(Some("xpath2"))
+        );
     }
 
     #[test]

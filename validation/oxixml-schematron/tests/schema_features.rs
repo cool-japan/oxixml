@@ -5,6 +5,7 @@ use std::collections::HashMap;
 
 use oxixml_schematron::parse::IncludeResolver;
 use oxixml_schematron::{Schematron, SchematronError};
+use oxixml_xpath::XPathErrorCode;
 
 type TestResult = Result<(), SchematronError>;
 
@@ -541,5 +542,477 @@ fn phase_level_let_is_global_too() -> TestResult {
     for result in fired {
         assert_eq!(result.message, "root=doc");
     }
+    Ok(())
+}
+
+// --- cool-japan/oxixml#6, part 1: `current()` under the `xslt` query bindings -----------------
+
+/// The XPath error code of a schema that failed to compile because of an expression, if any.
+fn compile_error_code(error: &SchematronError) -> Option<XPathErrorCode> {
+    match error {
+        SchematronError::XPath { source, .. } => source.code(),
+        _ => None,
+    }
+}
+
+/// A one-rule schema whose assert is the reporter's `current()/@k = 'v'`, under `binding`.
+fn current_schema(binding: Option<&str>) -> String {
+    let attribute = binding
+        .map(|value| format!(r#" queryBinding="{value}""#))
+        .unwrap_or_default();
+    format!(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron"{attribute}>
+             <pattern><rule context="item"><assert test="current()/@k = 'v'">m</assert></rule></pattern>
+           </schema>"#
+    )
+}
+
+#[test]
+fn issue_6_current_is_available_under_the_xslt_binding() -> TestResult {
+    // The reporter's schema, verbatim.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <pattern><rule context="item"><assert test="current()/@k = 'v'">m</assert></rule></pattern>
+           </schema>"#,
+        None,
+    )?;
+
+    assert!(
+        compiled
+            .validate(r#"<list><item k="v"/></list>"#)?
+            .is_valid()
+    );
+
+    let report = compiled.validate(r#"<list><item k="w"/></list>"#)?;
+    let failures: Vec<_> = report.failed_asserts().collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0].message, "m");
+    assert_eq!(failures[0].location, "/list[1]/item[1]");
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_is_available_without_a_query_binding() -> TestResult {
+    // ISO/IEC 19757-3: an absent `queryBinding` means `xslt`.
+    let compiled = Schematron::compile(&current_schema(None), None)?;
+    assert!(
+        compiled
+            .validate(r#"<list><item k="v"/></list>"#)?
+            .is_valid()
+    );
+    let report = compiled.validate(r#"<list><item k="w"/></list>"#)?;
+    assert_eq!(report.failed_asserts().count(), 1);
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_is_available_under_every_xslt_binding() -> TestResult {
+    for binding in ["xslt", "xslt1", "xslt2", "xslt3"] {
+        let compiled = Schematron::compile(&current_schema(Some(binding)), None)?;
+        assert!(
+            compiled
+                .validate(r#"<list><item k="v"/></list>"#)?
+                .is_valid(),
+            "queryBinding={binding}"
+        );
+        let report = compiled.validate(r#"<list><item k="w"/></list>"#)?;
+        assert_eq!(report.failed_asserts().count(), 1, "queryBinding={binding}");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_inside_a_predicate_is_the_rule_context_node() -> TestResult {
+    // Inside the predicate `.` is each candidate `item`; `current()` is still the `item` the
+    // rule fired on — which is what makes this the idiomatic duplicate-key check.
+    let schema = |binding: Option<&str>| {
+        let attribute = binding
+            .map(|value| format!(r#" queryBinding="{value}""#))
+            .unwrap_or_default();
+        format!(
+            r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron"{attribute}>
+                 <pattern>
+                   <rule context="item">
+                     <assert test="count(//item[@k = current()/@k]) = 1">duplicate key <value-of select="@k"/></assert>
+                   </rule>
+                 </pattern>
+               </schema>"#
+        )
+    };
+    for binding in [None, Some("xslt"), Some("xslt2"), Some("xslt3")] {
+        let compiled = Schematron::compile(&schema(binding), None)?;
+
+        let unique = compiled.validate(r#"<list><item k="a"/><item k="b"/></list>"#)?;
+        assert!(unique.is_valid(), "queryBinding={binding:?}");
+
+        let duplicated =
+            compiled.validate(r#"<list><item k="a"/><item k="b"/><item k="a"/></list>"#)?;
+        let failures: Vec<_> = duplicated.failed_asserts().collect();
+        assert_eq!(failures.len(), 2, "queryBinding={binding:?}");
+        assert_eq!(failures[0].location, "/list[1]/item[1]");
+        assert_eq!(failures[1].location, "/list[1]/item[3]");
+        assert_eq!(failures[0].message, "duplicate key a");
+        assert_eq!(failures[1].message, "duplicate key a");
+    }
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_is_the_rule_context_node_in_every_per_rule_expression() -> TestResult {
+    // `test`, a rule-level `let`, `subject`, `value-of`, `name/@path` and a diagnostic are all
+    // evaluated with the rule's context node as XSLT's current node.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <pattern>
+               <rule context="item">
+                 <let name="mine" value="string(current()/@k)"/>
+                 <assert test="$mine = 'ok'" subject="current()/@k" diagnostics="d1">
+                   <name path="current()"/> has k=<value-of select="current()/@k"/>
+                 </assert>
+               </rule>
+             </pattern>
+             <diagnostics>
+               <diagnostic id="d1">k is <value-of select="current()/@k"/></diagnostic>
+             </diagnostics>
+           </schema>"#,
+        None,
+    )?;
+
+    assert!(
+        compiled
+            .validate(r#"<list><item k="ok"/></list>"#)?
+            .is_valid()
+    );
+
+    let report = compiled.validate(r#"<list><item k="bad"/></list>"#)?;
+    let failure = report.failed_asserts().next().expect("one failure");
+    assert_eq!(failure.message.trim(), "item has k=bad");
+    assert_eq!(failure.location, "/list[1]/item[1]/@k");
+    assert_eq!(failure.diagnostics, vec!["k is bad".to_owned()]);
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_in_a_global_let_is_the_document_node() -> TestResult {
+    // A `let` outside a rule is evaluated on the document node, which is therefore also what
+    // `current()` is there; only a rule-level `let` sees the rule's context node.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <let name="from_schema" value="count(current()/*)"/>
+             <pattern>
+               <let name="from_pattern" value="count(current()/*)"/>
+               <rule context="item">
+                 <let name="from_rule" value="name(current())"/>
+                 <report test="true()">schema=<value-of select="$from_schema"/> pattern=<value-of select="$from_pattern"/> rule=<value-of select="$from_rule"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/></list>")?;
+    let fired = report.successful_reports().next().expect("one report");
+    assert_eq!(fired.message, "schema=1 pattern=1 rule=item");
+    Ok(())
+}
+
+#[test]
+fn issue_6_current_is_not_available_under_the_xpath_only_bindings() {
+    for binding in [
+        "xpath", "xpath2", "xpath20", "xpath3", "xpath30", "xpath31", "xpath3.1",
+    ] {
+        let error = Schematron::compile(&current_schema(Some(binding)), None)
+            .expect_err("`current()` is an XSLT function, not an XPath one");
+        assert_eq!(
+            compile_error_code(&error),
+            Some(XPathErrorCode::Xpst0017),
+            "queryBinding={binding}"
+        );
+    }
+}
+
+#[test]
+fn issue_6_current_is_not_available_in_a_rule_context_pattern() {
+    // A `context` is evaluated as a path selected from the document root, so there is no node
+    // being matched for `current()` to name — and XSLT 1.0 forbids it in a pattern anyway.
+    // Better a compile error than a silently different match set.
+    let error = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <pattern><rule context="item[@k = current()/@k]"><assert test="true()">m</assert></rule></pattern>
+           </schema>"#,
+        None,
+    )
+    .expect_err("`current()` has no meaning in a context pattern here");
+    assert_eq!(compile_error_code(&error), Some(XPathErrorCode::Xpst0017));
+}
+
+// --- cool-japan/oxixml#6, part 2: only a rule-level `let` uses the rule's context -------------
+
+#[test]
+fn issue_6_pattern_level_let_is_evaluated_on_the_document_root() -> TestResult {
+    // The reporter's schema, verbatim: on `<list><item/></list>` the pattern's `count(*)` counts
+    // the *root's* children (1), not the firing `item`'s (0).
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <pattern><let name="n" value="count(*)"/>
+               <rule context="item"><assert test="$n = 1">n is <value-of select="$n"/></assert></rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/></list>")?;
+    assert!(
+        report.is_valid(),
+        "expected no finding, got {:?}",
+        report
+            .failed_asserts()
+            .map(|check| check.message.as_str())
+            .collect::<Vec<_>>()
+    );
+
+    // The same expression in a *rule* keeps the rule's context: it counts the `item`'s children.
+    let in_rule = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
+             <pattern>
+               <rule context="item">
+                 <let name="n" value="count(*)"/>
+                 <assert test="$n = 1">n is <value-of select="$n"/></assert>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = in_rule.validate("<list><item/></list>")?;
+    let failure = report.failed_asserts().next().expect("one failure");
+    assert_eq!(failure.message, "n is 0");
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_is_the_same_for_every_firing() -> TestResult {
+    // `name(.)` is the empty string on the document node and `item` on the firing node, so the
+    // value tells which one the `let` was evaluated on.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern>
+               <let name="ctx" value="concat('[', name(.), ']')"/>
+               <rule context="item">
+                 <report test="true()">ctx=<value-of select="$ctx"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/><item/><item/></list>")?;
+    let messages: Vec<_> = report
+        .successful_reports()
+        .map(|check| check.message.as_str())
+        .collect();
+    assert_eq!(messages, ["ctx=[]", "ctx=[]", "ctx=[]"]);
+    Ok(())
+}
+
+#[test]
+fn issue_6_a_rule_level_let_is_still_evaluated_on_the_rule_context_node() -> TestResult {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern>
+               <rule context="item">
+                 <let name="k" value="@k"/>
+                 <report test="true()">k=<value-of select="$k"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate(r#"<list><item k="a"/><item k="b"/></list>"#)?;
+    let messages: Vec<_> = report
+        .successful_reports()
+        .map(|check| check.message.as_str())
+        .collect();
+    assert_eq!(messages, ["k=a", "k=b"]);
+    Ok(())
+}
+
+#[test]
+fn issue_6_a_let_spliced_in_by_extends_is_a_rule_level_let() -> TestResult {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern>
+               <rule abstract="true" id="keyed">
+                 <let name="k" value="@k"/>
+               </rule>
+               <rule context="item">
+                 <extends rule="keyed"/>
+                 <report test="true()">k=<value-of select="$k"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate(r#"<list><item k="a"/><item k="b"/></list>"#)?;
+    let messages: Vec<_> = report
+        .successful_reports()
+        .map(|check| check.message.as_str())
+        .collect();
+    assert_eq!(messages, ["k=a", "k=b"]);
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_may_refer_to_a_schema_level_let() -> TestResult {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <let name="base" value="count(//item)"/>
+             <pattern>
+               <let name="double" value="$base * 2"/>
+               <rule context="item">
+                 <report test="true()">double=<value-of select="$double"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/><item/><item/></list>")?;
+    assert!(
+        report
+            .successful_reports()
+            .all(|check| check.message == "double=6")
+    );
+    assert_eq!(report.successful_reports().count(), 3);
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_may_refer_to_an_earlier_pattern_level_let() -> TestResult {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern>
+               <let name="first" value="count(//item)"/>
+               <let name="second" value="$first + 1"/>
+               <rule context="item">
+                 <let name="third" value="$second + 1"/>
+                 <report test="true()">third=<value-of select="$third"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/><item/><item/></list>")?;
+    let fired = report.successful_reports().next().expect("a report");
+    assert_eq!(fired.message, "third=5");
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_survives_abstract_pattern_instantiation() -> TestResult {
+    // The abstract pattern's `let` is parameterised textually, then evaluated like any other
+    // pattern-level `let`: once, on the document root.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern abstract="true" id="counted">
+               <let name="total" value="count(//$element)"/>
+               <let name="kids" value="count(*)"/>
+               <rule context="$element">
+                 <report test="true()">total=<value-of select="$total"/> kids=<value-of select="$kids"/></report>
+               </rule>
+             </pattern>
+             <pattern is-a="counted" id="counted-items">
+               <param name="element" value="item"/>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/><item/></list>")?;
+    let messages: Vec<_> = report
+        .successful_reports()
+        .map(|check| check.message.as_str())
+        .collect();
+    assert_eq!(messages, ["total=2 kids=1", "total=2 kids=1"]);
+    Ok(())
+}
+
+#[test]
+fn issue_6_phase_level_let_is_evaluated_on_the_document_root_when_its_phase_is_active() -> TestResult
+{
+    let schema = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+        <phase id="first">
+          <let name="kids" value="count(*)"/>
+          <active pattern="p"/>
+        </phase>
+        <phase id="second">
+          <let name="kids" value="'the other phase'"/>
+          <active pattern="p"/>
+        </phase>
+        <pattern id="p">
+          <rule context="item">
+            <report test="true()">kids=<value-of select="$kids"/></report>
+          </rule>
+        </pattern>
+      </schema>"#;
+    let document = "<list><item/></list>";
+
+    // `count(*)` on the document node is 1; on the firing `item` it would be 0.
+    let first = Schematron::compile(schema, Some("first"))?.validate(document)?;
+    assert_eq!(
+        first
+            .successful_reports()
+            .next()
+            .map(|c| c.message.as_str()),
+        Some("kids=1")
+    );
+
+    // Only the active phase's `let` is in scope.
+    let second = Schematron::compile(schema, Some("second"))?.validate(document)?;
+    assert_eq!(
+        second
+            .successful_reports()
+            .next()
+            .map(|c| c.message.as_str()),
+        Some("kids=the other phase")
+    );
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_may_refer_to_a_phase_level_let() -> TestResult {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" defaultPhase="only">
+             <phase id="only">
+               <let name="items" value="count(//item)"/>
+               <active pattern="p"/>
+             </phase>
+             <pattern id="p">
+               <let name="next" value="$items + 1"/>
+               <rule context="item">
+                 <report test="true()">next=<value-of select="$next"/></report>
+               </rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    let report = compiled.validate("<list><item/><item/></list>")?;
+    assert!(
+        report
+            .successful_reports()
+            .all(|check| check.message == "next=3")
+    );
+    assert_eq!(report.successful_reports().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn issue_6_pattern_level_let_is_evaluated_only_for_a_pattern_that_fires() -> TestResult {
+    // `xs:integer('abc')` is a dynamic error (FORG0001). The pattern's rules match nothing in
+    // the document, so its `let` is never needed, and never raises it.
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+             <pattern>
+               <let name="broken" value="xs:integer('abc')"/>
+               <rule context="absent"><report test="$broken">never</report></rule>
+             </pattern>
+           </schema>"#,
+        None,
+    )?;
+    assert!(compiled.validate("<list><item/></list>")?.is_valid());
     Ok(())
 }

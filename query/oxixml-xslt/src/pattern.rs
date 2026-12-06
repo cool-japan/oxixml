@@ -1514,8 +1514,20 @@ impl Scanner {
         let saved = self.position;
         self.skip_whitespace();
         if self.peek() == Some('(') {
-            let inner = self.balanced('(', ')').unwrap_or_default();
-            return kind_test(&name, inner.trim(), env);
+            // A run that never closes — a missing `)`, or a string literal left open so that it
+            // swallows the `)` — is a syntax error, not a test with no argument: read as empty,
+            // `element(foo` would match every element.
+            let Some(inner) = self.balanced('(', ')') else {
+                return Err(XsltError::stat1c(
+                    "XTSE0340",
+                    format!("`{name}(` in a pattern has no closing `)`"),
+                ));
+            };
+            // Only XML white space may stand between the parentheses and the argument. A
+            // no-break space, or any other character only Unicode counts as white space, stays
+            // part of the argument, and the kind test rejects it — as the XPath parser rejects
+            // it in an expression.
+            return kind_test(&name, crate::compile::trim_xml_whitespace(&inner), env);
         }
         self.position = saved;
         // `Q{uri}*` is the braced spelling of `prefix:*`, and carries the same default priority
@@ -1551,38 +1563,31 @@ impl Scanner {
     }
 }
 
+/// The kind test `name(inner)`, where `inner` is the text between the parentheses.
+///
+/// Every trim on the way down removes XML white space only — the `S` production that alone
+/// separates XPath tokens — so a character such as a no-break space next to the argument is
+/// still there for the argument's own check to reject.
 fn kind_test(name: &str, inner: &str, env: &StaticEnv) -> XsltResult<PatternTest> {
     match name {
         "node" => Ok(PatternTest::AnyNode),
         "text" => Ok(PatternTest::Text),
         "comment" => Ok(PatternTest::Comment),
         "namespace-node" => Ok(PatternTest::Namespace),
-        "processing-instruction" => {
-            let target = inner.trim();
-            if target.is_empty() {
-                return Ok(PatternTest::ProcessingInstruction(None));
-            }
-            let unquoted = target
-                .trim_matches(|c| c == '\'' || c == '"')
-                .trim()
-                .to_owned();
-            Ok(PatternTest::ProcessingInstruction(Some(unquoted)))
-        }
+        "processing-instruction" => processing_instruction_test(inner, env),
         "element" | "schema-element" => Ok(PatternTest::Element(optional_name(inner, env, false)?)),
         "attribute" | "schema-attribute" => {
             Ok(PatternTest::Attribute(optional_name(inner, env, true)?))
         }
         "document-node" => {
-            let inner = inner.trim();
+            let inner = crate::compile::trim_xml_whitespace(inner);
             if inner.is_empty() {
                 return Ok(PatternTest::DocumentNode(None));
             }
-            let stripped = inner
-                .strip_prefix("element(")
-                .and_then(|rest| rest.strip_suffix(')'))
-                .unwrap_or(inner);
             Ok(PatternTest::DocumentNode(Some(optional_name(
-                stripped, env, false,
+                document_element_argument(inner),
+                env,
+                false,
             )?)))
         }
         other => Err(XsltError::stat1c(
@@ -1592,14 +1597,110 @@ fn kind_test(name: &str, inner: &str, env: &StaticEnv) -> XsltResult<PatternTest
     }
 }
 
+/// The argument of the `element(…)` or `schema-element(…)` test a `document-node(…)` test
+/// holds — `inner` itself when it is neither.
+///
+/// `schema-element(N)` is read as `element(N)` here, as it is outside `document-node(…)`, and
+/// XML white space may stand between either keyword and its `(`.
+fn document_element_argument(inner: &str) -> &str {
+    ["schema-element", "element"]
+        .into_iter()
+        .find_map(|keyword| {
+            inner
+                .strip_prefix(keyword)?
+                .trim_start_matches(crate::compile::is_xml_whitespace_char)
+                .strip_prefix('(')?
+                .strip_suffix(')')
+        })
+        .unwrap_or(inner)
+}
+
+/// The `processing-instruction(…)` kind test: no target, a bare `NCName`, or a string literal.
+///
+/// A string literal is read the way the XPath version in force reads it. XPath 1.0 — XSLT 1.0
+/// behavior — takes the literal's value as it stands, so `processing-instruction(' foo ')`
+/// matches no processing instruction at all. This is the XSLT 1.0 and
+/// [XPath 1.0 §2.3](https://www.w3.org/TR/xpath-10/#node-tests) reading, applied to a 1.0
+/// stylesheet on purpose: XSLT 3.0 would evaluate the pattern as XPath 3.1 in XPath 1.0
+/// compatibility mode ([§3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0),
+/// [§5.5.3](https://www.w3.org/TR/xslt-30/#pattern-semantics)), where a literal that is not an
+/// `NCName` is still `XPTY0004`
+/// ([XPath 3.1 appendix H.3.1](https://www.w3.org/TR/xpath-31/#id-incompat-in-true-mode)).
+/// XPath 2.0 and later match a target "equal to `fn:normalize-space(N)`" and, "if
+/// `fn:normalize-space(N)` is not in the lexical space of NCName", raise the type error
+/// `XPTY0004` ([XPath 3.1 §2.5.5.2](https://www.w3.org/TR/xpath-31/#id-matching-item)).
+///
+/// # Errors
+///
+/// `XTSE0340` for an argument that is neither an `NCName` nor a string literal once XML white
+/// space is trimmed — a no-break space before the opening quote, say — in every version, and
+/// `XPTY0004` for a literal that does not normalize to an `NCName` outside XSLT 1.0 behavior.
+fn processing_instruction_test(inner: &str, env: &StaticEnv) -> XsltResult<PatternTest> {
+    let target = crate::compile::trim_xml_whitespace(inner);
+    if target.is_empty() {
+        return Ok(PatternTest::ProcessingInstruction(None));
+    }
+    let Some(literal) = ['\'', '"'].into_iter().find_map(|quote| {
+        target
+            .strip_prefix(quote)
+            .and_then(|rest| rest.strip_suffix(quote))
+    }) else {
+        if !oxixml_qname::is_ncname(target) {
+            return Err(XsltError::stat1c(
+                "XTSE0340",
+                format!(
+                    "`processing-instruction({target})` names neither an NCName nor a string \
+                     literal"
+                ),
+            ));
+        }
+        return Ok(PatternTest::ProcessingInstruction(Some(target.to_owned())));
+    };
+    if env.xslt10_behavior() {
+        return Ok(PatternTest::ProcessingInstruction(Some(literal.to_owned())));
+    }
+    // `fn:normalize-space` collapses XML whitespace only — space, tab, carriage return and line
+    // feed — and not every character Unicode calls whitespace.
+    let normalized = literal
+        .split(crate::compile::is_xml_whitespace_char)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    if !oxixml_qname::is_ncname(&normalized) {
+        return Err(XsltError::stat1c(
+            "XPTY0004",
+            format!(
+                "`processing-instruction({target})` names the target `{normalized}`, which is not \
+                 an NCName"
+            ),
+        ));
+    }
+    Ok(PatternTest::ProcessingInstruction(Some(normalized)))
+}
+
+/// The element or attribute name of a kind test's argument — the part before any `,` — or
+/// `None` for `*` and for no name at all.
+///
+/// # Errors
+///
+/// `XTSE0340` when what is left once XML white space is trimmed is not an `EQName`: name
+/// resolution forgives white space of every kind, so a no-break space next to the name has to
+/// be caught here. Anything [`StaticEnv::resolve_element_name`] or
+/// [`StaticEnv::resolve_attribute_name`] raises.
 fn optional_name(
     inner: &str,
     env: &StaticEnv,
     attribute: bool,
 ) -> XsltResult<Option<ExpandedName>> {
-    let text = inner.split(',').next().unwrap_or("").trim();
+    let text = crate::compile::trim_xml_whitespace(inner.split(',').next().unwrap_or(""));
     if text.is_empty() || text == "*" {
         return Ok(None);
+    }
+    if !is_eqname(text) {
+        return Err(XsltError::stat1c(
+            "XTSE0340",
+            format!("`{text}` in a kind test is neither a name nor `*`"),
+        ));
     }
     let resolved = if attribute {
         env.resolve_attribute_name(text)?
@@ -1607,6 +1708,18 @@ fn optional_name(
         env.resolve_element_name(text)?
     };
     Ok(Some(resolved))
+}
+
+/// Whether `text` is an `EQName`: a lexical `QName`, or the braced `Q{uri}local` form, whose
+/// URI may hold anything but a brace.
+fn is_eqname(text: &str) -> bool {
+    match text
+        .strip_prefix("Q{")
+        .and_then(|rest| rest.split_once('}'))
+    {
+        Some((uri, local)) => !uri.contains('{') && oxixml_qname::is_ncname(local),
+        None => oxixml_qname::is_qname(text),
+    }
 }
 
 #[cfg(test)]

@@ -606,9 +606,23 @@ impl Transformer {
                     name: name.clone(),
                     arity: *arity,
                     declared: function.declared_signature(),
+                    overrides_extension: function.overrides_extension,
                 },
             )
             .collect();
+        // The host's extension functions too, and the XSLT 1.0 fallback for a call to an
+        // unavailable one: a pattern compiled with XSLT 1.0 behavior may hold such a call, and
+        // no other pattern can, since its compilation rejected it.
+        let pattern_static = Arc::new(
+            oxixml_xpath::StaticContext::new()
+                .with_functions(functions::registry_with(
+                    &user_functions,
+                    ir.host_functions.as_deref(),
+                ))
+                .with_undeclared_variables()
+                .with_xslt_functions()
+                .with_unknown_function_fallback(functions::unavailable_extension_function()),
+        );
         let stripper = Arc::new(DocumentStripper::new(Arc::clone(&ir)));
         let documents_read = Arc::new(DocumentLog::default());
         let xpath_resolver: Option<Arc<dyn DocumentResolver>> = resolver.as_ref().map(|resolver| {
@@ -631,12 +645,7 @@ impl Transformer {
                 xpath_resolver,
                 stripper,
                 fn_context,
-                pattern_static: Arc::new(
-                    oxixml_xpath::StaticContext::new()
-                        .with_functions(functions::registry_with(&user_functions))
-                        .with_undeclared_variables()
-                        .with_xslt_functions(),
-                ),
+                pattern_static,
                 base_uri,
                 base_output_uri: RefCell::new(None),
                 global_root: RefCell::new(None),
@@ -1338,9 +1347,16 @@ impl Transformer {
     ) -> XsltResult<XpathValue> {
         match &global.select {
             Some(select) => self.evaluate(select, context),
-            None if global.content.is_empty() && global.is_parameter => {
-                Ok(XpathValue::from(Sequence::empty()))
-            }
+            // With neither a `select` attribute nor content, a variable's value "is a zero-length
+            // string", or "an empty sequence" when it has an `as` attribute (XSLT 3.0 §9.3), and
+            // a parameter's implicit default is likewise "the empty sequence if there is an `as`
+            // attribute, or a zero-length string if not" (§9.2.2). The static-parameter path
+            // (`compile/statics.rs`) and `with_param_value` apply the same rule, and XSLT 1.0
+            // §11.2 gives the same zero-length string. Only content builds a document node.
+            None if global.content.is_empty() => Ok(match global.as_type {
+                Some(_) => XpathValue::from(Sequence::empty()),
+                None => XpathValue::from(AtomicValue::string("")),
+            }),
             None if global.as_type.is_some() => {
                 let (_, sequence) =
                     self.run_to_sequence(&global.content, global.base_uri.as_deref(), context)?;

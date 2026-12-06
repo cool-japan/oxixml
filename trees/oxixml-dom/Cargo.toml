@@ -17,6 +17,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+oxixml-support = { workspace = true }
 oxixml-xml = { workspace = true }
 oxixml-qname = { workspace = true }
 

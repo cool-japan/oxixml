@@ -171,12 +171,12 @@ pub(crate) struct Compiler {
     pub(crate) decimal_format_attributes: Vec<(Option<ExpandedName>, String, String, usize)>,
     /// The same, for `xsl:output`.
     pub(crate) output_attributes: Vec<(Option<ExpandedName>, String, String, usize)>,
-    /// `(template, parameters)` for every `xsl:call-template`: the name it calls, and every
+    /// `(template, parameters, xslt10)` for every `xsl:call-template`: the name it calls, every
     /// non-tunnel `xsl:with-param` name *that one call site* supplies — kept per call site,
     /// rather than flattened across every call to the same template, so that one call site's
     /// missing `required="yes"` parameter is not masked by a sibling call site that does
-    /// supply it.
-    pub(crate) call_template_params: Vec<(ExpandedName, Vec<ExpandedName>)>,
+    /// supply it — and whether that call site is processed with XSLT 1.0 behavior.
+    pub(crate) call_template_params: Vec<(ExpandedName, Vec<ExpandedName>, bool)>,
     /// The `input-type-annotations` value each module declares, for `XTSE0265`.
     pub(crate) input_type_annotations: Vec<String>,
     /// Whether an element whose effective version is 1.0 may be evaluated at all, from
@@ -198,6 +198,9 @@ pub(crate) struct Compiler {
     /// Every static variable and parameter with the value the compilation settled on, kept for
     /// the compiled stylesheet to bind again when it runs.
     pub(crate) bound_statics: Vec<(ExpandedName, oxixml_xpath::XpathValue)>,
+    /// The host's extension functions, from
+    /// [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
+    pub(crate) host_functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
 }
 
 impl Compiler {
@@ -225,6 +228,7 @@ impl Compiler {
             global_context_items: Vec::new(),
             static_parameters: HashMap::new(),
             bound_statics: Vec::new(),
+            host_functions: None,
         }
     }
 
@@ -293,12 +297,18 @@ impl Compiler {
             .borrow_mut()
             .set_supplied(std::mem::take(&mut self.static_parameters));
         env.set_base_uri(base_uri.or_else(|| element.base_uri()));
+        // The host's extension functions are in the static context of every expression of every
+        // module, static expressions included, and the transformation calls them too.
+        env.set_host_functions(self.host_functions.clone());
+        self.ir.host_functions = self.host_functions.clone();
         // A static expression may call `fn:transform`, which needs the resolver and the base URI
-        // this compilation is using and has no runtime to read them from.
+        // this compilation is using and has no runtime to read them from — and
+        // `fn:function-available`, which needs the host's functions.
         let _compiling = crate::run::functions::enter_compilation(
             crate::run::functions::CompilationEnvironment {
                 base_uri: env.base_uri().map(str::to_owned),
                 resolver: self.resolver.clone(),
+                host_functions: self.host_functions.clone(),
             },
         );
         let env = element_env(&element, &env)?;
@@ -685,20 +695,28 @@ impl Compiler {
     /// at all, since it can instead be inherited from an enclosing `xsl:apply-templates` or
     /// `xsl:call-template`'s own tunnel set, which this per-call-site view cannot see.
     ///
+    /// A call site processed with XSLT 1.0 behavior may pass a parameter the template does not
+    /// declare: [XSLT 3.0 §10.1.2](https://www.w3.org/TR/xslt-30/#call-template-params) raises
+    /// `XTSE0680` "unless the `xsl:call-template` instruction is processed with XSLT 1.0
+    /// behavior", and XSLT 1.0 itself simply does not bind such a parameter — which is what the
+    /// runtime does, since it binds only the parameters a template declares. Only the call
+    /// site's effective version counts, not the called template's.
+    ///
     /// # Errors
     ///
-    /// `XTSE0680` for a supplied name the template does not declare, `XTSE0690` for a
-    /// `required="yes"` parameter no `xsl:with-param` at the call site supplies — both
-    /// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#passing-parameters).
+    /// `XTSE0680` for a supplied name the template does not declare
+    /// ([XSLT 3.0 §10.1.2](https://www.w3.org/TR/xslt-30/#call-template-params)), `XTSE0690` for
+    /// a `required="yes"` parameter no `xsl:with-param` at the call site supplies
+    /// ([§9.2.2](https://www.w3.org/TR/xslt-30/#default-values-of-parameters)).
     fn check_call_template_params(&self) -> XsltResult<()> {
-        for (template, supplied) in &self.call_template_params {
+        for (template, supplied, xslt10) in &self.call_template_params {
             let Some(index) = self.ir.named_templates.get(template) else {
                 continue;
             };
             let Some(declared) = self.ir.templates.get(*index) else {
                 continue;
             };
-            for parameter in supplied {
+            for parameter in supplied.iter().filter(|_| !*xslt10) {
                 let known = declared
                     .params
                     .iter()
@@ -1109,10 +1127,15 @@ fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<FunctionSignature>>
                 })
                 .collect();
             let arity = parameters.len();
-            if out
-                .iter()
-                .any(|entry| entry.name == name && entry.arity == arity)
+            let overrides_extension = decl::overrides_extension_function(node, env)?;
+            if let Some(entry) = out
+                .iter_mut()
+                .find(|entry| entry.name == name && entry.arity == arity)
             {
+                // Modules come lowest import precedence first, and the declaration with the
+                // highest precedence is the function the stylesheet ends up with — so it is the
+                // one whose `override-extension-function` decides against a host function.
+                entry.overrides_extension = overrides_extension;
                 continue;
             }
             let declared = declared_signature(&parameters, node, env)?;
@@ -1120,6 +1143,7 @@ fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<FunctionSignature>>
                 name,
                 arity,
                 declared,
+                overrides_extension,
             });
         }
     }
@@ -1198,8 +1222,20 @@ pub(crate) fn xslt_local_name(element: &NodeRef) -> Option<&'static str> {
 /// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stripping-whitespace) — which strips only
 /// "whitespace text nodes" — must keep it.
 pub(crate) fn is_xml_whitespace(text: &str) -> bool {
-    text.chars()
-        .all(|character| matches!(character, '\u{20}' | '\u{9}' | '\u{d}' | '\u{a}'))
+    text.chars().all(is_xml_whitespace_char)
+}
+
+/// Whether `character` is one of the four characters XML white space is made of — the `S`
+/// production of [XML 1.0 §2.3](https://www.w3.org/TR/xml/#sec-common-syn), which is also all
+/// that may separate the tokens of an XPath expression or of a pattern.
+pub(crate) const fn is_xml_whitespace_char(character: char) -> bool {
+    matches!(character, '\u{20}' | '\u{9}' | '\u{d}' | '\u{a}')
+}
+
+/// `text` without the XML white space at either end; unlike `str::trim`, a no-break space or
+/// any other character only Unicode counts as white space stays.
+pub(crate) fn trim_xml_whitespace(text: &str) -> &str {
+    text.trim_matches(is_xml_whitespace_char)
 }
 
 /// The value of an unprefixed attribute.

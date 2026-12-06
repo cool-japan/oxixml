@@ -22,17 +22,21 @@ use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, QNameValue, Seque
 /// The whole function library a stylesheet compiles against: F&O plus the XSLT additions.
 #[must_use]
 pub(crate) fn registry() -> FunctionRegistry {
-    registry_with(&[])
+    registry_with(&[], None)
 }
 
-/// The library, plus one entry per `xsl:function` the stylesheet declares.
+/// The library, plus one entry per `xsl:function` the stylesheet declares and one per extension
+/// function the host supplies.
 ///
 /// A stylesheet function is a *declaration*, so a call to it must compile wherever it is
 /// written — before the declaration as well as after. The compiler therefore discovers every
 /// `xsl:function` before it compiles anything, and passes the resulting name-and-arity table
 /// here.
 #[must_use]
-pub(crate) fn registry_with(user: &[crate::compile::FunctionSignature]) -> FunctionRegistry {
+pub(crate) fn registry_with(
+    user: &[crate::compile::FunctionSignature],
+    host: Option<&FunctionRegistry>,
+) -> FunctionRegistry {
     let mut registry = base().clone();
     for signature in user {
         let name = &signature.name;
@@ -52,7 +56,94 @@ pub(crate) fn registry_with(user: &[crate::compile::FunctionSignature]) -> Funct
                 .map_err(convert)
         });
     }
+    if let Some(host) = host {
+        add_host_functions(&mut registry, host, user);
+    }
     registry
+}
+
+/// The library of a *static expression* ([`static_registry`]), plus the host's extension
+/// functions, which [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expression) puts in
+/// its static context as "the set of extension functions that are present in the static context
+/// of every XPath expression".
+#[must_use]
+pub(crate) fn static_registry_with(host: Option<&FunctionRegistry>) -> FunctionRegistry {
+    let mut registry = static_registry().clone();
+    if let Some(host) = host {
+        add_host_functions(&mut registry, host, &[]);
+    }
+    registry
+}
+
+/// Adds the host's extension functions to `registry`.
+///
+/// Only a name in an extension namespace is taken
+/// ([`is_extension_namespace`](crate::names::is_extension_namespace)), so the library itself —
+/// all of it in reserved namespaces — is never replaced. A stylesheet function of the same name
+/// and arity keeps its place unless it gives way ([`FunctionSignature::displaced_by`]), in which
+/// case the host function replaces it.
+///
+/// [`FunctionSignature::displaced_by`]: crate::compile::FunctionSignature::displaced_by
+fn add_host_functions(
+    registry: &mut FunctionRegistry,
+    host: &FunctionRegistry,
+    user: &[crate::compile::FunctionSignature],
+) {
+    for (name, arity) in host.names() {
+        let Some(namespace) = name
+            .namespace()
+            .filter(|namespace| crate::names::is_extension_namespace(namespace))
+        else {
+            continue;
+        };
+        let preferred = user.iter().any(|signature| {
+            signature.name == *name
+                && signature.arity == arity
+                && !signature.displaced_by(Some(host))
+        });
+        if preferred {
+            continue;
+        }
+        let Some(function) = host.lookup(name, arity) else {
+            continue;
+        };
+        registry.add(
+            namespace,
+            name.local_name(),
+            arity,
+            move |context, arguments| function.call(context, arguments),
+        );
+    }
+}
+
+/// The fallback a call to an unavailable extension function is bound to in an expression
+/// processed with XSLT 1.0 behavior.
+///
+/// [XSLT 3.0 §3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0): "any function call for
+/// which no implementation is available (unless it uses the standard function namespace) is
+/// bound to a fallback error function whose effect when evaluated is to raise a dynamic error
+/// \[see ERR XTDE1425\]" — so that, as XSLT 1.0 §14.2 has it, a processor "must not signal an
+/// error merely because an expression contains an extension function for which no
+/// implementation is available", and a stylesheet can guard the call with
+/// `function-available()`, which still answers `false` for it. Only a name in an extension
+/// namespace is bound: one in no namespace, or in any of the reserved namespaces — the standard
+/// function namespace among them — stays the static error `XPST0017`.
+pub(crate) fn unavailable_extension_function() -> oxixml_xpath::UnknownFunctionFallback {
+    static FALLBACK: std::sync::OnceLock<oxixml_xpath::UnknownFunctionFallback> =
+        std::sync::OnceLock::new();
+    std::sync::Arc::clone(FALLBACK.get_or_init(|| {
+        std::sync::Arc::new(|name: &ExpandedName, arity: usize| {
+            name.namespace()
+                .filter(|namespace| crate::names::is_extension_namespace(namespace))?;
+            Some(oxixml_xpath::XPathError::with_name(
+                ExpandedName::new(Some(crate::error::ERROR_NAMESPACE), "XTDE1425"),
+                format!(
+                    "no implementation of the extension function `{name}` with {arity} \
+                     argument(s) is available"
+                ),
+            ))
+        })
+    }))
 }
 
 /// The library without any stylesheet functions, built once per process: assembling the F&O
@@ -118,6 +209,8 @@ pub(crate) struct CompilationEnvironment {
     pub(crate) base_uri: Option<String>,
     /// The resolver the compilation reaches other documents through.
     pub(crate) resolver: Option<std::sync::Arc<dyn crate::resolve::Resolver>>,
+    /// The host's extension functions, which a static expression may call too.
+    pub(crate) host_functions: Option<std::sync::Arc<FunctionRegistry>>,
 }
 
 /// Publishes the compilation's own environment until the returned guard is dropped.
@@ -1362,6 +1455,9 @@ fn function_available(lexical: &str, arity: Option<usize>, library: Library) -> 
             return true;
         }
     }
+    if host_function_available(library, namespace, &local, resolved, arity) {
+        return true;
+    }
     // XSLT 3.0 §23.1.1: the XSLT namespace names no function this processor makes available.
     if namespace == Some(crate::names::XSLT_NAMESPACE) {
         return false;
@@ -1421,6 +1517,34 @@ fn function_available(lexical: &str, arity: Option<usize>, library: Library) -> 
                 library.contains(&name, arity) || oxixml_xpath::supports_function(&name, arity)
             }),
         }
+    })
+}
+
+/// Whether the host supplied an extension function of this name — and of this arity, when one is
+/// asked about — through [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
+///
+/// The transformation knows the host's functions; a static expression, evaluated before there is
+/// one, reads them from the compilation, since §9.7 puts them in its static context too. A name
+/// whose prefix could not be resolved matches by its local name, as a stylesheet function does.
+fn host_function_available(
+    library: Library,
+    namespace: Option<&str>,
+    local: &str,
+    resolved: bool,
+    arity: Option<usize>,
+) -> bool {
+    let host = match library {
+        Library::Whole => current_runtime().and_then(|runtime| runtime.ir.host_functions.clone()),
+        Library::Static => compiling().and_then(|environment| environment.host_functions),
+    };
+    host.is_some_and(|host| {
+        host.names().any(|(name, declared_arity)| {
+            name.namespace()
+                .is_some_and(crate::names::is_extension_namespace)
+                && (name.namespace() == namespace || !resolved)
+                && name.local_name() == local
+                && arity.is_none_or(|wanted| wanted == declared_arity)
+        })
     })
 }
 

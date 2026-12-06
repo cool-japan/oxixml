@@ -538,8 +538,11 @@ fn skip_balanced(characters: &[char], start: usize, open: char, close: char) -> 
 /// Whether the argument of a `processing-instruction()` test is a legal target: an `NCName` or
 /// a string literal. `error-0340c` pins the `NCName` requirement down — a target written with a
 /// colon, as `proc:inst-2`, is `XTSE0340` because a processing instruction has no namespace.
+///
+/// Only XML white space is trimmed: a no-break space before the opening quote or after the
+/// closing one leaves an argument that is neither, as it would be in an expression.
 fn is_pi_target(inner: &str) -> bool {
-    let trimmed = inner.trim();
+    let trimmed = crate::compile::trim_xml_whitespace(inner);
     if trimmed.is_empty() {
         return true;
     }

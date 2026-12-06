@@ -39,6 +39,23 @@ impl Position {
     pub const fn is_unknown(self) -> bool {
         self.line == 0 && self.column == 0
     }
+
+    /// Where `node` began in the text `document` was parsed from, converted from
+    /// the 0-based position the tree records to a 1-based one, or
+    /// [`Position::UNKNOWN`] when the tree recorded none.
+    pub(crate) fn of_node(document: &oxixml_dom::Document, node: oxixml_dom::NodeId) -> Self {
+        document
+            .source_position(node)
+            .map_or(Self::UNKNOWN, |position| {
+                Self::new(one_based(position.line), one_based(position.column))
+            })
+    }
+}
+
+/// Converts a 0-based line or column to a 1-based one, saturating rather than
+/// wrapping on a text too large for a `u32` to count.
+fn one_based(value: u64) -> u32 {
+    u32::try_from(value.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
 impl fmt::Display for Position {
@@ -103,7 +120,50 @@ impl SchemaError {
         &self.message
     }
 
-    /// Where in the schema the problem was detected.
+    /// Where in the schema the problem was detected, as a 1-based line and
+    /// column (counted in characters).
+    ///
+    /// The position is that of the construct the problem was detected at:
+    ///
+    /// * in the XML syntax, the `<` of the start tag of the schema element —
+    ///   attributes are not located individually, so an attribute that is not
+    ///   allowed or has a bad value is reported at the start tag of its element;
+    /// * in the compact syntax, the token where the problem was detected — for a
+    ///   problem with a whole construct, the token it was built from, usually its
+    ///   first.
+    ///
+    /// The elements simplification creates — the `div` an `include` becomes, the
+    /// `name` element a `name` attribute turns into, and so on — carry the
+    /// position of the element they were made from, so a problem detected late
+    /// in the pipeline still points at the schema text it came from.
+    ///
+    /// A problem inside a resource that an `include` or `externalRef` brought in
+    /// is located within *that* resource, and the error does not say which
+    /// resource it is: the line and column are not necessarily in the schema
+    /// that was compiled. A resource that cannot be retrieved is reported at the
+    /// `include` or `externalRef` element that names it.
+    ///
+    /// The position is [`Position::UNKNOWN`] when the problem is not tied to a
+    /// place in the schema text: a schema in the XML syntax that is not
+    /// well-formed (whether the schema itself or a resource it brings in), and a
+    /// schema file that cannot be read.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_relaxng::{Position, RelaxNg};
+    ///
+    /// let error = RelaxNg::from_xml(
+    ///     "<element name=\"doc\" xmlns=\"http://relaxng.org/ns/structure/1.0\">\n  <txt/>\n</element>",
+    /// )
+    /// .expect_err("`txt` is not a pattern");
+    /// assert_eq!(error.position(), Position::new(2, 3));
+    /// assert!(error.to_string().starts_with("line 2, column 3: "));
+    ///
+    /// let error = RelaxNg::from_compact("element doc {\n  txt\n}")
+    ///     .expect_err("`txt` is not defined");
+    /// assert_eq!(error.position(), Position::new(2, 3));
+    /// ```
     #[must_use]
     pub const fn position(&self) -> Position {
         self.position
@@ -180,6 +240,11 @@ impl RelaxNgError {
         }
     }
 
+    pub(crate) const fn at(mut self, position: Position) -> Self {
+        self.position = position;
+        self
+    }
+
     /// The broad category the error falls into.
     #[must_use]
     pub const fn kind(&self) -> ValidationErrorKind {
@@ -192,7 +257,53 @@ impl RelaxNgError {
         &self.message
     }
 
-    /// Where in the instance the problem was detected.
+    /// Where in the instance the problem was detected, as a 1-based line and
+    /// column (counted in characters).
+    ///
+    /// The position is that of the node where validation failed:
+    ///
+    /// * an element the schema does not allow
+    ///   ([`UnexpectedElement`](ValidationErrorKind::UnexpectedElement)): the
+    ///   `<` of its start tag;
+    /// * an attribute that is not allowed, or whose value does not match, and a
+    ///   required attribute that is missing
+    ///   ([`UnexpectedAttribute`](ValidationErrorKind::UnexpectedAttribute)):
+    ///   the start tag of the element that carries, or should carry, it —
+    ///   attributes are not located individually;
+    /// * character data that is not allowed or does not match a datatype or
+    ///   value ([`UnexpectedText`](ValidationErrorKind::UnexpectedText)): the
+    ///   first character of the text, leading white space included, or the
+    ///   start tag of the enclosing element when the text has no position;
+    /// * content that ends while the schema requires more
+    ///   ([`IncompleteContent`](ValidationErrorKind::IncompleteContent)): the
+    ///   start tag of the element whose content is incomplete, or of the
+    ///   document element when it is the document as a whole that does not
+    ///   match.
+    ///
+    /// Positions come from the parser, so they are known when the instance is
+    /// parsed by [`RelaxNg::validate`](crate::RelaxNg::validate) or
+    /// [`RelaxNg::validate_reader`](crate::RelaxNg::validate_reader). For
+    /// [`RelaxNg::validate_document`](crate::RelaxNg::validate_document) they
+    /// are known only when the tree was built with
+    /// [`BuilderOptions::with_source_positions`](oxixml_dom::BuilderOptions::with_source_positions),
+    /// and only for the nodes that came from the parsed text. In every other
+    /// case — including a document that is not well-formed
+    /// ([`NotWellFormed`](ValidationErrorKind::NotWellFormed)) — the position
+    /// is [`Position::UNKNOWN`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_relaxng::{Position, RelaxNg};
+    ///
+    /// let schema = RelaxNg::from_compact("element list { element item { text }* }")?;
+    /// let errors = schema
+    ///     .validate("<list>\n  <item>one</item>\n  <other/>\n</list>")
+    ///     .expect_err("`other` is not allowed");
+    /// assert_eq!(errors[0].position(), Position::new(3, 3));
+    /// assert!(errors[0].to_string().starts_with("line 3, column 3: "));
+    /// # Ok::<(), oxixml_relaxng::SchemaError>(())
+    /// ```
     #[must_use]
     pub const fn position(&self) -> Position {
         self.position

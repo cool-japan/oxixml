@@ -13,6 +13,14 @@
 //! element whose content is incomplete resumes with the continuation its `after`
 //! pattern would have produced. Recovery only ever affects which *additional*
 //! errors are reported — a document with no reported error is valid.
+//!
+//! # Positions
+//!
+//! Each event carries the [`Position`] of the node it comes from, or
+//! [`Position::UNKNOWN`], and every error is reported at the node where
+//! validation failed: an element's start tag, or the first character of the
+//! character data that did not match. The rules are spelled out on
+//! [`RelaxNgError::position`].
 
 use std::rc::Rc;
 
@@ -21,7 +29,7 @@ use oxixml_dom::{Document, NodeId, NodeKind, XMLNS_NAMESPACE};
 use crate::compile::Schema;
 use crate::datatype::DatatypeContext;
 use crate::deriv::Engine;
-use crate::error::{RelaxNgError, ValidationErrorKind};
+use crate::error::{Position, RelaxNgError, ValidationErrorKind};
 use crate::pattern::{NOT_ALLOWED, PatId};
 use crate::tree::{NamespaceMap, is_whitespace};
 
@@ -42,6 +50,10 @@ struct Frame {
     text: String,
     saw_element: bool,
     context: DatatypeContext,
+    /// Where the element's start tag is.
+    position: Position,
+    /// Where the character data accumulated in `text` begins.
+    text_position: Position,
 }
 
 /// The push-driven validator.
@@ -51,6 +63,8 @@ pub(crate) struct Validator<'a> {
     frames: Vec<Frame>,
     errors: Vec<RelaxNgError>,
     skip: usize,
+    /// Where the document element's start tag is.
+    document_position: Position,
 }
 
 impl<'a> Validator<'a> {
@@ -64,6 +78,7 @@ impl<'a> Validator<'a> {
             frames: Vec::new(),
             errors: Vec::new(),
             skip: 0,
+            document_position: Position::UNKNOWN,
         }
     }
 
@@ -79,23 +94,29 @@ impl<'a> Validator<'a> {
         path
     }
 
-    fn report(&mut self, kind: ValidationErrorKind, message: String) {
-        self.errors.push(RelaxNgError::new(kind, message));
+    fn report(&mut self, kind: ValidationErrorKind, message: String, position: Position) {
+        self.errors
+            .push(RelaxNgError::new(kind, message).at(position));
     }
 
-    /// Feeds an element start tag together with all of its attributes.
+    /// Feeds an element start tag together with all of its attributes;
+    /// `position` is where the start tag is.
     pub(crate) fn start_element(
         &mut self,
         namespace: &str,
         local: &str,
         attributes: &[Attribute<'_>],
         namespaces: Rc<NamespaceMap>,
+        position: Position,
     ) {
         if self.skip > 0 {
             self.skip += 1;
             return;
         }
         self.flush_text(true);
+        if self.frames.is_empty() {
+            self.document_position = position;
+        }
 
         let display = display_name(namespace, local);
         let opened = self
@@ -112,7 +133,7 @@ impl<'a> Validator<'a> {
                     expected.join(", ")
                 )
             };
-            self.report(ValidationErrorKind::UnexpectedElement, message);
+            self.report(ValidationErrorKind::UnexpectedElement, message, position);
             self.skip = 1;
             return;
         }
@@ -136,7 +157,9 @@ impl<'a> Validator<'a> {
                      `{}` does not match the schema",
                     attribute.value
                 );
-                self.report(ValidationErrorKind::UnexpectedAttribute, message);
+                // Attributes are not located individually, so the error points
+                // at the start tag that carries the attribute.
+                self.report(ValidationErrorKind::UnexpectedAttribute, message, position);
             } else {
                 pattern = derived;
             }
@@ -153,7 +176,7 @@ impl<'a> Validator<'a> {
                     expected.join(", ")
                 )
             };
-            self.report(ValidationErrorKind::UnexpectedAttribute, message);
+            self.report(ValidationErrorKind::UnexpectedAttribute, message, position);
         } else {
             pattern = closed;
         }
@@ -165,18 +188,24 @@ impl<'a> Validator<'a> {
             text: String::new(),
             saw_element: false,
             context,
+            position,
+            text_position: Position::UNKNOWN,
         });
         self.current = pattern;
     }
 
-    /// Feeds character data. Consecutive calls accumulate into a single string,
-    /// which is what the data model requires: comments and processing
-    /// instructions do not split character data.
-    pub(crate) fn characters(&mut self, text: &str) {
+    /// Feeds character data that begins at `position`. Consecutive calls
+    /// accumulate into a single string, which is what the data model requires:
+    /// comments and processing instructions do not split character data. The
+    /// string is located where its first part begins.
+    pub(crate) fn characters(&mut self, text: &str, position: Position) {
         if self.skip > 0 {
             return;
         }
         if let Some(frame) = self.frames.last_mut() {
+            if frame.text.is_empty() {
+                frame.text_position = position;
+            }
             frame.text.push_str(text);
         }
     }
@@ -203,7 +232,11 @@ impl<'a> Validator<'a> {
                     expected.join(", ")
                 )
             };
-            self.report(ValidationErrorKind::IncompleteContent, message);
+            self.report(
+                ValidationErrorKind::IncompleteContent,
+                message,
+                frame.position,
+            );
             self.current = frame.continuation;
         } else {
             self.current = ended;
@@ -216,16 +249,29 @@ impl<'a> Validator<'a> {
     /// text child is matched as-is (and whitespace is optional), whereas in mixed
     /// content whitespace-only strings are stripped.
     fn flush_text(&mut self, before_element: bool) {
-        let (text, context, name, only_child) = {
+        let (text, context, name, only_child, position) = {
             let Some(frame) = self.frames.last_mut() else {
                 return;
             };
             let text = std::mem::take(&mut frame.text);
+            let text_position = std::mem::take(&mut frame.text_position);
+            // Text with no position of its own is reported at its element.
+            let position = if text_position.is_unknown() {
+                frame.position
+            } else {
+                text_position
+            };
             let only_child = !frame.saw_element && !before_element;
             if before_element {
                 frame.saw_element = true;
             }
-            (text, frame.context.clone(), frame.name.clone(), only_child)
+            (
+                text,
+                frame.context.clone(),
+                frame.name.clone(),
+                only_child,
+                position,
+            )
         };
 
         if only_child {
@@ -240,6 +286,7 @@ impl<'a> Validator<'a> {
                          match the schema",
                         summarize(&text)
                     ),
+                    position,
                 );
             } else {
                 self.current = derived;
@@ -259,6 +306,7 @@ impl<'a> Validator<'a> {
                      match the schema",
                     summarize(&text)
                 ),
+                position,
             );
         } else {
             self.current = derived;
@@ -268,10 +316,12 @@ impl<'a> Validator<'a> {
     /// Finishes the run, returning every error found.
     pub(crate) fn finish(mut self) -> Vec<RelaxNgError> {
         if self.errors.is_empty() && !self.engine.nullable(self.current) {
-            self.errors.push(RelaxNgError::new(
+            let position = self.document_position;
+            self.report(
                 ValidationErrorKind::IncompleteContent,
                 "the document does not match the schema".to_owned(),
-            ));
+                position,
+            );
         }
         self.errors
     }
@@ -353,13 +403,14 @@ fn walk(
         data.local_name(),
         &attributes,
         Rc::clone(&namespaces),
+        Position::of_node(document, node),
     );
 
     for child in document.children(node) {
         match document.kind(child) {
             Some(NodeKind::Text | NodeKind::CdataSection) => {
                 if let Some(text) = document.character_data(child) {
-                    validator.characters(text);
+                    validator.characters(text, Position::of_node(document, child));
                 }
             }
             Some(NodeKind::Element) => walk(validator, document, child, &namespaces),

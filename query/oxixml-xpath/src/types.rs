@@ -27,6 +27,7 @@
 
 use crate::context::StaticContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
+use crate::lexer::is_ncname;
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{
     AtomicType, AtomicValue, ExpandedName, Item, NodeKind, NodeRef, XSD_NAMESPACE, XdmArray,
@@ -112,6 +113,11 @@ pub enum KindTest {
     /// `schema-attribute(N)`.
     SchemaAttribute(ExpandedName),
     /// `processing-instruction()` and `processing-instruction(target)`.
+    ///
+    /// The target is compared with the instruction's name exactly. For a string literal, XPath
+    /// 2.0 and later store the `fn:normalize-space`d `NCName` the parser has checked, while XPath
+    /// 1.0 stores any literal as written — so the text may not be an `NCName`, and the test then
+    /// selects only an instruction whose target is exactly that text.
     ProcessingInstruction(Option<String>),
     /// `comment()`
     Comment,
@@ -284,8 +290,14 @@ impl fmt::Display for KindTest {
             Self::Text => f.write_str("text()"),
             Self::NamespaceNode => f.write_str("namespace-node()"),
             Self::ProcessingInstruction(None) => f.write_str("processing-instruction()"),
-            Self::ProcessingInstruction(Some(target)) => {
+            Self::ProcessingInstruction(Some(target)) if is_ncname(target) => {
                 write!(f, "processing-instruction({target})")
+            }
+            // XPath 1.0 takes any `Literal`, and only a literal can spell a target that is not an
+            // `NCName`: write it the way the grammar requires.
+            Self::ProcessingInstruction(Some(target)) => {
+                let quote = if target.contains('"') { '\'' } else { '"' };
+                write!(f, "processing-instruction({quote}{target}{quote})")
             }
             Self::Document(None) => f.write_str("document-node()"),
             Self::Document(Some(inner)) => write!(f, "document-node({inner})"),
@@ -1298,6 +1310,54 @@ mod tests {
             SingleType::new(AtomicType::String, true).to_string(),
             "xs:string?"
         );
+    }
+
+    /// Regression test for cool-japan/oxixml#4: XPath 1.0 lets a processing-instruction test name
+    /// any literal, so a target that is not an `NCName` must still render as syntax that parses
+    /// — the bare form is only valid for an `NCName`.
+    #[test]
+    fn issue_4_a_processing_instruction_target_renders_as_a_bare_name_or_a_literal() {
+        let test = |target: &str| KindTest::ProcessingInstruction(Some(target.to_owned()));
+        assert_eq!(
+            KindTest::ProcessingInstruction(None).to_string(),
+            "processing-instruction()"
+        );
+        assert_eq!(test("foo").to_string(), "processing-instruction(foo)");
+        assert_eq!(
+            test("se:choice").to_string(),
+            "processing-instruction(\"se:choice\")"
+        );
+        assert_eq!(
+            test(" foo ").to_string(),
+            "processing-instruction(\" foo \")"
+        );
+        assert_eq!(test("").to_string(), "processing-instruction(\"\")");
+        assert_eq!(
+            test("a\"b c").to_string(),
+            "processing-instruction('a\"b c')"
+        );
+    }
+
+    /// The target of a processing-instruction test is compared with the node's target exactly,
+    /// whatever the test's string looks like.
+    #[test]
+    fn issue_4_a_processing_instruction_target_is_compared_exactly() -> XPathResult<()> {
+        let tree = oxixml_infoset::Tree::parse_str("<a><?foo bar?></a>")?;
+        let root = tree.document_element().ok_or_else(|| {
+            XPathError::new(XPathErrorCode::Xpty0004, "the document has no element")
+        })?;
+        let children = root.children();
+        let pi = children
+            .first()
+            .ok_or_else(|| XPathError::new(XPathErrorCode::Xpty0004, "the element has no child"))?;
+        assert!(KindTest::ProcessingInstruction(Some("foo".to_owned())).matches(pi));
+        for target in [" foo ", "foo bar", "se:choice", "FOO", ""] {
+            assert!(
+                !KindTest::ProcessingInstruction(Some(target.to_owned())).matches(pi),
+                "{target:?}"
+            );
+        }
+        Ok(())
     }
 
     /// `Q{}*` is the wildcard for names in *no* namespace, and an element test's type argument

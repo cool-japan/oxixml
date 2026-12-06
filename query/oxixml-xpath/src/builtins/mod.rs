@@ -366,6 +366,14 @@ fn dispatch_converted(
             ))
         });
     }
+    // A call the host bound to its fallback when the expression compiled fails now, when it is
+    // evaluated — see [`crate::UnknownFunctionFallback`].
+    if let Some(error) = context
+        .static_context()
+        .unknown_function_fallback(name, arity)
+    {
+        return Err(error);
+    }
     Err(XPathError::new(
         XPathErrorCode::Xpst0017,
         format!("no function `{name}` of arity {arity} is in scope"),

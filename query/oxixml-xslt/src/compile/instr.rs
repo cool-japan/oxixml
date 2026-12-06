@@ -412,7 +412,9 @@ pub(crate) fn compile_element(
                 .filter(|param| !param.tunnel)
                 .map(|param| param.name.clone())
                 .collect();
-            compiler.call_template_params.push((name.clone(), supplied));
+            compiler
+                .call_template_params
+                .push((name.clone(), supplied, env.xslt10_behavior()));
             Instruction::CallTemplate { name, params }
         }
         "for-each" => Instruction::ForEach {

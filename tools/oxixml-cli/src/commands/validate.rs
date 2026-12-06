@@ -190,7 +190,7 @@ fn execute(
     }
 
     if let Some(schema_path) = parsed.value("rng") {
-        let document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
+        let document = doc::load_located_document(input, globals, catalog.as_ref(), stdin)?;
         return validate_relaxng(
             schema_path,
             false,
@@ -202,7 +202,7 @@ fn execute(
     }
 
     if let Some(schema_path) = parsed.value("rnc") {
-        let document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
+        let document = doc::load_located_document(input, globals, catalog.as_ref(), stdin)?;
         return validate_relaxng(
             schema_path,
             true,
@@ -386,8 +386,18 @@ fn validate_relaxng(
     match schema.validate_document(instance) {
         Ok(()) => Ok(Vec::new()),
         Err(errors) => Ok(errors
-            .into_iter()
-            .map(|error| Diagnostic::error(label, error.to_string()))
+            .iter()
+            .map(|error| {
+                // The position goes into the diagnostic's own `line:column` slot, so the
+                // message is used without the position prefix `Display` would add.
+                let diagnostic = Diagnostic::error(label, error.message());
+                let position = error.position();
+                if position.is_unknown() {
+                    diagnostic
+                } else {
+                    diagnostic.at(u64::from(position.line), u64::from(position.column))
+                }
+            })
             .collect()),
     }
 }

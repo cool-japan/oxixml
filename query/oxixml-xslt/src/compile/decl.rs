@@ -1347,6 +1347,7 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
     // — leaves the choice to the processor, which takes it as "do not memoize".
     let cache = super::instr::yes(&env.shadowed_attribute(element, "cache")?)
         || super::instr::no(&env.shadowed_attribute(element, "new-each-time")?);
+    let overrides_extension = overrides_extension_function(element, env)?;
     compiler.declare("XTSE0770", "function", format!("{name}#{arity}"));
     let existing_precedence = compiler
         .ir
@@ -1362,10 +1363,28 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
                 content,
                 import_precedence: precedence,
                 cache,
+                overrides_extension,
             },
         );
     }
     Ok(())
+}
+
+/// Whether an `xsl:function` is preferred to a host function of the same name and arity:
+/// `override-extension-function`, or `override`, the deprecated synonym
+/// [XSLT 3.0 §10.3.4](https://www.w3.org/TR/xslt-30/#function-visibility-and-overriding) keeps
+/// from XSLT 2.0, `yes` by default. That the two agree when both are present is checked by
+/// validation.
+///
+/// # Errors
+///
+/// Every static error expanding a shadow attribute raises.
+pub(crate) fn overrides_extension_function(element: &NodeRef, env: &StaticEnv) -> XsltResult<bool> {
+    let value = match env.shadowed_attribute(element, "override-extension-function")? {
+        Some(value) => Some(value),
+        None => env.shadowed_attribute(element, "override")?,
+    };
+    Ok(!super::instr::no(&value))
 }
 
 fn namespace_alias(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {

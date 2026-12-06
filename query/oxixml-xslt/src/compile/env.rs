@@ -135,6 +135,9 @@ pub struct StaticEnv {
     /// The `xsl:function` declarations the stylesheet makes, discovered before anything is
     /// compiled so that a call can be resolved wherever it is written.
     user_functions: Arc<Vec<crate::compile::FunctionSignature>>,
+    /// The host's extension functions, from
+    /// [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
+    host_functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
     /// The static variables and parameters of the whole stylesheet, shared by every environment
     /// derived from the one the compilation started with.
     ///
@@ -160,6 +163,7 @@ impl Clone for StaticEnv {
             expand_text: self.expand_text,
             forwards_compatible: self.forwards_compatible,
             user_functions: Arc::clone(&self.user_functions),
+            host_functions: self.host_functions.clone(),
             statics: Rc::clone(&self.statics),
             context: RefCell::new(self.context.borrow().clone()),
         }
@@ -180,6 +184,7 @@ impl StaticEnv {
             expand_text: false,
             forwards_compatible: false,
             user_functions: Arc::new(Vec::new()),
+            host_functions: None,
             statics: Rc::new(RefCell::new(super::statics::StaticBindings::default())),
             context: RefCell::new(None),
         }
@@ -193,10 +198,12 @@ impl StaticEnv {
     /// property of the *package* rather than of one module — a static parameter declared in the
     /// principal module is in scope in everything it imports afterwards, and a declaration in an
     /// imported module has to be visible to the importing one for `XTSE3450` to be detectable at
-    /// all.
+    /// all. The host's extension functions carry over too: they belong to the compilation, not
+    /// to one module.
     pub(crate) fn for_module(&self, version: XsltVersion) -> Self {
         let mut env = Self::new(version);
         env.statics = Rc::clone(&self.statics);
+        env.host_functions = self.host_functions.clone();
         env
     }
 
@@ -246,10 +253,28 @@ impl StaticEnv {
         self.invalidate();
     }
 
+    /// Publishes the host's extension functions, so that calls to them compile.
+    pub(crate) fn set_host_functions(
+        &mut self,
+        functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
+    ) {
+        self.host_functions = functions;
+        self.invalidate();
+    }
+
     /// The XSLT version in force.
     #[must_use]
     pub const fn version(&self) -> XsltVersion {
         self.version
+    }
+
+    /// Whether an element compiled in this environment is processed with *XSLT 1.0 behavior*:
+    /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#backwards) makes that the case when its
+    /// effective version — the nearest `[xsl:]version` attribute — is 1.0, which this processor
+    /// reads, as XSLT 2.0 required, as any value below 2.0.
+    #[must_use]
+    pub(crate) const fn xslt10_behavior(&self) -> bool {
+        matches!(self.version, XsltVersion::V10)
     }
 
     /// The static base URI in force.
@@ -423,24 +448,36 @@ impl StaticEnv {
         // module compiles its expressions as XPath 1.0, which predates both functions in F&O.
         // A static expression sees neither library: §9.7 gives it F&O plus the four availability
         // functions and nothing else, `format-number` and `generate-id` included only in as far
-        // as F&O itself defines them.
+        // as F&O itself defines them — plus "the set of extension functions that are present in
+        // the static context of every XPath expression", which are the host's.
+        let host = self.host_functions.as_deref();
         let mut context = if restricted {
-            StaticContext::new().with_functions(functions::static_registry().clone())
+            StaticContext::new().with_functions(functions::static_registry_with(host))
         } else {
             // An `xsl:function` is registered as an opaque closure, so a *reference* to one —
             // `local:f#2` — would be judged by its arity alone unless the declared types travel
             // with it. XPath 3.1 §3.6.1 compares parameter and result types too, and
-            // `higher-order-functions-032` … `-034` measure exactly that.
+            // `higher-order-functions-032` … `-034` measure exactly that. A stylesheet function
+            // a host function displaces is not the function a reference denotes.
             let signatures = Arc::clone(&self.user_functions);
-            StaticContext::new()
-                .with_functions(functions::registry_with(&self.user_functions))
+            let displacing = self.host_functions.clone();
+            let context = StaticContext::new()
+                .with_functions(functions::registry_with(&self.user_functions, host))
                 .with_xslt_functions()
                 .with_host_signatures(Arc::new(move |name, arity| {
                     signatures
                         .iter()
                         .find(|signature| signature.name == *name && signature.arity == arity)
+                        .filter(|signature| !signature.displaced_by(displacing.as_deref()))
                         .and_then(|signature| signature.declared.clone())
-                }))
+                }));
+            // XSLT 3.0 §3.9.1: with XSLT 1.0 behavior, a call to an extension function this
+            // processor has no implementation of compiles, and is `XTDE1425` only if evaluated.
+            if self.xslt10_behavior() {
+                context.with_unknown_function_fallback(functions::unavailable_extension_function())
+            } else {
+                context
+            }
         };
         context = match declared {
             None => context.with_undeclared_variables(),

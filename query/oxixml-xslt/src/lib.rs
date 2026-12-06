@@ -163,3 +163,7 @@ pub use resolve::{FileResolver, MemoryResolver, Resolver, resolve_uri};
 pub use run::DEFAULT_STACK_SIZE;
 pub use serialize::serialize;
 pub use tree::ResultTree;
+
+/// Re-export of [`oxixml_fn::FunctionRegistry`], the table of host functions
+/// [`StaticOptions::with_functions`] makes available to a stylesheet.
+pub use oxixml_fn::FunctionRegistry;

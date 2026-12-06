@@ -9,6 +9,11 @@
 //! processing instructions are not part of the data model at all (so the
 //! character data around them coalesces into a single string), and whitespace-only
 //! strings are dropped everywhere except inside `value` and `param`.
+//!
+//! The schema is parsed with source positions recorded, and each element of the
+//! data model carries the [`Position`] of its start tag, so that a [`SchemaError`]
+//! detected at an element points at that element — as the compact syntax's
+//! elements point at the token they were built from.
 
 use std::rc::Rc;
 
@@ -51,6 +56,7 @@ pub(crate) fn parse_document(
     );
     convert(document, root, &context, 0)?.ok_or_else(|| {
         grammar("the document element of a schema must be in the RELAX NG namespace")
+            .at(Position::of_node(document, root))
     })
 }
 
@@ -60,7 +66,8 @@ pub(crate) fn parse_str(text: &str, base: Option<&str>) -> Result<Element, Schem
         .with_comments(false)
         .with_processing_instructions(false)
         .with_cdata_as_text(true)
-        .with_well_formedness_checks(true);
+        .with_well_formedness_checks(true)
+        .with_source_positions(true);
     let document = oxixml_dom::build::parse_str_with(text, &options)
         .map_err(|error| syntax(format!("the schema is not well-formed XML: {error}")))?;
     parse_document(&document, base)
@@ -101,10 +108,12 @@ fn convert(
     parent_context: &Context,
     depth: usize,
 ) -> Result<Option<Element>, SchemaError> {
+    let position = Position::of_node(document, node);
     if depth > MAX_ELEMENT_DEPTH {
         return Err(syntax(format!(
             "the schema nests elements more than {MAX_ELEMENT_DEPTH} levels deep"
-        )));
+        ))
+        .at(position));
     }
     let Some(data) = document.element(node) else {
         return Ok(None);
@@ -157,7 +166,7 @@ fn convert(
     }
 
     let context = Context::new(base, Rc::new(namespaces));
-    let mut element = Element::new(name, context.clone(), Position::UNKNOWN);
+    let mut element = Element::new(name, context.clone(), position);
     element.attributes = attributes;
 
     // Comments and processing instructions are not part of the data model, so the
@@ -180,7 +189,8 @@ fn convert(
                     return Err(grammar(format!(
                         "the `{}` element must not have child elements",
                         element.name
-                    )));
+                    ))
+                    .at(element.position));
                 }
                 flush_text(&mut element, &mut pending, keeps_whitespace);
                 if let Some(child) = convert(document, child, &context, depth + 1)? {
@@ -307,5 +317,80 @@ mod tests {
     #[test]
     fn a_foreign_document_element_is_rejected() {
         assert!(parse_str("<foo/>", None).is_err());
+    }
+
+    /// The name and 1-based `(line, column)` of `element` and of every element
+    /// below it, in document order.
+    fn located(element: &Element) -> Vec<(String, (u32, u32))> {
+        let mut out = vec![(
+            element.name.clone(),
+            (element.position.line, element.position.column),
+        )];
+        for child in element.child_elements() {
+            out.extend(located(child));
+        }
+        out
+    }
+
+    #[test]
+    fn every_element_is_located_at_its_start_tag() -> Result<(), SchemaError> {
+        let schema = concat!(
+            "<?xml version=\"1.0\"?>\n",
+            "<element name=\"doc\" xmlns=\"http://relaxng.org/ns/structure/1.0\"\n",
+            "         xmlns:a=\"urn:a\">\n",
+            "  <a:documentation>removed</a:documentation>\n",
+            "  <zeroOrMore><element name=\"item\">\n",
+            "    <text/></element></zeroOrMore>\n",
+            "</element>\n",
+        );
+        let expected: Vec<(String, (u32, u32))> = [
+            ("element", (2, 1)),
+            ("zeroOrMore", (5, 3)),
+            ("element", (5, 15)),
+            ("text", (6, 5)),
+        ]
+        .into_iter()
+        .map(|(name, at)| (name.to_owned(), at))
+        .collect();
+        // Line ends of every kind count once, and a byte-order mark counts not at all.
+        for text in [
+            schema.to_owned(),
+            schema.replace('\n', "\r\n"),
+            schema.replace('\n', "\r"),
+            format!("\u{feff}{schema}"),
+        ] {
+            assert_eq!(located(&parse_str(&text, None)?), expected, "{text:?}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn errors_found_while_parsing_are_located() {
+        let foreign = parse_str("<?xml version=\"1.0\"?>\n  <foo/>", None)
+            .expect_err("a foreign document element is rejected");
+        assert_eq!(foreign.position(), Position::new(2, 3));
+
+        let nested = parse_str(
+            "<element name=\"a\" xmlns=\"http://relaxng.org/ns/structure/1.0\">\n  <value>x<empty/></value>\n</element>",
+            None,
+        )
+        .expect_err("a value element has no child elements");
+        assert_eq!(nested.position(), Position::new(2, 3));
+
+        // The root is at depth 0 and the element at depth `MAX_ELEMENT_DEPTH + 1` is the
+        // first one too deep: with one `group` per line, it starts line `MAX_ELEMENT_DEPTH + 2`.
+        let mut deep =
+            String::from("<element name=\"a\" xmlns=\"http://relaxng.org/ns/structure/1.0\">");
+        for _ in 0..=MAX_ELEMENT_DEPTH {
+            deep.push_str("\n<group>");
+        }
+        deep.push_str("<empty/>");
+        for _ in 0..=MAX_ELEMENT_DEPTH {
+            deep.push_str("</group>");
+        }
+        deep.push_str("</element>");
+        let too_deep = parse_str(&deep, None).expect_err("the nesting is too deep");
+        let line = u32::try_from(MAX_ELEMENT_DEPTH + 2).unwrap_or(u32::MAX);
+        assert_eq!(too_deep.position(), Position::new(line, 1));
     }
 }

@@ -151,6 +151,13 @@ pub fn is_reserved_namespace(uri: &str) -> bool {
     )
 }
 
+/// Whether `uri` can hold the name of an *extension function*, which by
+/// [XSLT 3.0 §24.1](https://www.w3.org/TR/xslt-30/#extension-functions) "always has a non-null
+/// namespace URI, which must not be the URI of a reserved namespace".
+pub(crate) fn is_extension_namespace(uri: &str) -> bool {
+    !uri.is_empty() && !is_reserved_namespace(uri)
+}
+
 /// Whether `local` names an instruction this processor implements — the answer
 /// `element-available()` gives.
 #[must_use]

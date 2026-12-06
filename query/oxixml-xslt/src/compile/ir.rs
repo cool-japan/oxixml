@@ -530,6 +530,21 @@ pub(crate) struct FunctionSignature {
     /// them; `None` leaves the reference judged by arity alone, which is what an unrecognized
     /// type name (forwards-compatible processing) has to fall back on.
     pub(crate) declared: Option<(Vec<SequenceType>, SequenceType)>,
+    /// `override-extension-function` (or its deprecated synonym `override`), `true` unless the
+    /// declaration says `no` — see [`FunctionSignature::displaced_by`].
+    pub(crate) overrides_extension: bool,
+}
+
+impl FunctionSignature {
+    /// Whether a host function of the same name and arity is called in place of this one.
+    ///
+    /// [XSLT 3.0 §10.3.4](https://www.w3.org/TR/xslt-30/#function-visibility-and-overriding):
+    /// "If the `override-extension-function` attribute has the value `yes`, then this function
+    /// is used in preference; if it has the value `no`, then the other function is used in
+    /// preference. The default value is `yes`."
+    pub(crate) fn displaced_by(&self, host: Option<&oxixml_fn::FunctionRegistry>) -> bool {
+        !self.overrides_extension && host.is_some_and(|host| host.contains(&self.name, self.arity))
+    }
 }
 
 /// A compiled `xsl:function`.
@@ -546,6 +561,9 @@ pub(crate) struct UserFunction {
     /// arguments are all atomic values, memoized within a single transformation so that every
     /// context-dependent value the body might read is stable while the cache is alive.
     pub(crate) cache: bool,
+    /// Whether this function is preferred to a host function of the same name and arity — see
+    /// [`FunctionSignature::displaced_by`].
+    pub(crate) overrides_extension: bool,
 }
 
 impl UserFunction {
@@ -757,6 +775,9 @@ pub(crate) struct StylesheetIr {
     /// [XSLT 3.0 §6.8](https://www.w3.org/TR/xslt-30/#apply-imports) makes `xsl:apply-imports`
     /// search.
     pub(crate) import_subtree_floors: Vec<usize>,
+    /// The host's extension functions, from
+    /// [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
+    pub(crate) host_functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
 }
 
 /// The key a mode is looked up under.

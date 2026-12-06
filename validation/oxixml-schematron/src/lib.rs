@@ -65,6 +65,40 @@
 //! against), `"xslt2"` selects XPath 2.0, and `"xslt3"` selects XPath 3.0. See
 //! [`compile::query_binding_version`] for the exact mapping.
 //!
+//! The `xslt` bindings — the default, `"xslt"`/`"xslt1"`, `"xslt2"` and `"xslt3"` — also put
+//! XSLT's `current()` function in scope, as the ISO reference implementation, which compiles a
+//! schema into a stylesheet, does. In a `test`, `let`, `value-of`, `name`, `subject` or
+//! diagnostic expression it is the rule's context node, also from inside a predicate, where `.`
+//! has already moved on. The XPath-only bindings (`"xpath"`, `"xpath2"`, `"xpath3"`, `"xpath31"`
+//! and their variant spellings) do not have it. The rest of XSLT's function library — `key()`,
+//! `document()`, `system-property()`, `format-number()`, `generate-id()` and so on — is not
+//! offered under any binding. `current()` is not available inside a rule's `context` either: a
+//! `context` is evaluated as a path selected from the document root rather than matched node by
+//! node (see below), so there is no node being matched for it to name — and XSLT 1.0 forbids the
+//! function in a pattern.
+//!
+//! ```
+//! use oxixml_schematron::Schematron;
+//!
+//! // Inside the predicate `.` is each candidate `item`; `current()` is the `item` the rule fired
+//! // on, which makes this the idiomatic duplicate-key check.
+//! let compiled = Schematron::compile(
+//!     r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+//!          <pattern>
+//!            <rule context="item">
+//!              <assert test="count(//item[@key = current()/@key]) = 1">duplicate key</assert>
+//!            </rule>
+//!          </pattern>
+//!        </schema>"#,
+//!     None,
+//! )?;
+//! let unique = r#"<list><item key="a"/><item key="b"/></list>"#;
+//! assert!(compiled.validate(unique)?.is_valid());
+//! let duplicated = r#"<list><item key="a"/><item key="a"/></list>"#;
+//! assert_eq!(compiled.validate(duplicated)?.failed_asserts().count(), 2);
+//! # Ok::<(), oxixml_schematron::SchematronError>(())
+//! ```
+//!
 //! **The `xslt` query binding's *executable* half — running an embedded XSLT sequence
 //! constructor, as opposed to compiling its `select`/`test`/`context` attributes as XPath — is
 //! out of scope for this crate and left for a future XSLT-hosted validator.** Every schema this
@@ -80,12 +114,25 @@
 //! and it is exact for the pattern grammar real schemas use in practice: axis-free, `/`- and
 //! `|`-composed steps with predicates.
 //!
+//! # `let` scoping
+//!
+//! A `sch:let` inside a `sch:rule` is evaluated for every rule firing, with the rule's context
+//! node as the context item. Every other `let` — a child of `sch:schema`, of the active
+//! `sch:phase` or of a `sch:pattern` — is a global variable
+//! ([ISO/IEC 19757-3 §5.4.5](https://www.iso.org/standard/55982.html)): it is evaluated once per
+//! validated document, with the *document node* as the context item. So a pattern's `<let
+//! name="n" value="count(*)"/>` counts the children of the document node (one, for a
+//! well-formed document), not the children of the node a rule happens to fire on. Variables are
+//! bound in the order schema, phase, pattern, rule: each may refer to those before it, and a
+//! later one shadows an earlier one of the same name.
+//!
 //! [XSLT match pattern]: https://www.w3.org/TR/xslt-30/#patterns
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
 
 pub mod compile;
+mod current;
 mod error;
 mod location;
 mod message;

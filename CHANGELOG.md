@@ -5,6 +5,114 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ## 0.1.3 - Unreleased
 
+### Breaking
+
+None of these changes a public signature. Each changes what a correct call answers, or which
+stylesheets compile, and names the rule it now follows.
+
+- `oxixml-xpath`: in XPath 1.0 mode a general comparison with an empty node-set is false for all
+  six operators, as XPath 1.0 §3.4 requires: it holds only if some node of the set satisfies it.
+  The empty node-set used to be read as the empty string or `NaN`, so `@x != 'y'`, `@x = ''`,
+  `@x != 0` and `@x = @z` were true on an element with neither attribute. This reaches XSLT 1.0
+  stylesheets, Schematron's default query binding — an S1000D BREX rule such as
+  `@attr != "value"` no longer fires where the attribute is absent — and any variable holding an
+  empty node-set. (#2)
+- `oxixml-xpath`: in XPath 1.0 mode a node-set compared with a boolean is converted with
+  `boolean()` for every operator, the orderings included (§3.4), so `@x > true()` is now false on
+  `x="5"`. (#2)
+- `oxixml-xpath`: the literal of `processing-instruction('…')` is read the way the XPath version
+  in force reads it. XPath 1.0 takes any literal and compares it as written (§2.3):
+  `processing-instruction('se:choice')` compiles instead of raising `XPTY0004` — and selects nothing
+  in a namespace-well-formed document, where no target holds a colon — and
+  `processing-instruction(' foo ')` no longer selects `<?foo?>`. XPath 2.0 and later still normalize
+  the literal with `fn:normalize-space` and raise `XPTY0004` unless the result is an `NCName`
+  (XPath 3.1 §2.5.5.2), but now strip XML white space only, so a literal holding a no-break space is
+  `XPTY0004` too. `Display` of the test quotes a target that is not an `NCName`. (#4)
+- `oxixml-xslt`: an unsupplied stylesheet parameter with neither `select` nor content is the
+  zero-length string (XSLT 1.0 §11.2, XSLT 3.0 §9.2.2), or the empty sequence when it has an `as`
+  attribute. It used to be the empty sequence in every case, so `$p = ''` now holds, `count($p)`
+  is 1, and `$p/x` is the type error `XPTY0019`. (companion to #2)
+- `oxixml-xslt`: an `xsl:variable` with no `as`, no `select` and no content, and the implicit
+  default of an unsupplied template or `xsl:iterate` parameter, are the zero-length string
+  (XSLT 3.0 §9.3), not an empty document node — the value an empty `xsl:with-param` already
+  supplied. `boolean($v)` is now false, `$v/x` is `XPTY0019`, and
+  `xsl:apply-templates select="$v"` no longer matches a `/` rule. Content that produces nothing
+  still builds a document node. (companion to #2)
+- `oxixml-xslt`: the literal of a `processing-instruction('…')` match pattern follows the XPath
+  version in force, as an expression's does. With XSLT 1.0 behavior it is compared as written,
+  so `processing-instruction(' foo ')` no longer matches `<?foo?>`; in a 2.0 or 3.0 stylesheet it
+  is normalized with `fn:normalize-space` and must then be an `NCName`, so
+  `processing-instruction('se:choice')` is now the static error `XPTY0004`. The 1.0 reading is that
+  of XSLT 1.0 and XPath 1.0 §2.3, which this processor applies to a 1.0 stylesheet on purpose:
+  XSLT 3.0 §3.9.1 would evaluate it as XPath 3.1 in XPath 1.0 compatibility mode, where a literal
+  that is not an `NCName` is still `XPTY0004` (XPath 3.1 appendix H.3.1). (companion to #4)
+- `oxixml-xslt`: a kind test in a pattern whose argument never closes — `element(foo`, or
+  `processing-instruction('foo)`, whose literal swallows the `)` — is the static error
+  `XTSE0340` (XSLT 3.0 §5.5.2). It used to be read as the same test with no argument, so
+  `element(foo` matched every element. Only XML white space is now trimmed from the argument,
+  as in an expression: a no-break space beside it, as in `element(&#xA0;foo)` or
+  `processing-instruction('foo'&#xA0;)`, is `XTSE0340` too instead of being trimmed away, and
+  so is an argument that is not a name, such as `element(foo bar)`, which used to compile and
+  match nothing. In `document-node(…)`, `schema-element(foo)` is now read as `element(foo)`, as
+  it already was on its own, and white space may precede the `(` of either; both forms used to
+  match nothing. (Reading `schema-element` as `element` is a leniency of patterns only: this
+  processor imports no schema, and an XPath 2.0 or later expression using the test is `XPST0008`.)
+- `oxixml-schematron`: a `let` that is a child of `pattern` is evaluated once per document, with
+  the document node as its context, as a schema's or a phase's is (ISO/IEC 19757-3 §5.4.5). It
+  used to be evaluated at every rule firing with the rule's context node, so a pattern-level
+  `let` that relies on the rule context has to move into the `rule`. (#6)
+
+### Added
+
+- `oxixml-xslt`: host extension functions. `StaticOptions::with_functions(FunctionRegistry)`
+  makes the host's functions callable from every XPath expression of every module — patterns,
+  keys, sort and grouping keys, attribute and text value templates, `xsl:function` bodies, and
+  the static expressions of XSLT 3.0 §9.7 — and `function-available()` reports them in both its
+  forms. A function receives its arguments unconverted, a node it returns keeps its identity,
+  and the focus at the call site is read with `oxixml_xpath::calling_focus()`. A stylesheet's
+  `xsl:function` of the same name and arity takes precedence unless it declares
+  `override-extension-function="no"`. A function in no namespace or in a reserved namespace is
+  ignored, and a stylesheet compiled by `fn:transform` does not inherit the functions.
+  `StaticOptions::functions()` returns them, and `FunctionRegistry` is re-exported at the crate
+  root. (#7)
+- `oxixml-xpath`: `StaticContext::with_unknown_function_fallback` (consulted with
+  `unknown_function_fallback`) and the `UnknownFunctionFallback` type, for a host language that
+  defers an unknown-function error to evaluation: a complete static call to a function that is
+  not in scope compiles, and raises the host's error only if it is evaluated. Named function
+  references, partial application and `fn:function-lookup` are unaffected. (#5)
+- `oxixml-schematron`: `current()` under the `xslt`, `xslt1`, `xslt2` and `xslt3` query bindings
+  and when `queryBinding` is absent. It returns the rule's context node, inside a predicate too,
+  where `.` has moved on. It is not available under the `xpath*` bindings or in `rule/@context`.
+  The crate now depends on `oxixml-fn`. (#6)
+- `oxixml-relaxng`: validation errors carry the 1-based line and column of the node where validation
+  failed — the start tag for an element or attribute error, the first character for text and
+  data, and the element's start tag for content still missing at its end — and `Display` then
+  starts with `line N, column M: `. `validate` and `validate_reader` record positions
+  themselves; `validate_document` does when the tree was built with
+  `BuilderOptions::with_source_positions(true)`. A document that is not well-formed still has
+  no position. (#8)
+- `oxixml-relaxng`: errors in a schema written in the XML syntax, including those in a resource
+  an `include` or `externalRef` brings in, carry a position, as the compact syntax's already did.
+  (#8)
+- `oxixml-dom`: opt-in source positions. `BuilderOptions::with_source_positions(true)` records
+  where each parsed node begins, and `Document::source_position(NodeId)` returns it as an
+  `Option<TextPosition>` — 0-based line, column and byte offset with a 1-based `Display`, unlike the
+  1-based `Position` of `oxixml-relaxng`; `TextPosition` is re-exported from `oxixml-support`, now a
+  direct dependency. Off by default, and kept in a side table.
+- `oxixml-cli`: `validate --rng` and `--rnc` report each validation error at `FILE:LINE:COLUMN`,
+  and an error in an XML-syntax schema with its line and column.
+
+### Fixed
+
+- `oxixml-xslt`: with XSLT 1.0 behavior, an `xsl:with-param` on `xsl:call-template` that names a
+  non-tunnel parameter the template does not declare is ignored instead of raising `XTSE0680`
+  (XSLT 3.0 §10.1.2). The effective version of the call site decides, not that of the called
+  template. (#3)
+- `oxixml-xslt`: with XSLT 1.0 behavior, a call to a function in an extension namespace that has
+  no implementation compiles, and raises `XTDE1425` only if it is evaluated (XSLT 3.0 §3.9.1),
+  so a `function-available()` guard works as XSLT 1.0 §14.2 intends. A 2.0 or 3.0 stylesheet
+  still gets `XPST0017`. The W3C test `backwards-014` now passes. (#5)
+
 ## 0.1.2 - 2026-08-10
 
 ### Breaking

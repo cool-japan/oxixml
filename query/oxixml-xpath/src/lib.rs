@@ -137,7 +137,8 @@ pub use builtins::supports_function;
 pub use context::{
     ARRAY_NAMESPACE, DocumentResolver, DynamicContext, ERR_NAMESPACE, Focus, HostSignatures,
     InvocationKind, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext, TextRetrievalError,
-    XSI_NAMESPACE, calling_focus, calling_invocation, invoked_through_function_item,
+    UnknownFunctionFallback, XSI_NAMESPACE, calling_focus, calling_invocation,
+    invoked_through_function_item,
 };
 pub use error::{XPathError, XPathErrorCode, XPathResult};
 pub use eval::operators::MAX_RANGE;
