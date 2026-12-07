@@ -29,6 +29,21 @@
 //! into one `rdf:Description` — or into a typed node element when the group starts with an
 //! `rdf:type`. Sorting the input by subject therefore yields the most compact output.
 //!
+//! # RDF 1.2
+//!
+//! Both directions implement RDF/XML 1.1; the RDF/XML 1.2 additions (`rdf:parseType="Triple"`,
+//! `its:dir` and `rdf:version`) are not implemented. When `oxixml-model` is built with its `rdf-12`
+//! feature — which any crate of the build may switch on — the serializer refuses a triple whose
+//! object is a triple term or a directional language-tagged string with an
+//! [`InvalidInput`](std::io::ErrorKind::InvalidInput) error, before anything of that triple is
+//! written, rather than writing something that reads back as a different graph.
+//!
+//! The parser reads such documents by the RDF/XML 1.1 grammar alone, in every build:
+//! `rdf:parseType="Triple"` is an unknown parse type and yields an `rdf:XMLLiteral`, `its:dir`
+//! on a property element is taken for a property attribute (the element's text is then an
+//! error), and `rdf:version` on a node element is taken for a property attribute, while on
+//! `rdf:RDF` it is ignored.
+//!
 //! # Features
 //!
 //! * `async-tokio` — asynchronous parsing and serialization on top of `tokio`'s `AsyncRead` and

@@ -26,6 +26,17 @@ rdf-12 = ["oxixml-model/rdf-12"]
 ## default, so the crate stays third-party-free in its default configuration.
 async-tokio = ["dep:tokio", "oxixml-xml/async-tokio", "oxixml-json/async-tokio"]
 
+# Opt-in regression guard for the Cargo feature-unification hazard: enabling `oxixml-model/rdf-12`
+# through this feature, without also enabling this crate's own `rdf-12`, reproduces the build
+# configuration in which `Term::Triple` and directional language-tagged literals exist while the
+# local `#[cfg(feature = "rdf-12")]` match arms are compiled out (any other crate of a build may
+# switch `oxixml-model/rdf-12` on). `cargo test -p oxixml-sparql-results --features
+# rdf-12-unification-guard` fails to compile if the fallback arms in xml.rs, json.rs and csv.rs are
+# removed, and runs tests/rdf_12_unification_guard.rs, which feeds real RDF 1.2 terms to every
+# serializer and parser. Not meant to be enabled by dependents; `--all-features` enables `rdf-12`
+# as well, so the guard tests are compiled out there.
+rdf-12-unification-guard = ["oxixml-model/rdf-12"]
+
 [dependencies]
 oxixml-support = { workspace = true }
 oxixml-model = { workspace = true }

@@ -524,6 +524,13 @@ impl Document {
         if parent_kind != NodeKind::Document {
             return Ok(());
         }
+        // Of what the document node may hold, only the document element and the document type
+        // declaration are limited by what it already holds; looking through its children for
+        // those two on every other insertion would make adding many comments or processing
+        // instructions to the document node take time in the square of their number.
+        if !matches!(child_kind, NodeKind::Element | NodeKind::DocumentType) {
+            return Ok(());
+        }
 
         let existing_element = self
             .children(parent)

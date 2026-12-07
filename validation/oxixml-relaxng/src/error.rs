@@ -12,6 +12,8 @@
 
 use std::fmt;
 
+use crate::tree::Element;
+
 /// The position a diagnostic refers to, when one is available.
 ///
 /// Positions are 1-based, as in every XML error report. A position of
@@ -44,11 +46,21 @@ impl Position {
     /// the 0-based position the tree records to a 1-based one, or
     /// [`Position::UNKNOWN`] when the tree recorded none.
     pub(crate) fn of_node(document: &oxixml_dom::Document, node: oxixml_dom::NodeId) -> Self {
-        document
-            .source_position(node)
-            .map_or(Self::UNKNOWN, |position| {
-                Self::new(one_based(position.line), one_based(position.column))
-            })
+        Self::of_text_position(document.source_position(node))
+    }
+
+    /// Where the parser found the problem `error` reports, converted from the
+    /// 0-based position the error carries to a 1-based one, or
+    /// [`Position::UNKNOWN`] when it carries none.
+    pub(crate) fn of_build_error(error: &oxixml_dom::BuildError) -> Self {
+        Self::of_text_position(error.position())
+    }
+
+    /// `position`, 0-based, as a 1-based position, or [`Position::UNKNOWN`].
+    fn of_text_position(position: Option<oxixml_dom::TextPosition>) -> Self {
+        position.map_or(Self::UNKNOWN, |position| {
+            Self::new(one_based(position.line), one_based(position.column))
+        })
     }
 }
 
@@ -83,6 +95,10 @@ pub struct SchemaError {
     kind: SchemaErrorKind,
     message: String,
     position: Position,
+    /// The absolute URI of the resource the problem was found in, when that is
+    /// a resource the schema brought in rather than the schema itself; the
+    /// message names it too.
+    resource: Option<String>,
     /// The section of the specification the failed rule belongs to, e.g. `"7.3"`.
     section: &'static str,
 }
@@ -97,13 +113,42 @@ impl SchemaError {
             kind,
             message: message.into(),
             position: Position::UNKNOWN,
+            resource: None,
             section,
         }
     }
 
-    pub(crate) fn at(mut self, position: Position) -> Self {
-        if self.position.is_unknown() {
+    /// Locates the error at `position` in the schema itself, unless it is
+    /// located already.
+    pub(crate) fn at(self, position: Position) -> Self {
+        self.located_at(position, None)
+    }
+
+    /// Locates the error at `element`, unless it is located already: at the
+    /// element's position, in the resource the element was read from.
+    pub(crate) fn at_element(self, element: &Element) -> Self {
+        self.located_at(element.position, element.resource.as_deref())
+    }
+
+    /// Locates the error at `position` in `resource` — the schema itself when
+    /// that is `None` — unless it is located already.
+    pub(crate) fn located_at(mut self, position: Position, resource: Option<&str>) -> Self {
+        if self.position.is_unknown() && self.resource.is_none() {
             self.position = position;
+            if let Some(resource) = resource {
+                self = self.in_resource(resource);
+            }
+        }
+        self
+    }
+
+    /// Records that the problem was found in the resource `uri`, and names it at
+    /// the start of the message, unless a resource is named already: a problem
+    /// in a resource that another resource brought in is in the innermost one.
+    pub(crate) fn in_resource(mut self, uri: &str) -> Self {
+        if self.resource.is_none() {
+            self.message = format!("in `{uri}`: {}", self.message);
+            self.resource = Some(uri.to_owned());
         }
         self
     }
@@ -138,15 +183,24 @@ impl SchemaError {
     /// in the pipeline still points at the schema text it came from.
     ///
     /// A problem inside a resource that an `include` or `externalRef` brought in
-    /// is located within *that* resource, and the error does not say which
-    /// resource it is: the line and column are not necessarily in the schema
-    /// that was compiled. A resource that cannot be retrieved is reported at the
-    /// `include` or `externalRef` element that names it.
+    /// is located within *that* resource, and the [message](Self::message) then
+    /// begins by naming it, as ``in `URI`: ``, with the absolute URI the
+    /// reference resolved to. That holds for every problem found in it: a
+    /// resource that is not well-formed or does not parse, and a problem a later
+    /// step detects at a construct the resource holds, including a construct
+    /// simplification made from one. A resource brought in by another resource
+    /// is named itself, not the resource that brought it in. A resource that
+    /// cannot be retrieved is reported at the `include` or `externalRef` element
+    /// that names it, so in the schema or resource that holds that element.
+    ///
+    /// A schema in the XML syntax that is not well-formed — the schema itself or
+    /// a resource it brings in — is reported where the parser found the
+    /// problem: the start of the construct it was reading, such as the `<` of a
+    /// tag or the `&` of a reference, or the end of the text for a problem only
+    /// the end reveals, such as an element left open.
     ///
     /// The position is [`Position::UNKNOWN`] when the problem is not tied to a
-    /// place in the schema text: a schema in the XML syntax that is not
-    /// well-formed (whether the schema itself or a resource it brings in), and a
-    /// schema file that cannot be read.
+    /// place in the schema text, such as a schema file that cannot be read.
     ///
     /// # Examples
     ///
@@ -265,11 +319,14 @@ impl RelaxNgError {
     /// * an element the schema does not allow
     ///   ([`UnexpectedElement`](ValidationErrorKind::UnexpectedElement)): the
     ///   `<` of its start tag;
-    /// * an attribute that is not allowed, or whose value does not match, and a
-    ///   required attribute that is missing
+    /// * an attribute that is not allowed, or whose value does not match its
+    ///   datatype or value
     ///   ([`UnexpectedAttribute`](ValidationErrorKind::UnexpectedAttribute)):
-    ///   the start tag of the element that carries, or should carry, it —
-    ///   attributes are not located individually;
+    ///   the first character of its name in the start tag, or the start tag of
+    ///   the element that carries it when the attribute has no position;
+    /// * a required attribute that is missing
+    ///   ([`UnexpectedAttribute`](ValidationErrorKind::UnexpectedAttribute)):
+    ///   the start tag of the element that should carry it;
     /// * character data that is not allowed or does not match a datatype or
     ///   value ([`UnexpectedText`](ValidationErrorKind::UnexpectedText)): the
     ///   first character of the text, leading white space included, or the
@@ -278,7 +335,13 @@ impl RelaxNgError {
     ///   ([`IncompleteContent`](ValidationErrorKind::IncompleteContent)): the
     ///   start tag of the element whose content is incomplete, or of the
     ///   document element when it is the document as a whole that does not
-    ///   match.
+    ///   match;
+    /// * a document that is not well-formed
+    ///   ([`NotWellFormed`](ValidationErrorKind::NotWellFormed)): where the
+    ///   parser found the problem — the start of the construct it was reading,
+    ///   such as the `<` of a tag or the `&` of a reference, or the end of the
+    ///   document for a problem only the end reveals, such as an element left
+    ///   open.
     ///
     /// Positions come from the parser, so they are known when the instance is
     /// parsed by [`RelaxNg::validate`](crate::RelaxNg::validate) or
@@ -287,9 +350,8 @@ impl RelaxNgError {
     /// are known only when the tree was built with
     /// [`BuilderOptions::with_source_positions`](oxixml_dom::BuilderOptions::with_source_positions),
     /// and only for the nodes that came from the parsed text. In every other
-    /// case — including a document that is not well-formed
-    /// ([`NotWellFormed`](ValidationErrorKind::NotWellFormed)) — the position
-    /// is [`Position::UNKNOWN`].
+    /// case — including an instance that [`RelaxNg::validate_reader`](crate::RelaxNg::validate_reader)
+    /// cannot read — the position is [`Position::UNKNOWN`].
     ///
     /// # Examples
     ///

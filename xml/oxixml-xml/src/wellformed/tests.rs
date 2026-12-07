@@ -327,3 +327,242 @@ fn rejects_exponential_entity_expansion() {
     small.push_str("]><ok>&e3;</ok>");
     assert!(parse(&small).is_ok(), "a small expansion must be accepted");
 }
+
+/// Parses `xml` through the namespace-aware reader with all checks enabled and
+/// returns the error it reports.
+fn reject_ns(xml: &str) -> Error {
+    match parse_ns(xml) {
+        Ok(()) => panic!("`{xml}` was accepted but is not namespace-well-formed"),
+        Err(error) => error,
+    }
+}
+
+/// Namespaces in XML 1.0 §7 forbids a colon in an entity name, a processing
+/// instruction target and a notation name, so each of them must match the
+/// `NCName` production — which is the production the error names, not `QName`.
+///
+/// Covers the W3C cases `eduni/namespaces/1.0/rmt-ns10-042`, `-043` and `-044`.
+#[test]
+fn colons_in_entity_pi_and_notation_names_violate_ncname() {
+    for (xml, name) in [
+        ("<?se:choice x?><doc/>", "se:choice"),
+        ("<doc><?se:choice x?></doc>", "se:choice"),
+        ("<!DOCTYPE doc [<?se:choice x?>]><doc/>", "se:choice"),
+        ("<!DOCTYPE doc [<!ENTITY a:b 'bogus'>]><doc/>", "a:b"),
+        ("<!DOCTYPE doc [<!NOTATION a:b SYSTEM 'n'>]><doc/>", "a:b"),
+        ("<!DOCTYPE doc [<!ENTITY ab 'x'>]><doc>&a:b;</doc>", "a:b"),
+        // A notation named by an unparsed entity or by an attribute type.
+        (
+            "<!DOCTYPE doc [<!NOTATION n SYSTEM 'n'><!ENTITY e SYSTEM 'x' NDATA a:b>]><doc/>",
+            "a:b",
+        ),
+        (
+            "<!DOCTYPE doc [<!ATTLIST doc t NOTATION (n | a:b) #IMPLIED>]><doc/>",
+            "a:b",
+        ),
+        // An entity referred to from the internal subset, from an entity value
+        // and from an attribute default.
+        ("<!DOCTYPE doc [<!ENTITY % p 'x'> %a:b; ]><doc/>", "a:b"),
+        ("<!DOCTYPE doc [<!ENTITY e '&a:b;'>]><doc/>", "a:b"),
+        (
+            "<!DOCTYPE doc [<!ATTLIST doc t CDATA '&a:b;'>]><doc/>",
+            "a:b",
+        ),
+        // An entity referred to from an attribute value, which an external
+        // subset that is not read could otherwise have declared.
+        ("<!DOCTYPE doc SYSTEM 'doc.dtd'><doc t='&a:b;'/>", "a:b"),
+        ("<!DOCTYPE doc [<!ENTITY ab 'x'>]><doc t='x&a:b;'/>", "a:b"),
+    ] {
+        let error = reject_ns(xml);
+        match &error {
+            Error::NotWellFormed(WellFormedError::InvalidNcName(reported)) => {
+                assert_eq!(reported, name, "{xml}");
+            }
+            other => panic!("`{xml}` was rejected with {other:?}"),
+        }
+        assert_eq!(
+            error.to_string(),
+            format!("not well-formed document: `{name}` does not match the `NCName` production"),
+            "{xml}"
+        );
+    }
+    // Without namespace processing the same names are plain XML `Name`s.
+    parse("<?se:choice x?><doc/>").expect("a colon is a name character in XML 1.0");
+    parse("<!DOCTYPE doc [<?se:choice x?><!ENTITY a:b 'x'>]><doc>&a:b;</doc>")
+        .expect("a colon is a name character in XML 1.0");
+    parse(
+        "<!DOCTYPE doc [<!NOTATION a:b SYSTEM 'n'><!ENTITY e SYSTEM 'x' NDATA a:b>\
+         <!ENTITY c:d 'x'><!ATTLIST doc t NOTATION (a:b) #IMPLIED u CDATA '&c:d;'>\
+         <!ENTITY % p:q ''> %p:q; <!ENTITY f '&c:d;'>]><doc v='&c:d;'/>",
+    )
+    .expect("a colon is a name character in XML 1.0");
+    // Names without a colon are accepted with namespace processing too.
+    parse_ns(
+        "<!DOCTYPE doc [<!NOTATION n SYSTEM 'n'><!ENTITY e SYSTEM 'x' NDATA n>\
+         <!ENTITY c 'x'><!ATTLIST doc t NOTATION (n) #IMPLIED u CDATA '&c;'>\
+         <!ENTITY % p ''> %p; <!ENTITY f '&c;'>]><doc v='&c;'/>",
+    )
+    .expect("every name is an NCName");
+}
+
+/// Element and attribute names keep being checked against `QName`, which does
+/// allow one colon.
+#[test]
+fn element_and_attribute_names_are_still_checked_against_qname() {
+    let error = reject_ns("<a:b:c xmlns:a='urn:a'/>");
+    assert!(
+        matches!(
+            &error,
+            Error::NotWellFormed(WellFormedError::InvalidQName(name)) if name == "a:b:c"
+        ),
+        "{error:?}"
+    );
+    assert_eq!(
+        error.to_string(),
+        "not well-formed document: `a:b:c` does not match the `QName` production"
+    );
+}
+
+/// A reference in content whose name is not even a `Name` is reported as such,
+/// with namespace processing as without it.
+#[test]
+fn a_reference_whose_name_is_not_a_name_is_reported_alike_with_namespaces() {
+    for (xml, name) in [("<doc>&.e;</doc>", ".e"), ("<doc>& e;</doc>", " e")] {
+        for error in [reject(xml), reject_ns(xml)] {
+            assert!(
+                matches!(
+                    &error,
+                    Error::NotWellFormed(WellFormedError::InvalidName(reported))
+                        if reported == name
+                ),
+                "`{xml}` was rejected with {error:?}"
+            );
+        }
+    }
+}
+
+/// An attribute name given twice in one start tag is reported the same way, naming the same
+/// attribute, whether the tag has fewer names than the check compares one by one or more: for
+/// tags on either side of that number, with the second occurrence early, in the middle and last,
+/// and repeating the first, a middle or the latest name before it. A tag of distinct names is
+/// accepted on either side, with namespace processing as without it.
+#[test]
+fn a_repeated_attribute_is_reported_alike_however_many_the_tag_has() {
+    use crate::events::attributes::SMALL_ATTRIBUTE_COUNT;
+    for count in [
+        SMALL_ATTRIBUTE_COUNT - 1,
+        SMALL_ATTRIBUTE_COUNT,
+        SMALL_ATTRIBUTE_COUNT + 1,
+        SMALL_ATTRIBUTE_COUNT + 2,
+        3 * SMALL_ATTRIBUTE_COUNT,
+    ] {
+        let names: Vec<String> = (0..count).map(|i| format!("a{i}")).collect();
+        let tag = |names: &[String]| {
+            let attributes: String = names.iter().map(|name| format!(" {name}='v'")).collect();
+            format!("<doc{attributes}/>")
+        };
+        let distinct = tag(&names);
+        assert!(parse(&distinct).is_ok(), "`{distinct}` was rejected");
+        assert!(parse_ns(&distinct).is_ok(), "`{distinct}` was rejected");
+        for at in [1, count / 2, count] {
+            for of in [0, at / 2, at - 1] {
+                let mut repeated = names.clone();
+                repeated.insert(at, names[of].clone());
+                let xml = tag(&repeated);
+                for error in [reject(&xml), reject_ns(&xml)] {
+                    assert!(
+                        matches!(
+                            &error,
+                            Error::NotWellFormed(WellFormedError::DuplicateAttribute(name))
+                                if *name == names[of]
+                        ),
+                        "{count} names, the name at {of} repeated at {at}: {error:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Runs `checker` over the events of `xml`, read without checks of their own.
+fn check_with(checker: &mut super::WellFormed, xml: &str) -> Result<(), Error> {
+    let mut reader = Reader::from_str(xml);
+    loop {
+        let event = reader.read_event()?;
+        checker.check(&event, crate::encoding::Decoder::utf8())?;
+        if matches!(event, Event::Eof) {
+            return Ok(());
+        }
+    }
+}
+
+#[test]
+fn the_replacement_text_of_an_entity_is_read_once_however_often_it_is_referred_to() {
+    use std::sync::atomic::Ordering;
+
+    let text = format!("<p>{}</p>", "q".repeat(10_000));
+    let xml = format!(
+        "<!DOCTYPE r [<!ENTITY e '{text}'><!ENTITY f '&e;&e;'>]><r>{}</r>",
+        "&e;&f;".repeat(250)
+    );
+    let mut checker = super::WellFormed::default();
+    assert!(check_with(&mut checker, &xml).is_ok());
+    // `e` and `f` are read once each, ...
+    assert_eq!(checker.budget.texts_read.load(Ordering::Relaxed), 2);
+    // ... and the budget is charged for every expansion, as when each reference was read: 250
+    // of `e`, and 250 of `f` with two of `e` each.
+    assert_eq!(
+        checker.budget.totals(),
+        (
+            250 + 250 * 3,
+            250 * text.len() + 250 * ("&e;&e;".len() + 2 * text.len())
+        )
+    );
+}
+
+#[test]
+fn a_reference_to_a_checked_entity_that_passes_a_limit_is_reported_where_it_passes_it() {
+    let chain = "<!DOCTYPE r [<!ENTITY e3 'x'><!ENTITY e2 '&e3;'><!ENTITY e1 '&e2;'>]>";
+    // `e2` checks out two entities deep; inside `e1`, it would be three.
+    let document = format!("{chain}<r>&e2;&e1;</r>");
+    let mut reader = Reader::from_str(&document);
+    reader.config_mut().check_well_formedness = true;
+    reader.config_mut().max_entity_depth = 2;
+    let error = loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => panic!("the depth limit is passed"),
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert!(
+        matches!(
+            error,
+            Error::NotWellFormed(WellFormedError::EntityExpansionLimit { ref entity, limit })
+                if entity == "e3" && limit.contains("nesting depth")
+        ),
+        "{error:?}"
+    );
+    // The third reference to `e` is one expansion too many, as when each was read.
+    let mut reader = Reader::from_str("<!DOCTYPE r [<!ENTITY e 'x'>]><r>&e;&e;&e;</r>");
+    reader.config_mut().check_well_formedness = true;
+    reader.config_mut().max_entity_expansions = 2;
+    let mut references = 0;
+    let error = loop {
+        match reader.read_event() {
+            Ok(Event::Eof) => panic!("the expansion limit is passed"),
+            Ok(Event::GeneralRef(_)) => references += 1,
+            Ok(_) => {}
+            Err(error) => break error,
+        }
+    };
+    assert_eq!(references, 2);
+    assert!(
+        matches!(
+            error,
+            Error::NotWellFormed(WellFormedError::EntityExpansionLimit { ref entity, limit })
+                if entity == "e" && limit.contains("number of entity expansions")
+        ),
+        "{error:?}"
+    );
+}

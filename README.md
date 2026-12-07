@@ -54,11 +54,11 @@ parsing, the data model, and validation primitives.
 
 ## Conformance
 
-Every engine is gated on its W3C test suite. The five largest, measured on the 0.1.1 tree from one
-binary built once and driven repeatedly:
+Every engine is gated on its W3C test suite. The five largest, measured from one binary built
+once and driven repeatedly — XSLT 3.0 on the 0.1.3 tree, the other four on the 0.1.1 tree:
 
 ```text
-XSLT 3.0    xslt30-test        7340 / 7420 adjudicated passed,  80 failed,  7181 skipped
+XSLT 3.0    xslt30-test        7349 / 7428 adjudicated passed,  79 failed,  7173 skipped
                                98.9% of adjudicated cases, over the whole 14601-case catalogue
 XPath 3.1   QT3/FOTS          21731 / 21731 passed,   0 failed, 10090 skipped   100.0%
 XQuery 3.1  QT3/FOTS          29744 / 29744 passed,   0 failed,  2077 skipped   100.0%
@@ -76,8 +76,8 @@ specification citation; `dependency`, a capability this processor declares it do
 `unicode-version`, an expectation pinned to a Unicode version this workspace has moved past;
 `performance`, a case that does not finish inside the per-case budget — **currently empty**; and
 `engine-gap`, a genuine gap here, each with the mechanism that closes it, tracked as roadmap work
-in [`TODO.md`](TODO.md). Of the 147 entries across the XSLT 3.0 and XML Schema suites, 111 are the
-suite's own defect or a declared dependency and **36 are this workspace's backlog**. The QT3
+in [`TODO.md`](TODO.md). Of the 146 entries across the XSLT 3.0 and XML Schema suites, 111 are the
+suite's own defect or a declared dependency and **35 are this workspace's backlog**. The QT3
 drivers hold no entries: they are gated on zero *wrong answers* rather than zero failures, because
 a per-case timeout measures the machine while a wrong answer measures the processor.
 

@@ -536,6 +536,23 @@ impl TermRef<'_> {
         matches!(self, Self::Triple(_))
     }
 
+    /// Returns `true` if this term is a blank node or, being an RDF 1.2 triple term, holds one at
+    /// any depth of nesting.
+    ///
+    /// Available in every build, so that code compiled without the `rdf-12` feature can still
+    /// tell whether a triple term it receives holds a blank node.
+    #[inline]
+    pub fn holds_blank_node(&self) -> bool {
+        match self {
+            Self::BlankNode(_) => true,
+            Self::NamedNode(_) | Self::Literal(_) => false,
+            #[cfg(feature = "rdf-12")]
+            Self::Triple(triple) => {
+                triple.subject.is_blank_node() || triple.object.as_ref().holds_blank_node()
+            }
+        }
+    }
+
     /// Copies this borrowed term into an owned [`Term`].
     #[inline]
     pub fn into_owned(self) -> Term {

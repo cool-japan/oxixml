@@ -24,9 +24,23 @@ path = "src/main.rs"
 # (rust-lang/cargo#6313); the binary's rustdoc adds nothing over `--help`.
 doc = false
 
+[features]
+default = []
+# RDF 1.2: triple terms and directional language-tagged strings in `convert`, `canon` and `hdt` —
+# the RDF 1.2 syntaxes in `convert` (Turtle, TriG, N-Triples, N-Quads, and `@direction` in
+# JSON-LD), their canonicalization in `canon`, both terms in `hdt build` and `hdt dump`, and
+# `its:dir` and triple terms in SPARQL results (`convert --results`). It does not change
+# `sparql --parse`, which reads SPARQL 1.1.
+rdf-12 = [
+    "oxixml-model/rdf-12",
+    "oxixml-io/rdf-12",
+    "oxixml-canon/rdf-12",
+    "oxixml-sparql-results/rdf-12",
+]
+
 [dependencies]
 oxixml-iri = { workspace = true }
-oxixml-xml = { workspace = true }
+oxixml-xml = { workspace = true, features = ["encoding"] }
 oxixml-dom = { workspace = true }
 oxixml-sax = { workspace = true }
 oxixml-infoset = { workspace = true }

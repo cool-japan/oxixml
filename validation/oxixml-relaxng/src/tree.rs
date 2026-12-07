@@ -155,10 +155,15 @@ pub(crate) struct Element {
     pub context: Context,
     /// Where the element started in its source, for diagnostics.
     pub position: Position,
+    /// The absolute URI of the resource an `include` or `externalRef` brought
+    /// the element in from, or `None` for an element of the schema itself: the
+    /// source [`Element::position`] is in, for diagnostics.
+    pub resource: Option<Rc<str>>,
 }
 
 impl Element {
-    /// Builds an element with no attributes and no children.
+    /// Builds an element of the schema itself with no attributes and no
+    /// children.
     pub(crate) fn new(name: impl Into<String>, context: Context, position: Position) -> Self {
         Self {
             name: name.into(),
@@ -166,10 +171,12 @@ impl Element {
             children: Vec::new(),
             context,
             position,
+            resource: None,
         }
     }
 
-    /// Builds an element that inherits `template`'s context and position.
+    /// Builds an element that inherits `template`'s context and position, and
+    /// the resource that position is in.
     pub(crate) fn like(template: &Self, name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -177,6 +184,16 @@ impl Element {
             children: Vec::new(),
             context: template.context.clone(),
             position: template.position,
+            resource: template.resource.clone(),
+        }
+    }
+
+    /// Records `resource` as the resource this element and every element in it
+    /// were read from.
+    pub(crate) fn mark_resource(&mut self, resource: &Rc<str>) {
+        self.resource = Some(Rc::clone(resource));
+        for child in self.child_elements_mut() {
+            child.mark_resource(resource);
         }
     }
 

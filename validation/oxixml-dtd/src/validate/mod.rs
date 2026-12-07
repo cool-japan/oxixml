@@ -47,7 +47,7 @@
 
 pub(crate) mod attributes;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use oxixml_support::pos::TextPosition;
 
@@ -129,6 +129,11 @@ pub struct Validator<'a> {
     errors: Vec<ValidityError>,
     position: TextPosition,
     root_seen: bool,
+    /// The entities whose replacement text the validation of a document has found to match
+    /// `content`, by name: with the text found so for an external entity, which is read
+    /// again at each reference, and `None` for an internal one, whose text is that of its
+    /// declaration. A text matches `content`, or does not, wherever the entity is referred to.
+    checked_entity_texts: HashMap<String, Option<String>>,
 }
 
 impl<'a> Validator<'a> {
@@ -144,6 +149,7 @@ impl<'a> Validator<'a> {
             errors: Vec::new(),
             position: TextPosition::start(),
             root_seen: false,
+            checked_entity_texts: HashMap::new(),
         };
         if options.report_declaration_errors {
             for error in dtd.declaration_errors() {
@@ -518,6 +524,12 @@ impl<'a> Validator<'a> {
     /// entity declared in the external subset of a `standalone="yes"` document.
     pub fn report_error(&mut self, kind: ValidityErrorKind) {
         self.report(kind);
+    }
+
+    /// The entities whose replacement text the validation of the document has found to match
+    /// `content` (see the field of the same name).
+    pub(crate) fn checked_entity_texts(&mut self) -> &mut HashMap<String, Option<String>> {
+        &mut self.checked_entity_texts
     }
 
     /// Finishes validation, resolving `IDREF`s, and returns every violation

@@ -42,6 +42,13 @@ use crate::error::{DtdError, DtdErrorKind, ExpansionLimit};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExpansionLimits {
     /// The greatest depth of nested entity references. Default `40`.
+    ///
+    /// The validator expands each level by recursion, which takes about 1.1 KiB of stack in a
+    /// release build and 4.6 KiB in a debug build for an entity referred to in content (0.5 KiB
+    /// and 4.4 KiB in an attribute value): the default needs about 50 KiB (200 KiB in a debug
+    /// build), [`RELAXED`](Self::RELAXED)'s 256 about 300 KiB (1.2 MiB in a debug build), and
+    /// a thread with a 2 MiB stack holds about 1,800 levels in a release build and 450 in a
+    /// debug build.
     pub max_depth: usize,
     /// The greatest number of individual entity expansions performed while
     /// reading one DTD or validating one document. Default `10_000`.

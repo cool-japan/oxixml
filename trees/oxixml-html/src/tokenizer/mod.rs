@@ -62,6 +62,7 @@ mod data;
 mod doctype;
 mod pi;
 mod script;
+mod seen;
 
 use std::collections::VecDeque;
 
@@ -69,6 +70,9 @@ use oxixml_support::pos::TextPosition;
 
 use crate::error::{ParseError, codes};
 use crate::token::{Attribute, Doctype, ProcessingInstruction, Tag, Token};
+
+use seen::AttributeIndex;
+pub(crate) use seen::SMALL_ATTRIBUTE_COUNT;
 
 /// Which "content model" the tokenizer is reading.
 ///
@@ -237,11 +241,18 @@ pub struct Tokenizer<'a> {
     /// The offsets, relative to [`Self::source`], at which each line *after*
     /// the first one held in it starts, for position reporting.
     line_starts: Vec<usize>,
+    /// The last position whose column was counted, from which the column of
+    /// a later position on the same line is counted on; see
+    /// [`Self::locate`].
+    column_memo: ColumnMemo,
     state: State,
     return_state: State,
     queue: VecDeque<Token>,
     tag_kind: TagKind,
     tag: Tag,
+    /// The names of the attributes of [`Self::tag`] by hash, once it has
+    /// many; see [`Self::attribute_name_taken`].
+    attribute_index: Option<AttributeIndex>,
     attribute: Option<Attribute>,
     comment: String,
     doctype: Doctype,
@@ -267,6 +278,49 @@ pub struct Tokenizer<'a> {
     /// be the first half of can only be recognised once the next chunk
     /// arrives; see [`Self::feed`].
     pending_cr: bool,
+    /// The number of times the name of a new attribute has been compared with
+    /// that of an attribute already on its tag, test-only: what a regression
+    /// test bounds, rather than wall-clock time.
+    #[cfg(test)]
+    attribute_name_comparisons: usize,
+    /// The number of bytes of input read to work out columns, test-only, for
+    /// the same purpose.
+    #[cfg(test)]
+    column_bytes_counted: usize,
+    /// The number of slots of the attribute table emptied, or allocated in
+    /// its place, to make it ready for another tag, test-only, for the same
+    /// purpose.
+    #[cfg(test)]
+    attribute_table_slots: usize,
+}
+
+/// A position whose column has been counted.
+///
+/// Counting the characters from the start of the line to every position
+/// reported on it would make a line with many parse errors on it cost time
+/// in the square of its length, so the tokenizer remembers the last position
+/// it counted, and counts on from there to a later position on the same line
+/// (or back, to a nearby earlier one).
+#[derive(Debug, Clone, Copy)]
+struct ColumnMemo {
+    /// The number of entries of [`Tokenizer::line_starts`] at or before
+    /// `offset`, which tells the lines apart.
+    line: usize,
+    /// An offset relative to [`Tokenizer::source`].
+    offset: usize,
+    /// The column at `offset`.
+    column: u64,
+}
+
+impl ColumnMemo {
+    /// The start of the input: the first line, at the column `column`.
+    const fn start(column: u64) -> Self {
+        Self {
+            line: 0,
+            offset: 0,
+            column,
+        }
+    }
 }
 
 /// The preprocessed input: borrowed when newline normalisation was a no-op,
@@ -369,11 +423,13 @@ impl<'a> Tokenizer<'a> {
             pos: 0,
             base: TextPosition::start(),
             line_starts: Vec::new(),
+            column_memo: ColumnMemo::start(0),
             state: State::Data,
             return_state: State::Data,
             queue: VecDeque::new(),
             tag_kind: TagKind::Start,
             tag: Tag::default(),
+            attribute_index: None,
             attribute: None,
             comment: String::new(),
             doctype: Doctype::default(),
@@ -388,6 +444,12 @@ impl<'a> Tokenizer<'a> {
             closed: false,
             suspended: false,
             pending_cr: false,
+            #[cfg(test)]
+            attribute_name_comparisons: 0,
+            #[cfg(test)]
+            column_bytes_counted: 0,
+            #[cfg(test)]
+            attribute_table_slots: 0,
         }
     }
 
@@ -474,7 +536,8 @@ impl<'a> Tokenizer<'a> {
         if self.pos == 0 || !matches!(self.source, Source::Owned(_)) {
             return;
         }
-        self.base = self.position_at(self.pos);
+        self.base = self.current_position();
+        self.column_memo = ColumnMemo::start(self.base.column);
         if let Source::Owned(buffer) = &mut self.source {
             buffer.drain(..self.pos);
         }
@@ -566,7 +629,20 @@ impl<'a> Tokenizer<'a> {
     /// The current position in the preprocessed input stream.
     #[must_use]
     pub fn position(&self) -> TextPosition {
-        self.position_at(self.pos)
+        self.locate(self.pos).0
+    }
+
+    /// [`Self::position`], remembering how its column was found, so that the
+    /// next position worked out on the same line costs no more than the
+    /// distance between the two.
+    pub(crate) fn current_position(&mut self) -> TextPosition {
+        let (position, memo, _counted) = self.locate(self.pos);
+        self.column_memo = memo;
+        #[cfg(test)]
+        {
+            self.column_bytes_counted += _counted;
+        }
+        position
     }
 
     /// Runs the state machine until a token is ready, and returns it.
@@ -614,14 +690,17 @@ impl<'a> Tokenizer<'a> {
         &self.input()[self.pos..]
     }
 
-    /// The stream-absolute position of a buffer-relative offset.
+    /// The stream-absolute position of a buffer-relative offset, with what
+    /// [`Self::column_memo`] would become for it and the number of bytes read
+    /// to count its column.
     ///
     /// `line_starts` holds only the lines that start *inside* the buffer, so
     /// an offset on the buffer's first line continues the line
     /// [`Self::base`] was left on and has to pick up that line's column
     /// count; every other offset starts its column count from a line start
-    /// the buffer still holds.
-    fn position_at(&self, offset: usize) -> TextPosition {
+    /// the buffer still holds. Either way the count is taken from the
+    /// remembered position instead when that is on the same line and nearer.
+    fn locate(&self, offset: usize) -> (TextPosition, ColumnMemo, usize) {
         let lines_before = self.line_starts.partition_point(|&start| start <= offset);
         // `TextPosition` is 0-based (see `oxixml_support::pos`); the 1-based rendering is applied
         // by `Display` alone.
@@ -629,16 +708,42 @@ impl<'a> Tokenizer<'a> {
             Some(index) => (self.line_starts[index], 0),
             None => (0, self.base.column),
         };
-        let column = base_column + self.input()[line_start..offset].chars().count() as u64;
-        TextPosition {
+        let memo = self.column_memo;
+        let input = self.input();
+        let counted =
+            |from: usize, to: usize| input.get(from..to).map(|text| text.chars().count() as u64);
+        let from_memo = if memo.line != lines_before {
+            None
+        } else if memo.offset <= offset {
+            counted(memo.offset, offset).map(|ahead| (memo.column + ahead, offset - memo.offset))
+        } else if memo.offset - offset < offset - line_start {
+            counted(offset, memo.offset)
+                .and_then(|behind| memo.column.checked_sub(behind))
+                .map(|column| (column, memo.offset - offset))
+        } else {
+            None
+        };
+        let (column, read) = from_memo.unwrap_or_else(|| {
+            (
+                base_column + input[line_start..offset].chars().count() as u64,
+                offset - line_start,
+            )
+        });
+        let position = TextPosition {
             line: self.base.line + lines_before as u64,
             column,
             offset: self.base.offset + offset as u64,
-        }
+        };
+        let memo = ColumnMemo {
+            line: lines_before,
+            offset,
+            column,
+        };
+        (position, memo, read)
     }
 
     fn error(&mut self, code: &'static str) {
-        let position = self.position();
+        let position = self.current_position();
         self.errors.push(ParseError::new(position, code));
     }
 
@@ -753,7 +858,7 @@ impl<'a> Tokenizer<'a> {
     /// duplicates one already on the tag.
     fn finish_attribute(&mut self) {
         if let Some(attribute) = self.attribute.take() {
-            if self.tag.has_attribute(&attribute.name) {
+            if self.attribute_name_taken(&attribute.name) {
                 self.error(codes::DUPLICATE_ATTRIBUTE);
             } else {
                 self.tag.attributes.push(attribute);

@@ -204,17 +204,25 @@ impl Transformer {
         node: &NodeRef,
         context: &Context,
     ) -> XsltResult<Vec<i64>> {
-        let dynamic = self.pattern_context_for(context);
+        // Each pattern is matched under its own static context.
+        let count = spec
+            .count
+            .as_ref()
+            .map(|pattern| (pattern, self.pattern_context_for(pattern, context)));
+        let from = spec
+            .from
+            .as_ref()
+            .map(|pattern| (pattern, self.pattern_context_for(pattern, context)));
         let default = default_count_pattern(node);
         let matches_count = |candidate: &NodeRef| -> XsltResult<bool> {
-            match &spec.count {
-                Some(pattern) => pattern.matches(candidate, &dynamic),
+            match &count {
+                Some((pattern, dynamic)) => pattern.matches(candidate, dynamic),
                 None => Ok(default.as_ref().is_some_and(|wanted| {
                     candidate.node_kind() == wanted.0 && candidate.node_name() == wanted.1
                 })),
             }
         };
-        // [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number-level-single) defines
+        // [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#numbering-based-on-position) defines
         // `matches-from($node)` as "true if and only if the given node matches the pattern given
         // in the `from` attribute, **or if `$node` is the root node of a tree**" — so the
         // boundary always exists, whether or not a `from` attribute was written.
@@ -222,8 +230,8 @@ impl Transformer {
             if candidate.parent().is_none() {
                 return Ok(true);
             }
-            match &spec.from {
-                Some(pattern) => pattern.matches(candidate, &dynamic),
+            match &from {
+                Some((pattern, dynamic)) => pattern.matches(candidate, dynamic),
                 None => Ok(false),
             }
         };
@@ -262,7 +270,7 @@ impl Transformer {
                 Ok(levels)
             }
             NumberLevel::Any => {
-                // [XSLT 3.0 §12.2](https://www.w3.org/TR/xslt-30/#number-level-any): the
+                // [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#numbering-based-on-position): the
                 // candidate set is the union of the `preceding` and `ancestor-or-self` axes —
                 // so attribute and namespace nodes other than the node being numbered are not
                 // considered. `from` truncates the set at the *last* preceding node that it
@@ -337,8 +345,8 @@ fn ancestors_matching(
 
 /// Whether `node` is inside the subtree rooted at `boundary` — the `ancestor-or-self` test
 /// `$A[ancestor-or-self::node()[. is $F]]` of [XSLT 3.0
-/// §12.3](https://www.w3.org/TR/xslt-30/#number-level-single), which admits the boundary node
-/// itself.
+/// §12.3](https://www.w3.org/TR/xslt-30/#numbering-based-on-position), which admits the boundary
+/// node itself.
 fn within(node: &NodeRef, boundary: &NodeRef) -> bool {
     let mut current = Some(node.clone());
     while let Some(candidate) = current {
@@ -416,7 +424,7 @@ pub(crate) fn format_numbers(
     language: Option<&str>,
 ) -> String {
     let tokens = tokenize(if format.is_empty() { "1" } else { format });
-    // [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number-formats): the characters before
+    // [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert): the characters before
     // the first format token are the prefix and those after the last are the suffix. When the
     // format contains no format token at all the whole string is *both*, and the default
     // token `1` supplies the numbering.
@@ -507,7 +515,7 @@ fn format_one(
     let width = token.chars().count();
     // A sequence spelled out of a fixed alphabet — Roman numerals, words, the circled digits —
     // is defined only over the values a machine integer holds, and
-    // [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number-formats) lets a processor fall back
+    // [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert) lets a processor fall back
     // on decimal notation "if the numbering sequence does not extend far enough". The decimal
     // forms below have no such limit and take the value whole.
     let sequenced = |spell: &dyn Fn(i64) -> String| match number.as_i64() {
@@ -614,7 +622,7 @@ fn ordinal_suffix(number: &Count) -> &'static str {
 }
 
 /// A family of code points that spells out consecutive integers — the *numbering sequences* of
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number-formats).
+/// [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert).
 ///
 /// A family is not always one contiguous block: the circled digits run `①`–`⑳` at `U+2460`,
 /// continue with `㉑`–`㉟` at `U+3251` and finish with `㊱`–`㊿` at `U+32B1`, so a sequence is
@@ -762,7 +770,7 @@ const ROMAN: &[(i64, &str)] = &[
 
 /// The first number Roman notation no longer spells.
 ///
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number) lets a processor fall back on decimal
+/// [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert) lets a processor fall back on decimal
 /// notation "if the numbering sequence does not extend far enough", and a hundred thousand `m`s
 /// is not a numbering sequence anyone reads: `number-0603` writes `100000` with `format="i"` and
 /// expects the digits back.
@@ -793,7 +801,7 @@ fn alphabetic_number(number: i64, upper: bool) -> String {
 /// The alphabets a format token can start an *alphabetic* numbering sequence in, beyond the
 /// Latin `a`–`z` that `format="a"` and `format="A"` name outright.
 ///
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number): "any other format token indicates a
+/// [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert): "any other format token indicates a
 /// numbering sequence that starts with that token", so `format="&#x3b1;"` counts α, β, γ … ω,
 /// αα, αβ. `number-0902` asks for exactly that, and `number-0901` asks for it under
 /// `letter-value="traditional"` as well: the Greek *numeral* notation that attribute would
@@ -993,7 +1001,7 @@ fn spell_magnitude(number: u64, ordinal: bool) -> String {
 
 /// The language `format="w"` spells a number in.
 ///
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number) leaves the set open: "if the
+/// [XSLT 3.0 §12.4](https://www.w3.org/TR/xslt-30/#convert) leaves the set open: "if the
 /// processor does not support numbering in the requested language, it must use a language that
 /// it does support", so an unrecognized tag falls back to English rather than failing.
 #[derive(Clone, Copy, PartialEq, Eq)]

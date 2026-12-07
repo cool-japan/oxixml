@@ -508,3 +508,400 @@ fn issue_7_fn_context_is_the_call_sites() -> Result<(), Box<dyn std::error::Erro
     );
     Ok(())
 }
+
+/// A text-writing stylesheet of `version` binding `app`, `xs`, and `other` — a prefix whose
+/// namespace holds none of the functions, elements and types the availability tests ask about.
+fn availability_stylesheet(version: &str, body: &str) -> String {
+    format!(
+        r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
+                          xmlns:app="urn:app" xmlns:other="urn:other"
+                          xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xsl:output method="text"/>
+             {body}
+           </xsl:stylesheet>"#
+    )
+}
+
+/// Runs [`availability_stylesheet`] with the host functions over `source`.
+fn run_availability(version: &str, body: &str, source: &str) -> Result<String, XsltError> {
+    run_text(&availability_stylesheet(version, body), source)
+}
+
+/// The elements of `<r><foo/><e/></r>` a template rule matching `*[{call}]` writes, and the value
+/// of `call` in a `select`, in a stylesheet of `version`.
+fn availability_in_match_and_select(
+    version: &str,
+    call: &str,
+) -> Result<(String, String), XsltError> {
+    let matched = run_availability(
+        version,
+        &format!(
+            r#"<xsl:template match="/"><xsl:apply-templates select="//*"/></xsl:template>
+               <xsl:template match="*[{call}]">[<xsl:value-of select="name()"/>]</xsl:template>
+               <xsl:template match="*" priority="-9"/>"#
+        ),
+        "<r><foo/><e/></r>",
+    )?;
+    let selected = run_availability(
+        version,
+        &format!(r#"<xsl:template match="/"><xsl:value-of select="{call}"/></xsl:template>"#),
+        "<r/>",
+    )?;
+    Ok((matched, selected))
+}
+
+/// What a template rule matching `*[{call}]` writes for each element of `<r><foo/><e/></r>`: its
+/// name when the rule matches, and `-` from a rule of lower priority when it does not.
+fn match_only(version: &str, call: &str) -> Result<String, XsltError> {
+    run_availability(
+        version,
+        &format!(
+            r#"<xsl:template match="/"><xsl:apply-templates select="//*"/></xsl:template>
+               <xsl:template match="*[{call}]">[<xsl:value-of select="name()"/>]</xsl:template>
+               <xsl:template match="*" priority="-9">-</xsl:template>"#
+        ),
+        "<r><foo/><e/></r>",
+    )
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#7: an availability
+// function called in a pattern predicate expands a prefix with the namespace declarations in
+// scope for the pattern, as XSLT 3.0 §24.1.1, §24.1.4 and §24.2.2 ask of every expression. No
+// static context was published while a pattern was matched, so the prefix used to be ignored and
+// the name looked up by its local part alone: `*[function-available('other:lookup')]` matched
+// every element while the same call in a `select` said `false`.
+#[test]
+fn issue_7_availability_in_a_pattern_predicate_expands_the_prefix() -> Result<(), XsltError> {
+    for (call, available) in [
+        ("function-available('app:lookup')", true),
+        ("function-available('app:lookup', 1)", true),
+        ("function-available('Q{urn:app}lookup')", true),
+        ("function-available('other:lookup')", false),
+        ("function-available('other:lookup', 1)", false),
+        ("function-available('concat')", true),
+        ("function-available('other:concat')", false),
+        ("function-available('other:string', 1)", false),
+        ("element-available('xsl:value-of')", true),
+        ("element-available('other:value-of')", false),
+        ("type-available('xs:string')", true),
+        ("type-available('other:string')", false),
+    ] {
+        for version in ["1.0", "3.0"] {
+            let (matched, selected) = availability_in_match_and_select(version, call)?;
+            let expected = if available { "[r][foo][e]" } else { "" };
+            assert_eq!(matched, expected, "{version} match: {call}");
+            assert_eq!(selected, available.to_string(), "{version} select: {call}");
+        }
+    }
+    // A stylesheet function is found under its own namespace only.
+    let body = r#"<xsl:function name="app:f"><xsl:sequence select="1"/></xsl:function>"#;
+    for (call, expected) in [
+        ("function-available('app:f')", "[r][foo][e]"),
+        ("function-available('other:f')", ""),
+    ] {
+        let matched = run_availability(
+            "3.0",
+            &format!(
+                r#"{body}<xsl:template match="/"><xsl:apply-templates select="//*"/></xsl:template>
+                   <xsl:template match="*[{call}]">[<xsl:value-of select="name()"/>]</xsl:template>
+                   <xsl:template match="*" priority="-9"/>"#
+            ),
+            "<r><foo/><e/></r>",
+        )?;
+        assert_eq!(matched, expected, "match: {call}");
+    }
+    Ok(())
+}
+
+// Regression test for the same defect in the other places a pattern is matched: `xsl:key/@match`,
+// `xsl:number/@count` and `@from`, and `group-starting-with` and `group-ending-with` of
+// `xsl:for-each-group` all expand the prefix with the namespaces in scope for the pattern.
+#[test]
+fn issue_7_availability_in_key_number_and_grouping_patterns_expands_the_prefix()
+-> Result<(), XsltError> {
+    for (prefix, available) in [("app", true), ("other", false)] {
+        let predicate = format!("function-available('{prefix}:lookup')");
+        let expect = |if_available: &str, otherwise: &str| {
+            let chosen = if available { if_available } else { otherwise };
+            chosen.to_owned()
+        };
+        for version in ["1.0", "3.0"] {
+            // The index is built when `key()` is first called, here from an element that binds
+            // `other` to the namespace of the host functions; the pattern still reads `other`
+            // as the `xsl:key` declaration has it.
+            let key = run_availability(
+                version,
+                &format!(
+                    r#"<xsl:key name="k" match="*[{predicate}]" use="name()"/>
+                       <xsl:template match="/">
+                         <out xmlns:other="urn:app"><xsl:value-of select="count(key('k', 'foo'))"/></out>
+                       </xsl:template>"#
+                ),
+                "<r><foo/><e/></r>",
+            )?;
+            assert_eq!(key, expect("1", "0"), "{version} key: {prefix}");
+            let count = run_availability(
+                version,
+                &format!(
+                    r#"<xsl:template match="/"><xsl:apply-templates select="//e"/></xsl:template>
+                       <xsl:template match="e"><xsl:number level="any" count="*[{predicate}]"/></xsl:template>"#
+                ),
+                "<r><foo/><e/></r>",
+            )?;
+            assert_eq!(count, expect("3", ""), "{version} count: {prefix}");
+            let from = run_availability(
+                version,
+                &format!(
+                    r#"<xsl:template match="/"><xsl:apply-templates select="//e[last()]"/></xsl:template>
+                       <xsl:template match="e"><xsl:number level="any" count="e" from="foo[{predicate}]"/></xsl:template>"#
+                ),
+                "<r><e/><foo/><e/></r>",
+            )?;
+            assert_eq!(from, expect("1", "2"), "{version} from: {prefix}");
+        }
+        for (attribute, if_available) in [
+            ("group-starting-with", "[1][1]"),
+            ("group-ending-with", "[1][1]"),
+        ] {
+            let groups = run_availability(
+                "3.0",
+                &format!(
+                    r#"<xsl:template match="/">
+                         <xsl:for-each-group select="r/*" {attribute}="*[{predicate}]">[<xsl:value-of select="count(current-group())"/>]</xsl:for-each-group>
+                       </xsl:template>"#
+                ),
+                "<r><foo/><e/></r>",
+            )?;
+            assert_eq!(groups, expect(if_available, "[2]"), "{attribute}: {prefix}");
+        }
+    }
+    Ok(())
+}
+
+// Regression test for the same defect: the namespaces are those in scope where the pattern is
+// written, not where the instruction that applies it is. Here the template applying the rules
+// binds `other` to the namespace of the host functions, so its own `select` answers `true`,
+// while the pattern, written where `other` names a namespace with no such function, does not
+// match.
+#[test]
+fn issue_7_a_pattern_predicate_expands_the_prefix_where_the_pattern_is_written()
+-> Result<(), XsltError> {
+    let body = r#"<xsl:function name="app:apply">
+          <xsl:param name="nodes"/>
+          <xsl:apply-templates select="$nodes"/>
+        </xsl:function>
+        <xsl:template match="/">
+          <out xmlns:other="urn:app"><xsl:value-of select="function-available('other:lookup'), app:apply(//foo)"/></out>
+        </xsl:template>
+        <xsl:template match="*[function-available('other:lookup')]">matched</xsl:template>
+        <xsl:template match="*" priority="-9">unmatched</xsl:template>"#;
+    assert_eq!(
+        run_availability("3.0", body, "<r><foo/></r>")?,
+        "true unmatched"
+    );
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#7: the name an
+// availability function or `system-property` is given is trimmed of XML white space only
+// (XSLT 3.0 §24.1.1, §24.1.4, §24.2.2, §20.4.4). A name padded with a no-break space or an
+// ideographic space used to be trimmed with it and answered; it is not an `EQName`, so in a
+// `select` it is now `XTDE1400` for `function-available`, `XTDE1440` for `element-available`,
+// `XTDE1428` for `type-available` and `XTDE1390` for `system-property`. In a pattern predicate
+// the same error makes the item a non-match (§5.5.4), so the rule matches nothing.
+#[test]
+fn issue_7_availability_names_are_trimmed_of_xml_white_space_only() -> Result<(), XsltError> {
+    for (call, code) in [
+        ("function-available('&#xA0;concat')", "XTDE1400"),
+        ("function-available('concat&#x3000;', 2)", "XTDE1400"),
+        ("function-available('Q{urn:app}&#xA0;lookup')", "XTDE1400"),
+        ("element-available('&#xA0;xsl:value-of')", "XTDE1440"),
+        ("type-available('xs:string&#x3000;')", "XTDE1428"),
+        ("system-property('xsl:version&#xA0;')", "XTDE1390"),
+    ] {
+        for version in ["1.0", "3.0"] {
+            let selected = run_availability(
+                version,
+                &format!(
+                    r#"<xsl:template match="/"><xsl:value-of select="{call}"/></xsl:template>"#
+                ),
+                "<r/>",
+            );
+            match selected {
+                Ok(output) => panic!("{version}: {call} gave {output:?}"),
+                Err(error) => {
+                    assert_eq!(error.code(), Some(code), "{version}: {call}: {error}");
+                    assert_eq!(
+                        error.phase(),
+                        oxixml_xslt::ErrorPhase::Dynamic,
+                        "{version}: {call}: {error}"
+                    );
+                }
+            }
+            assert_eq!(match_only(version, "true()")?, "[r][foo][e]", "{version}");
+            assert_eq!(match_only(version, call)?, "---", "{version} match: {call}");
+        }
+    }
+    // XML white space around the name is still trimmed.
+    for call in [
+        "function-available('&#x9; concat &#xA;')",
+        "function-available('&#xD;app:lookup ', 1)",
+        "element-available(' xsl:value-of&#x9;')",
+        "type-available('&#xA;xs:string ')",
+    ] {
+        for version in ["1.0", "3.0"] {
+            let (matched, selected) = availability_in_match_and_select(version, call)?;
+            assert_eq!(matched, "[r][foo][e]", "{version} match: {call}");
+            assert_eq!(selected, "true", "{version} select: {call}");
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#7: `system-property`
+// expands a prefixed name with the namespace declarations in scope for the expression and takes
+// an unprefixed one to be in no namespace (XSLT 3.0 §20.4.4), in a `select` and in a pattern
+// predicate alike. It used to look at the part after the last colon, so
+// `system-property('other:is-schema-aware')` answered `no` whatever `other` was bound to, while
+// the braced form and a name padded with XML white space answered nothing.
+#[test]
+fn issue_7_system_property_expands_the_prefix() -> Result<(), XsltError> {
+    for (call, expected) in [
+        ("system-property('xsl:is-schema-aware')", "no"),
+        ("system-property('&#x9;xsl:is-schema-aware ')", "no"),
+        (
+            "system-property('Q{http://www.w3.org/1999/XSL/Transform}is-schema-aware')",
+            "no",
+        ),
+        ("system-property('other:is-schema-aware')", ""),
+        ("system-property('is-schema-aware')", ""),
+    ] {
+        for version in ["1.0", "3.0"] {
+            let (matched, selected) = availability_in_match_and_select(version, call)?;
+            let matches = if expected.is_empty() {
+                ""
+            } else {
+                "[r][foo][e]"
+            };
+            assert_eq!(matched, matches, "{version} match: {call}");
+            assert_eq!(selected, expected, "{version} select: {call}");
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#7: the URI of a `Q{uri}local`
+// name given to an availability function or `system-property` is whitespace-collapsed, as in an
+// expression (XPath 3.1 §2.4.5), so XML white space inside the braces leaves the same namespace. A
+// no-break space is not XML white space: it stays part of the URI, which then names nothing. The
+// URI used to be taken as written, so a name padded inside its braces with XML white space was
+// not found.
+#[test]
+fn issue_7_the_uri_of_a_braced_availability_name_is_whitespace_collapsed() -> Result<(), XsltError>
+{
+    for (call, expected) in [
+        (
+            "function-available('Q{&#x20;urn:app&#x9;}lookup', 1)",
+            "true",
+        ),
+        ("function-available('Q{&#xA;urn:app&#xD;}lookup')", "true"),
+        ("function-available('Q{urn:app&#xA0;}lookup', 1)", "false"),
+        (
+            "function-available('Q{ http://www.w3.org/2005/xpath-functions }concat')",
+            "true",
+        ),
+        (
+            "system-property('Q{&#x9;http://www.w3.org/1999/XSL/Transform }version')",
+            "3.0",
+        ),
+        (
+            "system-property('Q{http://www.w3.org/1999/XSL/Transform&#xA0;}version')",
+            "",
+        ),
+        (
+            "element-available('Q{ http://www.w3.org/1999/XSL/Transform }value-of')",
+            "true",
+        ),
+        (
+            "type-available('Q{ http://www.w3.org/2001/XMLSchema }string')",
+            "true",
+        ),
+    ] {
+        let output = run_availability(
+            "3.0",
+            &format!(r#"<xsl:template match="/"><xsl:value-of select="{call}"/></xsl:template>"#),
+            "<r/>",
+        )?;
+        assert_eq!(output, expected, "{call}");
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#7: the prefix of the name an
+// availability function or `system-property` is given must be bound where the call is written,
+// since the name is expanded "using the namespace declarations in scope for the expression"
+// (XSLT 3.0 §24.1.1, §24.1.4, §24.2.2, §20.4.4). A prefix declared only on some other element of
+// the stylesheet is no more in scope than one declared nowhere, so in a `select` the call raises
+// the function's own error — `XTDE1400`, `XTDE1440`, `XTDE1428` or `XTDE1390` — and in a pattern
+// predicate the error makes the item a non-match (§5.5.4). During a transformation such a prefix
+// used to pass, because every prefix the stylesheet declared anywhere did, and the call answered
+// as for a name nothing is known under.
+#[test]
+fn issue_7_a_prefix_declared_elsewhere_in_the_stylesheet_is_not_in_scope() -> Result<(), XsltError>
+{
+    // `q` is declared, but only on a template that neither call below is written in.
+    let elsewhere = r#"<xsl:template name="unused" xmlns:q="urn:q"><xsl:sequence select="q:f()"/></xsl:template>
+        <xsl:function name="q:f" xmlns:q="urn:q"><xsl:sequence select="1"/></xsl:function>"#;
+    for (call, code, answer) in [
+        ("function-available('q:f')", "XTDE1400", "true"),
+        ("function-available('q:f', 0)", "XTDE1400", "true"),
+        ("function-available('q:g', 1)", "XTDE1400", "false"),
+        ("element-available('q:e')", "XTDE1440", "false"),
+        ("type-available('q:t')", "XTDE1428", "false"),
+        ("system-property('q:p')", "XTDE1390", ""),
+    ] {
+        for version in ["1.0", "3.0"] {
+            let selected = run_availability(
+                version,
+                &format!(
+                    r#"{elsewhere}<xsl:template match="/"><xsl:value-of select="{call}"/></xsl:template>"#
+                ),
+                "<r/>",
+            );
+            assert_eq!(
+                selected.err().as_ref().and_then(XsltError::code),
+                Some(code),
+                "{version} select: {call}"
+            );
+            let matched = run_availability(
+                version,
+                &format!(
+                    r#"{elsewhere}<xsl:template match="/"><xsl:apply-templates select="//*"/></xsl:template>
+                       <xsl:template match="*[{call}]">[matched]</xsl:template>
+                       <xsl:template match="*" priority="-9">-</xsl:template>"#
+                ),
+                "<r/>",
+            )?;
+            assert_eq!(matched, "-", "{version} match: {call}");
+            // Declared where the call is written, the same prefix is answered for.
+            let in_scope = run_availability(
+                version,
+                &format!(
+                    r#"{elsewhere}<xsl:template match="/" xmlns:q="urn:q">
+                         <xsl:apply-templates select="r"/>|<xsl:value-of select="{call}"/>
+                       </xsl:template>
+                       <xsl:template match="*[{call}]" xmlns:q="urn:q">[matched]</xsl:template>
+                       <xsl:template match="*" priority="-9"/>"#
+                ),
+                "<r/>",
+            )?;
+            let matched = if answer.is_empty() || answer == "false" {
+                ""
+            } else {
+                "[matched]"
+            };
+            assert_eq!(in_scope, format!("{matched}|{answer}"), "{version}: {call}");
+        }
+    }
+    Ok(())
+}

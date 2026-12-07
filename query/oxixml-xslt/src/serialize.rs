@@ -500,7 +500,7 @@ fn normalize(text: String, form: Option<&str>) -> String {
 
 /// Applies the specification's method-sniffing rule.
 ///
-/// [XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#serialization) settles an unspecified
+/// [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization) settles an unspecified
 /// `method` on the document element of the result: `html` when it is `html` (in any case) in no
 /// namespace, `xhtml` when it is `html` in the XHTML namespace, and `xml` otherwise —
 /// `output-0130` writes an XHTML page with no `xsl:output` at all and asserts both the XML

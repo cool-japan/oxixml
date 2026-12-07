@@ -1378,3 +1378,31 @@ fn string_field_rejects_element_interrupting_text_run() {
         ),
     }
 }
+
+/// [`from_reader`](oxixml_xml::de::from_reader) reads through the buffered
+/// reader, so a byte order mark that the source splits across reads is
+/// stripped there too.
+#[test]
+fn from_reader_strips_a_byte_order_mark_split_across_reads() -> Result<(), DeError> {
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct Root {
+        #[serde(rename = "@a")]
+        a: String,
+        child: String,
+    }
+
+    let input = b"\xEF\xBB\xBF<root a='1'><child>text</child></root>";
+    for capacity in [1, 2, 3, 4, 8 * 1024] {
+        let root: Root =
+            oxixml_xml::de::from_reader(std::io::BufReader::with_capacity(capacity, &input[..]))?;
+        assert_eq!(
+            root,
+            Root {
+                a: "1".to_owned(),
+                child: "text".to_owned(),
+            },
+            "read {capacity} byte(s) at a time"
+        );
+    }
+    Ok(())
+}

@@ -118,11 +118,11 @@ impl Iterator for SliceQuadParser<'_> {
                 Err(error) => Err(error.into()),
             },
             SliceQuadParserKind::NTriples(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             SliceQuadParserKind::RdfXml(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             SliceQuadParserKind::TriG(parser) => match parser.next()? {
@@ -134,7 +134,7 @@ impl Iterator for SliceQuadParser<'_> {
                 Err(error) => Err(error.into()),
             },
             SliceQuadParserKind::Turtle(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
         })

@@ -23,10 +23,6 @@ pub(crate) enum Stop {
     Eof,
     /// The `]` that closes an internal subset. Not consumed.
     CloseBracket,
-    /// The `]]>` that closes an `INCLUDE` conditional section, carrying the
-    /// frame the section's `<![` came from so that VC: Proper Conditional
-    /// Section/PE Nesting can be checked. Consumed.
-    ConditionalEnd(u64),
 }
 
 /// One pass over a DTD subset.
@@ -67,46 +63,51 @@ impl SubsetParser<'_> {
     }
 
     /// Reads markup declarations until `stop`.
+    ///
+    /// The `INCLUDE` sections the declarations open are tracked here, each with the frame its
+    /// `<![` came from (so that VC: Proper Conditional Section/PE Nesting can be checked when its
+    /// `]]>` closes it), rather than read by recursion: their nesting does not grow the stack.
     pub(crate) fn run(&mut self, stop: Stop) -> Result<(), DtdError> {
+        let mut open_sections: Vec<u64> = Vec::new();
         loop {
             self.skip_whitespace_and_parameter_entities()?;
-            match stop {
-                Stop::ConditionalEnd(open_frame) => {
-                    if self.scanner.try_consume("]]>") {
-                        self.check_conditional_nesting(open_frame);
-                        return Ok(());
-                    }
+            if let Some(&open_frame) = open_sections.last() {
+                if self.scanner.try_consume("]]>") {
+                    self.check_conditional_nesting(open_frame);
+                    open_sections.pop();
+                    continue;
                 }
-                Stop::CloseBracket => {
-                    if self.scanner.peek() == Some(']') {
-                        return Ok(());
-                    }
-                }
-                Stop::Eof => {}
+            } else if stop == Stop::CloseBracket && self.scanner.peek() == Some(']') {
+                return Ok(());
             }
             if self.scanner.is_eof() {
+                if !open_sections.is_empty() {
+                    return Err(self.error(DtdErrorKind::UnexpectedEof {
+                        expected: "`]]>`".to_owned(),
+                    }));
+                }
                 return match stop {
                     Stop::Eof => Ok(()),
                     Stop::CloseBracket => Err(self.error(DtdErrorKind::UnexpectedEof {
                         expected: "`]`".to_owned(),
                     })),
-                    Stop::ConditionalEnd(_) => Err(self.error(DtdErrorKind::UnexpectedEof {
-                        expected: "`]]>`".to_owned(),
-                    })),
                 };
             }
-            self.parse_markup_decl()?;
+            if let Some(open_frame) = self.parse_markup_decl()? {
+                open_sections.push(open_frame);
+            }
         }
     }
 
-    /// Dispatches on the kind of markup declaration that comes next.
-    fn parse_markup_decl(&mut self) -> Result<(), DtdError> {
+    /// Dispatches on the kind of markup declaration that comes next: the frame its `<![` came
+    /// from when it opens an `INCLUDE` section, whose declarations [`Self::run`] then reads.
+    fn parse_markup_decl(&mut self) -> Result<Option<u64>, DtdError> {
         let opening_frame = self.scanner.current_frame_id();
         if self.scanner.try_consume("<!--") {
-            return self.skip_comment();
+            return self.skip_comment().map(|()| None);
         }
         if self.scanner.try_consume("<?") {
-            return self.skip_processing_instruction();
+            return self.skip_processing_instruction().map(|()| None);
         }
         if self.scanner.try_consume("<![") {
             let open_frame = self.scanner.last_frame_id();
@@ -127,7 +128,7 @@ impl SubsetParser<'_> {
                 found,
             }));
         }
-        self.check_declaration_nesting(opening_frame)
+        self.check_declaration_nesting(opening_frame).map(|()| None)
     }
 
     /// VC: Proper Declaration/PE Nesting (XML 1.0 §2.8) — a markup declaration
@@ -526,8 +527,10 @@ impl SubsetParser<'_> {
         Ok(())
     }
 
-    /// Parses `INCLUDE` / `IGNORE` conditional sections (XML 1.0 §3.4 `[61]`).
-    fn parse_conditional_section(&mut self, open_frame: u64) -> Result<(), DtdError> {
+    /// Parses the start of an `INCLUDE` conditional section, whose declarations [`Self::run`]
+    /// reads, returning the frame its `<![` came from; or a whole `IGNORE` section (XML 1.0 §3.4
+    /// `[61]`).
+    fn parse_conditional_section(&mut self, open_frame: u64) -> Result<Option<u64>, DtdError> {
         if self.internal && self.scanner.in_base_text() {
             return Err(self.error(DtdErrorKind::ConditionalSectionInInternalSubset));
         }
@@ -536,13 +539,13 @@ impl SubsetParser<'_> {
             self.skip_whitespace(true)?;
             self.expect_char('[')?;
             self.check_conditional_nesting(open_frame);
-            return self.run(Stop::ConditionalEnd(open_frame));
+            return Ok(Some(open_frame));
         }
         if self.scanner.try_consume("IGNORE") {
             self.skip_whitespace(true)?;
             self.expect_char('[')?;
             self.check_conditional_nesting(open_frame);
-            return self.skip_ignored_section(open_frame);
+            return self.skip_ignored_section(open_frame).map(|()| None);
         }
         let keyword = self.scanner.take_while(is_name_char);
         Err(self.error(DtdErrorKind::BadConditionalSection(keyword)))

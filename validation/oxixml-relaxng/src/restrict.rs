@@ -39,7 +39,7 @@ pub(crate) fn check(grammar: &SimpleGrammar) -> Result<(), SchemaError> {
                 "the content of this element mixes a pattern that matches a string with one that \
                  matches a child; they must be alternatives to each other",
             )
-            .at(content.position));
+            .at_element(content));
         }
     }
     Ok(())
@@ -70,7 +70,7 @@ fn prohibited_paths(
             section,
             format!("a `{name}` pattern must not appear inside a `{ancestor}` pattern"),
         )
-        .at(element.position))
+        .at_element(element))
     };
 
     match name {
@@ -290,7 +290,7 @@ fn duplicate_attributes(element: &Element, _grammar: &SimpleGrammar) -> Result<(
                         element.name
                     ),
                 )
-                .at(element.position));
+                .at_element(element));
             }
         }
     }
@@ -310,7 +310,7 @@ fn infinite_attribute_name(element: &Element, context: Context) -> Result<(), Sc
             "an attribute whose name class is infinite (it uses anyName or nsName) must have a \
              oneOrMore ancestor",
         )
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }
@@ -333,7 +333,7 @@ fn interleave_restrictions(element: &Element, grammar: &SimpleGrammar) -> Result
             "7.4",
             "a text pattern must not occur in both halves of an interleave",
         )
-        .at(element.position));
+        .at_element(element));
     }
 
     let mut left_refs = Vec::new();
@@ -358,7 +358,7 @@ fn interleave_restrictions(element: &Element, grammar: &SimpleGrammar) -> Result
                         classes.describe(*right)
                     ),
                 )
-                .at(element.position));
+                .at_element(element));
             }
         }
     }

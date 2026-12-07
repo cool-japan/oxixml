@@ -13,6 +13,8 @@ use crate::error::{JsonLdErrorCode, JsonLdParseError, JsonLdSyntaxError};
 use crate::to_rdf::RdfDirection;
 use crate::value::{JsonObject, JsonValue};
 use oxixml_iri::Iri;
+#[cfg(feature = "rdf-12")]
+use oxixml_model::BaseDirection;
 use oxixml_model::vocab::xsd;
 use oxixml_model::{
     GraphName, GraphNameRef, Literal, NamedOrBlankNode, Quad, QuadRef, Term, TripleRef,
@@ -32,6 +34,10 @@ const RDF_VALUE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#value";
 const RDF_LANGUAGE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#language";
 const RDF_DIRECTION: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#direction";
 const I18N_PREFIX: &str = "https://www.w3.org/ns/i18n#";
+/// The datatype IRI of an RDF 1.2 directional language-tagged string, spelled out because
+/// `oxixml_model::vocab::rdf::DIR_LANG_STRING` only exists with `oxixml-model/rdf-12`.
+#[cfg(not(feature = "rdf-12"))]
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
 
 /// Where a node reference sits inside the node map: `node[property][value_index]`.
 #[derive(Clone, Debug)]
@@ -511,6 +517,13 @@ fn literal_to_object(
             }
             result.insert("@direction", JsonValue::String(direction.to_owned()));
         }
+    } else if let Some((language, direction)) = directional_language(literal)? {
+        // An RDF 1.2 directional language-tagged string is always written with `@direction`,
+        // whatever `rdf_direction` says: that option only chooses how the RDF 1.1 encodings of a
+        // base direction (i18n datatypes, compound literals) are read back.
+        result.insert("@language", JsonValue::String(language.to_owned()));
+        result.insert("@direction", JsonValue::String(direction.to_owned()));
+        value_type = None;
     } else if let Some(language) = literal.language() {
         result.insert("@language", JsonValue::String(language.to_owned()));
         value_type = None;
@@ -523,6 +536,42 @@ fn literal_to_object(
         result.insert("@type", JsonValue::String(value_type));
     }
     Ok(JsonValue::Object(result))
+}
+
+/// The language tag and base direction of an RDF 1.2 directional language-tagged string, `None`
+/// for any other literal.
+///
+/// Infallible here; the signature is shared with the build without this crate's `rdf-12` feature,
+/// where such a literal is refused.
+#[cfg(feature = "rdf-12")]
+fn directional_language(
+    literal: &Literal,
+) -> Result<Option<(&str, &'static str)>, JsonLdSyntaxError> {
+    Ok(match (literal.language(), literal.direction()) {
+        (Some(language), Some(BaseDirection::Ltr)) => Some((language, "ltr")),
+        (Some(language), Some(BaseDirection::Rtl)) => Some((language, "rtl")),
+        _ => None,
+    })
+}
+
+/// Refuses an RDF 1.2 directional language-tagged string, `Ok(None)` for any other literal.
+///
+/// Without this crate's `rdf-12` feature, such a literal only exists because another crate of the
+/// build switched `oxixml-model/rdf-12` on through Cargo feature unification. Its base direction is
+/// not readable here, and writing only its `@language` would silently turn it into a different
+/// literal, so the dataset is refused instead.
+#[cfg(not(feature = "rdf-12"))]
+fn directional_language(
+    literal: &Literal,
+) -> Result<Option<(&str, &'static str)>, JsonLdSyntaxError> {
+    if literal.language().is_some() && literal.datatype().as_str() == RDF_DIR_LANG_STRING {
+        return Err(JsonLdSyntaxError::msg(
+            "writing an RDF 1.2 directional language-tagged string as JSON-LD requires the \
+             `rdf-12` feature of oxixml-jsonld",
+            JsonLdErrorCode::UnsupportedDirectionalLiteral,
+        ));
+    }
+    Ok(None)
 }
 
 fn is_xsd_integer(lexical: &str) -> bool {
@@ -939,7 +988,10 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonLdSerializer<W> {
     /// # Errors
     ///
     /// Returns any I/O error raised by the writer, and an [`io::ErrorKind::InvalidData`] error if
-    /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal).
+    /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal, an RDF 1.2
+    /// triple term, or — without this crate's `rdf-12` feature — an RDF 1.2 directional
+    /// language-tagged string). The document is laid out in full before anything is written, so
+    /// nothing reaches the writer when the dataset is refused.
     pub async fn finish(mut self) -> io::Result<W> {
         let document = serialized_document(&self.quads, self.base.as_deref(), &self.prefixes)
             .map_err(JsonLdParseError::from)?;
@@ -987,7 +1039,10 @@ impl<W: Write> WriterJsonLdSerializer<W> {
     /// # Errors
     ///
     /// Returns any I/O error raised by the writer, and an [`io::ErrorKind::InvalidData`] error if
-    /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal).
+    /// the dataset cannot be represented (for example, a malformed `rdf:JSON` literal, an RDF 1.2
+    /// triple term, or — without this crate's `rdf-12` feature — an RDF 1.2 directional
+    /// language-tagged string). The document is laid out in full before anything is written, so
+    /// nothing reaches the writer when the dataset is refused.
     pub fn finish(mut self) -> io::Result<W> {
         let document = serialized_document(&self.quads, self.base.as_deref(), &self.prefixes)
             .map_err(JsonLdParseError::from)?;

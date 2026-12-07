@@ -124,6 +124,11 @@ required-features = ["encoding"]
 path = "tests/xmlts.rs"
 
 [[test]]
+name = "encoded_documents"
+required-features = ["encoding"]
+path = "tests/encoded_documents.rs"
+
+[[test]]
 name = "writer_async"
 required-features = ["async-tokio"]
 path = "tests/writer_async.rs"

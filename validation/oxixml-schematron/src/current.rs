@@ -21,6 +21,13 @@
 //! with the dynamic context, so a call nested arbitrarily deep in predicates, `for` bindings or
 //! inline functions still reaches it.
 //!
+//! A call that reaches the function through a function item — `current#0()`,
+//! `function-lookup(xs:QName('fn:current'), 0)()`, `apply(current#0, [])` — does not: "When the
+//! current is called by means of a dynamic function call (for example, current#0()), it is
+//! evaluated as if the context item is absent"
+//! ([XSLT 3.0 §20.4.1](https://www.w3.org/TR/xslt-30/#func-current)), which is the dynamic error
+//! `XTDE1360`, as in the XSLT crate.
+//!
 //! Only `current()` is supplied. The rest of XSLT's function library — `key`, `document`,
 //! `system-property`, the availability tests and the functions XSLT adds to XPath's own, such as
 //! `format-number` and `generate-id` — is not offered: it either needs a stylesheet to consult
@@ -28,6 +35,17 @@
 //!
 //! The "current node" of a global `let` — a schema's, an active phase's or a pattern's — is the
 //! document node, because that is the node those variables are evaluated on.
+//!
+//! A rule's `context` is an XSLT pattern rather than an expression evaluated with a focus, and
+//! the XSLT versions disagree about `current()` there. Under `xslt2` and `xslt3` it is the node
+//! being matched against the pattern
+//! ([XSLT 2.0 §16.6.1](https://www.w3.org/TR/xslt20/#function-current),
+//! [XSLT 3.0 §20.4.1](https://www.w3.org/TR/xslt-30/#func-current)): [`crate::pattern`] evaluates
+//! each part of such a pattern through [`refocus`], with the focus wherever that part needs it and
+//! `current()` bound to the node being matched. Under `xslt` and `xslt1`, and when `queryBinding`
+//! is absent, it is an error ([XSLT 1.0
+//! §12.4](https://www.w3.org/TR/1999/REC-xslt-19991116#misc-func): "It is an error to use the
+//! current function in a pattern"), reported when the schema is compiled.
 
 use std::sync::Arc;
 
@@ -41,15 +59,26 @@ struct CurrentNode(NodeRef);
 
 /// `static_context`, with `fn:current#0` in scope.
 ///
-/// A [`focus_on`] context answers it; any other dynamic context over the result reports the
-/// XSLT error for a missing context item.
+/// A context made by [`focus_on`] or [`refocus`] answers it; any other dynamic context over the
+/// result reports the XSLT error for a missing context item.
 pub(crate) fn with_current(static_context: StaticContext) -> StaticContext {
     let mut functions: FunctionRegistry = static_context.functions().clone();
     functions.add(FN_NAMESPACE, "current", 0, |fn_context, _arguments| {
+        // XSLT 3.0 §20.4.1: "When the current is called by means of a dynamic function call
+        // (for example, current#0()), it is evaluated as if the context item is absent" — which
+        // is `XTDE1360`. A static call, however deeply nested, is untouched.
+        if oxixml_xpath::invoked_through_function_item() {
+            return Err(FnError::with_name(
+                ExpandedName::new(Some(ERROR_NAMESPACE), "XTDE1360"),
+                "fn:current was called through a function item, where XSLT 3.0 §20.4.1 \
+                 evaluates it as if the context item were absent",
+            ));
+        }
         match fn_context.host_state_as::<CurrentNode>() {
             Some(CurrentNode(node)) => Ok(Sequence::singleton(Item::Node(node.clone()))),
-            // Every evaluation this crate runs is focused through `focus_on`, so this is only
-            // reachable by evaluating a compiled expression against a context of one's own.
+            // Every evaluation this crate runs over this function library is focused through
+            // `refocus`, so this is only reachable by evaluating a compiled expression against
+            // a context of one's own.
             None => Err(FnError::with_name(
                 ExpandedName::new(Some(ERROR_NAMESPACE), "XTDE1360"),
                 "fn:current was called where the context item is absent",
@@ -68,16 +97,72 @@ pub(crate) fn focus_on(
     version: XPathVersion,
     node: &NodeRef,
 ) -> DynamicContext {
-    let focused = DynamicContext::new(Arc::clone(static_context))
-        .with_version(version)
-        .with_context_item(node.clone());
-    if !static_context
+    let unfocused = DynamicContext::new(Arc::clone(static_context)).with_version(version);
+    refocus(&unfocused, node, node)
+}
+
+/// `base`, with its variables and everything else kept, but with `focus` as the context item —
+/// at position 1 of a sequence of 1 — and, when its static context offers `current()`,
+/// `current` as what that reports.
+///
+/// The two nodes are the same everywhere but in a rule's `context` pattern: there a part of the
+/// pattern may be evaluated from the document root, or from a node the pattern steps through,
+/// while `current()` is the node being matched — see [`crate::pattern`].
+pub(crate) fn refocus(base: &DynamicContext, focus: &NodeRef, current: &NodeRef) -> DynamicContext {
+    let focused = base.clone().with_context_item(focus.clone());
+    if !focused
+        .static_context()
         .functions()
         .contains(&ExpandedName::new(Some(FN_NAMESPACE), "current"), 0)
     {
         return focused;
     }
-    let fn_context =
-        FnContext::clone(focused.fn_context()).with_host_state(Arc::new(CurrentNode(node.clone())));
+    let fn_context = FnContext::clone(focused.fn_context())
+        .with_host_state(Arc::new(CurrentNode(current.clone())));
     focused.with_fn_context(fn_context)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use oxixml_infoset::{Tree, XdmNode};
+    use oxixml_xpath::XPath;
+
+    #[test]
+    fn only_a_call_by_name_reaches_the_current_node() -> Result<(), Box<dyn std::error::Error>> {
+        let tree = Tree::parse_str("<list><item/></list>")?;
+        let item = tree
+            .root()
+            .children()
+            .into_iter()
+            .flat_map(|list| list.children())
+            .next()
+            .ok_or("no item")?;
+        let static_context = Arc::new(with_current(StaticContext::new()));
+        let focus = focus_on(&static_context, XPathVersion::XPath31, &item);
+        let evaluate = |source: &str| {
+            XPath::compile(source, XPathVersion::XPath31, (*static_context).clone())
+                .and_then(|compiled| compiled.evaluate_to_nodes_in(&focus))
+        };
+        // A static call, however deeply nested, names the node.
+        for source in [
+            "current()",
+            "//item[. is current()]",
+            "(function() { current() })()",
+            "for-each(1, function($n) { current() })",
+        ] {
+            assert_eq!(evaluate(source)?, std::slice::from_ref(&item), "{source}");
+        }
+        // XSLT 3.0 §20.4.1: a dynamic call is evaluated as if the context item were absent.
+        for source in [
+            "current#0()",
+            "function-lookup(xs:QName('fn:current'), 0)()",
+            "apply(current#0, [])",
+            "let $current := current#0 return $current()",
+        ] {
+            let error = evaluate(source).err().ok_or(source)?;
+            assert_eq!(error.name().local_name(), "XTDE1360", "{source}");
+        }
+        Ok(())
+    }
 }

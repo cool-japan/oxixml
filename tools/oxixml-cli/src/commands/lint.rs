@@ -25,12 +25,16 @@ OPTIONS:
     --quiet, --verbose  Control informational output on stderr.
     -h, --help          Print this help and exit.
 
-Checks every well-formedness constraint of XML 1.0/1.1 and of Namespaces in XML: document
-structure (exactly one root element, no markup outside it), matching start/end tag pairs, the
-`Char` and `Name` productions, attribute uniqueness, entity constraints, and more. Each problem
-found is printed to stdout as `<path>:<line>:<col>: error: <message>`. A well-formedness
-violation is fatal per XML 1.0 §1.2, so parsing stops at the first one: fix it and run again to
-see the next.
+Checks the well-formedness constraints of XML 1.0/1.1 — document structure (exactly one root
+element, no markup outside it), matching start/end tag pairs, the `Char` and `Name` productions,
+attribute uniqueness, entity constraints, and more — and those of Namespaces in XML on names and
+declarations: `QName` and `NCName`, declared prefixes, no prefix bound to an empty namespace
+name, the reserved `xml` and `xmlns` prefixes and namespace names, and attributes with distinct
+expanded names. Two constraints of erratum NE13 to Namespaces in XML 1.0 are not checked: a
+default namespace declared as the `xml` or the `xmlns` namespace, and an element named with the
+`xmlns` prefix, are accepted. Each problem found is printed to stdout as
+`<path>:<line>:<col>: error: <message>`. A well-formedness violation is fatal per XML 1.0 §1.2,
+so parsing stops at the first one: fix it and run again to see the next.
 
 EXIT STATUS:
     0    the document is well-formed.
@@ -231,7 +235,7 @@ fn check_well_formed(
 /// printed when it is not. A warning alone (see [`ErrorHandler::warning`]) does not fail the
 /// check, but is still printed. See [`check_well_formed`] for the check this runs.
 fn execute(input: &str, stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<bool, String> {
-    let text = io_util::read_string(input, stdin)
+    let text = io_util::read_xml_text(input, stdin)
         .map_err(|error| format!("cannot read `{}`: {error}", io_util::display_path(input)))?;
     let path = io_util::display_path(input).to_owned();
 

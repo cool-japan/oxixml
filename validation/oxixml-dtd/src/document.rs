@@ -5,12 +5,18 @@
 //!
 //! 1. read the document type declaration and build a [`Dtd`] from it (internal
 //!    subset first, then — only if a resolver allows it — the external subset);
-//! 2. replay the document through a [`Validator`];
+//! 2. replay the document through a [`Validator`], checking that it is well
+//!    formed: one that is not is never valid, but an [`Error::Xml`];
 //! 3. expand general-entity references *as content*, recursively, so that
 //!    markup inside an entity is validated exactly as if it had been written
 //!    out. Every expansion is charged against the same
 //!    [`Budget`], which is what stops an expansion bomb here as
 //!    well as in the DTD.
+//!
+//! The well-formedness check follows each reference to an entity the internal
+//! subset declares within the [`ExpansionLimits`] the validator was given, so that
+//! one set of limits governs every expansion, and a limit that is reached is
+//! reported as that limit.
 //!
 //! # Examples
 //!
@@ -46,6 +52,8 @@ use crate::model::{Dtd, EntityDefinition};
 use crate::parser::DtdParser;
 use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest, ResolverError};
 use crate::validate::{ValidationOptions, Validator};
+
+mod well_formed;
 
 /// The outcome of validating a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -151,7 +159,9 @@ impl DocumentValidator {
     /// [`validate_str`](Self::validate_str) (or a `_with_base` variant) consumed, across *both*
     /// the DTD and the document's content — the same combined total
     /// [`DtdParser::budget`](crate::DtdParser::budget) reports for the parser this validator
-    /// drives internally.
+    /// drives internally. A call that failed, an expansion bomb refused by
+    /// [`crate::DtdErrorKind::EntityExpansionLimit`] included,
+    /// leaves here what it had consumed when it stopped.
     #[must_use]
     pub fn budget(&self) -> Budget {
         self.parser.budget()
@@ -191,7 +201,7 @@ impl DocumentValidator {
         // the two phases would each silently get their own complete budget, doubling (or, with
         // more phases, multiplying) the total an attacker could spend before either one ever
         // reports `EntityExpansionLimit`.
-        let (errors, spent) = {
+        let (outcome, spent) = {
             let mut run = Run {
                 validator: Validator::new(&dtd, options),
                 dtd: &dtd,
@@ -200,14 +210,17 @@ impl DocumentValidator {
                 standalone: options.standalone,
                 resolver: self.parser.resolver_mut(),
             };
-            run.feed(xml, true)?;
-            (run.validator.finish(), run.budget)
+            let fed = run.feed(xml, true);
+            let spent = run.budget;
+            (fed.map(|()| run.validator.finish()), spent)
         };
         // Written back so that `self.parser.budget()` — and so
         // [`DtdParser::budget`](crate::DtdParser::budget) for anyone driving this validator and
         // then inspecting the parser directly — reports the combined DTD-and-content total,
-        // matching what it already claims to track.
+        // matching what it already claims to track. Written back before an error is returned
+        // too, so that after a refused document the budget shows the work done up to the refusal.
         self.parser.set_budget(spent);
+        let errors = outcome?;
         Ok(ValidationReport {
             dtd,
             errors,
@@ -220,9 +233,14 @@ impl DocumentValidator {
         let mut reader = Reader::from_str(xml);
         let mut standalone = None;
         loop {
+            // Well-formedness is checked up to the document type declaration, which goes to the
+            // DTD parser first: its caps turn a hostile internal subset into a clean error. The
+            // document pass checks the declaration too, once the DTD parser has accepted it.
+            let offset = reader.buffer_position();
+            reader.config_mut().check_well_formedness = !well_formed::is_doctype_at(xml, offset);
             match reader
                 .read_event()
-                .map_err(|error| Error::Xml(error.to_string()))?
+                .map_err(|error| well_formed::located(xml, offset, &error))?
             {
                 Event::Decl(declaration) => {
                     if let Some(value) = declaration.standalone() {
@@ -286,10 +304,16 @@ impl Run<'_> {
     fn feed(&mut self, text: &str, document: bool) -> Result<(), Error> {
         let mut reader = Reader::from_str(text);
         reader.config_mut().expand_empty_elements = true;
+        // Replacement text is no document (it may hold several elements, or text alone): it is
+        // checked as content where it is referred to, see `well_formed`.
+        reader.config_mut().check_well_formedness = document;
+        well_formed::expand_within(reader.config_mut(), self.budget.limits());
         loop {
-            let event = reader
-                .read_event()
-                .map_err(|error| Error::Xml(error.to_string()))?;
+            let offset = reader.buffer_position();
+            let event = match reader.read_event() {
+                Ok(event) => event,
+                Err(error) => return Err(self.read_error(text, offset, document, &error)),
+            };
             match event {
                 Event::Start(start) => self.start_element(&start)?,
                 Event::End(end) => {
@@ -312,7 +336,12 @@ impl Run<'_> {
                     self.validator.reference_data(&text);
                 }
                 Event::Comment(_) | Event::PI(_) => self.validator.markup(),
-                Event::GeneralRef(reference) => self.general_reference(&reference)?,
+                Event::GeneralRef(reference) => {
+                    // The one place a reference is expanded, so that expanding it takes one frame.
+                    if let Err(error) = self.general_reference(&reference) {
+                        return Err(well_formed::reference_error(text, offset, document, error));
+                    }
+                }
                 Event::Eof => return Ok(()),
                 Event::Decl(_) if !document => {
                     // A text declaration at the head of an external entity.
@@ -436,6 +465,8 @@ impl Run<'_> {
         self.budget
             .charge_expansion(text.chars().count())
             .map_err(Error::from)?;
+        let checked = self.validator.checked_entity_texts();
+        well_formed::check_entity_text(self.dtd, &self.entity_stack, entity, &text, checked)?;
         self.entity_stack.push(name);
         let result = self.feed(&text, false);
         self.entity_stack.pop();

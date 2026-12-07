@@ -18,7 +18,7 @@ mod templates;
 
 /// The most results one `cache="yes"` `xsl:function` memoizes within a transformation.
 ///
-/// [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching) makes `cache`
+/// [XSLT 3.0 §10.3.8](https://www.w3.org/TR/xslt-30/#memoization) makes `cache`
 /// a hint, so a ceiling keeps a function called with a great many distinct argument lists from
 /// turning the cache into an unbounded memory sink: beyond it, further calls recompute rather
 /// than store, which is always a correct answer. The figure is generous enough that ordinary
@@ -234,7 +234,7 @@ impl Transformer {
     /// ([§9.2.2](https://www.w3.org/TR/xslt-30/#default-values-of-parameters)).
     ///
     /// `base` is the static base URI of the binding element, which the tree the constructor
-    /// builds takes as its own — [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees).
+    /// builds takes as its own — [XSLT 3.0 §9.4](https://www.w3.org/TR/xslt-30/#temporary-trees).
     ///
     /// # Errors
     ///
@@ -357,7 +357,7 @@ impl Transformer {
         // Only a successful result is memoized — an error is never cached, so a call that failed
         // is retried and fails again identically. A result that *builds nodes* is memoized too,
         // and that is the whole point of the declaration rather than an oversight:
-        // [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching) makes
+        // [XSLT 3.0 §10.3.7](https://www.w3.org/TR/xslt-30/#function-determinism) makes
         // `new-each-time="no"` the promise that two calls with the same arguments return the
         // same nodes, so serving the second from the table is what the stylesheet asked for.
         // `new-each-time="maybe"` — the default, and the only state in which node identity is

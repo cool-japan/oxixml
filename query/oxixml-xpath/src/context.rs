@@ -673,7 +673,7 @@ impl Focus {
 
 /// How the evaluator reached the registered function that is currently running.
 ///
-/// [XPath 3.1 §3.2](https://www.w3.org/TR/xpath-31/#id-function-calls) distinguishes a *static*
+/// [XPath 3.1 §3.1.5](https://www.w3.org/TR/xpath-31/#id-function-calls) distinguishes a *static*
 /// function call, which names the function at the call site, from a *dynamic* function call,
 /// which evaluates an expression to a function item and invokes that. F&O's own functions cannot
 /// tell the difference and have no reason to; a **host language** may have to, because it defines
@@ -683,8 +683,8 @@ impl Focus {
 /// XSLT 3.0 is the case this exists for. `fn:current-group`, `fn:current-grouping-key` and
 /// `fn:current` read the current group, the current grouping key and the outermost focus — none
 /// of which is part of the XPath dynamic context a function item closes over — so
-/// [§14.2](https://www.w3.org/TR/xslt-30/#grouping) and
-/// [§18.2](https://www.w3.org/TR/xslt-30/#function-current) make a dynamic call to any of them a
+/// [§14.2](https://www.w3.org/TR/xslt-30/#information-about-group) and
+/// [§20.4.1](https://www.w3.org/TR/xslt-30/#func-current) make a dynamic call to any of them a
 /// dynamic error (`XTDE1061`, `XTDE1071`, `XTDE1360`) rather than letting it read whichever group
 /// happened to be current when the item was finally applied. Reading this is how such a function
 /// recognizes the case it must reject.
@@ -740,7 +740,7 @@ pub(crate) fn with_call_site<R>(
 /// [`oxixml_fn::FnContext`], which deliberately carries no focus: F&O's own functions take
 /// everything they need as arguments. A *host language* may define functions that do not — XSLT
 /// 3.0's `fn:key` and `fn:id` use the context node to decide which document to search
-/// ([§18.3](https://www.w3.org/TR/xslt-30/#key-function)) — and a path expression rebinds that
+/// ([§20.2.2](https://www.w3.org/TR/xslt-30/#func-key)) — and a path expression rebinds that
 /// item at every step, so `$e/key('k','v')` must see `$e` and not whatever the host recorded
 /// before the expression began.
 ///

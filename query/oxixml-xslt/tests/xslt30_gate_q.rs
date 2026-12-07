@@ -200,7 +200,7 @@ fn the_json_and_adaptive_methods_are_accepted() {
 
 /// `merge-086`, `merge-007`, `merge-030`, `merge-035`: the content of `xsl:merge` is
 /// `(xsl:merge-source+, xsl:merge-action, xsl:fallback*)`
-/// ([XSLT 3.0 §15.1](https://www.w3.org/TR/xslt-30/#element-merge)), so an `xsl:fallback` before
+/// ([XSLT 3.0 §15.2](https://www.w3.org/TR/xslt-30/#element-merge)), so an `xsl:fallback` before
 /// the merge action, a second merge action, a missing merge source and a disallowed child are
 /// each `XTSE0010`. Before the model was written down the misplaced `xsl:fallback` simply ran,
 /// and the stylesheet compiled.
@@ -266,7 +266,7 @@ fn a_well_formed_merge_is_not_a_content_model_error() {
 // --- the braced wildcard in an element list --------------------------------------------------
 
 /// `strip-space-027`: `elements="Q{uri}*"` is the `BracedURILiteral` wildcard of XPath 3.1's
-/// `Wildcard` production, which [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stylesheet-stripping)
+/// `Wildcard` production, which [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip)
 /// admits wherever `prefix:*` is allowed. It was read as a name whose local part is `*`, so
 /// nothing was stripped.
 #[test]
@@ -414,7 +414,7 @@ fn a_preserved_context_item_survives_stripping() -> Result<(), XsltError> {
 // --- `fn:id` in a count pattern ---------------------------------------------------------------
 
 /// `number-4501`: `count="id('b d g')"` is a pattern anchored on a selection
-/// ([XSLT 3.0 §5.5.3](https://www.w3.org/TR/xslt-30/#patterns-in-count)), and `xsl:number` counts
+/// ([XSLT 3.0 §5.5.3](https://www.w3.org/TR/xslt-30/#pattern-semantics)), and `xsl:number` counts
 /// only the siblings it admits. The pattern machinery reads the call, and the identifiers come
 /// from the `ID` attribute the DTD declares.
 #[test]

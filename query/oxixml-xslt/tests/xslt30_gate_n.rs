@@ -904,11 +904,11 @@ fn a_prefix_list_excludes_the_uris_bound_where_it_is_written() {
     );
 }
 
-// --- stylesheet whitespace, XSLT 3.0 §4.2 -----------------------------------------------------
+// --- stylesheet whitespace, XSLT 3.0 §4.3 -----------------------------------------------------
 
 /// `choose-0604`: `xml:space` is inherited, so the `preserve` written on `xsl:choose` speaks for
 /// the `xsl:when` and `xsl:if` nested inside it — and for nothing `xsl:choose` itself contains,
-/// whose whitespace §4.2 strips whatever the attribute says.
+/// whose whitespace §4.3 strips whatever the attribute says.
 #[test]
 fn xml_space_reaches_the_elements_written_below_it() {
     let xsl = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="2.0">
@@ -932,7 +932,7 @@ fn xml_space_reaches_the_elements_written_below_it() {
 }
 
 /// The negative control, and `whitespace-001`/`-004`'s point: an `xml:space="preserve"` written
-/// on one of the elements §4.2 lists changes nothing about *its own* whitespace children.
+/// on one of the elements §4.3 lists changes nothing about *its own* whitespace children.
 #[test]
 fn xml_space_does_not_reach_the_children_of_the_elements_it_is_written_on() {
     let xsl = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="2.0">
@@ -947,7 +947,7 @@ fn xml_space_does_not_reach_the_children_of_the_elements_it_is_written_on() {
 }
 
 /// `context-item-019`: a template whose whole body is the whitespace after its
-/// `xsl:context-item`. The whitespace *before* the declaration goes — §4.2 strips it "regardless
+/// `xsl:context-item`. The whitespace *before* the declaration goes — §4.3 strips it "regardless
 /// of any `xml:space` attributes" — and the whitespace after it stays.
 #[test]
 fn whitespace_around_a_declaration_is_stripped_and_the_body_is_kept() {

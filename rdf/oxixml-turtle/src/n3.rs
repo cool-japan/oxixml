@@ -26,6 +26,10 @@ use std::io::Read;
 use tokio::io::AsyncRead;
 
 /// A N3 term i.e., an RDF `Term` or a `Variable`.
+///
+/// The `Triple` variant exists only with this crate's `rdf-12` feature. Without it, converting
+/// an `oxixml-model` triple term (present when another crate of the build enables
+/// `oxixml-model/rdf-12`) yields a fresh blank node instead; see the `From<Term>` implementation.
 #[derive(Eq, PartialEq, Debug, Clone, Hash)]
 pub enum N3Term {
     /// An IRI.
@@ -112,6 +116,15 @@ impl From<NamedOrBlankNode> for N3Term {
     }
 }
 
+/// Converts an RDF [`Term`] into the matching [`N3Term`] variant.
+///
+/// With this crate's `rdf-12` feature, a triple term becomes `N3Term::Triple`. Without it,
+/// [`N3Term`] has no variant able to hold a triple term, yet `oxixml-model` may still have
+/// been built with its own `rdf-12` feature by another crate of the same build (Cargo unifies
+/// features), so a [`Term`] can carry one. Such a triple term is then replaced by a fresh
+/// [`BlankNode`]: the resulting statement is entailed by the original one and only forgets
+/// which term stood there. Each conversion mints a new blank node, so two conversions of the
+/// same triple term do not compare equal.
 impl From<Term> for N3Term {
     #[inline]
     fn from(node: Term) -> Self {
@@ -121,6 +134,16 @@ impl From<Term> for N3Term {
             Term::Literal(node) => node.into(),
             #[cfg(feature = "rdf-12")]
             Term::Triple(triple) => Self::Triple(triple),
+            // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12`
+            // feature, which any other crate of the build may switch on through Cargo feature
+            // unification even when this crate's `rdf-12` feature is off. `N3Term` then has no
+            // variant for it and this conversion cannot fail, so the triple term is weakened to
+            // a fresh blank node, which the original statement entails.
+            #[allow(
+                unreachable_patterns,
+                reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+            )]
+            _ => Self::BlankNode(BlankNode::default()),
         }
     }
 }
@@ -166,6 +189,11 @@ impl fmt::Display for N3Quad {
     }
 }
 
+/// Converts each component of a [`Quad`] with the [`From`] conversions of [`N3Term`].
+///
+/// When this crate is built without its `rdf-12` feature while `oxixml-model` has its own, a
+/// triple term in object position becomes a fresh blank node (see the `From<Term>`
+/// implementation of [`N3Term`]).
 impl From<Quad> for N3Quad {
     fn from(quad: Quad) -> Self {
         Self {

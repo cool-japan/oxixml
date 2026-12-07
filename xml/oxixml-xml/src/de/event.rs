@@ -219,6 +219,16 @@ pub(crate) struct XmlReader<'i, R: XmlRead<'i>, E: EntityResolver = PredefinedEn
     ///
     /// [`EscapeError::UnrecognizedEntity`]: crate::escape::EscapeError::UnrecognizedEntity
     entity_resolver: E,
+    /// The names, run together, of the elements the deserializer is inside: those whose start
+    /// tags it has taken as content (see [`Self::enter`]) and has not left since (see
+    /// [`Self::leave_innermost`] and [`Self::leave`]). Events read ahead and kept for later are
+    /// not among them until the deserializer takes them.
+    open_names: Vec<u8>,
+    /// Where each name of [`Self::open_names`] starts, the outermost first.
+    open_starts: Vec<usize>,
+    /// How many elements may be open at once: see
+    /// [`Deserializer::max_depth`](crate::de::Deserializer::max_depth).
+    pub(crate) max_depth: usize,
 }
 
 impl<'i, R: XmlRead<'i>, E: EntityResolver> XmlReader<'i, R, E> {
@@ -231,6 +241,9 @@ impl<'i, R: XmlRead<'i>, E: EntityResolver> XmlReader<'i, R, E> {
             reader,
             lookahead,
             entity_resolver,
+            open_names: Vec::new(),
+            open_starts: Vec::new(),
+            max_depth: crate::de::DEFAULT_MAX_DEPTH,
         }
     }
 
@@ -243,6 +256,55 @@ impl<'i, R: XmlRead<'i>, E: EntityResolver> XmlReader<'i, R, E> {
     #[inline(always)]
     fn next_impl(&mut self) -> Result<PayloadEvent<'i>, DeError> {
         replace(&mut self.lookahead, self.reader.next())
+    }
+
+    /// Notes that the deserializer enters the element `start` begins, unless that would nest
+    /// more elements than [`Self::max_depth`] allows.
+    ///
+    /// Each element nested in another is read by a call of the `Deserialize` implementation of
+    /// the type it goes into, so the nesting is bounded here, whatever the reader allows.
+    #[inline]
+    pub(crate) fn enter(&mut self, start: &BytesStart) -> Result<(), DeError> {
+        if self.open_starts.len() >= self.max_depth {
+            return Err(self.too_deep());
+        }
+        self.open_starts.push(self.open_names.len());
+        self.open_names.extend_from_slice(start.name().as_ref());
+        Ok(())
+    }
+
+    /// The error refusing an element nested more deeply than [`Self::max_depth`] allows.
+    #[cold]
+    #[inline(never)]
+    fn too_deep(&self) -> DeError {
+        DeError::Custom(format!(
+            "element nesting exceeds the deserializer's maximum depth of {} elements; raise \
+             the limit with Deserializer::max_depth",
+            self.max_depth
+        ))
+    }
+
+    /// Notes that the deserializer has left the innermost element it is inside, at its end tag.
+    #[inline]
+    pub(crate) fn leave_innermost(&mut self) {
+        if let Some(start) = self.open_starts.pop() {
+            self.open_names.truncate(start);
+        }
+    }
+
+    /// Notes that the deserializer has left the innermost element named `name` it is inside,
+    /// and every element it is inside within that one: the element was skipped to its end.
+    pub(crate) fn leave(&mut self, name: &[u8]) {
+        let mut end = self.open_names.len();
+        for index in (0..self.open_starts.len()).rev() {
+            let start = self.open_starts.get(index).copied().unwrap_or(end);
+            if self.open_names.get(start..end) == Some(name) {
+                self.open_starts.truncate(index);
+                self.open_names.truncate(start);
+                return;
+            }
+            end = start;
+        }
     }
 
     /// Returns `true` when next event is not a text event in any form.

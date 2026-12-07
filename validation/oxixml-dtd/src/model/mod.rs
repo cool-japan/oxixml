@@ -17,10 +17,121 @@ pub use attribute::{AttributeDecl, AttributeList, AttributeType, DefaultDecl};
 pub use element::{ContentParticle, ContentSpec, ElementDecl, MixedContent, Occurrence};
 pub use entity::{EntityDecl, EntityDefinition, EntityKind, ExternalId, NotationDecl};
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::hash::Hash;
 
 use crate::automaton::CompiledContent;
 use crate::error::{ValidityError, ValidityErrorKind};
+
+/// Adds `item` to `seen`, answering whether it was not there yet.
+///
+/// Every duplicate check over a declaration's names goes through here, so that the tests can
+/// count the probes: one per name keeps the check linear, where a scan of every earlier name per
+/// name made a declaration listing many thousands of names take quadratic time.
+fn first_occurrence<T: Hash + Eq>(seen: &mut HashSet<T>, item: T) -> bool {
+    probes::tally(1);
+    seen.insert(item)
+}
+
+/// A list of declarations or names whose elements are read only through counted access: one
+/// probe per element [`Self::iter`] yields, and one per element when [`Self::as_slice`] hands
+/// them all out at once. A scan over the list is therefore counted element by element, and a
+/// test can bound the work a check does on it, rather than only the number of checks.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct ProbedList<T>(Vec<T>);
+
+/// Formats as the plain list, so that the public types holding one print as they always did.
+impl<T: std::fmt::Debug> std::fmt::Debug for ProbedList<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+
+impl<T> Default for ProbedList<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T> From<Vec<T>> for ProbedList<T> {
+    fn from(elements: Vec<T>) -> Self {
+        Self(elements)
+    }
+}
+
+impl<T> ProbedList<T> {
+    pub(crate) fn push(&mut self, element: T) {
+        self.0.push(element);
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The elements, each counted as it is yielded.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+        self.0.iter().inspect(|_| probes::tally(1))
+    }
+
+    /// The elements, each counted as it is yielded.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.0.iter_mut().inspect(|_| probes::tally(1))
+    }
+
+    /// All the elements at once, counted as one probe each: whoever receives them may read every
+    /// one.
+    pub(crate) fn as_slice(&self) -> &[T] {
+        probes::tally(self.0.len());
+        &self.0
+    }
+}
+
+/// A borrowed list read the same way as a [`ProbedList`], only through [`Self::iter`].
+pub(crate) struct ProbedSlice<'a, T>(&'a [T]);
+
+impl<'a, T> ProbedSlice<'a, T> {
+    pub(crate) fn new(elements: &'a [T]) -> Self {
+        Self(elements)
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The elements, each counted as it is yielded.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = &'a T> {
+        self.0.iter().inspect(|_| probes::tally(1))
+    }
+}
+
+/// A count of the probes made by duplicate checks, kept only in test builds.
+mod probes {
+    #[cfg(test)]
+    thread_local! {
+        static PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Records `count` probes.
+    #[cfg(test)]
+    pub(super) fn tally(count: usize) {
+        PROBES.with(|probes| probes.set(probes.get().saturating_add(count)));
+    }
+
+    /// Records nothing outside test builds.
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn tally(_count: usize) {}
+
+    /// The probes recorded on this thread since the last call, resetting the count.
+    #[cfg(test)]
+    pub(super) fn take() -> usize {
+        PROBES.with(|probes| probes.replace(0))
+    }
+}
 
 /// A parsed document type definition.
 ///

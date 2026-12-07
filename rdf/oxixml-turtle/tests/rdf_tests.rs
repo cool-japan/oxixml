@@ -335,6 +335,15 @@ fn object_node(object: &Term) -> Node {
             Node::Ground(inner.predicate.to_string()),
             object_node(&inner.object),
         ])),
+        // Keeps the match exhaustive when `oxixml-model/rdf-12` is switched on elsewhere in the
+        // build (Cargo feature unification) while this crate's `rdf-12` feature is off. The
+        // parsers never produce a triple term in that configuration; such a term would be compared
+        // by its N-Triples form, i.e. with its blank-node labels taken literally.
+        #[allow(
+            unreachable_patterns,
+            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+        )]
+        other => Node::Ground(other.to_string()),
     }
 }
 

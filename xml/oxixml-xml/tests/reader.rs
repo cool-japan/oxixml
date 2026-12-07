@@ -7,10 +7,12 @@
 //! attributes, chunk-boundary reads through a one-byte `BufRead`, exhaustive
 //! `Config` toggles and byte-position reporting.
 
-use std::io::{self, BufRead, Read};
+use std::io::{self, BufRead, BufReader, Read};
 
+use oxixml_xml::encoding::Decoder;
 use oxixml_xml::errors::{Error, IllFormedError, SyntaxError};
 use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, Event};
+use oxixml_xml::name::QName;
 use oxixml_xml::reader::Reader;
 
 /// A [`BufRead`] that hands out at most one byte at a time from `fill_buf`, to
@@ -788,4 +790,212 @@ fn a_document_without_a_root_element_is_reported_once() {
     for _ in 0..4 {
         assert!(matches!(reader.read_event(), Ok(Event::Eof)));
     }
+}
+
+// -----------------------------------------------------------------------------
+// Encoding signatures offered in short reads
+// -----------------------------------------------------------------------------
+
+/// The capacity `std::io::BufReader` uses unless told otherwise.
+const DEFAULT_CAPACITY: usize = 8 * 1024;
+
+/// The capacities short enough to split a byte order mark, or the first four
+/// bytes of a document that XML 1.0 Appendix F inspects, across reads.
+const SHORT_CAPACITIES: [usize; 4] = [1, 2, 3, 4];
+
+/// The UTF-8 encoding of the byte order mark, U+FEFF.
+const UTF8_BOM: &[u8] = b"\xEF\xBB\xBF";
+
+/// `text` encoded as UTF-16 after its byte order mark, little-endian or
+/// big-endian.
+fn utf16_with_bom(text: &str, little_endian: bool) -> Vec<u8> {
+    let mut bytes = if little_endian {
+        vec![0xFF, 0xFE]
+    } else {
+        vec![0xFE, 0xFF]
+    };
+    for unit in text.encode_utf16() {
+        if little_endian {
+            bytes.extend_from_slice(&unit.to_le_bytes());
+        } else {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+    }
+    bytes
+}
+
+/// A document with a declaration, an attribute, text and line breaks, in each
+/// of the encodings whose signature a short read can split: UTF-8 with and
+/// without a byte order mark, and UTF-16 with either byte order mark.
+fn signature_documents() -> Vec<(&'static str, Vec<u8>)> {
+    let xml = "<?xml version='1.0'?>\n<r a='1'>text\n<e/></r>\n";
+    vec![
+        (
+            "UTF-8 with a byte order mark",
+            [UTF8_BOM, xml.as_bytes()].concat(),
+        ),
+        ("UTF-8 without a byte order mark", xml.as_bytes().to_vec()),
+        ("UTF-16LE with a byte order mark", utf16_with_bom(xml, true)),
+        (
+            "UTF-16BE with a byte order mark",
+            utf16_with_bom(xml, false),
+        ),
+    ]
+}
+
+/// One step of a read: the event, or the error that ended the read, and the
+/// reader's byte position and decoder after it.
+type Step = (Result<Event<'static>, String>, u64, Decoder);
+
+/// Reads `input` to the end through a `BufReader` of the given capacity.
+fn read_with_capacity(input: &[u8], capacity: usize) -> Vec<Step> {
+    let mut reader = Reader::from_reader(BufReader::with_capacity(capacity, input));
+    let mut buf = Vec::new();
+    let mut steps = Vec::new();
+    loop {
+        let result = reader
+            .read_event_into(&mut buf)
+            .map(Event::into_owned)
+            .map_err(|error| error.to_string());
+        let done = !matches!(result, Ok(ref event) if *event != Event::Eof);
+        steps.push((result, reader.buffer_position(), reader.decoder()));
+        if done {
+            return steps;
+        }
+        buf.clear();
+    }
+}
+
+/// A byte order mark, or the beginning of a document that might start with an
+/// encoding signature, split across reads is recognized exactly as when the
+/// source offers it whole: the same events, at the same byte positions, with
+/// the same decoder.
+#[test]
+fn short_reads_recognize_the_encoding_signature() {
+    for (name, input) in signature_documents() {
+        let expected = read_with_capacity(&input, DEFAULT_CAPACITY);
+        for capacity in SHORT_CAPACITIES {
+            assert_eq!(
+                read_with_capacity(&input, capacity),
+                expected,
+                "{name}, read {capacity} byte(s) at a time"
+            );
+        }
+    }
+}
+
+/// The byte order mark is stripped however it is split, and the positions are
+/// those of the document that follows it.
+#[test]
+fn a_byte_order_mark_split_across_reads_is_stripped() {
+    let xml = "<?xml version='1.0'?>\n<r a='1'>text\n<e/></r>\n";
+    let with_bom = [UTF8_BOM, xml.as_bytes()].concat();
+    let expected = read_with_capacity(xml.as_bytes(), DEFAULT_CAPACITY);
+    assert!(
+        matches!(expected.first(), Some((Ok(Event::Decl(_)), 21, _))),
+        "{expected:?}"
+    );
+    for capacity in SHORT_CAPACITIES.into_iter().chain([DEFAULT_CAPACITY]) {
+        assert_eq!(
+            read_with_capacity(&with_bom, capacity),
+            expected,
+            "read {capacity} byte(s) at a time"
+        );
+    }
+}
+
+/// With the `encoding` feature a UTF-16 byte order mark selects the decoder,
+/// however the source splits it.
+#[cfg(feature = "encoding")]
+#[test]
+fn a_utf16_byte_order_mark_split_across_reads_selects_the_decoder() {
+    for (little_endian, encoding) in [(true, "UTF-16LE"), (false, "UTF-16BE")] {
+        let input = utf16_with_bom("<r/>", little_endian);
+        for capacity in SHORT_CAPACITIES.into_iter().chain([DEFAULT_CAPACITY]) {
+            let steps = read_with_capacity(&input, capacity);
+            let (_, _, decoder) = steps.first().expect("at least one step");
+            assert_eq!(
+                decoder.encoding().name(),
+                encoding,
+                "read {capacity} byte(s) at a time"
+            );
+        }
+    }
+}
+
+/// Inputs that end inside what could have been a signature, or that start
+/// like one and turn out not to be, read the same whatever the capacity.
+#[test]
+fn inputs_that_end_or_diverge_inside_a_signature_read_the_same() {
+    let inputs: [&[u8]; 12] = [
+        b"",
+        b"<",
+        b"<?",
+        b"<?x",
+        b"\xEF",
+        b"\xEF\xBB",
+        b"\xEF\xBB\xBF",
+        b"\xEF\xBB<r/>",
+        b"\xEF<r/>",
+        b"\xEF\xBB\xBF\xEF\xBB\xBF<r/>",
+        b"<\x00?\x00x\x00m\x00l\x00",
+        b"\x00<\x00?\x00x\x00m\x00l",
+    ];
+    for input in inputs {
+        let expected = read_with_capacity(input, DEFAULT_CAPACITY);
+        for capacity in SHORT_CAPACITIES {
+            assert_eq!(
+                read_with_capacity(input, capacity),
+                expected,
+                "{input:?}, read {capacity} byte(s) at a time"
+            );
+        }
+    }
+}
+
+/// Bytes taken from the source to tell whether it starts with a byte order
+/// mark, and not parsed by the first event, are what the reader's
+/// [`stream`](Reader::stream) reads first.
+#[test]
+fn the_stream_starts_with_the_bytes_taken_to_recognize_a_signature() -> io::Result<()> {
+    for capacity in SHORT_CAPACITIES.into_iter().chain([DEFAULT_CAPACITY]) {
+        let mut reader = Reader::from_reader(BufReader::with_capacity(capacity, &b"\xEF<r/>"[..]));
+        let mut buf = Vec::new();
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Text(text)) => assert_eq!(&*text, b"\xEF"),
+            other => panic!("expected the lone byte as text, got {other:?}"),
+        }
+        let mut rest = Vec::new();
+        reader.stream().read_to_end(&mut rest)?;
+        assert_eq!(rest, b"<r/>", "read {capacity} byte(s) at a time");
+        assert_eq!(reader.buffer_position(), 5);
+    }
+    Ok(())
+}
+
+/// [`Reader::read_to_end_into`] and [`Reader::read_text_into`] read through
+/// the same path as the events before them.
+#[test]
+fn skipping_content_after_a_split_byte_order_mark() -> Result<(), Error> {
+    let input = [UTF8_BOM, b"<r><a>x</a></r><s>y</s>"].concat();
+    for capacity in SHORT_CAPACITIES.into_iter().chain([DEFAULT_CAPACITY]) {
+        let mut reader = Reader::from_reader(BufReader::with_capacity(capacity, input.as_slice()));
+        let mut buf = Vec::new();
+        assert_eq!(
+            reader.read_event_into(&mut buf)?,
+            Event::Start(BytesStart::new("r"))
+        );
+        buf.clear();
+        let span = reader.read_to_end_into(QName(b"r"), &mut buf)?;
+        assert_eq!(span, 3..11, "read {capacity} byte(s) at a time");
+        buf.clear();
+        assert_eq!(
+            reader.read_event_into(&mut buf)?,
+            Event::Start(BytesStart::new("s"))
+        );
+        buf.clear();
+        let text = reader.read_text_into(QName(b"s"), &mut buf)?;
+        assert_eq!(&*text, b"y");
+    }
+    Ok(())
 }

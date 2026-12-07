@@ -32,7 +32,7 @@
 //! skipped rather than rejected; a genuine syntax error in the declaration is
 //! the reader's business, not this module's.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use oxixml_xml::XmlVersion;
 
@@ -288,7 +288,17 @@ pub(super) struct InternalSubset {
     /// The content model each `<!ELEMENT …>` declaration gives an element type,
     /// keyed on the element name the declaration wrote.
     pub(super) content_models: BTreeMap<String, ContentModel>,
+    /// The names in `attribute_declarations` of the element types with more
+    /// than [`SMALL_DECLARATION_COUNT`] attributes declared, so that whether an
+    /// attribute was declared already is found without comparing its name with
+    /// every earlier one.
+    declared_attribute_names: HashMap<String, HashSet<String>>,
 }
+
+/// Number of attributes of one element type past which
+/// [`InternalSubset::declare_attribute`] looks a new declaration up in a hash
+/// set of the names declared so far instead of comparing it with each of them.
+const SMALL_DECLARATION_COUNT: usize = 32;
 
 impl InternalSubset {
     /// Records `declaration` for `element`, unless an earlier declaration
@@ -305,11 +315,29 @@ impl InternalSubset {
             .attribute_declarations
             .entry(element.to_owned())
             .or_default();
-        if declared
-            .iter()
-            .any(|existing| existing.name == declaration.name)
-        {
-            return;
+        if declared.len() < SMALL_DECLARATION_COUNT {
+            if declared
+                .iter()
+                .any(|existing| existing.name == declaration.name)
+            {
+                return;
+            }
+        } else {
+            let names = match self.declared_attribute_names.get_mut(element) {
+                Some(names) => names,
+                None => self
+                    .declared_attribute_names
+                    .entry(element.to_owned())
+                    .or_insert_with(|| {
+                        declared
+                            .iter()
+                            .map(|existing| existing.name.clone())
+                            .collect()
+                    }),
+            };
+            if !names.insert(declaration.name.clone()) {
+                return;
+            }
         }
         declared.push(declaration);
     }
@@ -1258,5 +1286,67 @@ mod tests {
         let mut names: Vec<&str> = subset.entities.keys().map(String::as_str).collect();
         names.sort_unstable();
         assert_eq!(names, ["after", "kept"]);
+    }
+
+    /// The first declaration of each attribute of an element type binds however many attributes
+    /// the element type already has, so that a redeclaration is recognized whether it is found by
+    /// comparing names one by one or by hash: the element types are declared on either side of
+    /// the number past which names are hashed, with redeclarations of the first, a middle and the
+    /// latest attribute, spread over several attribute lists.
+    #[test]
+    fn the_first_declaration_binds_however_many_attributes_are_declared() {
+        for count in [
+            SMALL_DECLARATION_COUNT - 1,
+            SMALL_DECLARATION_COUNT,
+            SMALL_DECLARATION_COUNT + 1,
+            SMALL_DECLARATION_COUNT + 2,
+            3 * SMALL_DECLARATION_COUNT,
+        ] {
+            let mut body = String::from("doc [<!ATTLIST e");
+            for i in 0..count {
+                body.push_str(&format!(" a{i} CDATA 'first{i}'"));
+                if i % 10 == 9 {
+                    // A redeclaration in a later list of an attribute declared before it.
+                    body.push_str(&format!(
+                        "><!ATTLIST e a{} ID 'again' a{i} ID 'again'",
+                        i / 2
+                    ));
+                }
+            }
+            for i in [0, count / 2, count - 1] {
+                body.push_str(&format!(" a{i} ID 'last'"));
+            }
+            body.push_str(">]");
+            let subset = scan(&body);
+            // Past that number the names are kept in a set, which the redeclarations of the
+            // last list consult once the element type has that many attributes.
+            assert_eq!(
+                subset.declared_attribute_names.get("e").map(HashSet::len),
+                (count >= SMALL_DECLARATION_COUNT).then_some(count),
+                "{count} attributes"
+            );
+            let declared = declarations(&subset, "e");
+            let expected: Vec<(String, DeclaredType, Option<String>)> = (0..count)
+                .map(|i| {
+                    (
+                        format!("a{i}"),
+                        DeclaredType::String,
+                        Some(format!("first{i}")),
+                    )
+                })
+                .collect();
+            assert_eq!(
+                declared
+                    .into_iter()
+                    .map(|declaration| (
+                        declaration.name,
+                        declaration.declared_type,
+                        declaration.default
+                    ))
+                    .collect::<Vec<_>>(),
+                expected,
+                "{count} attributes"
+            );
+        }
     }
 }

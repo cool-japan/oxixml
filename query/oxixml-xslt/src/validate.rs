@@ -1,8 +1,8 @@
 //! Static validation of the XSLT elements a stylesheet module contains.
 //!
-//! [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#element-syntax-summary) fixes, for every
+//! [XSLT 3.0 §D](https://www.w3.org/TR/xslt-30/#element-syntax-summary) fixes, for every
 //! element in the XSLT namespace, which attributes it may carry and which of those are
-//! required; [§3.5](https://www.w3.org/TR/xslt-30/#attribute-values) fixes the value space of
+//! required; [§2.2](https://www.w3.org/TR/xslt-30/#notation) fixes the value space of
 //! the attributes whose values come from a closed set. Violating the first is `XTSE0090` or
 //! `XTSE0010`, violating the second is `XTSE0020`.
 //!
@@ -366,22 +366,28 @@ const SCOPED_ENUMERATIONS: &[(&str, &str, &[&str])] = &[
 /// The lexical space of the `xs:boolean`-valued XSLT attributes.
 const YES_NO: &[&str] = &["yes", "no", "true", "false", "1", "0"];
 
-/// Validates every XSLT element in the subtree rooted at `element`.
+/// Validates every XSLT element in the subtree rooted at `element`, appending every element of
+/// the subtree that carries `[xsl:]use-when` to `conditional` on the way, in document order.
+///
+/// The elements `[xsl:]use-when` has excluded so far are left out, as everywhere else: the rules
+/// apply to the stylesheet as preprocessing leaves it. The list is complete only when the
+/// validation succeeds.
 ///
 /// # Errors
 ///
 /// `XTSE0090` for an attribute the element may not carry, `XTSE0010` for a required attribute
 /// that is missing, `XTSE0020` for a value outside a closed set.
-pub(crate) fn validate_module(element: &NodeRef) -> XsltResult<()> {
+pub(crate) fn validate_module(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
     // A stylesheet written for a later version than this processor implements is read in
     // forwards-compatible mode, where an unrecognized attribute is ignored rather than
     // rejected — so nothing is checked there.
     if declared_version(element).is_some_and(|stated| stated > 3.0) {
+        conditional.extend(crate::compile::exclusion::conditional_elements(element));
         return Ok(());
     }
     // Every stylesheet module must state the version it is written for: `version` on
-    // `xsl:stylesheet` and `xsl:transform` (XSLT 3.0 §3.6), `xsl:version` on the literal
-    // result element of a simplified stylesheet (§3.7).
+    // `xsl:stylesheet` and `xsl:transform` (XSLT 3.0 §3.7), `xsl:version` on the literal
+    // result element of a simplified stylesheet (§3.8).
     check_version_syntax(element)?;
     if is_stylesheet_element(element) {
         if declared_version(element).is_none() {
@@ -401,7 +407,7 @@ pub(crate) fn validate_module(element: &NodeRef) -> XsltResult<()> {
     // The passes are separate so that a stylesheet with both a content-model fault and a
     // misplaced `xsl:break` is reported under the content-model code, which is the one the
     // spec's error catalogue lists first for such a module.
-    walk(element, &mut Vec::new())?;
+    walk(element, &mut Vec::new(), conditional)?;
     walk_breaks(element, BreakPosition::Outside)
 }
 
@@ -433,8 +439,7 @@ fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
     }
     // `xsl:fallback` is not part of the sequence constructor of an instruction the processor
     // implements, so it does not displace the instruction that ends an iteration.
-    let children: Vec<NodeRef> = element
-        .children()
+    let children: Vec<NodeRef> = crate::compile::exclusion::children(element)
         .into_iter()
         .filter(|child| child.node_kind() == NodeKind::Element)
         .filter(|child| xslt_local_name(child) != Some("fallback"))
@@ -454,7 +459,7 @@ fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
 }
 
 /// Rejects a `version` attribute that is not an `xs:decimal` —
-/// [XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#stylesheet-element) raises `XTSE0110`.
+/// [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#stylesheet-element) raises `XTSE0110`.
 fn check_version_syntax(element: &NodeRef) -> XsltResult<()> {
     for attribute in element.attributes() {
         let Some(name) = attribute.node_name() else {
@@ -492,21 +497,92 @@ fn declared_version(element: &NodeRef) -> Option<f64> {
     })
 }
 
-fn walk(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<()> {
+/// [`declared_version`], and whether `element` carries `[xsl:]use-when` — read in one pass over
+/// its attributes, since the validation visits every element of a module.
+fn declared_version_and_condition(element: &NodeRef) -> (Option<f64>, bool) {
+    let mut version = None;
+    let mut conditional = false;
+    for attribute in element.attributes() {
+        let Some(name) = attribute.node_name() else {
+            continue;
+        };
+        let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
+        if version.is_none() && owned && name.local_name() == "version" {
+            version = attribute.string_value().trim().parse::<f64>().ok();
+        }
+        conditional |= crate::compile::exclusion::is_condition(element, &name);
+    }
+    (version, conditional)
+}
+
+fn walk(
+    element: &NodeRef,
+    extensions: &mut Vec<String>,
+    conditional: &mut Vec<NodeRef>,
+) -> XsltResult<()> {
+    let (version, condition) = declared_version_and_condition(element);
+    if condition {
+        conditional.push(element.clone());
+    }
     // A subtree written for a later version is read in forwards-compatible mode, where an
     // element XSLT 3.0 does not define is left to the fallback machinery rather than rejected.
-    if declared_version(element).is_some_and(|stated| stated > 3.0) {
-        return Ok(());
+    if version.is_some_and(|stated| stated > 3.0) {
+        return check_prefix_lists_within(element, conditional);
     }
     let added = collect_extension_namespaces(element, extensions);
-    let outcome = walk_checked(element, extensions);
+    let outcome = walk_checked(element, extensions, conditional);
     extensions.truncate(extensions.len() - added);
     outcome
 }
 
-fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<()> {
+/// Checks the prefix lists of every element of a subtree nothing else is validated in — one
+/// written for a later version, or an extension instruction with its fallback — appending the
+/// elements below `element` that carry `[xsl:]use-when` to `conditional`.
+///
+/// The compiler reads those lists all the same, since a literal result element inherits every
+/// list its ancestors carry, so they are accepted or rejected exactly as anywhere else.
+///
+/// # Errors
+///
+/// As [`crate::content::check_prefix_lists`].
+fn check_prefix_lists_within(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
+    crate::content::check_prefix_lists(element)?;
+    for child in element.children() {
+        if child.node_kind() != NodeKind::Element || excluded_noting(&child, conditional) {
+            continue;
+        }
+        if declared_version_and_condition(&child).1 {
+            conditional.push(child.clone());
+        }
+        check_prefix_lists_within(&child, conditional)?;
+    }
+    Ok(())
+}
+
+/// Whether `[xsl:]use-when` has excluded `element` already — appending it to `conditional` when
+/// it carries a condition of its own.
+///
+/// An element excluded before this module was validated was excluded on an earlier load of the
+/// same module: a resolver hands every load of a URI the same tree. It is not validated again,
+/// but it is still listed, so that this load decides it in its turn rather than taking it for an
+/// element that carries no condition.
+fn excluded_noting(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> bool {
+    if !crate::compile::exclusion::is_excluded(element) {
+        return false;
+    }
+    if declared_version_and_condition(element).1 {
+        conditional.push(element.clone());
+    }
+    true
+}
+
+fn walk_checked(
+    element: &NodeRef,
+    extensions: &mut Vec<String>,
+    conditional: &mut Vec<NodeRef>,
+) -> XsltResult<()> {
     if is_extension_element(element, extensions) {
-        return Ok(());
+        return check_prefix_lists_within(element, conditional);
     }
     let local = xslt_local_name(element);
     let model = match local {
@@ -515,7 +591,6 @@ fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<(
             validate_element(element, local)?;
             crate::content::check(element, local, model_of(local))?;
             crate::content::check_static_rules(element, local)?;
-            crate::content::check_excluded_prefixes(element)?;
             crate::content::check_prefix_lists(element)?;
             model_of(local)
         }
@@ -530,12 +605,13 @@ fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<(
         }
     };
     if matches!(model, Model::Unchecked) {
+        crate::compile::exclusion::collect_within(element, conditional);
         return Ok(());
     }
     check_on_empty_is_last(element)?;
     for child in element.children() {
-        if child.node_kind() == NodeKind::Element {
-            walk(&child, extensions)?;
+        if child.node_kind() == NodeKind::Element && !excluded_noting(&child, conditional) {
+            walk(&child, extensions, conditional)?;
         }
     }
     Ok(())
@@ -543,7 +619,7 @@ fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<(
 
 /// `xsl:on-empty` supplies what to write when the *whole* containing sequence constructor turns
 /// out to be empty, so it can only be judged once everything else has been evaluated:
-/// [XSLT 3.0 §17.2](https://www.w3.org/TR/xslt-30/#on-empty) requires it to come last, and makes
+/// [XSLT 3.0 §8.4.2](https://www.w3.org/TR/xslt-30/#on-empty) requires it to come last, and makes
 /// a sibling after it a static error. The suite pins each shape the rule catches — an
 /// instruction after it (on-empty-003, on-empty-004), significant text after it (on-empty-007),
 /// and an `xsl:on-non-empty` after it (on-non-empty-013), whose own description is "on-empty
@@ -558,7 +634,7 @@ fn walk_checked(element: &NodeRef, extensions: &mut Vec<String>) -> XsltResult<(
 /// `XTSE0010`.
 fn check_on_empty_is_last(element: &NodeRef) -> XsltResult<()> {
     let mut seen = false;
-    for child in element.children() {
+    for child in crate::compile::exclusion::children(element) {
         match child.node_kind() {
             NodeKind::Element => {
                 if seen && xslt_local_name(&child) != Some("fallback") {
@@ -582,39 +658,21 @@ fn check_on_empty_is_last(element: &NodeRef) -> XsltResult<()> {
     Ok(())
 }
 
-/// Pushes the namespaces `extension-element-prefixes` names onto `extensions`, returning how
-/// many were added so the caller can pop them again.
+/// Pushes the namespaces `[xsl:]extension-element-prefixes` names onto `extensions`, returning
+/// how many were added so the caller can pop them again.
+///
+/// The list is read as everywhere else ([`crate::content::prefix_list_namespaces`]); one that
+/// does not read designates nothing here, and is reported when the element's prefix lists are
+/// checked.
 fn collect_extension_namespaces(element: &NodeRef, extensions: &mut Vec<String>) -> usize {
-    let declared: Vec<(Option<String>, String)> = element
-        .namespaces()
-        .into_iter()
-        .map(|namespace| {
-            (
-                namespace
-                    .node_name()
-                    .map(|name| name.local_name().to_owned()),
-                namespace.string_value(),
-            )
-        })
-        .collect();
     let mut added = 0;
-    for attribute in element.attributes() {
-        let Some(name) = attribute.node_name() else {
-            continue;
-        };
-        let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
-        if !owned || name.local_name() != "extension-element-prefixes" {
+    for (list, value) in crate::content::prefix_lists(element) {
+        if list != crate::content::PrefixList::ExtensionElementPrefixes {
             continue;
         }
-        for token in attribute.string_value().split_whitespace() {
-            let wanted = (token != "#default").then_some(token);
-            if let Some((_, uri)) = declared
-                .iter()
-                .find(|(prefix, _)| prefix.as_deref() == wanted)
-            {
-                extensions.push(uri.clone());
-                added += 1;
-            }
+        if let Ok(namespaces) = crate::content::prefix_list_namespaces(element, list, &value) {
+            added += namespaces.len();
+            extensions.extend(namespaces);
         }
     }
     added
@@ -730,7 +788,7 @@ fn literal_attribute(element: &NodeRef, name: &str) -> Option<String> {
 }
 
 /// The truth value of a boolean XSLT attribute — `yes`, `true` and `1` against `no`, `false`
-/// and `0` ([XSLT 3.0 §3.5](https://www.w3.org/TR/xslt-30/#attribute-values)).
+/// and `0` ([XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation)).
 pub(crate) fn boolean_value(value: &str) -> Option<bool> {
     match value.trim() {
         "yes" | "true" | "1" => Some(true),
@@ -812,7 +870,7 @@ fn check_function_parameter(element: &NodeRef) -> XsltResult<()> {
 }
 
 /// Whether `namespace` is one a stylesheet may not put a constructed name in — the check
-/// [XSLT 3.0 §5.6](https://www.w3.org/TR/xslt-30/#reserved-namespaces) makes `XTSE0080`.
+/// [XSLT 3.0 §5.1.3](https://www.w3.org/TR/xslt-30/#reserved-namespaces) makes `XTSE0080`.
 #[must_use]
 pub(crate) fn is_reserved_namespace(namespace: &str) -> bool {
     matches!(namespace, XSLT_NAMESPACE | XML_NAMESPACE)
@@ -827,7 +885,7 @@ mod tests {
     fn check(source: &str) -> XsltResult<()> {
         let tree = Tree::parse_str(source)?;
         let element = tree.document_element().expect("an element");
-        validate_module(&element)
+        validate_module(&element, &mut Vec::new())
     }
 
     #[test]

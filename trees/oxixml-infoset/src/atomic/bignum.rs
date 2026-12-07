@@ -141,8 +141,9 @@ impl BigInteger {
     /// `xs:integer` to `xs:double` performs.
     ///
     /// It goes through the decimal string so that it is *correctly rounded* and agrees, bit for
-    /// bit, with the double a numerically equal [`BigDecimal`] produces — a property the map-key
-    /// hashing depends on.
+    /// bit, with the double a numerically equal [`BigDecimal`] produces — a property the promoting
+    /// comparisons depend on, so that `eq` and `lt` against an `xs:double` or `xs:float` answer
+    /// alike for both.
     #[must_use]
     pub fn to_f64(&self) -> f64 {
         self.to_string().parse::<f64>().unwrap_or(0.0)

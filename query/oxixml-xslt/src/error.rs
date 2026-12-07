@@ -1,7 +1,7 @@
 //! [`XsltError`] — every failure this crate reports, under the error code a conforming
 //! processor would raise.
 //!
-//! [XSLT 3.0 §2.10](https://www.w3.org/TR/xslt-30/#errors) names each condition with a
+//! [XSLT 3.0 §2.14](https://www.w3.org/TR/xslt-30/#errors) names each condition with a
 //! `QName` in the `err:` namespace — `XTSE0010` for a malformed stylesheet, `XTDE0640` for a
 //! circular reference, `XTTE0505` for a type mismatch. The code is the part a test suite and a
 //! user's `xsl:try` both key on, so it is carried structurally rather than folded into the

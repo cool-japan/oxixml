@@ -159,6 +159,7 @@ fn srx_round_trip_corpus() {
         return;
     };
     let (attempted, round_tripped) = run_corpus(&root, QueryResultsFormat::Xml, "srx");
+    eprintln!("SRX corpus: {round_tripped}/{attempted} parsed fixtures round-tripped");
     assert!(attempted > 0, "no .srx fixture parsed successfully");
     assert_eq!(
         attempted,
@@ -176,6 +177,7 @@ fn srj_round_trip_corpus() {
         return;
     };
     let (attempted, round_tripped) = run_corpus(&root, QueryResultsFormat::Json, "srj");
+    eprintln!("SRJ corpus: {round_tripped}/{attempted} parsed fixtures round-tripped");
     assert!(attempted > 0, "no .srj fixture parsed successfully");
     assert_eq!(
         attempted,

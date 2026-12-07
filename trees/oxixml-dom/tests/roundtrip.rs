@@ -453,6 +453,58 @@ fn parsing_from_a_reader_matches_parsing_from_a_string() -> Result<(), BuildErro
     Ok(())
 }
 
+/// The outcome of parsing `input` read through a `BufReader` of the given
+/// capacity: the serialized document, or the error.
+fn parse_with_capacity(input: &[u8], capacity: usize) -> Result<String, String> {
+    build::parse_reader(std::io::BufReader::with_capacity(capacity, input))
+        .map(|doc| doc.to_xml())
+        .map_err(|error| error.to_string())
+}
+
+#[test]
+fn a_byte_order_mark_split_across_reads_is_stripped() -> Result<(), BuildError> {
+    let xml = "<?xml version=\"1.0\"?>\n<a x=\"1\"><b>text</b><!--c--></a>";
+    let from_str = build::parse_str(xml)?;
+    let marked = [&b"\xEF\xBB\xBF"[..], xml.as_bytes()].concat();
+    for input in [xml.as_bytes(), marked.as_slice()] {
+        // Sources that offer fewer bytes at once than the mark takes, and one
+        // that offers the whole document.
+        for capacity in [1, 2, 3, 4, 8 * 1024] {
+            let doc = build::parse_reader(std::io::BufReader::with_capacity(capacity, input))?;
+            assert!(
+                from_str.structural_eq(&doc),
+                "{input:?}, read {capacity} byte(s) at a time: {:?}",
+                from_str.structural_diff(&doc)
+            );
+        }
+    }
+    // The reader entry points take UTF-8; a UTF-16 document, with either byte
+    // order mark, meets the same fate however the source splits the mark.
+    for little_endian in [true, false] {
+        let mut utf16 = if little_endian {
+            vec![0xFF, 0xFE]
+        } else {
+            vec![0xFE, 0xFF]
+        };
+        for unit in xml.encode_utf16() {
+            if little_endian {
+                utf16.extend_from_slice(&unit.to_le_bytes());
+            } else {
+                utf16.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+        let expected = parse_with_capacity(&utf16, 8 * 1024);
+        for capacity in [1, 2, 3, 4] {
+            assert_eq!(
+                parse_with_capacity(&utf16, capacity),
+                expected,
+                "read {capacity} byte(s) at a time"
+            );
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn malformed_documents_are_rejected() {
     for xml in [

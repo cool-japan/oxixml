@@ -17,7 +17,8 @@ mod modes;
 mod select;
 mod stack;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::hash::RandomState;
 
 use oxixml_dom::{Document, NodeId};
 
@@ -28,7 +29,7 @@ use crate::token::{Tag, Token};
 use crate::tokenizer::Tokenizer;
 
 pub(crate) use afe::FormatEntry;
-pub(crate) use select::SelectState;
+pub(crate) use select::{SelectAttributes, SelectState, SelectedcontentIndex};
 pub(crate) use stack::{OpenElement, OpenElements, Scope};
 
 /// The insertion modes of the tree construction stage.
@@ -104,14 +105,34 @@ pub(crate) struct TreeBuilder<'a> {
     pub(crate) quirks: QuirksMode,
     pub(crate) errors: Vec<ParseError>,
     pub(crate) template_contents: Vec<(NodeId, NodeId)>,
+    /// [`Self::template_contents`] by `template` element, so that finding
+    /// where content goes does not cost a look through every `template`.
+    pub(crate) template_index: HashMap<NodeId, NodeId>,
     /// The HTML spelling of names and character data that had to be rewritten
     /// to fit an XML DOM, keyed by the node that holds the rewritten value.
     pub(crate) originals: Vec<(NodeId, String)>,
+    /// The qualified names of the attributes of each `html` or `body` element
+    /// that has many and that later start tags of the same name have added
+    /// attributes to; see `add_missing_attributes`.
+    pub(crate) attribute_names: HashMap<NodeId, HashSet<String>>,
+    /// The MathML `annotation-xml` elements that are HTML integration points;
+    /// see [`Self::note_annotation_xml`].
+    pub(crate) html_integration_points: HashSet<NodeId>,
+    /// The key the attributes of formatting elements are hashed under for the
+    /// Noah's Ark clause, chosen at random for each parse so that attributes
+    /// cannot be picked in advance to make unequal elements look equal.
+    pub(crate) noah_ark_key: RandomState,
     /// The root the fragment parsing algorithm builds into, if any.
     pub(crate) fragment_root: Option<NodeId>,
     /// Per-`select` bookkeeping the "Customizable Select" `selectedcontent`
     /// reactions need (see the `tree::select` module).
     pub(crate) select_state: HashMap<NodeId, SelectState>,
+    /// The attributes of each `select` the reactions have looked at, read once.
+    pub(crate) select_attributes: HashMap<NodeId, SelectAttributes>,
+    /// Whether each `optgroup` the reactions have looked at is disabled.
+    pub(crate) disabled_optgroups: HashMap<NodeId, bool>,
+    /// What is known about the `selectedcontent` elements created so far.
+    pub(crate) selectedcontent: SelectedcontentIndex,
     /// The number of Noah's-Ark name/attribute comparisons
     /// [`TreeBuilder::push_formatting_element`] has performed, test-only:
     /// this is what a regression test asserts a bound on directly, rather
@@ -119,6 +140,10 @@ pub(crate) struct TreeBuilder<'a> {
     /// document depth chosen to keep wall-clock time reasonable.
     #[cfg(test)]
     pub(crate) noah_ark_comparisons: usize,
+    /// The number of entries [`TreeBuilder::push_formatting_element`] has
+    /// compared with a new element attribute by attribute, test-only.
+    #[cfg(test)]
+    pub(crate) noah_ark_attribute_comparisons: usize,
 }
 
 impl<'a> TreeBuilder<'a> {
@@ -158,11 +183,20 @@ impl<'a> TreeBuilder<'a> {
             quirks: QuirksMode::NoQuirks,
             errors: Vec::new(),
             template_contents: Vec::new(),
+            template_index: HashMap::new(),
             originals: Vec::new(),
+            attribute_names: HashMap::new(),
+            html_integration_points: HashSet::new(),
+            noah_ark_key: RandomState::new(),
             fragment_root: None,
             select_state: HashMap::new(),
+            select_attributes: HashMap::new(),
+            disabled_optgroups: HashMap::new(),
+            selectedcontent: SelectedcontentIndex::default(),
             #[cfg(test)]
             noah_ark_comparisons: 0,
+            #[cfg(test)]
+            noah_ark_attribute_comparisons: 0,
         }
     }
 
@@ -202,7 +236,7 @@ impl<'a> TreeBuilder<'a> {
 
     /// Records a tree construction parse error at the tokenizer's position.
     pub(crate) fn error(&mut self, code: &'static str) {
-        let position = self.tokenizer.position();
+        let position = self.tokenizer.current_position();
         self.errors.push(ParseError::new(position, code));
     }
 
@@ -284,17 +318,32 @@ impl<'a> TreeBuilder<'a> {
     fn is_html_integration_point(&self, node: &OpenElement) -> bool {
         match node.namespace {
             Namespace::MathMl => {
-                node.name == "annotation-xml"
-                    && self
-                        .document
-                        .get_attribute(node.id, "encoding")
-                        .is_some_and(|value| {
-                            value.eq_ignore_ascii_case("text/html")
-                                || value.eq_ignore_ascii_case("application/xhtml+xml")
-                        })
+                node.name == "annotation-xml" && self.html_integration_points.contains(&node.id)
             }
             Namespace::Svg => crate::ns::is_svg_html_integration_point(&node.name),
             Namespace::Html => false,
+        }
+    }
+
+    /// Records whether a MathML `annotation-xml` element the tree builder has
+    /// just created is an HTML integration point, which its `encoding`
+    /// attribute decides.
+    ///
+    /// The test runs for many of the tokens inside such an element, so the
+    /// attribute is looked up once, here, rather than among all the element's
+    /// attributes for each of them. The answer cannot change afterwards: only
+    /// the tree builder sets attributes while the document is parsed, and it
+    /// never adds any to an `annotation-xml` element once it exists.
+    pub(crate) fn note_annotation_xml(&mut self, element: NodeId) {
+        let integration_point = self
+            .document
+            .get_attribute(element, "encoding")
+            .is_some_and(|value| {
+                value.eq_ignore_ascii_case("text/html")
+                    || value.eq_ignore_ascii_case("application/xhtml+xml")
+            });
+        if integration_point {
+            self.html_integration_points.insert(element);
         }
     }
 

@@ -203,3 +203,29 @@ fn the_position_type_is_ordered_by_line_then_column() {
     assert!(first < second);
     assert_eq!(first, SourcePosition { line: 1, column: 9 });
 }
+
+#[test]
+fn a_byte_order_mark_takes_up_no_column() -> Result<(), XdmError> {
+    // The mark that may open a document is not one of its characters, so the
+    // document element still begins at line 1, column 1 and every later line is
+    // counted as without the mark.
+    for xml in [
+        "\u{feff}<a>\n  <b/>text\n</a>",
+        "\u{feff}<?xml version=\"1.0\"?><a>\n  <b/>text\n</a>",
+    ] {
+        let unmarked = xml.trim_start_matches('\u{feff}');
+        let tree = located(xml)?;
+        let plain = located(unmarked)?;
+        let a = tree.document_element().expect("a document element");
+        let plain_a = plain.document_element().expect("a document element");
+        assert_eq!(at(&a), at(&plain_a), "{xml:?}");
+        let positions: Vec<_> = a.children().iter().map(at).collect();
+        let plain_positions: Vec<_> = plain_a.children().iter().map(at).collect();
+        assert_eq!(positions, plain_positions, "{xml:?}");
+        assert!(positions.contains(&Some((2, 3))), "{xml:?}: {positions:?}");
+    }
+    let tree = located("\u{feff}<a/>")?;
+    let a = tree.document_element().expect("a document element");
+    assert_eq!(at(&a), Some((1, 1)));
+    Ok(())
+}

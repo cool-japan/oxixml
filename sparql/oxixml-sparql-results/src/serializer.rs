@@ -127,9 +127,9 @@ impl QueryResultsSerializer {
     ) -> io::Result<WriterSolutionsSerializer<W>> {
         Ok(WriterSolutionsSerializer {
             formatter: match self.format {
-                QueryResultsFormat::Xml => WriterSolutionsSerializerKind::Xml(
+                QueryResultsFormat::Xml => WriterSolutionsSerializerKind::Xml(Box::new(
                     WriterXmlSolutionsSerializer::start(writer, &variables)?,
-                ),
+                )),
                 QueryResultsFormat::Json => WriterSolutionsSerializerKind::Json(
                     WriterJsonSolutionsSerializer::start(writer, &variables)?,
                 ),
@@ -166,9 +166,9 @@ impl QueryResultsSerializer {
     ) -> io::Result<TokioAsyncWriterSolutionsSerializer<W>> {
         Ok(TokioAsyncWriterSolutionsSerializer {
             formatter: match self.format {
-                QueryResultsFormat::Xml => TokioAsyncWriterSolutionsSerializerKind::Xml(
+                QueryResultsFormat::Xml => TokioAsyncWriterSolutionsSerializerKind::Xml(Box::new(
                     TokioAsyncWriterXmlSolutionsSerializer::start(writer, &variables).await?,
-                ),
+                )),
                 QueryResultsFormat::Json => TokioAsyncWriterSolutionsSerializerKind::Json(
                     TokioAsyncWriterJsonSolutionsSerializer::start(writer, &variables).await?,
                 ),
@@ -197,9 +197,11 @@ pub struct TokioAsyncWriterSolutionsSerializer<W: AsyncWrite + Unpin> {
     formatter: TokioAsyncWriterSolutionsSerializerKind<W>,
 }
 
+/// Which syntax the solutions are written in; boxed for the reason given on
+/// `WriterSolutionsSerializerKind`.
 #[cfg(feature = "async-tokio")]
 enum TokioAsyncWriterSolutionsSerializerKind<W: AsyncWrite + Unpin> {
-    Xml(TokioAsyncWriterXmlSolutionsSerializer<W>),
+    Xml(Box<TokioAsyncWriterXmlSolutionsSerializer<W>>),
     Json(TokioAsyncWriterJsonSolutionsSerializer<W>),
     Csv(TokioAsyncWriterCsvSolutionsSerializer<W>),
     Tsv(TokioAsyncWriterTsvSolutionsSerializer<W>),
@@ -211,7 +213,8 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterSolutionsSerializer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying writer fails.
+    /// Returns an error if the underlying writer fails, or if a term cannot be written faithfully
+    /// (see [`WriterSolutionsSerializer::serialize`]); nothing of the solution is written then.
     pub async fn serialize<'a>(
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
@@ -247,6 +250,39 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterSolutionsSerializer<W> {
     }
 }
 
+/// The IRI of `rdf:dirLangString`, the datatype of directional language-tagged strings.
+///
+/// `oxixml-model` only names it with its own `rdf-12` feature, while this crate needs to recognize
+/// such a literal precisely when its own `rdf-12` feature is off.
+#[cfg(not(feature = "rdf-12"))]
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+
+/// Whether `literal` is a directional language-tagged string, which this crate cannot spell
+/// without its `rdf-12` feature.
+///
+/// Both parts are needed: the datatype alone does not make a literal directional. A literal that
+/// merely names `rdf:dirLangString` as its datatype and has no language tag is an ordinary typed
+/// literal (legal, if ill-typed, RDF 1.1), which every format writes as before.
+#[cfg(not(feature = "rdf-12"))]
+pub(crate) fn is_directional(literal: &oxixml_model::Literal) -> bool {
+    literal.language().is_some() && literal.datatype().as_str() == RDF_DIR_LANG_STRING
+}
+
+/// The error returned when a solution holds a term that this crate cannot write faithfully
+/// because it was built without its `rdf-12` feature.
+///
+/// `oxixml-model` may have been built with its own `rdf-12` feature by another crate of the same
+/// build (Cargo unifies features), so a [`Term`] can be a triple term or a directional
+/// language-tagged string even though this crate cannot read its parts.
+pub(crate) fn rdf_12_required(term_kind: &str) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::InvalidInput,
+        format!(
+            "writing {term_kind} in this format requires the `rdf-12` feature of oxixml-sparql-results"
+        ),
+    )
+}
+
 impl From<QueryResultsFormat> for QueryResultsSerializer {
     #[inline]
     fn from(format: QueryResultsFormat) -> Self {
@@ -272,8 +308,13 @@ pub struct WriterSolutionsSerializer<W: Write> {
     formatter: WriterSolutionsSerializerKind<W>,
 }
 
+/// Which syntax the solutions are written in.
+///
+/// The XML serializer is boxed: its size is that of the XML layer's writer, which carries
+/// formatting state that grows with that layer, while the other serializers hold little beyond
+/// the output itself; held inline it would make every serializer as large as the XML one.
 enum WriterSolutionsSerializerKind<W: Write> {
-    Xml(WriterXmlSolutionsSerializer<W>),
+    Xml(Box<WriterXmlSolutionsSerializer<W>>),
     Json(WriterJsonSolutionsSerializer<W>),
     Csv(WriterCsvSolutionsSerializer<W>),
     Tsv(WriterTsvSolutionsSerializer<W>),
@@ -281,6 +322,22 @@ enum WriterSolutionsSerializerKind<W: Write> {
 
 impl<W: Write> WriterSolutionsSerializer<W> {
     /// Writes a solution.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying writer fails. Without this crate's `rdf-12` feature,
+    /// the data model can still hold RDF 1.2 terms when another crate of the build enables
+    /// `oxixml-model/rdf-12`. Such a term is then never dropped or turned into a different one:
+    ///
+    /// * TSV writes a triple term and a directional language-tagged string in their RDF 1.2
+    ///   syntax (`<<( s p o )>>`, `"text"@en--ltr`), as with the `rdf-12` feature.
+    /// * XML and JSON cannot spell them without the feature and return an
+    ///   [`InvalidInput`](io::ErrorKind::InvalidInput) error naming it.
+    /// * CSV returns that error for a triple term; a directional language-tagged string is
+    ///   written as its lexical form, as CSV writes every literal.
+    ///
+    /// When this method returns such an error, nothing of the solution has been written and the
+    /// serializer can go on with the next solution.
     pub fn serialize<'a>(
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,

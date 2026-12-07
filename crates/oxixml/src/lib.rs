@@ -128,7 +128,7 @@
 //!
 //! | Feature | Applies to | What it gives you |
 //! |---|---|---|
-//! | `rdf-12` | `rdf`, `turtle`, `canon`, `rdfio`, `sparql-results` | RDF 1.2 / RDF-star: triple terms and base-direction language strings. |
+//! | `rdf-12` | `rdf`, `turtle`, `canon`, `jsonld`, `rdfio`, `sparql-results` | RDF 1.2 / RDF-star: triple terms and base-direction language strings. |
 //! | `rdfc-10` | `rdf` | RDFC-1.0 inside the data model: `model::dataset::CanonicalizationAlgorithm::Rdfc10`. |
 //! | `sparql-12` | `sparql-syntax` | SPARQL 1.2: the `VERSION` declaration and triple-term/reifier syntax. |
 //! | `serialize` | `xml`, `quickxml-compat` | serde (de)serialization of XML through `xml::de` and `xml::se`. |

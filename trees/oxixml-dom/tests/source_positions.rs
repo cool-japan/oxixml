@@ -52,6 +52,21 @@ fn every_position(doc: &Document) -> Vec<Option<TextPosition>> {
         .collect()
 }
 
+/// `position` as it is for the same text after a byte order mark, which moves
+/// no line or column but is three bytes of every offset: offsets index the text
+/// as given.
+fn after_a_mark(position: TextPosition) -> TextPosition {
+    TextPosition::new(position.line, position.column, position.offset + 3)
+}
+
+/// [`every_position`] as it is for the same text after a byte order mark.
+fn every_position_after_a_mark(doc: &Document) -> Vec<Option<TextPosition>> {
+    every_position(doc)
+        .into_iter()
+        .map(|position| position.map(after_a_mark))
+        .collect()
+}
+
 #[test]
 fn nothing_is_recorded_unless_it_is_asked_for() -> Result<(), BuildError> {
     let xml = "<a>\n  <b>text</b>\n</a>";
@@ -173,17 +188,97 @@ fn every_line_end_starts_a_line_and_columns_count_characters() -> Result<(), Bui
     Ok(())
 }
 
+/// The attributes of `element`, each by qualified name with its 0-based
+/// `(line, column)`.
+fn attribute_positions(doc: &Document, element: NodeId) -> Vec<(String, Option<(u64, u64)>)> {
+    doc.attributes(element)
+        .map(|attribute| {
+            let name = doc
+                .attr(attribute)
+                .map(|data| data.qualified_name())
+                .unwrap_or_default();
+            (name, at(doc, attribute))
+        })
+        .collect()
+}
+
 #[test]
-fn attribute_and_document_nodes_have_no_position() -> Result<(), BuildError> {
-    let doc = located("<a xmlns:p=\"urn:p\" id=\"x\"/>")?;
-    assert_eq!(at(&doc, doc.root()), None);
+fn an_attribute_is_located_at_its_name() -> Result<(), BuildError> {
+    let doc = located("<a xmlns:p=\"urn:p\" id=\"x\"   p:q='y'/>")?;
     let a = doc.document_element().expect("a document element");
     assert_eq!(at(&doc, a), Some((0, 0)));
-    let attributes: Vec<NodeId> = doc.attributes(a).collect();
-    assert_eq!(attributes.len(), 2);
-    for attribute in attributes {
-        assert_eq!(at(&doc, attribute), None);
+    assert_eq!(
+        attribute_positions(&doc, a),
+        [
+            ("xmlns:p".to_owned(), Some((0, 3))),
+            ("id".to_owned(), Some((0, 19))),
+            ("p:q".to_owned(), Some((0, 28))),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn attribute_positions_count_lines_and_columns_as_elements_do() -> Result<(), BuildError> {
+    // A start tag spread over several lines, with a `CRLF` and a lone `CR`
+    // among them, and characters of more than one byte before an attribute.
+    let xml = "<r>\n  <e xmlns:p=\"urn:p\" a=\"1\"\r\n     p:b='2'\r   \u{e9}t\u{e9}=\"\u{1f600}\" c=\"3\"/>\n</r>";
+    let doc = located(xml)?;
+    let r = doc.document_element().expect("a document element");
+    let [e] = elements(&doc, r)[..] else {
+        panic!("one child element");
+    };
+    assert_eq!(at(&doc, e), Some((1, 2)));
+    assert_eq!(
+        attribute_positions(&doc, e),
+        [
+            ("xmlns:p".to_owned(), Some((1, 5))),
+            ("a".to_owned(), Some((1, 21))),
+            ("p:b".to_owned(), Some((2, 5))),
+            ("\u{e9}t\u{e9}".to_owned(), Some((3, 3))),
+            // `é` is two bytes and the emoji four, but each is one column.
+            ("c".to_owned(), Some((3, 11))),
+        ]
+    );
+    let c = doc.attributes(e).next_back().expect("the last attribute");
+    let offset = xml.find("c=\"3\"").expect("the attribute is in the text");
+    assert_eq!(
+        doc.source_position(c),
+        Some(TextPosition::new(
+            3,
+            11,
+            u64::try_from(offset).expect("the offset fits")
+        ))
+    );
+
+    // The reader entry points agree, however the source is split, and so do
+    // both entry points after a byte-order mark, which moves only the offsets.
+    let marked = format!("\u{feff}{xml}");
+    assert_eq!(
+        every_position(&located(&marked)?),
+        every_position_after_a_mark(&doc)
+    );
+    for (text, expected) in [
+        (xml, every_position(&doc)),
+        (marked.as_str(), every_position_after_a_mark(&doc)),
+    ] {
+        for capacity in [1, 2, 3, 4, 8 * 1024] {
+            let source = BufReader::with_capacity(capacity, text.as_bytes());
+            let from_reader = build::parse_reader_with(source, &recording())?;
+            assert_eq!(
+                every_position(&from_reader),
+                expected,
+                "{text:?}, read {capacity} byte(s) at a time"
+            );
+        }
     }
+    Ok(())
+}
+
+#[test]
+fn the_document_node_has_no_position() -> Result<(), BuildError> {
+    let doc = located("<a id=\"x\"/>")?;
+    assert_eq!(at(&doc, doc.root()), None);
     Ok(())
 }
 
@@ -196,6 +291,9 @@ fn the_reader_entry_points_record_the_same_positions() -> Result<(), BuildError>
                 \x20 <x>&e; &amp; \u{1f600}</x><![CDATA[c\r\nd]]>\r\
                 \x20 <?pi data?>\n\
                 \x20 <y/>\n\
+                \x20 <z\u{e9} first=\"\u{e9}\u{1f600}\"\r\n\
+                \x20     second='2'\r\
+                \x20     third=\"3\"/>\n\
                 </r>\n";
     for options in [recording(), recording().with_cdata_as_text(true)] {
         let from_str = build::parse_str_with(body, &options)?;
@@ -209,16 +307,54 @@ fn the_reader_entry_points_record_the_same_positions() -> Result<(), BuildError>
         let from_trickle = build::parse_reader_with(trickle, &options)?;
         assert_eq!(every_position(&from_trickle), every_position(&from_str));
 
-        // A byte-order mark is not part of the document, so it moves nothing.
+        // A byte-order mark is not part of the document, so it moves no line or
+        // column, but it is three bytes of the text.
         let marked = format!("\u{feff}{body}");
         let from_marked_str = build::parse_str_with(&marked, &options)?;
-        assert_eq!(every_position(&from_marked_str), every_position(&from_str));
+        assert_eq!(
+            every_position(&from_marked_str),
+            every_position_after_a_mark(&from_str)
+        );
         let from_marked_reader = build::parse_reader_with(marked.as_bytes(), &options)?;
         assert_eq!(
             every_position(&from_marked_reader),
-            every_position(&from_str)
+            every_position_after_a_mark(&from_str)
         );
     }
+    Ok(())
+}
+
+#[test]
+fn a_byte_order_mark_split_across_reads_moves_only_the_offsets() -> Result<(), BuildError> {
+    for body in [
+        "<?xml version=\"1.0\"?>\r\n<r a=\"1\">\r\n  <x>\u{e9}t\u{e9}</x>\n  <y/>\n</r>\n",
+        // The first event is the document element, which the mark comes with.
+        "<r a=\"1\"><y/></r>",
+    ] {
+        let from_str = build::parse_str_with(body, &recording())?;
+        assert!(every_position(&from_str).iter().any(Option::is_some));
+        let marked = format!("\u{feff}{body}");
+        for (text, expected) in [
+            (body, every_position(&from_str)),
+            (marked.as_str(), every_position_after_a_mark(&from_str)),
+        ] {
+            // Sources that offer fewer bytes at once than the mark takes, and one
+            // that offers the whole document.
+            for capacity in [1, 2, 3, 4, 8 * 1024] {
+                let source = BufReader::with_capacity(capacity, text.as_bytes());
+                let doc = build::parse_reader_with(source, &recording())?;
+                assert_eq!(
+                    every_position(&doc),
+                    expected,
+                    "{text:?}, read {capacity} byte(s) at a time"
+                );
+            }
+        }
+    }
+    // The first character after the mark is at offset 3 of the text.
+    let doc = located("\u{feff}<r/>")?;
+    let r = doc.document_element().expect("a document element");
+    assert_eq!(doc.source_position(r), Some(TextPosition::new(0, 0, 3)));
     Ok(())
 }
 
@@ -270,7 +406,10 @@ impl ExternalEntityResolver for Table {
 
 #[test]
 fn a_node_from_an_external_entity_is_located_at_the_reference() -> Result<(), BuildError> {
-    let mut resolver = Table(HashMap::from([("foo.entity", "<b/>text")]));
+    let mut resolver = Table(HashMap::from([(
+        "foo.entity",
+        "<b x=\"1\"\n   y=\"2\"/>text",
+    )]));
     let doc = build::parse_str_with_resolver(
         "<!DOCTYPE a [<!ENTITY foo SYSTEM \"foo.entity\">]>\n<a>\n  &foo;</a>",
         &recording(),
@@ -284,9 +423,137 @@ fn a_node_from_an_external_entity_is_located_at_the_reference() -> Result<(), Bu
     assert_eq!(at(&doc, leading), Some((1, 3)));
     assert_eq!(doc.kind(b), Some(NodeKind::Element));
     assert_eq!(at(&doc, b), Some((2, 2)));
+    // The attributes did not come from the document text either.
+    assert_eq!(
+        attribute_positions(&doc, b),
+        [
+            ("x".to_owned(), Some((2, 2))),
+            ("y".to_owned(), Some((2, 2))),
+        ]
+    );
     assert_eq!(doc.character_data(text), Some("text"));
     assert_eq!(at(&doc, text), Some((2, 2)));
     Ok(())
+}
+
+/// The 0-based `(line, column)` `error` is located at, for terser assertions.
+fn error_at(error: &BuildError) -> Option<(u64, u64)> {
+    error
+        .position()
+        .map(|position| (position.line, position.column))
+}
+
+#[test]
+fn an_error_is_located_at_the_construct_it_was_found_in() {
+    let checked = recording().with_well_formedness_checks(true);
+    for (xml, options, expected) in [
+        // A mismatched end tag, at its `<`.
+        ("<a>\n  <b>\n</a>", recording(), (2, 0)),
+        // A start tag that never closes, at its `<`.
+        ("<a>\n  <b", recording(), (1, 2)),
+        // A processing instruction target that is not an `NCName`, at the `<`
+        // of the instruction rather than past it.
+        (
+            "<?xml version=\"1.0\"?>\n<?se:choice x?><a/>",
+            checked.clone(),
+            (1, 0),
+        ),
+        // An undeclared prefix, at the start tag that uses it.
+        ("<a>\n  <p:b/>\n</a>", recording(), (1, 2)),
+        // Character data after the document element, where it begins, rather
+        // than at the comment that ends it.
+        ("<a/>\n  junk<!--c-->", recording(), (0, 4)),
+        // A character that text may not hold, written as itself or as a
+        // character reference, where the text it is in begins rather than at
+        // the markup that ends that text.
+        ("<a>\n\n  x\u{1}y\n<b/></a>", recording(), (0, 3)),
+        ("<a>\n  x&#1;y\n<b/></a>", recording(), (0, 3)),
+        ("<a>\n  x&#xFFFE;y\n<b/></a>", recording(), (0, 3)),
+        ("<a><b/>&#1;</a>", recording(), (0, 7)),
+        // An element still open at the end, and no document element at all, at
+        // the end of the input.
+        ("<a>\n  ", recording(), (1, 2)),
+        ("<!-- nothing -->\n", recording(), (1, 0)),
+    ] {
+        let error = build::parse_str_with(xml, &options).expect_err(xml);
+        assert_eq!(error_at(&error), Some(expected), "{xml:?}: {error}");
+        assert!(
+            !matches!(error.without_position(), BuildError::Located { .. }),
+            "{xml:?}: {error:?}"
+        );
+        // The reader entry points agree, however the source is split, and so do
+        // both entry points after a byte-order mark, which moves only the
+        // offset.
+        let position = error.position().expect("the error is located");
+        let marked = format!("\u{feff}{xml}");
+        let from_marked_str = build::parse_str_with(&marked, &options).expect_err(xml);
+        assert_eq!(from_marked_str.position(), Some(after_a_mark(position)));
+        for (text, expected) in [(xml, position), (marked.as_str(), after_a_mark(position))] {
+            for capacity in [1, 2, 3, 4, 8 * 1024] {
+                let source = BufReader::with_capacity(capacity, text.as_bytes());
+                let from_reader = build::parse_reader_with(source, &options).expect_err(text);
+                assert_eq!(
+                    from_reader.position(),
+                    Some(expected),
+                    "{text:?}, read {capacity} byte(s) at a time: {from_reader}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_located_error_says_where_once() {
+    let error = build::parse_str_with("<a>\n  <b>\n</a>", &recording()).expect_err("`b` is open");
+    let message = error.to_string();
+    assert!(message.starts_with("XML parse error: "), "{message}");
+    assert!(message.ends_with(" (at line 3, column 1)"), "{message}");
+    assert_eq!(message.matches("line 3").count(), 1, "{message}");
+    assert_eq!(
+        format!("{} (at line 3, column 1)", error.without_position()),
+        message
+    );
+
+    // The position adds nothing to the chain of sources: it is that of the
+    // same error parsed without positions, starting with the parser's error.
+    let unlocated = build::parse_str("<a>\n  <b>\n</a>").expect_err("`b` is open");
+    let sources = |error: &BuildError| -> Vec<String> {
+        std::iter::successors(std::error::Error::source(error), |source| source.source())
+            .map(ToString::to_string)
+            .collect()
+    };
+    assert_eq!(sources(&error), sources(&unlocated));
+    assert!(
+        std::error::Error::source(&error)
+            .is_some_and(|source| source.downcast_ref::<oxixml_xml::Error>().is_some()),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn an_error_in_an_external_entity_is_located_at_the_reference() {
+    let mut resolver = Table(HashMap::from([("foo.entity", "<b>\n  <c>\n</b>")]));
+    let error = build::parse_str_with_resolver(
+        "<!DOCTYPE a [<!ENTITY foo SYSTEM \"foo.entity\">]>\n<a>\n  &foo;</a>",
+        &recording(),
+        &mut resolver,
+    )
+    .expect_err("the entity's content is not balanced");
+    assert_eq!(error_at(&error), Some((2, 2)), "{error}");
+}
+
+#[test]
+fn errors_are_not_located_unless_positions_are_recorded() {
+    for xml in ["<a>\n  <b>\n</a>", "<a/>\n  junk<!--c-->", "<a>\n  "] {
+        let error = build::parse_str(xml).expect_err(xml);
+        assert_eq!(error.position(), None, "{xml:?}");
+        assert!(
+            !matches!(error, BuildError::Located { .. }),
+            "{xml:?}: {error:?}"
+        );
+        let error = build::parse_reader(xml.as_bytes()).expect_err(xml);
+        assert_eq!(error.position(), None, "{xml:?}");
+    }
 }
 
 #[test]

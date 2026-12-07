@@ -1,7 +1,7 @@
 //! Compiling a *sequence constructor* — the content of a template, of `xsl:for-each`, of a
 //! literal result element — into [`Instruction`]s.
 //!
-//! [XSLT 3.0 §5.6](https://www.w3.org/TR/xslt-30/#sequence-constructors) defines the content
+//! [XSLT 3.0 §5.7](https://www.w3.org/TR/xslt-30/#sequence-constructors) defines the content
 //! model: text nodes become literal text, elements in the XSLT namespace become instructions,
 //! everything else becomes a literal result element whose attributes are attribute value
 //! templates.
@@ -9,7 +9,8 @@
 use super::env::{Avt, StaticEnv, XsltVersion};
 use super::ir::*;
 use super::{
-    Compiler, attribute, element_env, is_xml_whitespace, resolve_names, tokens, xslt_local_name,
+    Compiler, collapse_xml_whitespace, element_env, is_eqname, is_xml_whitespace, resolve_names,
+    tokens, trim_xml_whitespace, xslt_local_name,
 };
 use crate::error::{XsltError, XsltResult};
 use crate::names::{XSLT_NAMESPACE, is_available_instruction};
@@ -36,6 +37,12 @@ pub(crate) fn required_type(
 }
 
 /// Compiles the children of `parent` into a sequence constructor.
+///
+/// The children are read as written, the elements `[xsl:]use-when` excluded among them:
+/// [XSLT 3.0 §3.13.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion) excludes elements
+/// "after stripping of whitespace text nodes from the stylesheet", so an excluded element still
+/// separates the text on either side of it when whitespace is judged, and contributes nothing
+/// else.
 ///
 /// # Errors
 ///
@@ -64,6 +71,9 @@ pub(crate) fn sequence_constructor(
                     env,
                     preserve && !strips_space_before(child),
                 )?;
+                if super::exclusion::is_excluded(child) {
+                    continue;
+                }
                 if let Some(instruction) = compile_element(compiler, child, env)? {
                     out.push(instruction);
                 }
@@ -89,6 +99,8 @@ fn body_start(children: &[NodeRef]) -> usize {
             NodeKind::Text if is_xml_whitespace(&child.string_value()) => {}
             NodeKind::Comment | NodeKind::ProcessingInstruction => {}
             NodeKind::Element if is_leading_declaration(child) => start = position + 1,
+            // An excluded element is no part of the content, so it does not start the body.
+            NodeKind::Element if super::exclusion::is_excluded(child) => {}
             _ => break,
         }
     }
@@ -104,10 +116,10 @@ fn is_leading_declaration(element: &NodeRef) -> bool {
 }
 
 /// Emits the text collected since the last element child, if
-/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stripping-whitespace) keeps it.
+/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) keeps it.
 ///
-/// [§4.2](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) removes comments and processing
-/// instructions from a stylesheet module *before* §4.3 strips whitespace, so `whitespace-012`
+/// §4.3 removes comments and processing instructions from a stylesheet module *before* it strips
+/// whitespace, so `whitespace-012`
 /// writes `<e>   h<!--c-->   </e>` and expects the content `   h   `: the two text nodes the
 /// comment separated are a single, not-whitespace-only text node once it is gone.
 fn flush_text(
@@ -157,7 +169,7 @@ fn text_instruction(
 }
 
 /// The XSLT elements whose whitespace-only text children
-/// [XSLT 3.0 §4.2](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) removes "regardless of
+/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) removes "regardless of
 /// any `xml:space` attributes". Every one of them takes elements rather than text, so whitespace
 /// written inside it can only be indentation — `whitespace-001` and `-004` put an
 /// `xml:space="preserve"` on such an element on purpose and expect it to change nothing.
@@ -184,7 +196,7 @@ const SPACE_STRIPPING_PARENTS: &[&str] = &[
     "use-package",
 ];
 
-/// The XSLT declarations a whitespace-only text node may not precede: §4.2 removes such a node
+/// The XSLT declarations a whitespace-only text node may not precede: §4.3 removes such a node
 /// "regardless of any `xml:space` attributes", since a declaration is not part of a sequence
 /// constructor and the whitespace laid out around it is not part of one either.
 /// `whitespace-014` and `-015` are written to pin that.
@@ -203,14 +215,14 @@ fn xml_space(element: &NodeRef) -> Option<String> {
     })
 }
 
-/// Whether an element declaration ends a run of whitespace that §4.2 removes whatever
+/// Whether an element declaration ends a run of whitespace that §4.3 removes whatever
 /// `xml:space` says.
 fn strips_space_before(element: &NodeRef) -> bool {
     xslt_local_name(element)
         .is_some_and(|local| DECLARATIONS_STRIPPING_SPACE_BEFORE.contains(&local))
 }
 
-/// Whether the node after `position` — §4.2 having removed the comments and processing
+/// Whether the node after `position` — §4.3 having removed the comments and processing
 /// instructions in between first — is one of those declarations.
 fn declaration_follows(children: &[NodeRef], position: usize) -> bool {
     children[position + 1..]
@@ -226,7 +238,7 @@ fn declaration_follows(children: &[NodeRef], position: usize) -> bool {
 
 /// Whether whitespace-only text children of this element are significant.
 ///
-/// [XSLT 3.0 §4.2](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) keeps such a text node
+/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) keeps such a text node
 /// when its parent is `xsl:text`, or when it "has an ancestor element that has an `xml:space`
 /// attribute with a value of `preserve`, unless there is a closer ancestor element having an
 /// `xml:space` attribute with a value of `default`". The attribute is *inherited*
@@ -255,15 +267,15 @@ fn preserves_space(element: &NodeRef) -> bool {
 
 /// Compiles one element of a sequence constructor. Returns `None` for an element that
 /// contributes nothing (a stray `xsl:sort`, say, which its parent has already collected).
+///
+/// An element `[xsl:]use-when` excluded never gets here: the expansion decided it before anything
+/// was compiled, and every caller reads children through [`super::exclusion::children`].
 pub(crate) fn compile_element(
     compiler: &mut Compiler,
     element: &NodeRef,
     parent_env: &StaticEnv,
 ) -> XsltResult<Option<Instruction>> {
     let env = element_env(element, parent_env)?;
-    if !use_when_holds(element, &env)? {
-        return Ok(None);
-    }
     // XSLT 3.0 §3.9: "[ERR XTDE0160] It is a dynamic error if an element has an effective
     // version of V (with V < 3.0) when the implementation does not support backwards
     // compatible behavior for XSLT version V." §3.9.2 settles V = 2.0 for every 3.0 processor
@@ -348,8 +360,7 @@ pub(crate) fn compile_element(
     }
     let instruction = match local {
         "text" => {
-            let text: String = element
-                .children()
+            let text: String = super::exclusion::children(element)
                 .iter()
                 .filter(|child| child.node_kind() == NodeKind::Text)
                 .map(XdmNode::string_value)
@@ -529,10 +540,7 @@ pub(crate) fn compile_element(
             select: optional_expression(element, "select", &env)?,
             content: sequence_constructor(compiler, element, &env)?,
         },
-        "fallback" => {
-            evaluate_use_when_in_ignored_content(element, &env)?;
-            Instruction::Fallback
-        }
+        "fallback" => Instruction::Fallback,
         "sort"
         | "with-param"
         | "matching-substring"
@@ -652,7 +660,7 @@ fn literal_element(
         };
         if attribute_name.namespace() == Some(XSLT_NAMESPACE) {
             if attribute_name.local_name() == "use-attribute-sets" {
-                use_attribute_sets = resolve_names(&attribute.string_value(), env)?;
+                use_attribute_sets = resolve_names(&attribute.string_value(), env, "XTSE0710")?;
             }
             continue;
         }
@@ -714,22 +722,11 @@ fn binds_default_namespace(element: &NodeRef, namespace: Option<&str>) -> bool {
         .any(|binding| binding.node_name().is_none() && binding.string_value() == namespace)
 }
 
-/// The namespace URI bound to `prefix` on `element`, the empty prefix standing for the default
-/// namespace declaration.
-fn namespace_in_scope(element: &NodeRef, prefix: &str) -> Option<String> {
-    element.namespaces().into_iter().find_map(|binding| {
-        let bound = binding
-            .node_name()
-            .map_or_else(String::new, |name| name.local_name().to_owned());
-        (bound == prefix).then(|| binding.string_value())
-    })
-}
-
-/// The namespaces `exclude-result-prefixes` and `extension-element-prefixes` remove from a
-/// literal result element.
+/// The namespaces `[xsl:]exclude-result-prefixes` and `[xsl:]extension-element-prefixes` remove
+/// from a literal result element.
 ///
 /// What the two attributes list are *prefixes*, but what they exclude are the namespace **URIs**
-/// those prefixes are bound to — [XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#literal-namespace-uri)
+/// those prefixes are bound to — [XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#lre-namespaces)
 /// calls the result "the set of excluded namespaces". A second prefix bound to an excluded URI
 /// is excluded with it, and a prefix rebound further down to a different URI is not: `lre-028`
 /// is written to pin exactly that.
@@ -741,68 +738,38 @@ fn namespace_in_scope(element: &NodeRef, prefix: &str) -> Option<String> {
 /// `exclude-result-prefixes="#all"` on `xsl:stylesheet` and then declares further namespaces on
 /// the elements below it, which the stylesheet element cannot have meant to exclude — it had
 /// never heard of them.
+///
+/// The lists are those of the element and of every ancestor, which the specification makes
+/// cumulative, each read as the validator checks it ([`crate::content::prefix_lists`],
+/// [`crate::content::prefix_list_namespaces`]): unprefixed on an XSLT element and in the XSLT
+/// namespace on any other, so an unprefixed `exclude-result-prefixes` on the literal result
+/// element itself is one more attribute of the element it writes.
+///
+/// # Errors
+///
+/// `XTSE0808` or `XTSE0809` for `exclude-result-prefixes`, `XTSE1430` for
+/// `extension-element-prefixes`.
 fn excluded_prefixes(element: &NodeRef) -> XsltResult<Vec<String>> {
     let mut excluded = Vec::new();
-    let mut collect = |carrier: &NodeRef, value: &str| -> XsltResult<()> {
-        for token in tokens(value) {
-            match token {
-                "#all" => {
-                    for binding in carrier.namespaces() {
-                        excluded.push(binding.string_value());
-                    }
-                }
-                "#default" => {
-                    if let Some(uri) = namespace_in_scope(carrier, "") {
-                        excluded.push(uri);
-                    }
-                }
-                prefix => excluded.push(namespace_in_scope(carrier, prefix).ok_or_else(|| {
-                    XsltError::stat1c("XTSE0280", format!("the prefix `{prefix}` is not bound"))
-                })?),
-            }
-        }
-        Ok(())
-    };
-    for name in ["exclude-result-prefixes", "extension-element-prefixes"] {
-        if let Some(value) = attribute(element, name) {
-            collect(element, &value)?;
-        }
-        if let Some(value) = super::xslt_attribute(element, name) {
-            collect(element, &value)?;
-        }
-    }
-    // Inherited from ancestors, which the specification makes cumulative.
-    let mut ancestor = element.parent();
-    while let Some(node) = ancestor {
+    let mut current = Some(element.clone());
+    while let Some(node) = current {
         if node.node_kind() == NodeKind::Element {
-            for name in ["exclude-result-prefixes", "extension-element-prefixes"] {
-                if let Some(value) = super::xslt_attribute(&node, name) {
-                    collect(&node, &value)?;
-                }
-                if crate::names::is_xslt(&node)
-                    && let Some(value) = attribute(&node, name)
-                {
-                    collect(&node, &value)?;
-                }
+            for (list, value) in crate::content::prefix_lists(&node) {
+                excluded.extend(crate::content::prefix_list_namespaces(&node, list, &value)?);
             }
         }
-        ancestor = node.parent();
+        current = node.parent();
     }
     Ok(excluded)
 }
 
 fn choose(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<Instruction> {
     let mut branches = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element {
             continue;
         }
         let child_env = element_env(&child, env)?;
-        // A branch may carry `use-when`, which decides at compile time whether it exists at
-        // all — `version-001` guards a branch that names an instruction of a later version.
-        if !use_when_holds(&child, &child_env)? {
-            continue;
-        }
         match xslt_local_name(&child) {
             Some("when") => branches.push((
                 Some(required_expression(&child, "test", &child_env)?),
@@ -833,7 +800,7 @@ fn analyze_string(
 ) -> XsltResult<Instruction> {
     let mut matching = None;
     let mut non_matching = None;
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element {
             continue;
         }
@@ -876,7 +843,9 @@ fn result_document(
         let template = env.compile_avt(&format)?;
         match template.constant() {
             Some(constant) => {
-                let name = env.resolve_element_name(constant).map_err(|_| {
+                // In no namespace when unprefixed, as the `name` of the `xsl:output` it refers
+                // to is, and as the effective value of a `format` computed at run time is.
+                let name = env.resolve_attribute_name(constant).map_err(|_| {
                     XsltError::stat1c(
                         "XTDE1460",
                         format!("`{constant}` is not a usable output definition name"),
@@ -930,7 +899,7 @@ fn result_document(
     // now because `Compiler::resolve_character_maps` runs before any instruction is compiled.
     let mut character_map = std::collections::BTreeMap::new();
     if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {
-        for name in crate::compile::resolve_names(&value, env)? {
+        for name in crate::compile::resolve_names(&value, env, "XTSE1590")? {
             let Some(map) = compiler.character_maps.get(&name) else {
                 return Err(XsltError::stat1c(
                     "XTSE1590",
@@ -968,7 +937,7 @@ fn try_catch(
 ) -> XsltResult<Instruction> {
     let mut content = Vec::new();
     let mut catches = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() == NodeKind::Element && xslt_local_name(&child) == Some("catch") {
             let child_env = crate::compile::element_env(&child, env)?;
             let errors = match env.shadowed_attribute(&child, "errors")? {
@@ -977,7 +946,7 @@ fn try_catch(
             };
             let select = optional_expression(&child, "select", &child_env)?;
             let body = sequence_constructor(compiler, &child, &child_env)?;
-            // XSLT 3.0 §12.3: "It is a static error if the select attribute of the xsl:catch
+            // XSLT 3.0 §8.3: "It is a static error if the select attribute of the xsl:catch
             // element is present unless the element has empty content."
             if select.is_some() && !body.is_empty() {
                 return Err(XsltError::stat1c(
@@ -1016,7 +985,7 @@ fn try_catch(
 
 /// Parses the name tests of an `xsl:catch/@errors` list.
 ///
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#element-catch) makes the attribute a
+/// [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch) makes the attribute a
 /// whitespace-separated list of `NameTest`s, so each token takes any of the spellings a name
 /// test has: `*`, `prefix:*`, `*:local`, `Q{uri}*`, `Q{uri}local`, `prefix:local` and a bare
 /// local name. An unprefixed token is in *no* namespace — neither the `err:` namespace nor the
@@ -1026,10 +995,13 @@ fn try_catch(
 ///
 /// # Errors
 ///
-/// `XTSE0280` when a prefix is not bound, or when a braced URI literal is not closed.
+/// `XTSE0020` when a token is not a name test, `XTSE0280` when a prefix is not bound, or when a
+/// braced URI literal is not closed.
 fn catch_tests(list: &str, env: &StaticEnv) -> XsltResult<Vec<CatchTest>> {
     let mut tests = Vec::new();
-    for token in list.split_whitespace() {
+    // The list is an XML Schema list, separated by XML white space alone: a no-break space
+    // stays in the token it is written in, which is then no name test at all.
+    for token in tokens(list) {
         tests.push(catch_test(token, env)?);
     }
     Ok(tests)
@@ -1037,6 +1009,12 @@ fn catch_tests(list: &str, env: &StaticEnv) -> XsltResult<Vec<CatchTest>> {
 
 /// Parses one name test of an `xsl:catch/@errors` list.
 fn catch_test(token: &str, env: &StaticEnv) -> XsltResult<CatchTest> {
+    let not_a_name_test = || {
+        XsltError::stat1c(
+            "XTSE0020",
+            format!("`{token}` in the `errors` attribute of `xsl:catch` is not a name test"),
+        )
+    };
     if token == "*" {
         return Ok(CatchTest::Any);
     }
@@ -1049,20 +1027,29 @@ fn catch_test(token: &str, env: &StaticEnv) -> XsltResult<CatchTest> {
                 format!("the braced URI literal in `{token}` is not closed"),
             ));
         };
-        let namespace = (!uri.is_empty()).then(|| uri.to_owned());
+        if uri.contains('{') || (local != "*" && !oxixml_qname::is_ncname(local)) {
+            return Err(not_a_name_test());
+        }
+        let uri = collapse_xml_whitespace(uri);
+        let namespace = (!uri.is_empty()).then_some(uri);
         return Ok(match local {
             "*" => CatchTest::AnyLocal(namespace),
             _ => CatchTest::Name(ExpandedName::new(namespace, local)),
         });
     }
     Ok(match token.split_once(':') {
-        Some((prefix, "*")) => CatchTest::AnyLocal(Some(catch_namespace(prefix, env)?)),
-        Some(("*", local)) => CatchTest::AnyNamespace(local.to_owned()),
-        Some((prefix, local)) => CatchTest::Name(ExpandedName::new(
+        Some((prefix, "*")) if oxixml_qname::is_ncname(prefix) => {
+            CatchTest::AnyLocal(Some(catch_namespace(prefix, env)?))
+        }
+        Some(("*", local)) if oxixml_qname::is_ncname(local) => {
+            CatchTest::AnyNamespace(local.to_owned())
+        }
+        Some((prefix, local)) if is_eqname(token) => CatchTest::Name(ExpandedName::new(
             Some(catch_namespace(prefix, env)?),
             local,
         )),
-        None => CatchTest::Name(ExpandedName::new(None::<String>, token)),
+        None if is_eqname(token) => CatchTest::Name(ExpandedName::new(None::<String>, token)),
+        _ => return Err(not_a_name_test()),
     })
 }
 
@@ -1083,7 +1070,7 @@ fn iterate(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltR
     let mut params = Vec::new();
     let mut on_completion = Vec::new();
     let mut content = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         match child.node_kind() {
             NodeKind::Text => {
                 let text = child.string_value();
@@ -1118,7 +1105,7 @@ fn iterate(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltR
 
 /// Compiles the value an `xsl:on-completion` produces.
 ///
-/// [XSLT 3.0 §8.8](https://www.w3.org/TR/xslt-30/#iterate) gives `xsl:on-completion` — like
+/// [XSLT 3.0 §7.2](https://www.w3.org/TR/xslt-30/#iterate) gives `xsl:on-completion` — like
 /// `xsl:break` — either a `select` attribute or a sequence constructor: "The effect of the
 /// element in both cases is obtained by evaluating the `select` expression if present or the
 /// contained sequence constructor otherwise". Reading only the content would silently drop the
@@ -1167,7 +1154,7 @@ fn completion_scope(
     env: &StaticEnv,
 ) -> Option<Vec<ExpandedName>> {
     let mut body = Vec::new();
-    for child in iterate.children() {
+    for child in super::exclusion::children(iterate) {
         if xslt_local_name(&child) == Some("variable")
             && let Some(name) = declared_name(&child, env)
         {
@@ -1204,7 +1191,7 @@ fn declared_name(element: &NodeRef, env: &StaticEnv) -> Option<ExpandedName> {
 /// legal reference.
 fn outer_scope(element: &NodeRef, env: &StaticEnv) -> Option<Vec<ExpandedName>> {
     let mut names = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if xslt_local_name(&child) == Some("param") {
             names.push(declared_name(&child, env)?);
         }
@@ -1212,7 +1199,7 @@ fn outer_scope(element: &NodeRef, env: &StaticEnv) -> Option<Vec<ExpandedName>> 
     let mut node = element.clone();
     while let Some(parent) = node.parent() {
         let global = crate::compile::is_stylesheet_element(&parent);
-        let children = parent.children();
+        let children = super::exclusion::children(&parent);
         for child in &children {
             let local = xslt_local_name(child);
             let declares = match local {
@@ -1252,7 +1239,7 @@ fn declared_names(element: &NodeRef, env: &StaticEnv) -> Option<Vec<ExpandedName
         ) {
             names.push(declared_name(&node, env)?);
         }
-        for child in node.children() {
+        for child in super::exclusion::children(&node) {
             if child.node_kind() == NodeKind::Element {
                 stack.push(child);
             }
@@ -1269,10 +1256,14 @@ fn grouping(element: &NodeRef, env: &StaticEnv) -> XsltResult<Grouping> {
         return Ok(Grouping::Adjacent(env.compile_expression(&text)?));
     }
     if let Some(text) = env.shadowed_attribute(element, "group-starting-with")? {
-        return Ok(Grouping::StartingWith(Pattern::compile(&text, env)?));
+        return Ok(Grouping::StartingWith(
+            Pattern::compile(&text, env)?.in_local_scope(),
+        ));
     }
     if let Some(text) = env.shadowed_attribute(element, "group-ending-with")? {
-        return Ok(Grouping::EndingWith(Pattern::compile(&text, env)?));
+        return Ok(Grouping::EndingWith(
+            Pattern::compile(&text, env)?.in_local_scope(),
+        ));
     }
     Err(XsltError::stat1c(
         "XTSE1080",
@@ -1312,11 +1303,11 @@ fn number(element: &NodeRef, env: &StaticEnv) -> XsltResult<NumberSpec> {
         select: optional_expression(element, "select", env)?,
         level,
         count: match env.shadowed_attribute(element, "count")? {
-            Some(text) => Some(Pattern::compile(&text, env)?),
+            Some(text) => Some(Pattern::compile(&text, env)?.in_local_scope()),
             None => None,
         },
         from: match env.shadowed_attribute(element, "from")? {
-            Some(text) => Some(Pattern::compile(&text, env)?),
+            Some(text) => Some(Pattern::compile(&text, env)?.in_local_scope()),
             None => None,
         },
         format: {
@@ -1359,7 +1350,7 @@ pub(crate) fn sort_keys(
     env: &StaticEnv,
 ) -> XsltResult<Vec<SortKey>> {
     let mut keys = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element || xslt_local_name(&child) != Some("sort") {
             continue;
         }
@@ -1411,17 +1402,11 @@ pub(crate) fn with_params(
     env: &StaticEnv,
 ) -> XsltResult<Vec<WithParam>> {
     let mut params: Vec<WithParam> = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element || xslt_local_name(&child) != Some("with-param") {
             continue;
         }
         let child_env = element_env(&child, env)?;
-        // §3.14.1 excludes any element whose `use-when` is false, a parameter among them:
-        // `use-when-0401` writes three `xsl:with-param` children and guards the middle one off,
-        // expecting the receiving `xsl:param` to fall back on its own default.
-        if !use_when_holds(&child, &child_env)? {
-            continue;
-        }
         let name =
             child_env.resolve_attribute_name(&required_setting(&child, "name", &child_env)?)?;
         // XSLT 3.0 §10.1.1: "It is a static error if two or more sibling xsl:with-param
@@ -1484,6 +1469,8 @@ pub(crate) fn params_and_body(
 ) -> XsltResult<(Vec<ParamDecl>, Vec<Instruction>)> {
     let mut params = Vec::new();
     let mut body = Vec::new();
+    // Read as written, an excluded element included, as in `sequence_constructor`: whitespace in
+    // front of an excluded `xsl:param` was stripped before the parameter was excluded.
     let children = element.children();
     let preserve = preserves_space(element);
     for (position, child) in children.iter().enumerate() {
@@ -1493,7 +1480,7 @@ pub(crate) fn params_and_body(
                 // A whitespace-only text node survives `xml:space="preserve"` here as anywhere
                 // else — `context-item-019` writes a template whose whole body is the two
                 // spaces after its `xsl:context-item` — except in front of a declaration, which
-                // XSLT 3.0 §4.2 strips whatever the attribute says. That exception is also what
+                // XSLT 3.0 §4.3 strips whatever the attribute says. That exception is also what
                 // keeps a declaration *reachable*: a preserved space in front of an `xsl:param`
                 // would start the body, and the parameter after it would no longer be one.
                 if is_xml_whitespace(&text)
@@ -1503,12 +1490,11 @@ pub(crate) fn params_and_body(
                 }
                 body.push(text_instruction(&text, env, false)?);
             }
+            NodeKind::Element if super::exclusion::is_excluded(child) => {}
             NodeKind::Element => {
                 let child_env = element_env(child, env)?;
                 if xslt_local_name(child) == Some("param") && body.is_empty() {
-                    if use_when_holds(child, &child_env)? {
-                        params.push(parameter(compiler, child, &child_env)?);
-                    }
+                    params.push(parameter(compiler, child, &child_env)?);
                     continue;
                 }
                 // `xsl:context-item` is a declaration about the template's focus, not an
@@ -1533,41 +1519,10 @@ pub(crate) fn params_and_body(
     Ok((params, body))
 }
 
-/// Evaluates the `[xsl:]use-when` attribute of every element inside content the compiler is
-/// about to ignore.
-///
-/// [XSLT 3.0 §3.14.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion) makes `use-when`
-/// part of the stylesheet's *lexical* processing: "the use-when attribute is evaluated even for
-/// elements that are otherwise ignored". The content of an `xsl:fallback` guarding an
-/// instruction this processor does implement is exactly such content — it is never instantiated
-/// and never compiled — so an error in a `use-when` written there would otherwise go unreported
-/// (`use-when-0428` writes an unparseable expression, `use-when-0429` one that needs a context
-/// item there is none of).
-///
-/// An element whose own `use-when` is false is excluded together with everything below it, so
-/// the walk does not descend into it.
-///
-/// # Errors
-///
-/// Whatever evaluating one of those expressions raises.
-fn evaluate_use_when_in_ignored_content(element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
-    for child in element.children() {
-        if child.node_kind() != NodeKind::Element {
-            continue;
-        }
-        let child_env = element_env(&child, env)?;
-        if !use_when_holds(&child, &child_env)? {
-            continue;
-        }
-        evaluate_use_when_in_ignored_content(&child, &child_env)?;
-    }
-    Ok(())
-}
-
 /// The instructions the `xsl:fallback` children of `element` contribute, and whether there was
 /// an `xsl:fallback` child at all.
 ///
-/// The flag is what decides the error: [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#fallback)
+/// The flag is what decides the error: [XSLT 3.0 §24.2.3](https://www.w3.org/TR/xslt-30/#fallback)
 /// instantiates the fallback children of an instruction the processor does not implement, and
 /// `XTDE1450` is for an instruction that has *no* `xsl:fallback`. An `<xsl:fallback/>` with empty
 /// content contributes no instructions and is still a fallback — the stylesheet's instruction to
@@ -1579,7 +1534,7 @@ fn fallback_children(
 ) -> XsltResult<(bool, Vec<Instruction>)> {
     let mut out = Vec::new();
     let mut present = false;
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element || xslt_local_name(&child) != Some("fallback") {
             continue;
         }
@@ -1594,7 +1549,7 @@ fn mode_reference(element: &NodeRef, env: &StaticEnv) -> XsltResult<ModeRef> {
     match env
         .shadowed_attribute(element, "mode")?
         .as_deref()
-        .map(str::trim)
+        .map(trim_xml_whitespace)
     {
         // An absent `mode`, or `#default`, selects the mode `default-mode` puts in force —
         // the unnamed mode when no `default-mode` is in scope (XSLT 3.0 §6.6.1).
@@ -1626,7 +1581,7 @@ fn error_code(element: &NodeRef, env: &StaticEnv) -> XsltResult<Option<ErrorCode
 
 fn attribute_sets(element: &NodeRef, env: &StaticEnv) -> XsltResult<Vec<ExpandedName>> {
     match env.shadowed_attribute(element, "use-attribute-sets")? {
-        Some(value) => resolve_names(&value, env),
+        Some(value) => resolve_names(&value, env, "XTSE0710"),
         None => Ok(Vec::new()),
     }
 }
@@ -1727,7 +1682,7 @@ pub(crate) fn required_avt(element: &NodeRef, name: &str, env: &StaticEnv) -> Xs
 
 /// A required attribute, read through any shadow attribute that supplies it.
 ///
-/// [XSLT 3.0 §3.14.2](https://www.w3.org/TR/xslt-30/#shadow-attributes) makes the shadow
+/// [XSLT 3.0 §3.13.2](https://www.w3.org/TR/xslt-30/#shadow-attributes) makes the shadow
 /// spelling available for *every* no-namespace attribute of an element in the XSLT namespace —
 /// "this mechanism applies to all attributes in the stylesheet where the attribute name is in no
 /// namespace and the name of the parent element is in the XSLT namespace" — so every attribute
@@ -1748,80 +1703,29 @@ pub(crate) fn required_setting(
 
 /// Whether `element` is an extension instruction: some ancestor-or-self carries an
 /// `extension-element-prefixes` attribute — spelled `xsl:extension-element-prefixes` on a
-/// literal result element — that names the prefix the element's own name uses.
+/// literal result element — that designates the namespace the element's own name is in.
 fn is_extension_instruction(element: &NodeRef) -> bool {
-    let Some(name) = element.node_name() else {
-        return false;
-    };
-    let Some(namespace) = name.namespace() else {
+    let Some(namespace) = element
+        .node_name()
+        .and_then(|name| name.namespace().map(str::to_owned))
+    else {
         return false;
     };
     let mut current = Some(element.clone());
     while let Some(node) = current {
-        let declared = attribute(&node, "extension-element-prefixes")
-            .filter(|_| crate::names::is_xslt(&node))
-            .or_else(|| crate::compile::xslt_attribute(&node, "extension-element-prefixes"));
-        if let Some(declared) = declared {
-            for token in declared.split_whitespace() {
-                let bound = node.namespaces().into_iter().find(|binding| {
-                    let prefix = binding
-                        .node_name()
-                        .map(|found| found.local_name().to_owned())
-                        .unwrap_or_default();
-                    if token == "#default" {
-                        prefix.is_empty()
-                    } else {
-                        prefix == token
-                    }
-                });
-                if bound.is_some_and(|binding| binding.string_value() == namespace) {
-                    return true;
-                }
-            }
+        let designated = crate::content::prefix_lists(&node)
+            .into_iter()
+            .filter(|(list, _)| *list == crate::content::PrefixList::ExtensionElementPrefixes)
+            .any(|(list, value)| {
+                crate::content::prefix_list_namespaces(&node, list, &value)
+                    .is_ok_and(|namespaces| namespaces.contains(&namespace))
+            });
+        if designated {
+            return true;
         }
         current = node.parent();
     }
     false
-}
-
-/// Evaluates a `use-when` attribute, which decides at compile time whether the element is part
-/// of the stylesheet at all.
-///
-/// [XSLT 3.0 §3.14.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion) discards the
-/// element — with everything inside it — when the effective boolean value of the expression is
-/// false. That is how a stylesheet guards a construct a later version defines: the guarded
-/// element never reaches the compiler, so it cannot be a static error. "No static or dynamic
-/// errors will be reported in respect of the element and its contents, **other than errors in
-/// the `use-when` attribute itself**" — so an error the expression raises is reported, not
-/// swallowed, and the restricted context of §9.7 ([`StaticEnv::compile_static_expression`]) is
-/// what makes several of them raise at all.
-///
-/// # Errors
-///
-/// Every error the expression raises, statically or on evaluation.
-pub(crate) fn use_when_holds(element: &NodeRef, env: &StaticEnv) -> XsltResult<bool> {
-    let text = match env
-        .shadowed_attribute(element, "use-when")?
-        .filter(|_| crate::names::is_xslt(element))
-    {
-        Some(text) => text,
-        None => match crate::compile::xslt_attribute(element, "use-when") {
-            Some(text) => text,
-            None => return Ok(true),
-        },
-    };
-    let compiled = env.compile_static_expression(&text)?;
-    // §9.7 puts the static variables declared before this element into the expression's
-    // context, and nothing else.
-    let dynamic = env.bind_statics(compiled.context());
-    // The availability functions expand their argument against the namespaces in scope for the
-    // expression, which is the only place they can be read from before a transformation exists.
-    let _scope = crate::run::functions::enter_static_expression(std::sync::Arc::clone(
-        compiled.static_context(),
-    ));
-    compiled
-        .evaluate_to_boolean_in(&dynamic)
-        .map_err(|error| XsltError::from(error).as_static())
 }
 
 #[cfg(test)]

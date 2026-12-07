@@ -90,7 +90,8 @@ pub enum KindTest {
     /// `node()`
     AnyKind,
     /// `document-node()`, optionally constrained by the test its single element child must
-    /// satisfy.
+    /// satisfy — a document node with such a constraint has no children but that element and
+    /// any comments and processing instructions.
     Document(Option<Box<KindTest>>),
     /// `element()`, `element(N)`, `element(N, T)` and `element(N, T?)`.
     Element {
@@ -168,14 +169,25 @@ impl KindTest {
                 let Some(inner) = inner else {
                     return true;
                 };
-                let mut elements = node
-                    .children()
-                    .into_iter()
-                    .filter(|child| child.node_kind() == NodeKind::Element);
-                match (elements.next(), elements.next()) {
-                    (Some(only), None) => inner.matches(&only),
-                    _ => false,
+                // [XPath 3.1 §2.5.5.2](https://www.w3.org/TR/xpath-31/#id-matching-item):
+                // "document-node(E) matches any document node that contains exactly one element
+                // node, optionally accompanied by one or more comment and processing instruction
+                // nodes". A document node built as a temporary tree, or by
+                // `fn:parse-xml-fragment`, may hold text beside its element, and then it matches
+                // no `document-node(E)` at all — white space only included.
+                let mut element = None;
+                for child in node.children() {
+                    match child.node_kind() {
+                        NodeKind::Element => {
+                            if element.replace(child).is_some() {
+                                return false;
+                            }
+                        }
+                        NodeKind::Comment | NodeKind::ProcessingInstruction => {}
+                        _ => return false,
+                    }
                 }
+                element.is_some_and(|only| inner.matches(&only))
             }
             Self::Element {
                 name,
@@ -529,7 +541,7 @@ impl ItemType {
 impl KindTest {
     /// Whether every node this test selects is also selected by `required` — the kind-test half
     /// of the `subtype-itemtype` judgement of [XPath 3.1
-    /// §2.5.6.2](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
+    /// §2.5.6.2](https://www.w3.org/TR/xpath-31/#id-itemtype-subtype).
     ///
     /// The specification's list is followed literally, including its two asymmetries. A test that
     /// names no type is *not* a subtype of one that does, however general that type is — so
@@ -808,7 +820,7 @@ impl SequenceType {
     }
 
     /// Whether every value of this type is also a value of `other` — the *subtype* relation of
-    /// [XPath 3.1 §2.5.6.1](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
+    /// [XPath 3.1 §2.5.6.1](https://www.w3.org/TR/xpath-31/#id-seqtype-subtype).
     ///
     /// The answer is conservative: `true` means the containment is certain, and `false` means
     /// only that this implementation cannot establish it. That is exactly what a `function(…)`
@@ -1120,6 +1132,38 @@ mod tests {
             })))
             .matches(&tree.root())
         );
+        Ok(())
+    }
+
+    /// XPath 3.1 §2.5.5.2: `document-node(E)` admits comments and processing instructions beside
+    /// the one element `E` matches, and nothing else — a text node, even one of white space only,
+    /// means no match. `fn:parse-xml-fragment` builds such documents.
+    #[test]
+    fn a_document_test_with_an_element_test_admits_no_text_child() -> XPathResult<()> {
+        let constrained = KindTest::Document(Some(Box::new(KindTest::Element {
+            name: Some(ExpandedName::new(None::<String>, "r")),
+            type_name: None,
+            nillable: false,
+        })));
+        for (fragment, expected) in [
+            ("<r/>", true),
+            ("<!--c--><r/><?p x?>", true),
+            ("<?p x?><!--c--><r>t</r><!--d-->", true),
+            ("t<r/>", false),
+            ("<r/>t", false),
+            (" <r/>", false),
+            ("<r/>\n", false),
+            ("<!--c-->t<r/>", false),
+            ("<r/><r/>", false),
+            ("<e/>", false),
+            ("<!--c-->", false),
+            ("", false),
+            ("t", false),
+        ] {
+            let document = oxixml_fn::xmlio::parse_xml_fragment(fragment, None)?;
+            assert_eq!(constrained.matches(&document), expected, "{fragment:?}");
+            assert!(KindTest::Document(None).matches(&document), "{fragment:?}");
+        }
         Ok(())
     }
 

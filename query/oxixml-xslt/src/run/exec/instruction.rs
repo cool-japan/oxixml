@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// The error a terminating `xsl:message` raises when its `error-code` is absent, cannot be
 /// resolved, or does not even lexically look like a `QName` —
-/// [XSLT 3.0 §6.7](https://www.w3.org/TR/xslt-30/#element-message)'s default `err:XTMM9000`.
+/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message)'s default `err:XTMM9000`.
 fn default_error_code() -> (Option<String>, String) {
     (
         Some(crate::error::ERROR_NAMESPACE.to_owned()),
@@ -387,7 +387,7 @@ impl Transformer {
                 terminate,
                 error_code,
             } => {
-                // XSLT 3.0 §6.7 (suite: bug 30283 — "the XSLT 3.0 spec is clear that the
+                // XSLT 3.0 §23.1 (suite: bug 30283 — "the XSLT 3.0 spec is clear that the
                 // transformation must not fail"): a dynamic error evaluating the message's own
                 // `select` or content — dividing by zero, or a sequence `xsl:value-of`'s string
                 // reduction cannot convert, such as a map, an array or a function item — must
@@ -420,9 +420,10 @@ impl Transformer {
                 if !terminate {
                     return Ok(Flow::Normal);
                 }
-                // XSLT 3.0 §6.7: a terminating message raises `XTMM9000` unless `error-code`
-                // names another error — and falls back to `XTMM9000` too when `error-code`
-                // cannot be resolved at all, for the same "must not abort" reason as above.
+                // [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message): a
+                // terminating message raises `XTMM9000` unless `error-code` names another error
+                // — and falls back to `XTMM9000` too when `error-code` cannot be resolved at
+                // all, for the same "must not abort" reason as above.
                 let (namespace, local) = match error_code {
                     Some(code) => self.resolve_error_code(code, context),
                     None => Ok(default_error_code()),
@@ -483,7 +484,7 @@ impl Transformer {
                 };
                 if href.is_empty() {
                     // `href=""` — and no `href` at all — names the principal result. XSLT 3.0
-                    // §23.1 makes that a final result tree of its own, not content of whatever
+                    // §25.1 makes that a final result tree of its own, not content of whatever
                     // tree is being built around the instruction, so a second claim on the
                     // destination — by another such instruction, or by the transformation
                     // writing to the principal result directly — is `XTDE1490`.
@@ -584,8 +585,8 @@ impl Transformer {
                 }
                 let (namespace, local) = match error_code {
                     Some(code) => self.resolve_error_code(code, context)?,
-                    // [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#assert) makes `XTMM9001`
-                    // the default code of a failed assertion.
+                    // [XSLT 3.0 §23.2](https://www.w3.org/TR/xslt-30/#element-assert) makes
+                    // `XTMM9001` the default code of a failed assertion.
                     None => (
                         Some(crate::error::ERROR_NAMESPACE.to_owned()),
                         "XTMM9001".to_owned(),
@@ -687,16 +688,16 @@ impl Transformer {
     /// What an `xsl:message` produced: its text, and the sequence a catching `xsl:catch` reads
     /// as `$err:value`.
     ///
-    /// The two are formed exactly as [XSLT 3.0 §6.7](https://www.w3.org/TR/xslt-30/#element-message)
-    /// prescribes and as this instruction has always formed the text: a `select` attribute is
-    /// reduced by the simple-content rule with a single space between adjacent atomic values,
-    /// while a sequence constructor builds a tree, whose string value runs the parts together.
-    /// The value is the same content seen as a sequence — the children of that tree, or the
-    /// items the expression selected.
+    /// The two are formed exactly as [XSLT 3.0
+    /// §23.1](https://www.w3.org/TR/xslt-30/#element-message) prescribes and as this instruction
+    /// has always formed the text: a `select` attribute is reduced by the simple-content rule with
+    /// a single space between adjacent atomic values, while a sequence constructor builds a tree,
+    /// whose string value runs the parts together. The value is the same content seen as a sequence
+    /// — the children of that tree, or the items the expression selected.
     ///
     /// # Errors
     ///
-    /// Whatever the expression or the constructor raises. The caller recovers from it: §6.7 (and
+    /// Whatever the expression or the constructor raises. The caller recovers from it: §23.1 (and
     /// the suite's bug 30283) require a message whose own content fails not to abort the
     /// transformation.
     fn message_content(
@@ -726,8 +727,8 @@ impl Transformer {
     /// The properties the compiler folded the constant attributes into are the starting point
     /// only when no `format` is deferred; a deferred `format` names an output definition of its
     /// own, so the effective value decides the base and the instruction's own parameters are
-    /// applied over it — the order [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-result-document)
-    /// prescribes.
+    /// applied over it — the order [XSLT 3.0
+    /// §25.1](https://www.w3.org/TR/xslt-30/#element-result-document) prescribes.
     ///
     /// # Errors
     ///
@@ -942,13 +943,19 @@ impl Transformer {
 
     /// Resolves an `error-code` attribute to the name the error is raised under.
     ///
-    /// [XSLT 3.0 §6.7](https://www.w3.org/TR/xslt-30/#element-message) makes the attribute an
-    /// `EQName`: `Q{uri}local` names the namespace outright, a prefix is resolved against the
-    /// namespaces in scope where the attribute was written, and an unprefixed name is in no
-    /// namespace — *provided* the value is a lexical `QName` at all; the caller ([`Instruction::Message`]'s
-    /// handler) falls back to the default `XTMM9000` both when this returns `Err` and when the
-    /// value plainly is not one, which is handled here rather than there, since only this
-    /// method reads the raw lexical text.
+    /// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message) expects the effective
+    /// value to be an `EQName`, "if the effective value is not a valid EQName, the error code
+    /// will have local part XTMM9000", and §23.2 applies the same rule to `xsl:assert`, whose
+    /// own default `XTMM9001` stands only for an omitted attribute. The value is an `EQName` once
+    /// the XML white space at either end is removed ([`crate::compile::is_eqname`]): one token,
+    /// so a no-break space or any white space between its parts — `Q{urn:p} t`, `p: t` — leaves
+    /// something that is not one, as do a local part that is no `NCName` (`Q{urn:p}1t`) or
+    /// none at all (`Q{urn:p}`). Such a value takes the default code, `XTMM9000`.
+    ///
+    /// Of an `EQName`, `Q{uri}local` names the namespace outright, its URI collapsed as in any
+    /// other `URIQualifiedName` ([`crate::compile::collapse_xml_whitespace`]), so `Q{ urn:p }t`
+    /// is `t` in `urn:p`; a prefix is resolved against the namespaces in scope where the
+    /// attribute was written, and an unprefixed name is in no namespace.
     ///
     /// # Errors
     ///
@@ -959,18 +966,15 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<(Option<String>, String)> {
         let lexical = self.evaluate_avt(&code.template, context)?;
-        let trimmed = lexical.trim();
+        let trimmed = crate::compile::trim_xml_whitespace(&lexical);
+        if !crate::compile::is_eqname(trimmed) {
+            return Ok(default_error_code());
+        }
         if let Some(rest) = trimmed.strip_prefix("Q{")
             && let Some((uri, local)) = rest.split_once('}')
         {
-            let namespace = (!uri.is_empty()).then(|| uri.to_owned());
-            return Ok((namespace, local.to_owned()));
-        }
-        // XSLT 3.0 §6.7: a value that is not even a lexical `QName` — `23CODE`, say, which
-        // cannot be a `QName` because a `QName` never starts with a digit — reverts to the
-        // default `XTMM9000` instead of being raised under that ill-formed name verbatim.
-        if !oxixml_qname::is_qname(trimmed) {
-            return Ok(default_error_code());
+            let uri = crate::compile::collapse_xml_whitespace(uri);
+            return Ok(((!uri.is_empty()).then_some(uri), local.to_owned()));
         }
         match trimmed.split_once(':') {
             None => Ok((None, trimmed.to_owned())),
@@ -1057,7 +1061,7 @@ impl Transformer {
 
     /// Applies `xsl:namespace-alias` to a literal result *element* name.
     ///
-    /// [XSLT 3.0 §11.1.2](https://www.w3.org/TR/xslt-30/#literal-namespace-alias) lets the
+    /// [XSLT 3.0 §11.1.4](https://www.w3.org/TR/xslt-30/#namespace-aliasing) lets the
     /// stylesheet-prefix be `#default`, which names the null namespace — so an element written
     /// with no prefix at all is aliased too. `namespace-alias-1901` and `namespace-alias-1904`
     /// both alias `#default` to the XSLT namespace and expect a bare `<stylesheet>` in the
@@ -1204,11 +1208,14 @@ impl Transformer {
 
 /// Resolves a `QName` computed at run time against the namespace bindings the instruction saw.
 ///
-/// [XSLT 3.0 §11.5.2](https://www.w3.org/TR/xslt-30/#computed-attributes) and
-/// [§11.7.2](https://www.w3.org/TR/xslt-30/#computed-elements) give `xsl:attribute` and
+/// [XSLT 3.0 §11.3](https://www.w3.org/TR/xslt-30/#creating-attributes) and
+/// [§11.2.2](https://www.w3.org/TR/xslt-30/#xsl-element-name) give `xsl:attribute` and
 /// `xsl:element` the *same* two failure conditions — the effective `name` is not a lexical
 /// `QName`, or its prefix is not bound — but under *different* codes: `XTDE0850`/`XTDE0860` for
-/// an attribute, `XTDE0820`/`XTDE0830` for an element, which `attribute` tells apart.
+/// an attribute, `XTDE0820`/`XTDE0830` for an element, which `attribute` tells apart. A lexical
+/// `QName` is what remains once leading and trailing white space is removed
+/// ([§5.1.1](https://www.w3.org/TR/xslt-30/#dt-lexical-qname)), and only XML white space is, so a
+/// name padded with a no-break space is malformed.
 ///
 /// # Errors
 ///
@@ -1222,7 +1229,7 @@ pub(crate) fn resolve_computed_name(
 ) -> XsltResult<(ExpandedName, Option<String>)> {
     let malformed_name_code = if attribute { "XTDE0850" } else { "XTDE0820" };
     let unbound_prefix_code = if attribute { "XTDE0860" } else { "XTDE0830" };
-    let lexical = lexical.trim();
+    let lexical = crate::compile::trim_xml_whitespace(lexical);
     let (prefix, local) = match lexical.split_once(':') {
         Some((prefix, local)) => (Some(prefix.to_owned()), local),
         None => (None, lexical),
@@ -1263,10 +1270,10 @@ pub(crate) fn resolve_computed_name(
         },
     };
     if uri.as_deref() == Some(XMLNS_NAMESPACE) {
-        // The two instructions part company again here: [§11.5.2](https://www.w3.org/TR/xslt-30/#computed-attributes)
+        // The two instructions part company again here: [§11.3](https://www.w3.org/TR/xslt-30/#creating-attributes)
         // makes an `xsl:attribute` whose namespace is the `xmlns` namespace `XTDE0865`
         // (`namespace-2623` builds the URI out of an attribute value template so that no static
-        // check can see it), while [§11.7.2](https://www.w3.org/TR/xslt-30/#computed-elements)
+        // check can see it), while [§11.2.2](https://www.w3.org/TR/xslt-30/#xsl-element-name)
         // gives `xsl:element` `XTDE0835` for the same fault.
         return Err(XsltError::dynamic(
             if attribute { "XTDE0865" } else { "XTDE0835" },
@@ -1282,7 +1289,7 @@ pub(crate) fn resolve_computed_name(
     Ok((ExpandedName::new(uri, local), prefix))
 }
 
-/// The checks [XSLT 3.0 §11.7.3](https://www.w3.org/TR/xslt-30/#creating-namespace-nodes) puts
+/// The checks [XSLT 3.0 §11.7](https://www.w3.org/TR/xslt-30/#creating-namespace-nodes) puts
 /// on the namespace node `xsl:namespace` constructs.
 ///
 /// The instruction's `name` is a prefix and its content is a URI, and each has its own error

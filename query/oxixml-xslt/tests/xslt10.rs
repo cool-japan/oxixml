@@ -820,7 +820,8 @@ fn issue_5_xslt10_unevaluated_unknown_extension_function_is_no_error() -> Result
 }
 
 // Regression test for cool-japan/oxixml#5: evaluating the call is the dynamic error XTDE1425,
-// raised by the transformation rather than by the compilation.
+// raised by the transformation rather than by the compilation; in a match pattern, where XSLT 3.0
+// §5.5.4 makes a dynamic error a non-match, the node does not match.
 #[test]
 fn issue_5_xslt10_evaluated_unknown_extension_function_is_xtde1425() -> Result<(), XsltError> {
     let compiled = Stylesheet::compile_str(&issue_5_stylesheet(
@@ -841,25 +842,18 @@ fn issue_5_xslt10_evaluated_unknown_extension_function_is_xtde1425() -> Result<(
             assert!(failure.message().contains("{urn:ext}f"), "{failure}");
         }
     }
-    // The same from a match pattern's predicate, when a node is tested against it.
-    let failure = run(
+    // Raised in a match pattern's predicate, when a node is tested against it, the same error
+    // makes the node a non-match (XSLT 3.0 §5.5.4): the rule does not fire, and the
+    // transformation carries on.
+    check(
         concat!(
             r#"<xsl:template match="/"><o><xsl:apply-templates select="//b"/></o></xsl:template>"#,
             r#"<xsl:template match="b[ext:f(.)]" xmlns:ext="urn:ext">ext</xsl:template>"#,
+            r#"<xsl:template match="b">plain</xsl:template>"#,
         ),
         "<a><b/></a>",
+        "<o>plain</o>",
     );
-    match failure {
-        Ok(output) => panic!("expected XTDE1425, but the transformation wrote {output}"),
-        Err(failure) => {
-            assert_eq!(failure.code(), Some("XTDE1425"), "{failure}");
-            assert_eq!(
-                failure.phase(),
-                oxixml_xslt::ErrorPhase::Dynamic,
-                "{failure}"
-            );
-        }
-    }
     Ok(())
 }
 

@@ -183,7 +183,7 @@ impl Transformer {
 
     /// Enforces `xsl:mode/@typed` on the item a template rule is about to be applied to.
     ///
-    /// [XSLT 3.0 §6.6.2](https://www.w3.org/TR/xslt-30/#mode-declarations) lets a mode declare
+    /// [XSLT 3.0 §6.6.3](https://www.w3.org/TR/xslt-30/#xsl-mode-typed) lets a mode declare
     /// that the nodes processed in it carry type annotations. Applying such a mode to an element
     /// or attribute that was never validated is the type error `XTTE3100`; `mode-1439` declares
     /// `typed="yes"` over an ordinary source document and expects exactly that.
@@ -287,7 +287,7 @@ impl Transformer {
             let Some(pattern) = &template.pattern else {
                 continue;
             };
-            let dynamic = self.pattern_context_for(context);
+            let dynamic = self.pattern_context_for(pattern, context);
             if self.without_regex_groups(|_| {
                 pattern.matches_item_alternative(template.alternative, item, &dynamic)
             })? {
@@ -360,7 +360,7 @@ impl Transformer {
             let Some(pattern) = &template.pattern else {
                 continue;
             };
-            let dynamic = self.pattern_context_for(&context);
+            let dynamic = self.pattern_context_for(pattern, &context);
             if self.without_regex_groups(|_| {
                 pattern.matches_alternative(template.alternative, node, &dynamic)
             })? {
@@ -772,7 +772,7 @@ impl Transformer {
                     out.end_element()?;
                     Ok(flow)
                 }
-                // [XSLT 3.0 §6.7.3](https://www.w3.org/TR/xslt-30/#built-in-rule-shallow-copy)
+                // [XSLT 3.0 §6.7.3](https://www.w3.org/TR/xslt-30/#built-in-templates-shallow-copy)
                 // makes the built-in rule an `xsl:copy` over every item, a document node
                 // included, and §11.9.1 makes `xsl:copy` of a document node a document node of
                 // its own — carrying the original's base URI, document URI and DTD declarations

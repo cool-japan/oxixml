@@ -33,13 +33,15 @@
 //! * `EDITION` excludes the 5th edition of XML 1.0 (the edition this crate
 //!   implements). XML 1.1 and Namespaces in XML 1.1 cases *are* run: this crate
 //!   implements both.
-//! * The document uses a character encoding that this crate's byte-oriented
-//!   lexer cannot handle. Like `quick-xml` 0.41, `oxixml-xml` scans for ASCII
-//!   delimiters in the raw byte stream, so only ASCII-compatible encodings work;
-//!   UTF-16 documents (recognized by their BOM or by the `<\0?\0` / `\0<\0?`
-//!   signature) and the legacy Japanese `Shift_JIS`, `EUC-JP` and `ISO-2022-JP`
-//!   encodings are therefore out of scope. These are transcoding gaps, not
-//!   parser conformance gaps.
+//! * The document uses a character encoding this gate leaves out. Like
+//!   `quick-xml` 0.41, `oxixml-xml` scans for ASCII delimiters in the raw byte
+//!   stream, so only ASCII-compatible encodings can be lexed raw: UTF-16
+//!   documents (recognized by their BOM or by the `<\0?\0` / `\0<\0?`
+//!   signature) have to be transcoded with `encoding::DecodingReader` first,
+//!   which this gate does not do, and `ISO-2022-JP` reuses the bytes of the
+//!   markup inside its two-byte characters. The `Shift_JIS` and `EUC-JP`
+//!   documents are ASCII-compatible and read like their UTF-8 forms, but are
+//!   left out as well. These are transcoding gaps, not parser conformance gaps.
 //! * The referenced document file is absent from the distribution.
 //!
 //! # Assertions for the applicable cases
@@ -145,7 +147,7 @@ enum SkipReason {
     Errata,
     /// The case targets XML 1.1 or a non-5th edition of XML 1.0.
     VersionOrEdition,
-    /// The document uses an encoding `oxixml-encoding` does not implement.
+    /// The document uses an encoding this gate leaves out (see the module docs).
     UnsupportedEncoding,
     /// The document file is not part of the distribution.
     MissingFile,
@@ -323,7 +325,8 @@ fn parse_catalog(path: &Path, base: &Path, out: &mut Vec<TestCase>) -> Result<()
     Ok(())
 }
 
-/// Encodings the suite exercises that `oxixml-encoding` does not implement.
+/// Encodings the suite exercises that this gate leaves out: `ISO-2022-JP`
+/// cannot be lexed raw; `Shift_JIS` and `EUC-JP` can, and are left out as well.
 const UNSUPPORTED_ENCODINGS: &[&str] = &["shift_jis", "euc-jp", "iso-2022-jp"];
 
 /// Detects the documents that use an encoding this crate's lexer cannot handle.

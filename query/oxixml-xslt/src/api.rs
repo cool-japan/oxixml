@@ -71,17 +71,17 @@ impl StaticOptions {
     ///
     /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#backwards) makes an element's effective
     /// version the nearest `[xsl:]version` attribute, and
-    /// [§27.4](https://www.w3.org/TR/xslt-30/#conformance-compat) says a processor that does not
-    /// claim the *XSLT 1.0 compatibility feature* "must raise a dynamic error if an instruction
-    /// is evaluated whose effective version is 1.0" — `XTDE0160`. Whether a processor claims
-    /// that feature is implementation-defined, so this option says which of the two conforming
-    /// readings applies.
+    /// [§27.4](https://www.w3.org/TR/xslt-30/#backwards-compatibility-feature) says a processor
+    /// that does not claim the *XSLT 1.0 compatibility feature* "must raise a dynamic error if an
+    /// instruction is evaluated whose effective version is 1.0" — `XTDE0160`. Whether a processor
+    /// claims that feature is implementation-defined, so this option says which of the two
+    /// conforming readings applies.
     ///
     /// The default is `true`, which is the useful reading rather than the strict one: this
     /// processor *accepts* a `version="1.0"` stylesheet — the commonest kind in the wild — and
     /// evaluates it, but it implements only the grammar half of XSLT 1.0 behaviour (XPath
     /// expressions compile at the 1.0 language level); the value-space differences of
-    /// [§3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1-0), such as reducing a multi-item
+    /// [§3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0), such as reducing a multi-item
     /// sequence to its first item, are not implemented. Set it to `false` for the strict
     /// reading, where evaluating any such element is `XTDE0160` and nothing is silently
     /// processed under the wrong semantics.
@@ -108,7 +108,7 @@ impl StaticOptions {
     /// transformation: its value is known before any source document is, so it can decide what
     /// the stylesheet is — through `[xsl:]use-when`, which drops an element from the stylesheet
     /// altogether, and through the *shadow attributes* of
-    /// [§3.14.2](https://www.w3.org/TR/xslt-30/#shadow-attributes), where `_href="lib{$V}.xsl"`
+    /// [§3.13.2](https://www.w3.org/TR/xslt-30/#shadow-attributes), where `_href="lib{$V}.xsl"`
     /// computes the value of an attribute the element does not carry.
     ///
     /// A value supplied here overrides the declaration's own `select` default. A static
@@ -489,8 +489,8 @@ impl Parameters {
 
     /// Declares the *base output URI* of the transformation.
     ///
-    /// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#result-document) makes this the URI the
-    /// principal result is notionally written to: `xsl:result-document/@href` is resolved
+    /// [XSLT 3.0 §2.3.6.2](https://www.w3.org/TR/xslt-30/#result-serialization) makes this the URI
+    /// the principal result is notionally written to: `xsl:result-document/@href` is resolved
     /// against it, and `fn:current-output-uri()` answers it while the principal result is being
     /// built. It is supplied by the caller because only the caller knows where the result is
     /// going; with none supplied `fn:current-output-uri()` answers the empty sequence for the
@@ -826,8 +826,8 @@ impl CompiledStylesheet {
     /// The number of template rules the stylesheet declares.
     ///
     /// A union pattern counts once per alternative, which is how
-    /// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#conflict) treats one — except where the
-    /// `xsl:template` declares a `priority` of its own, which governs the whole pattern and
+    /// [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#default-priority) treats one — except where
+    /// the `xsl:template` declares a `priority` of its own, which governs the whole pattern and
     /// keeps it a single rule.
     #[must_use]
     pub fn template_count(&self) -> usize {
@@ -875,7 +875,7 @@ impl CompiledStylesheet {
     /// Transforms `source` under `parameters`, or runs with an **absent** global context item
     /// when `source` is `None`.
     ///
-    /// [XSLT 3.0 §2.3.4](https://www.w3.org/TR/xslt-30/#initiating-transformation) allows an
+    /// [XSLT 3.0 §2.3.4](https://www.w3.org/TR/xslt-30/#invoking-initial-template) allows an
     /// invocation to have no initial context item at all — the general case
     /// [`CompiledStylesheet::transform_with`] specializes by always supplying one. This is most
     /// useful with [`Parameters::with_initial_template`]: a call-template-style invocation whose
@@ -925,7 +925,7 @@ impl CompiledStylesheet {
     ///
     /// Only a whitespace-only text node is ever removed, and only when the element holding it is
     /// stripped and no `xml:space="preserve"` in scope says otherwise —
-    /// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stripping). The nearest ancestor that
+    /// [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip). The nearest ancestor that
     /// states `xml:space` settles the question, exactly as the stripper itself reads it.
     fn is_stripped_away(&self, node: &NodeRef) -> bool {
         if node.node_kind() != oxixml_infoset::NodeKind::Text
@@ -1264,7 +1264,7 @@ impl CompiledStylesheet {
     /// Instantiates the entry-point template at `index`, answering its *raw result* when the
     /// template declares one.
     ///
-    /// [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#result-trees) makes the result of a
+    /// [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#post-processing) makes the result of a
     /// transformation a sequence, which the invoking API either delivers as such or normalizes
     /// into a final result tree. The two are not interchangeable when the entry point declares
     /// `as`: `<xsl:template name="main" as="xs:decimal*">` returns typed atomic values, and a
@@ -1491,7 +1491,7 @@ impl Transformation {
     }
 
     /// The result as a sequence: the *raw result* of
-    /// [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#result-trees) — atomic values, nodes and
+    /// [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#post-processing) — atomic values, nodes and
     /// their types intact — when the transformation was started by calling an initial function
     /// or by an initial template that declares `as`, and otherwise a single item, the result
     /// document node, for a caller that wants to keep querying it.

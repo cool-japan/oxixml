@@ -490,10 +490,11 @@ fn issue_8_a_define_combine_conflict_in_an_xml_syntax_schema_is_reported_at_the_
 }
 
 // Regression test for cool-japan/oxixml#8: a problem inside a resource that `include` or
-// `externalRef` brings in is located within that resource, whether it is found while the
-// resource is loaded or only after it has been merged into the including grammar, and whether
-// the including schema is written in the XML or the compact syntax. A resource that cannot be
-// retrieved is reported at the element that names it.
+// `externalRef` brings in is located within that resource, and the message names it, whether
+// the problem is found while the resource is loaded or only after it has been merged into the
+// including grammar, and whether the including schema is written in the XML or the compact
+// syntax. A resource that cannot be retrieved is reported at the element that names it, in the
+// including schema, which is not named.
 #[test]
 fn issue_8_an_error_in_an_included_resource_is_located_in_that_resource()
 -> Result<(), Box<dyn std::error::Error>> {
@@ -550,25 +551,50 @@ fn issue_8_an_error_in_an_included_resource_is_located_in_that_resource()
 
     let cases = [
         // Found while `broken.rng` is loaded.
-        ("main-broken.rng", (SchemaErrorKind::Grammar, "3", (6, 7))),
-        ("main-broken.rnc", (SchemaErrorKind::Grammar, "3", (6, 7))),
+        (
+            "main-broken.rng",
+            (SchemaErrorKind::Grammar, "3", (6, 7)),
+            Some("broken.rng"),
+        ),
+        (
+            "main-broken.rnc",
+            (SchemaErrorKind::Grammar, "3", (6, 7)),
+            Some("broken.rng"),
+        ),
         // Found in `dangling.rng` after it has been merged into the including grammar.
         (
             "main-dangling.rng",
             (SchemaErrorKind::Simplification, "4.18", (5, 7)),
+            Some("dangling.rng"),
         ),
         // Found in the resource an `externalRef` brings in.
-        ("deck.rng", (SchemaErrorKind::Grammar, "3", (3, 5))),
+        (
+            "deck.rng",
+            (SchemaErrorKind::Grammar, "3", (3, 5)),
+            Some("card.rng"),
+        ),
         // The resource cannot be retrieved: reported at the `include` that names it.
         (
             "main-missing.rng",
             (SchemaErrorKind::Resource, "4.5", (2, 3)),
+            None,
         ),
     ];
-    for (name, expected) in cases {
+    for (name, expected, resource) in cases {
         let error = RelaxNg::from_file(directory.join(name))
             .expect_err(&format!("{name} includes an incorrect or missing resource"));
         assert_eq!(schema_error_at(&error), expected, "{name}: {error}");
+        match resource {
+            Some(resource) => assert!(
+                error.message().starts_with("in `file:")
+                    && error.message().contains(&format!("/{resource}`: ")),
+                "{name}: {error}"
+            ),
+            None => assert!(
+                error.message().starts_with("cannot retrieve `file:"),
+                "{name}: {error}"
+            ),
+        }
     }
 
     std::fs::remove_dir_all(&directory)?;
@@ -660,9 +686,9 @@ fn issue_8_missing_required_element_is_reported_at_the_incomplete_element()
 }
 
 // Regression test for cool-japan/oxixml#8: an attribute value that does not match is reported
-// at the start tag of the element carrying the attribute.
+// at the attribute, the first character of its name.
 #[test]
-fn issue_8_invalid_attribute_value_is_reported_at_the_start_tag() -> Result<(), SchemaError> {
+fn issue_8_invalid_attribute_value_is_reported_at_the_attribute() -> Result<(), SchemaError> {
     let errors = issue_8_errors(
         "<dmodule id=\"d1\">\n\
          \x20 <title>Brakes</title>\n\
@@ -674,7 +700,7 @@ fn issue_8_invalid_attribute_value_is_reported_at_the_start_tag() -> Result<(), 
     )?;
     assert_eq!(
         located(&errors),
-        [(ValidationErrorKind::UnexpectedAttribute, (3, 3))],
+        [(ValidationErrorKind::UnexpectedAttribute, (3, 12))],
         "{errors:?}"
     );
     assert!(errors[0].message().contains("two"), "{errors:?}");
@@ -682,11 +708,11 @@ fn issue_8_invalid_attribute_value_is_reported_at_the_start_tag() -> Result<(), 
 }
 
 // Regression test for cool-japan/oxixml#8: an attribute the schema does not allow is reported
-// at the start tag of its element — even when the attribute itself is written on a later line,
-// since attributes are not located individually — and so is a required attribute that is
-// missing.
+// at the attribute, on the line it is written on, while a required attribute that is missing
+// has no position of its own and is reported at the start tag of the element that should carry
+// it.
 #[test]
-fn issue_8_unexpected_and_missing_attributes_are_reported_at_the_start_tag()
+fn issue_8_unexpected_attributes_are_reported_at_the_attribute_and_missing_ones_at_the_start_tag()
 -> Result<(), SchemaError> {
     let errors = issue_8_errors(
         "<dmodule id=\"d1\">\n\
@@ -701,7 +727,7 @@ fn issue_8_unexpected_and_missing_attributes_are_reported_at_the_start_tag()
     )?;
     assert_eq!(
         located(&errors),
-        [(ValidationErrorKind::UnexpectedAttribute, (3, 3))],
+        [(ValidationErrorKind::UnexpectedAttribute, (5, 7))],
         "{errors:?}"
     );
     assert!(errors[0].message().contains("colour"), "{errors:?}");
@@ -792,8 +818,8 @@ fn issue_8_several_errors_each_carry_their_own_position() -> Result<(), SchemaEr
     assert_eq!(
         located(&errors),
         [
-            (ValidationErrorKind::UnexpectedAttribute, (1, 1)),
-            (ValidationErrorKind::UnexpectedAttribute, (3, 3)),
+            (ValidationErrorKind::UnexpectedAttribute, (1, 18)),
+            (ValidationErrorKind::UnexpectedAttribute, (3, 12)),
             (ValidationErrorKind::UnexpectedElement, (5, 40)),
             (ValidationErrorKind::IncompleteContent, (7, 3)),
             (ValidationErrorKind::UnexpectedText, (10, 13)),
@@ -807,7 +833,8 @@ fn issue_8_several_errors_each_carry_their_own_position() -> Result<(), SchemaEr
 
 // Regression test for cool-japan/oxixml#8: every entry point reports the same positions when it
 // parses the instance itself, whatever the line ends; a tree built without source positions
-// still validates, with unknown positions, and a document that is not well-formed has none.
+// still validates, with unknown positions, and a document that is not well-formed is reported
+// where the parser found the problem.
 #[test]
 fn issue_8_positions_through_every_entry_point() -> Result<(), Box<dyn std::error::Error>> {
     let schema = RelaxNg::from_compact(ISSUE_8_SCHEMA)?;
@@ -845,10 +872,397 @@ fn issue_8_positions_through_every_entry_point() -> Result<(), Box<dyn std::erro
     assert!(errors[0].position().is_unknown());
     assert_eq!(errors[0].to_string(), errors[0].message());
 
+    let malformed = "<dmodule id=\"d1\">\n  <title>Brakes\n</dmodule>\n";
     let errors = schema
-        .validate("<dmodule id=\"d1\">\n  <title>Brakes\n</dmodule>\n")
+        .validate(malformed)
         .expect_err("the instance is not well-formed");
-    assert_eq!(errors[0].kind(), ValidationErrorKind::NotWellFormed);
-    assert!(errors[0].position().is_unknown());
+    assert_eq!(
+        located(&errors),
+        [(ValidationErrorKind::NotWellFormed, (3, 1))]
+    );
+    let errors = schema
+        .validate_reader(Cursor::new(malformed.as_bytes()))
+        .expect_err("the instance is not well-formed");
+    assert_eq!(
+        located(&errors),
+        [(ValidationErrorKind::NotWellFormed, (3, 1))]
+    );
+    Ok(())
+}
+
+#[test]
+fn an_attribute_error_is_located_at_the_attribute_however_the_tag_is_written()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = RelaxNg::from_compact(ISSUE_8_SCHEMA)?;
+    // A start tag over several lines, with characters of more than one byte
+    // before the attribute: columns count characters, as they do for elements.
+    let instance = "<dmodule id=\"d1\">\n\
+                    \x20 <title>Br\u{e4}kes \u{1f6e0}</title>\n\
+                    \x20 <section\n\
+                    \x20\x20\x20\x20 level=\"\u{e9}\u{1f600}\" colour=\"red\">\n\
+                    \x20   <heading>Inspection</heading>\n\
+                    \x20   <para>Check the pads.</para>\n\
+                    \x20 </section>\n\
+                    </dmodule>\n";
+    let expected = [
+        (ValidationErrorKind::UnexpectedAttribute, (4, 6)),
+        // `é` is two bytes and the emoji four, but each is one column.
+        (ValidationErrorKind::UnexpectedAttribute, (4, 17)),
+    ];
+    let crlf = instance.replace('\n', "\r\n");
+    let cr = instance.replace('\n', "\r");
+    let marked = format!("\u{feff}{instance}");
+    for text in [instance, crlf.as_str(), cr.as_str(), marked.as_str()] {
+        let errors = schema
+            .validate(text)
+            .expect_err("the attributes are invalid");
+        assert_eq!(located(&errors), expected, "{text:?}: {errors:?}");
+        for capacity in [1, 2, 3, 4, 8 * 1024] {
+            let source = std::io::BufReader::with_capacity(capacity, text.as_bytes());
+            let errors = schema
+                .validate_reader(source)
+                .expect_err("the attributes are invalid");
+            assert_eq!(located(&errors), expected, "{text:?}, {capacity}");
+        }
+        let options = oxixml_dom::BuilderOptions::new().with_source_positions(true);
+        let recorded = oxixml_dom::build::parse_str_with(text, &options)?;
+        let errors = schema
+            .validate_document(&recorded)
+            .expect_err("the attributes are invalid");
+        assert_eq!(located(&errors), expected, "{text:?}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_attribute_without_a_position_is_reported_at_its_element()
+-> Result<(), Box<dyn std::error::Error>> {
+    let schema = RelaxNg::from_compact(ISSUE_8_SCHEMA)?;
+    let options = oxixml_dom::BuilderOptions::new().with_source_positions(true);
+    let mut document = oxixml_dom::build::parse_str_with(
+        "<dmodule id=\"d1\">\n  <title>Brakes</title>\n</dmodule>\n",
+        &options,
+    )?;
+    // An attribute added after parsing did not come from the text.
+    let root = document.document_element().ok_or("a document element")?;
+    document.set_attribute(root, "colour", "red")?;
+    let errors = schema
+        .validate_document(&document)
+        .expect_err("`colour` is not allowed");
+    assert_eq!(
+        located(&errors),
+        [(ValidationErrorKind::UnexpectedAttribute, (1, 1))],
+        "{errors:?}"
+    );
+    Ok(())
+}
+
+#[test]
+fn a_document_that_is_not_well_formed_is_located_where_the_parser_found_the_problem()
+-> Result<(), SchemaError> {
+    let schema = RelaxNg::from_compact(ISSUE_8_SCHEMA)?;
+    for (instance, expected) in [
+        // A mismatched end tag, at its `<`.
+        ("<dmodule id=\"d1\">\n  <title>Brakes\n</dmodule>\n", (3, 1)),
+        // A processing instruction target that is not an `NCName`, at the `<`
+        // of the instruction.
+        ("<?se:choice x?>\n<dmodule id=\"d1\"/>", (1, 1)),
+        // An undeclared entity, at its `&`.
+        (
+            "<dmodule id=\"d1\">\n  <title>&nope;</title>\n</dmodule>",
+            (2, 10),
+        ),
+        // An element left open, at the end of the document.
+        ("<dmodule id=\"d1\">\n  <title>Brakes</title>\n", (3, 1)),
+    ] {
+        let errors = schema
+            .validate(instance)
+            .expect_err("the instance is not well-formed");
+        assert_eq!(
+            located(&errors),
+            [(ValidationErrorKind::NotWellFormed, expected)],
+            "{instance:?}: {errors:?}"
+        );
+        // The position is the error's, and the message does not repeat it.
+        let line = format!("line {}", expected.0);
+        assert_eq!(
+            errors[0].to_string().matches(&line).count(),
+            1,
+            "{}",
+            errors[0]
+        );
+        assert!(
+            errors[0]
+                .message()
+                .starts_with("the instance is not well-formed XML: "),
+            "{}",
+            errors[0]
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn a_schema_that_is_not_well_formed_is_located_where_the_parser_found_the_problem() {
+    let error = RelaxNg::from_xml(&format!(
+        "<element name=\"root\" {RNG}>\n  <text/>\n</elemen>\n"
+    ))
+    .expect_err("the schema is not well-formed");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+    assert_eq!(error.position(), Position::new(3, 1));
+    let message = error.to_string();
+    assert!(
+        message.starts_with(
+            "line 3, column 1: [RELAX NG \u{a7}2] the schema is not well-formed XML: "
+        ),
+        "{message}"
+    );
+    assert_eq!(message.matches("line 3").count(), 1, "{message}");
+
+    // A resource the schema brings in is located within that resource.
+    struct Malformed;
+    impl SchemaResolver for Malformed {
+        fn resolve(&self, _uri: &str) -> Result<String, ResolveError> {
+            Ok(format!(
+                "<element {RNG} name=\"card\">\n  <text/>\n</element"
+            ))
+        }
+    }
+    let error = RelaxNgBuilder::new()
+        .resolver(Box::new(Malformed))
+        .compile_xml(&format!(
+            r#"<element {RNG} name="deck"><externalRef href="urn:example:card"/></element>"#
+        ))
+        .expect_err("the resource is not well-formed");
+    assert_eq!(error.kind(), SchemaErrorKind::Syntax);
+    assert_eq!(error.position(), Position::new(3, 1));
+    // And the message says which resource that is.
+    assert!(
+        error
+            .message()
+            .starts_with("in `urn:example:card`: the schema is not well-formed XML: "),
+        "{error}"
+    );
+}
+
+/// Serves the resources it was given, by URI.
+struct Resources(Vec<(&'static str, String)>);
+
+impl SchemaResolver for Resources {
+    fn resolve(&self, uri: &str) -> Result<String, ResolveError> {
+        self.0
+            .iter()
+            .find(|(name, _)| *name == uri)
+            .map(|(_, text)| text.clone())
+            .ok_or_else(|| ResolveError::new(format!("no such resource: {uri}")))
+    }
+}
+
+/// Compiles `schema`, in the XML syntax, with `resources` to resolve against.
+fn compile_with_resources(
+    schema: &str,
+    resources: &[(&'static str, &str)],
+) -> Result<RelaxNg, SchemaError> {
+    let resources = resources
+        .iter()
+        .map(|&(name, text)| (name, text.replace("{RNG}", RNG)))
+        .collect();
+    RelaxNgBuilder::new()
+        .resolver(Box::new(Resources(resources)))
+        .compile_xml(&schema.replace("{RNG}", RNG))
+}
+
+#[test]
+fn a_problem_in_a_resource_the_schema_brings_in_names_that_resource() {
+    let including = |href: &str| {
+        format!(
+            "<grammar {{RNG}}>\n  <include href=\"{href}\"/>\n  \
+             <start><ref name=\"x\"/></start>\n</grammar>"
+        )
+    };
+    let cases: [(&str, &str, &str, SchemaErrorKind, Position); 6] = [
+        // Not well-formed.
+        (
+            "urn:example:broken",
+            "<grammar {RNG}>\n  <define name=\"x\"><text/></define>\n</gramma>",
+            "the schema is not well-formed XML: ",
+            SchemaErrorKind::Syntax,
+            Position::new(3, 1),
+        ),
+        // A compact syntax error.
+        (
+            "urn:example:broken.rnc",
+            "x = element a {\n  text @\n}",
+            "`@` cannot start a token",
+            SchemaErrorKind::Syntax,
+            Position::new(2, 8),
+        ),
+        // Found by a later step, at a construct of the resource.
+        (
+            "urn:example:dangling",
+            "<grammar {RNG}>\n  <define name=\"x\">\n    <ref name=\"y\"/>\n  </define>\n</grammar>",
+            "",
+            SchemaErrorKind::Simplification,
+            Position::new(3, 5),
+        ),
+        (
+            "urn:example:datatype",
+            "<grammar {RNG}>\n  <define name=\"x\">\n    <element name=\"a\">\n      \
+             <data type=\"nope\"/>\n    </element>\n  </define>\n</grammar>",
+            "",
+            SchemaErrorKind::Datatype,
+            Position::new(4, 7),
+        ),
+        // Found by the restrictions of §7, at a construct of the resource and at one that
+        // simplification made from it: `mixed` becomes an `interleave` of its content and a
+        // `text` pattern.
+        (
+            "urn:example:nested",
+            "<grammar {RNG}>\n  <define name=\"x\">\n    <element name=\"a\">\n      \
+             <attribute name=\"b\">\n        <attribute name=\"c\"/>\n      </attribute>\n    \
+             </element>\n  </define>\n</grammar>",
+            "a `attribute` pattern must not appear inside a `attribute` pattern",
+            SchemaErrorKind::Restriction,
+            Position::new(5, 9),
+        ),
+        (
+            "urn:example:mixed",
+            "<grammar {RNG}>\n  <define name=\"x\">\n    <element name=\"a\">\n      \
+             <mixed><text/></mixed>\n    </element>\n  </define>\n</grammar>",
+            "a text pattern must not occur in both halves of an interleave",
+            SchemaErrorKind::Restriction,
+            Position::new(4, 7),
+        ),
+    ];
+    for (uri, text, message, kind, position) in cases {
+        let error = compile_with_resources(&including(uri), &[(uri, text)])
+            .expect_err("the resource is not correct");
+        assert_eq!(error.kind(), kind, "{uri}: {error}");
+        assert_eq!(error.position(), position, "{uri}: {error}");
+        let prefix = format!("in `{uri}`: {message}");
+        assert!(error.message().starts_with(&prefix), "{uri}: {error}");
+        assert!(
+            error
+                .to_string()
+                .starts_with(&format!("{position}: [RELAX NG")),
+            "{error}"
+        );
+    }
+
+    // Brought in by `externalRef` too.
+    let error = compile_with_resources(
+        "<element {RNG} name=\"root\">\n  <externalRef href=\"urn:example:pattern\"/>\n</element>",
+        &[(
+            "urn:example:pattern",
+            "<choice {RNG}>\n  <text/>\n  <data type=\"nope\"/>\n</choice>",
+        )],
+    )
+    .expect_err("the referenced pattern is not correct");
+    assert_eq!(error.kind(), SchemaErrorKind::Datatype, "{error}");
+    assert_eq!(error.position(), Position::new(3, 3), "{error}");
+    assert!(
+        error.message().starts_with("in `urn:example:pattern`: "),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_problem_is_named_after_the_innermost_resource_it_is_in() {
+    let schema = "<grammar {RNG}>\n  <include href=\"urn:example:outer\"/>\n</grammar>";
+    let outer = |href: &str| {
+        format!(
+            "<grammar {{RNG}}>\n  <start><ref name=\"x\"/></start>\n  \
+             <include href=\"{href}\"/>\n</grammar>"
+        )
+    };
+    let broken = "<grammar {RNG}>\n  <define name=\"x\"><text/></define>\n</gramma>";
+    let error = compile_with_resources(
+        schema,
+        &[
+            ("urn:example:outer", &outer("urn:example:inner")),
+            ("urn:example:inner", broken),
+        ],
+    )
+    .expect_err("the inner resource is not well-formed");
+    assert_eq!(error.position(), Position::new(3, 1), "{error}");
+    assert!(
+        error.message().starts_with("in `urn:example:inner`: "),
+        "{error}"
+    );
+    assert!(!error.message().contains("urn:example:outer"), "{error}");
+
+    // A resource that cannot be retrieved is reported at the `include` that
+    // names it, so in the resource that holds that `include`...
+    let error = compile_with_resources(
+        schema,
+        &[("urn:example:outer", &outer("urn:example:missing"))],
+    )
+    .expect_err("the inner resource does not exist");
+    assert_eq!(error.kind(), SchemaErrorKind::Resource, "{error}");
+    assert_eq!(error.position(), Position::new(3, 3), "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("in `urn:example:outer`: cannot retrieve `urn:example:missing`: "),
+        "{error}"
+    );
+
+    // ... or in the schema itself, which is never named.
+    let error = compile_with_resources(schema, &[]).expect_err("nothing can be retrieved");
+    assert_eq!(error.kind(), SchemaErrorKind::Resource, "{error}");
+    assert_eq!(error.position(), Position::new(2, 3), "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("cannot retrieve `urn:example:outer`: "),
+        "{error}"
+    );
+
+    // Nor is a problem in the schema itself named after a resource it brings in.
+    let error = compile_with_resources(
+        "<grammar {RNG}>\n  <include href=\"urn:example:fine\"/>\n  \
+         <start><ref name=\"y\"/></start>\n</grammar>",
+        &[(
+            "urn:example:fine",
+            "<grammar {RNG}>\n  <define name=\"x\"><text/></define>\n</grammar>",
+        )],
+    )
+    .expect_err("`y` is not defined");
+    assert_eq!(error.position(), Position::new(3, 10), "{error}");
+    assert!(!error.message().contains("urn:example"), "{error}");
+}
+
+#[test]
+fn validate_reader_reads_any_source_alike() -> Result<(), SchemaError> {
+    let schema = RelaxNg::from_compact("element root { attribute a { text }, text }")?;
+    let xml = "<?xml version=\"1.0\"?>\n<root a=\"1\">text</root>\n";
+    let marked = [&b"\xEF\xBB\xBF"[..], xml.as_bytes()].concat();
+    let mut utf16le = vec![0xFF, 0xFE];
+    let mut utf16be = vec![0xFE, 0xFF];
+    for unit in xml.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+        utf16be.extend_from_slice(&unit.to_be_bytes());
+    }
+    // Sources that offer fewer bytes at once than a byte order mark takes, and
+    // one that offers the whole document.
+    for capacity in [1, 2, 3, 4, 8 * 1024] {
+        for input in [xml.as_bytes(), marked.as_slice()] {
+            let source = std::io::BufReader::with_capacity(capacity, input);
+            assert_eq!(schema.validate_reader(source), Ok(()), "{capacity}");
+        }
+        // The instance is read as UTF-8, so UTF-16 is refused, whatever the
+        // source does with the byte order mark.
+        for utf16 in [&utf16le, &utf16be] {
+            let source = std::io::BufReader::with_capacity(capacity, utf16.as_slice());
+            let errors = schema
+                .validate_reader(source)
+                .expect_err("UTF-16 is not read");
+            assert_eq!(
+                located(&errors),
+                [(ValidationErrorKind::NotWellFormed, (0, 0))],
+                "{capacity}"
+            );
+        }
+    }
     Ok(())
 }

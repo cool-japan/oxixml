@@ -9,12 +9,16 @@
 //! adoption agency algorithm repairs the tree when a formatting element and a
 //! block element are misnested.
 
+use std::collections::HashMap;
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+
 use oxixml_dom::NodeId;
 
 use super::{OpenElement, Scope, TreeBuilder};
 use crate::error::codes;
 use crate::ns::{Namespace, is_special};
 use crate::token::Tag;
+use crate::tokenizer::SMALL_ATTRIBUTE_COUNT;
 
 /// One entry of the list of active formatting elements.
 #[derive(Debug, Clone)]
@@ -29,6 +33,9 @@ pub(crate) enum FormatEntry {
         id: NodeId,
         /// The start tag token the entry was created from.
         tag: Tag,
+        /// The attributes of `tag` hashed as a set, once a new entry has been
+        /// compared with this one that way; see [`attributes_hash`].
+        attributes_hash: Option<u64>,
     },
 }
 
@@ -44,13 +51,59 @@ impl FormatEntry {
 
 /// Compares two attribute lists as unordered sets, as the Noah's Ark clause
 /// requires.
+///
+/// Past a few attributes the values of `right` are found through a table
+/// rather than by looking through its attributes for each attribute of
+/// `left`, which would take time in the square of their number. The table is
+/// keyed at random, as the standard library's tables are.
 fn same_attributes(left: &Tag, right: &Tag) -> bool {
-    left.attributes.len() == right.attributes.len()
-        && left
+    if left.attributes.len() != right.attributes.len() {
+        return false;
+    }
+    if right.attributes.len() <= SMALL_ATTRIBUTE_COUNT {
+        return left
             .attributes
             .iter()
-            .all(|attribute| right.attribute(&attribute.name) == Some(attribute.value.as_str()))
+            .all(|attribute| right.attribute(&attribute.name) == Some(attribute.value.as_str()));
+    }
+    let mut values = HashMap::with_capacity(right.attributes.len());
+    for attribute in &right.attributes {
+        // The first of two attributes with one name is the one `Tag::attribute` finds.
+        values
+            .entry(attribute.name.as_str())
+            .or_insert(attribute.value.as_str());
+    }
+    left.attributes
+        .iter()
+        .all(|attribute| values.get(attribute.name.as_str()) == Some(&attribute.value.as_str()))
 }
+
+/// The attributes of `tag` hashed as a set: the sum of a hash of each name and
+/// value under `key`, which does not depend on their order.
+///
+/// Two tags with the same attributes have the same sum, so an entry whose sum
+/// differs from a new tag's cannot be equal to it. Once the Noah's Ark clause
+/// has compared a new tag's attributes with those of [`DIRECT_COMPARISONS`]
+/// entries of the same name and number of attributes, it compares them one by
+/// one only for entries whose sums agree — the equal ones, of which there are
+/// at most three, and the rare unequal ones whose sums coincide by chance. The
+/// key is chosen at random for each parse, so that no one can pick attributes
+/// in advance to make the sums coincide.
+fn attributes_hash(key: &RandomState, tag: &Tag) -> u64 {
+    tag.attributes.iter().fold(0_u64, |sum, attribute| {
+        let mut state = key.build_hasher();
+        attribute.name.hash(&mut state);
+        attribute.value.hash(&mut state);
+        sum.wrapping_add(state.finish())
+    })
+}
+
+/// The number of entries of the same name and number of attributes as a new
+/// formatting element that the Noah's Ark clause compares with it attribute by
+/// attribute before it hashes the attributes to tell the rest apart: as many
+/// as it can find equal, so that an element repeated as in most documents is
+/// never hashed.
+const DIRECT_COMPARISONS: usize = 3;
 
 impl TreeBuilder<'_> {
     /// The index of the last marker in the list, or `None` when there is none.
@@ -101,25 +154,52 @@ impl TreeBuilder<'_> {
             return;
         }
         let start = self.last_marker().map_or(0, |index| index + 1);
+        let key = &self.noah_ark_key;
+        let mut own_hash = None;
+        let mut compared = 0;
         let mut equal = Vec::new();
-        for index in start..self.formatting.len() {
+        for (index, entry) in self.formatting.iter_mut().enumerate().skip(start) {
             #[cfg(test)]
             {
                 self.noah_ark_comparisons += 1;
             }
-            if let FormatEntry::Element {
-                tag: candidate_tag, ..
-            } = &self.formatting[index]
+            let FormatEntry::Element {
+                tag: candidate_tag,
+                attributes_hash: candidate_hash,
+                ..
+            } = entry
+            else {
+                continue;
+            };
+            if candidate_tag.name != tag.name
+                || candidate_tag.attributes.len() != tag.attributes.len()
             {
-                if candidate_tag.name == tag.name && same_attributes(candidate_tag, &tag) {
-                    equal.push(index);
+                continue;
+            }
+            if compared >= DIRECT_COMPARISONS {
+                let own = *own_hash.get_or_insert_with(|| attributes_hash(key, &tag));
+                if *candidate_hash.get_or_insert_with(|| attributes_hash(key, candidate_tag)) != own
+                {
+                    continue;
                 }
+            }
+            compared += 1;
+            #[cfg(test)]
+            {
+                self.noah_ark_attribute_comparisons += 1;
+            }
+            if same_attributes(candidate_tag, &tag) {
+                equal.push(index);
             }
         }
         if equal.len() >= 3 {
             self.formatting.remove(equal[0]);
         }
-        self.formatting.push(FormatEntry::Element { id, tag });
+        self.formatting.push(FormatEntry::Element {
+            id,
+            tag,
+            attributes_hash: own_hash,
+        });
     }
 
     /// "Clear the list of active formatting elements up to the last marker".
@@ -197,12 +277,15 @@ impl TreeBuilder<'_> {
 
         // Advance, recreating each entry.
         while index < self.formatting.len() {
-            let FormatEntry::Element { tag, .. } = self.formatting[index].clone() else {
+            let FormatEntry::Element { tag, .. } = &self.formatting[index] else {
                 index += 1;
                 continue;
             };
+            let tag = tag.clone();
             let element = self.insert_html_element(&tag);
-            self.formatting[index] = FormatEntry::Element { id: element, tag };
+            if let FormatEntry::Element { id, .. } = &mut self.formatting[index] {
+                *id = element;
+            }
             index += 1;
         }
     }
@@ -229,6 +312,7 @@ impl TreeBuilder<'_> {
             let FormatEntry::Element {
                 id: formatting_id,
                 tag: formatting_tag,
+                attributes_hash: formatting_hash,
             } = self.formatting[formatting_index].clone()
             else {
                 return false;
@@ -269,6 +353,9 @@ impl TreeBuilder<'_> {
             // Step 4.9.
             let common_ancestor = self.open[formatting_stack_index - 1].id;
 
+            // Where the furthest block is before the steps below move it.
+            let furthest_parent = self.document.parent(furthest_id);
+
             // Step 4.10.
             let mut bookmark = formatting_index;
 
@@ -305,14 +392,14 @@ impl TreeBuilder<'_> {
                 };
 
                 // Step 4.13.6: recreate the element.
-                let FormatEntry::Element { tag, .. } = self.formatting[entry_index].clone() else {
+                let FormatEntry::Element { tag, .. } = &self.formatting[entry_index] else {
                     continue;
                 };
+                let tag = tag.clone();
                 let replacement = self.create_detached_html_element(&tag);
-                self.formatting[entry_index] = FormatEntry::Element {
-                    id: replacement,
-                    tag,
-                };
+                if let FormatEntry::Element { id, .. } = &mut self.formatting[entry_index] {
+                    *id = replacement;
+                }
                 self.open.replace(
                     node_index,
                     OpenElement::new(replacement, Namespace::Html, node.name.clone()),
@@ -339,6 +426,7 @@ impl TreeBuilder<'_> {
             // Step 4.14.
             let point = self.appropriate_place(Some(common_ancestor));
             self.insert_at(point, last_node);
+            self.note_adoption_move(furthest_id, furthest_parent, point.parent);
 
             // Steps 4.15–4.17.
             let replacement = self.create_detached_html_element(&formatting_tag);
@@ -361,6 +449,7 @@ impl TreeBuilder<'_> {
                  `furthest_id` itself, so `furthest_id` adopting `replacement` as a new child \
                  cannot create a cycle: {result:?}"
             );
+            self.note_adoption_wrap(furthest_id, replacement);
 
             // Step 4.18.
             if let Some(index) = self.formatting_index_of(formatting_id) {
@@ -375,6 +464,7 @@ impl TreeBuilder<'_> {
                 FormatEntry::Element {
                     id: replacement,
                     tag: formatting_tag,
+                    attributes_hash: formatting_hash,
                 },
             );
 
@@ -441,6 +531,46 @@ mod tests {
             builder.formatting_max_depth_exceeded,
             "test premise: {depth} distinctly-attributed elements must actually reach the \
              {max_depth}-entry ceiling for this to exercise the frozen state at all"
+        );
+    }
+
+    /// Formatting elements repeated as documents repeat them are compared attribute by attribute,
+    /// as the Noah's Ark clause describes, and never hashed; a run of elements of one name with
+    /// different attributes is told apart by hash, so that each new one is compared attribute by
+    /// attribute with a few of them at most, not with all.
+    #[test]
+    fn the_noahs_ark_clause_hashes_attributes_only_past_a_few_comparisons() {
+        let mut builder = TreeBuilder::new(
+            "<p><b a=1 c=2><b c=2 a=1><b a=1 c=2><b a=1 c=2>x",
+            false,
+            ParseOptions::DEFAULT_MAX_DEPTH,
+        );
+        builder.run();
+        let hashed = builder
+            .formatting
+            .iter()
+            .filter(|entry| {
+                matches!(entry, FormatEntry::Element { attributes_hash, .. } if attributes_hash.is_some())
+            })
+            .count();
+        assert_eq!(hashed, 0, "equal elements were hashed");
+        assert_eq!(
+            builder.formatting.len(),
+            3,
+            "the clause kept more than three"
+        );
+
+        let count = 200;
+        let mut source = String::from("<p>");
+        for i in 0..count {
+            source.push_str(&format!("<b class={i}>"));
+        }
+        let mut builder = TreeBuilder::new(&source, false, ParseOptions::DEFAULT_MAX_DEPTH);
+        builder.run();
+        assert!(
+            builder.noah_ark_attribute_comparisons <= DIRECT_COMPARISONS * count,
+            "{} attribute comparisons for {count} elements",
+            builder.noah_ark_attribute_comparisons
         );
     }
 }

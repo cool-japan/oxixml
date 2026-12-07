@@ -31,6 +31,16 @@
 //! every run is bounded by a configurable [`WorkBudget`]; exhausting it yields
 //! [`CanonicalizationError::WorkBudgetExceeded`] instead of an unbounded computation.
 //!
+//! # RDF 1.2
+//!
+//! With the `rdf-12` feature, the blank nodes nested inside triple terms take part in hashing and
+//! relabeling like any other. Without it, a dataset holding a triple term (which can only exist
+//! because another crate of the build switched `oxixml-model/rdf-12` on) is canonicalized as long
+//! as no triple term holds a blank node; one that does is refused with
+//! [`CanonicalizationError::UnsupportedTripleTerm`], since its blank nodes could be neither hashed
+//! nor relabeled. Directional language-tagged strings need no special handling: they are written
+//! in full, as `"text"@en--ltr`, in every build.
+//!
 //! # Example
 //!
 //! ```
@@ -82,6 +92,8 @@ use std::collections::HashSet;
 ///
 /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if the dataset is adversarial enough to
 /// exhaust the work budget.
+/// Returns [`CanonicalizationError::UnsupportedTripleTerm`] if this crate's `rdf-12` feature is off
+/// and the input holds an RDF 1.2 triple term with a blank node inside.
 pub fn canonicalize(dataset: &Dataset) -> Result<CanonicalizationResult> {
     canonicalize_with(dataset, CanonicalizationOptions::default())
 }
@@ -92,6 +104,8 @@ pub fn canonicalize(dataset: &Dataset) -> Result<CanonicalizationResult> {
 ///
 /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if the configured [`WorkBudget`] is
 /// exhausted before canonicalization completes.
+/// Returns [`CanonicalizationError::UnsupportedTripleTerm`] if this crate's `rdf-12` feature is off
+/// and the input holds an RDF 1.2 triple term with a blank node inside.
 pub fn canonicalize_with(
     dataset: &Dataset,
     options: CanonicalizationOptions,
@@ -107,6 +121,8 @@ pub fn canonicalize_with(
 ///
 /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if the input is adversarial enough to
 /// exhaust the work budget.
+/// Returns [`CanonicalizationError::UnsupportedTripleTerm`] if this crate's `rdf-12` feature is off
+/// and the input holds an RDF 1.2 triple term with a blank node inside.
 ///
 /// # Example
 ///
@@ -139,6 +155,8 @@ pub fn canonicalize_quads(quads: impl IntoIterator<Item = Quad>) -> Result<Canon
 ///
 /// Returns [`CanonicalizationError::WorkBudgetExceeded`] if the configured [`WorkBudget`] is
 /// exhausted before canonicalization completes.
+/// Returns [`CanonicalizationError::UnsupportedTripleTerm`] if this crate's `rdf-12` feature is off
+/// and the input holds an RDF 1.2 triple term with a blank node inside.
 pub fn canonicalize_quads_with(
     quads: impl IntoIterator<Item = Quad>,
     options: CanonicalizationOptions,

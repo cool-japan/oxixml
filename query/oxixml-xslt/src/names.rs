@@ -8,7 +8,7 @@ pub const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";
 /// The key an expression's XPath static context carries the *default namespace declaration* in
 /// scope where it was written under.
 ///
-/// [XSLT 3.0 §5.1](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) expands the argument of
+/// [XSLT 3.0 §5.1.1](https://www.w3.org/TR/xslt-30/#qname) expands the argument of
 /// `element-available` with "the default namespace of the defining element" — the `xmlns="…"` in
 /// scope — which is a different thing from `[xsl:]xpath-default-namespace`, the *default
 /// namespace for elements and types* that the XPath static context already holds. The two must
@@ -125,7 +125,7 @@ pub fn is_xslt(node: &NodeRef) -> bool {
 }
 
 /// Whether `uri` is one of the namespaces XSLT reserves, in which a stylesheet may not declare
-/// a name — [XSLT 3.0 §3.1](https://www.w3.org/TR/xslt-30/#reserved-namespaces).
+/// a name — [XSLT 3.0 §5.1.3](https://www.w3.org/TR/xslt-30/#reserved-namespaces).
 ///
 /// # Examples
 ///
@@ -206,7 +206,7 @@ pub fn is_available_instruction(local: &str) -> bool {
 
 /// Whether `value` is in the lexical space of `xs:language`.
 ///
-/// [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number) and §13.1 both take a `lang`
+/// [XSLT 3.0 §12](https://www.w3.org/TR/xslt-30/#number) and §13.1 both take a `lang`
 /// attribute of that type, and a value outside it is `XTDE0030` when the attribute is a value
 /// template and `XTSE0020` when it is written literally.
 #[must_use]

@@ -210,7 +210,7 @@ impl XdmStore for ResultStore {
     /// elements in a variable and reads it back with `id('d', $lookup)`.
     ///
     /// A tree this crate builds is not always a constructed one, though: whitespace stripping
-    /// ([XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stripping)) re-materializes a *source*
+    /// ([XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip)) re-materializes a *source*
     /// document, and the result is the same document with some text nodes removed — the DTD that
     /// declared an attribute `ID` still did so. The typing is therefore carried across that copy
     /// and answered here, exactly as the unparsed entities and notations beside it are; without

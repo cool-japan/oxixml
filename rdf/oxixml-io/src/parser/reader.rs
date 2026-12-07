@@ -116,11 +116,11 @@ impl<R: Read> Iterator for ReaderQuadParser<R> {
                 Err(error) => Err(error.into()),
             },
             ReaderQuadParserKind::NTriples(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             ReaderQuadParserKind::RdfXml(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             ReaderQuadParserKind::TriG(parser) => match parser.next()? {
@@ -132,7 +132,7 @@ impl<R: Read> Iterator for ReaderQuadParser<R> {
                 Err(error) => Err(error.into()),
             },
             ReaderQuadParserKind::Turtle(parser) => match parser.next()? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
         })

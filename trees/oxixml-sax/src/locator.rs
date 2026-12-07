@@ -67,6 +67,11 @@ impl Locator {
     }
 
     /// The 0-based byte offset from the start of the entity.
+    ///
+    /// Every byte of the input counts, a leading byte order mark included, so
+    /// the offset indexes the input as given: after a UTF-8 mark it is three
+    /// more than [`Reader::buffer_position`](oxixml_xml::reader::Reader::buffer_position),
+    /// which leaves the mark out. The line and column leave it out too.
     #[must_use]
     pub const fn byte_offset(&self) -> u64 {
         self.offset

@@ -151,7 +151,7 @@ impl XpathFunction {
 
     /// Gives this function the name `name`, discarding any it had.
     ///
-    /// [XPath 3.1 §3.1.5.2](https://www.w3.org/TR/xpath-31/#id-function-coercion) needs it:
+    /// [XPath 3.1 §3.1.5.3](https://www.w3.org/TR/xpath-31/#id-function-coercion) needs it:
     /// function coercion builds a *new* function item around the one it was given, and that new
     /// item "has the same name and arity" as the original, so `fn:function-name` reports the
     /// original's name through the wrapper.

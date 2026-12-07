@@ -661,6 +661,10 @@ impl<'a> Iterator for TriGPrefixesIter<'a> {
 
 /// A [TriG](https://www.w3.org/TR/trig/) serializer.
 ///
+/// Without this crate's `rdf-12` feature, triple terms and directional language-tagged literals
+/// can still reach this serializer when another crate of the build enables `oxixml-model/rdf-12`;
+/// they are written in RDF 1.2 syntax (see the [crate documentation](crate#features)).
+///
 /// ```
 /// use oxixml_model::{NamedNode, Quad};
 /// use oxixml_model::vocab::rdf;
@@ -1233,9 +1237,17 @@ impl fmt::Display for TurtleTerm<'_> {
                             || datatype == rdf::LANG_STRING
                             || datatype == rdf::DIR_LANG_STRING
                     }
+                    // `oxixml-model` may have been built with its own `rdf-12` feature by another
+                    // crate of the build (Cargo feature unification), in which case a literal can
+                    // be a directional language-tagged string even though this crate's `rdf-12`
+                    // feature is off. It carries a language tag, so the language check keeps it on
+                    // the path that writes the literal through its own `Display`, with language
+                    // and direction intact, instead of as a typed literal that drops both.
                     #[cfg(not(feature = "rdf-12"))]
                     {
-                        datatype == xsd::STRING || datatype == rdf::LANG_STRING
+                        datatype == xsd::STRING
+                            || datatype == rdf::LANG_STRING
+                            || v.language().is_some()
                     }
                 };
                 if is_plain {
@@ -1284,6 +1296,17 @@ impl fmt::Display for TurtleTerm<'_> {
                     }
                 )
             }
+            // `TermRef::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12`
+            // feature, which any other crate of the build may switch on through Cargo feature
+            // unification even when this crate's `rdf-12` feature is off. The term is then
+            // written through `oxixml-model`'s own `Display`, which produces the RDF 1.2
+            // `<<( s p o )>>` syntax with full IRIs (no prefix abbreviation), as the N-Triples
+            // and N-Quads serializers do.
+            #[allow(
+                unreachable_patterns,
+                reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+            )]
+            term => write!(f, "{term}"),
         }
     }
 }

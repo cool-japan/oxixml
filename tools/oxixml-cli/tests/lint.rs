@@ -36,6 +36,15 @@ fn a_not_well_formed_document_exits_with_the_validation_failure_status() {
 }
 
 #[test]
+fn a_byte_order_mark_moves_no_column_of_the_first_line() {
+    // `</a>` begins at the seventh character, the mark being no character of
+    // the document.
+    let (status, stdout, stderr) = run(&["lint", "-"], "\u{feff}<a><b></a>".as_bytes());
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stdout.contains("<stdin>:1:7: error: "), "{stdout}");
+}
+
+#[test]
 fn quiet_suppresses_the_summary_line_but_not_the_diagnostics() {
     let (status, stdout, _stderr) = run(&["lint", "--quiet", "-"], b"<a><b></a>");
     assert_eq!(status, 3);

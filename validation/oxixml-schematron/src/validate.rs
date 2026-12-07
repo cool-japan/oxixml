@@ -8,9 +8,12 @@
 //! document order of the rules within the pattern) whose context matches that node". This is
 //! implemented directly:
 //!
-//! 1. For every rule of the pattern, in schema order, evaluate its (already-rewritten, see
-//!    [`crate::compile::context_selecting_expression`]) context expression from the document
-//!    root, giving the set of nodes it matches.
+//! 1. For every rule of the pattern, in schema order, find the set of nodes of the document its
+//!    context matches: by evaluating the context, already rewritten (see
+//!    [`crate::compile::context_selecting_expression`] and [`crate::pattern`]), once from the
+//!    document root — or, under `xslt2` and `xslt3`, one alternative at a time, and node by node
+//!    where the alternative calls `current()` or raises a dynamic error. The context sees the
+//!    schema's, the active phase's and the pattern's variables.
 //! 2. Walk the rules in schema order, and for every node a rule matches that has not already
 //!    been claimed by an earlier rule, claim it for this rule. A node claimed by no rule is
 //!    never visited.
@@ -24,17 +27,25 @@
 //!
 //! Only a `let` *inside a rule* is evaluated per firing, with the rule's context node as the
 //! context item. Every other `let` — the schema's, the active phase's and the pattern's — is a
-//! *global* variable ([ISO/IEC 19757-3 §5.4.5]): it is evaluated **once per validation run,
-//! with the document root as the context node**, not once per firing with the rule's context
-//! node — so a top-level `<let name="n" value="count(//item)"/>`, and likewise a pattern's
-//! `<let name="n" value="count(*)"/>` (which counts the root's children, not the firing node's),
-//! mean the same thing here as they do under an XSLT-skeleton implementation, which compiles
-//! them into stylesheet-level variables. A pattern's variables are bound only for the rules of
-//! that pattern, and are evaluated once the pattern is known to fire, after the schema's and
-//! the phase's — which they may refer to.
+//! *global* variable ([ISO/IEC 19757-3 §5.4.5]): it is evaluated **once per validation run, with
+//! the document root as the context node**, not once per firing with the rule's context node — so a
+//! top-level `<let name="n" value="count(//item)"/>`, and likewise a pattern's `<let name="n"
+//! value="count(*)"/>` (which counts the root's children, not the firing node's), mean the same
+//! thing here as they do under an XSLT-skeleton implementation, which compiles them into
+//! stylesheet-level variables. A pattern's variables are bound only for the rules of that pattern,
+//! after the schema's and the phase's — which they may refer to — and are evaluated once the
+//! pattern is known to fire, unless the context of one of its rules refers to one of them (`$name`
+//! anywhere in it as written, in a part the rewriting leaves out too, where the context does not
+//! bind a variable of that name itself): they are then evaluated before the rules are matched,
+//! whether the pattern fires or not.
+//!
+//! The rules are matched in one context per document that holds the schema's and the phase's
+//! variables, made as they are evaluated and shared by every pattern, which binds its own on top
+//! of it only when they are evaluated before matching.
 //!
 //! `current()` is available under the `xslt` query bindings, see [`crate::current`]: it is the
-//! rule's context node while a firing is evaluated and the root while a global `let` is.
+//! rule's context node while a firing is evaluated and the root while a global `let` is — and,
+//! in a rule's context under `xslt2` and `xslt3`, the node being matched.
 //!
 //! [ISO/IEC 19757-3 §5.4.5]: https://www.iso.org/standard/55982.html
 
@@ -74,11 +85,14 @@ impl Compiled {
     /// As [`Compiled::validate`], minus [`SchematronError::Xml`].
     pub fn validate_tree(&self, document: &Tree) -> SchematronResult<SchematronReport> {
         let root = document.root();
-        let globals = self.evaluate_globals(&root)?;
+        let (globals, globals_context) = self.evaluate_lets(
+            &self.globals,
+            current::focus_on(&self.static_context, self.xpath_version, &root),
+        )?;
         let active_patterns = self
             .patterns
             .iter()
-            .map(|pattern| self.validate_pattern(pattern, &root, &globals))
+            .map(|pattern| self.validate_pattern(pattern, &root, &globals, &globals_context))
             .collect::<SchematronResult<Vec<_>>>()?;
         Ok(SchematronReport {
             title: self.title.clone(),
@@ -87,71 +101,53 @@ impl Compiled {
         })
     }
 
-    /// Evaluates every schema- and phase-level `sch:let` once, with the document root as the
-    /// context node, in declaration order (so a later global may refer to an earlier one).
-    fn evaluate_globals(&self, root: &NodeRef) -> SchematronResult<Vec<(String, XpathValue)>> {
-        let mut bound: Vec<(String, XpathValue)> = Vec::new();
-        self.evaluate_lets_at_root(&self.globals, root, &mut bound)?;
-        Ok(bound)
-    }
-
-    /// Evaluates `lets` in order, each with the document root as the context item (and as
-    /// `current()`), and appends the values to `bound`.
+    /// Evaluates `lets` in declaration order in `context` — the document root in focus and as
+    /// `current()`, with the variables they may refer to bound — and returns their values, in
+    /// order, with `context` as it is once they are bound in it.
     ///
-    /// A `let` sees everything already in `bound` plus the `let`s before it, and shadows a
-    /// binding of the same name. This is the one place a `let` that is not inside a rule is
-    /// evaluated, for the schema's, the phase's and a pattern's alike.
-    fn evaluate_lets_at_root(
+    /// A `let` sees the variables of `context` plus the `let`s before it, and shadows a binding of
+    /// the same name. This is the one place a `let` that is not inside a rule is evaluated, for
+    /// the schema's and the phase's, together, and for a pattern's: each is evaluated once per
+    /// validation run.
+    fn evaluate_lets(
         &self,
         lets: &[CompiledLet],
-        root: &NodeRef,
-        bound: &mut Vec<(String, XpathValue)>,
-    ) -> SchematronResult<()> {
-        if lets.is_empty() {
-            return Ok(());
-        }
-        let mut context = current::focus_on(&self.static_context, self.xpath_version, root);
-        for (name, value) in bound.iter() {
-            context = context.with_variable(name.clone(), value.clone());
-        }
+        mut context: DynamicContext,
+    ) -> SchematronResult<(Vec<(String, XpathValue)>, DynamicContext)> {
+        let mut values = Vec::with_capacity(lets.len());
         for (name, expr) in lets {
             let value = expr
                 .evaluate_value_in(&context)
                 .map_err(|error| SchematronError::Evaluation(Box::new(error)))?;
             context = context.with_variable(name.clone(), value.clone());
-            bound.push((name.clone(), value));
+            values.push((name.clone(), value));
         }
-        Ok(())
+        Ok((values, context))
     }
 
-    /// The variables the rules of `pattern` see on top of their own: the schema's and the
-    /// phase's (`globals`), then the pattern's own `let`s, evaluated here on the document root.
-    fn pattern_scope<'g>(
-        &self,
-        pattern: &CompiledPattern,
-        root: &NodeRef,
-        globals: &'g [(String, XpathValue)],
-    ) -> SchematronResult<Cow<'g, [(String, XpathValue)]>> {
-        if pattern.lets.is_empty() {
-            return Ok(Cow::Borrowed(globals));
-        }
-        let mut bound = globals.to_vec();
-        self.evaluate_lets_at_root(&pattern.lets, root, &mut bound)?;
-        Ok(Cow::Owned(bound))
-    }
-
+    /// `globals` are the values of the schema's and the phase's `let`s, and `globals_context` the
+    /// context they were evaluated in, with them bound.
     fn validate_pattern(
         &self,
         pattern: &CompiledPattern,
         root: &NodeRef,
         globals: &[(String, XpathValue)],
+        globals_context: &DynamicContext,
     ) -> SchematronResult<ActivePatternReport> {
+        // The pattern's own `let`s are evaluated once, on the document root: before its rules are
+        // matched when a rule's context names one of them, and otherwise only for a pattern that
+        // fires — one whose rules match nothing never needs them. The rules are matched in the
+        // context the globals were evaluated in, which shares their values rather than copying
+        // them.
+        let (early_lets, base) = if pattern.lets_needed_for_matching {
+            let (values, context) = self.evaluate_lets(&pattern.lets, globals_context.clone())?;
+            (Some(values), context)
+        } else {
+            (None, globals_context.clone())
+        };
         let mut claimed: HashMap<NodeRef, usize> = HashMap::new();
         for (rule_index, rule) in pattern.rules.iter().enumerate() {
-            let matched = rule
-                .context_expr
-                .evaluate_to_nodes(root.clone())
-                .map_err(|error| SchematronError::Evaluation(Box::new(error)))?;
+            let matched = rule.context.matched_nodes(root, &base, &claimed)?;
             for node in matched {
                 claimed.entry(node).or_insert(rule_index);
             }
@@ -160,12 +156,23 @@ impl Compiled {
         let mut firings: Vec<(NodeRef, usize)> = claimed.into_iter().collect();
         firings.sort_by(|left, right| left.0.cmp(&right.0));
 
-        // The pattern's own `let`s are evaluated once, on the document root, and only for a
-        // pattern that fires: one whose rules match nothing never needs them.
         let fired_rules = if firings.is_empty() {
             Vec::new()
         } else {
-            let scope = self.pattern_scope(pattern, root, globals)?;
+            let lets = match early_lets {
+                Some(values) => values,
+                None => {
+                    self.evaluate_lets(&pattern.lets, globals_context.clone())?
+                        .0
+                }
+            };
+            // The variables the rules of the pattern see on top of their own: the schema's and
+            // the phase's, then the pattern's.
+            let scope: Cow<'_, [(String, XpathValue)]> = if lets.is_empty() {
+                Cow::Borrowed(globals)
+            } else {
+                Cow::Owned(globals.iter().cloned().chain(lets).collect())
+            };
             firings
                 .into_iter()
                 .map(|(node, rule_index)| self.fire_rule(&pattern.rules[rule_index], &node, &scope))
@@ -192,10 +199,10 @@ impl Compiled {
         // `current()`, and sees the same outer variables, so the context is made once.
         // Seeding the variables first lets a rule's own `let` shadow a pattern's, a phase's or
         // a schema's of the same name (§5.4.5).
-        let mut focus = current::focus_on(&self.static_context, self.xpath_version, node);
-        for (name, value) in scope {
-            focus = focus.with_variable(name.clone(), value.clone());
-        }
+        let focus = bind(
+            current::focus_on(&self.static_context, self.xpath_version, node),
+            scope,
+        );
         let checks = rule
             .checks
             .iter()
@@ -277,4 +284,12 @@ impl Compiled {
             diagnostics,
         }))
     }
+}
+
+/// `context` with every variable of `scope` bound, in order, so that a later binding of a name
+/// shadows an earlier one.
+fn bind(context: DynamicContext, scope: &[(String, XpathValue)]) -> DynamicContext {
+    scope.iter().fold(context, |context, (name, value)| {
+        context.with_variable(name.clone(), value.clone())
+    })
 }

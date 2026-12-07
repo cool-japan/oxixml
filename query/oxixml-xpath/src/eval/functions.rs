@@ -22,7 +22,7 @@ use crate::eval::typing::convert;
 use crate::function::XpathFunction;
 use crate::types::{ItemType, Occurrence, SequenceType};
 use crate::value::{XpathItem, XpathValue};
-use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence, XdmArray, XdmMap, same_key};
+use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence, XdmArray, XdmMap};
 use std::sync::Arc;
 
 /// Evaluates the call-shaped and constructor-shaped expressions.
@@ -153,7 +153,7 @@ fn map_constructor(entries: &[(Expr, Expr)], context: &DynamicContext) -> XPathR
         let key = super::evaluate(key, context)?
             .atomize_at_most_one("a map key")?
             .ok_or_else(|| XPathError::type_error("a map key must be exactly one atomic value"))?;
-        if map.keys().any(|existing| same_key(existing, &key)) {
+        if map.contains_key(&key) {
             return Err(XPathError::with_name(
                 oxixml_infoset::ExpandedName::new(Some(oxixml_fn::ERROR_NAMESPACE), "XQDY0137"),
                 format!(

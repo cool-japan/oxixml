@@ -1,6 +1,6 @@
 //! `xsl:map` and `xsl:map-entry`.
 //!
-//! [XSLT 3.0 §11.4](https://www.w3.org/TR/xslt-30/#element-map) builds a single map by
+//! [XSLT 3.0 §21.3](https://www.w3.org/TR/xslt-30/#element-map) builds a single map by
 //! evaluating `xsl:map`'s content to a sequence of maps — typically nested `xsl:map-entry`, but
 //! any map-valued expression counts — and combining them, rejecting a duplicate key; each
 //! `xsl:map-entry` in turn builds a single-entry map from its `key` and a value constructed

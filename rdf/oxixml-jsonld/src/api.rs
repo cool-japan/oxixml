@@ -37,7 +37,10 @@ pub struct JsonLdOptions<'a> {
     pub expand_context: Option<JsonValue>,
     /// Whether to emit generalized RDF (blank node predicates).
     pub produce_generalized_rdf: bool,
-    /// How to represent `@direction` in RDF.
+    /// How to represent `@direction` in RDF, and which RDF 1.1 encodings of a base direction are
+    /// read back as `@direction` by *fromRdf*. An RDF 1.2 directional language-tagged string is
+    /// written with `@direction` whatever this is set to (see the crate's
+    /// [RDF 1.2](crate#rdf-12) section).
     pub rdf_direction: RdfDirection,
     /// Whether `fromRdf` should use native JSON scalars for `xsd:integer`/`double`/`boolean`.
     pub use_native_types: bool,

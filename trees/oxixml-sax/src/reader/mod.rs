@@ -18,7 +18,7 @@ use oxixml_xml::escape::resolve_xml_entity;
 use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use oxixml_xml::name::{Namespace, PrefixDeclaration, QName, ResolveResult};
 use oxixml_xml::reader::{Config, NsReader};
-use oxixml_xml::{encoding::EncodingError, errors::Error as XmlError};
+use oxixml_xml::{Decoder, errors::Error as XmlError};
 
 use crate::attributes::{Attribute, Attributes};
 use crate::dtd_subset::{dispatch_internal_subset, parse_doctype_header, reborrow};
@@ -140,17 +140,35 @@ impl XMLReader {
     }
 
     /// Parses a document read from `source`, dispatching to `handlers`.
+    ///
+    /// The document is read as UTF-8 unless the `encoding` feature is enabled
+    /// (this crate's, which enables the one of `oxixml-xml`). Then the encoding
+    /// the document declares, or its byte order mark, decides how its names,
+    /// attribute values and character data are decoded. That works for every
+    /// encoding in which the characters of the markup are single ASCII bytes; a
+    /// document in UTF-16 is read through `oxixml_xml::encoding::DecodingReader`,
+    /// which transcodes it to UTF-8 first.
     pub fn parse<R: BufRead>(&self, source: R, handlers: &mut Handlers<'_>) -> Result<()> {
-        self.parse_with_system_id(source, None, handlers)
+        self.parse_with_system_id(
+            NsReader::from_reader(PositionTrackingReader::new(source)),
+            None,
+            handlers,
+        )
     }
 
     /// Parses a document held entirely in memory as `xml`.
+    ///
+    /// A string is UTF-8 whatever its XML declaration says: a document decoded
+    /// from another encoding still names that encoding, and is read as the
+    /// UTF-8 it now is.
     pub fn parse_str(&self, xml: &str, handlers: &mut Handlers<'_>) -> Result<()> {
-        self.parse(xml.as_bytes(), handlers)
+        let reader = NsReader::from_utf8_reader(PositionTrackingReader::new(xml.as_bytes()));
+        self.parse_with_system_id(reader, None, handlers)
     }
 
     /// Parses a document read from any [`Read`]er, wrapping it in a
-    /// [`BufReader`] internally.
+    /// [`BufReader`] internally. The encoding is decided as for
+    /// [`parse`](Self::parse).
     pub fn parse_reader<R: Read>(&self, source: R, handlers: &mut Handlers<'_>) -> Result<()> {
         self.parse(BufReader::new(source), handlers)
     }
@@ -165,20 +183,19 @@ impl XMLReader {
         let path = path.as_ref();
         let system_id = path.to_string_lossy().into_owned();
         let file = File::open(path).map_err(|e| SaxError::Xml(XmlError::from(e)))?;
-        self.parse_with_system_id(BufReader::new(file), Some(system_id), handlers)
+        let reader = NsReader::from_reader(PositionTrackingReader::new(BufReader::new(file)));
+        self.parse_with_system_id(reader, Some(system_id), handlers)
     }
 
     fn parse_with_system_id<R: BufRead>(
         &self,
-        source: R,
+        mut reader: NsReader<PositionTrackingReader<R>>,
         system_id: Option<String>,
         handlers: &mut Handlers<'_>,
     ) -> Result<()> {
         let mut config = self.xml_config.clone();
         // SAX2 always needs a matched start/end pair, even for `<tag/>`.
         config.expand_empty_elements = true;
-
-        let mut reader = NsReader::from_reader(PositionTrackingReader::new(source));
         *reader.config_mut() = config;
 
         let mut buf = Vec::new();
@@ -194,11 +211,24 @@ const fn is_xml_whitespace(ch: char) -> bool {
     matches!(ch, ' ' | '\t' | '\r' | '\n')
 }
 
-/// Decodes `bytes` as UTF-8, wrapping any error as a [`SaxError::Xml`].
-fn decode_utf8(bytes: &[u8]) -> Result<String> {
-    std::str::from_utf8(bytes)
-        .map(str::to_string)
-        .map_err(|e| SaxError::Xml(EncodingError::from(e).into()))
+/// Decodes `bytes` of the document with `decoder`, the decoder of the reader
+/// they were read by, wrapping any error as a [`SaxError::Xml`].
+fn decode_owned(bytes: &[u8], decoder: Decoder) -> Result<String> {
+    decoder
+        .decode(bytes)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|e| SaxError::Xml(e.into()))
+}
+
+/// Decodes `namespace`, a namespace name `reader` resolved: its resolver binds
+/// namespace names in the encoding of the document, except one that encoding
+/// cannot spell, which it binds as UTF-8.
+fn decode_namespace<R>(reader: &NsReader<R>, namespace: Namespace<'_>) -> Result<String> {
+    reader
+        .resolver()
+        .decode_namespace(namespace, reader.decoder())
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|e| SaxError::Xml(e.into()))
 }
 
 /// Mutable dispatch state carried across one call to [`XMLReader::parse`] and its
@@ -265,8 +295,12 @@ impl Driver {
 
         loop {
             buf.clear();
-            let position = reader.get_ref().position();
-            match reader.read_event_into(buf) {
+            let before = reader.get_ref().position();
+            let event = reader.read_event_into(buf);
+            // A byte order mark is consumed along with the first event, but is
+            // not part of it.
+            let position = reader.get_ref().event_start(before);
+            match event {
                 Ok(Event::Eof) => break,
                 Ok(event) => {
                     if let Err(err) = self.dispatch_event(reader, event, position, handlers) {
@@ -290,6 +324,20 @@ impl Driver {
                     return Err(SaxError::Xml(XmlError::IllFormed(inner)));
                 }
                 Err(other) => {
+                    // A problem the reader can place inside the event, such as a declaration
+                    // of the internal subset, is located there.
+                    let position = match other.position_in_event() {
+                        Some(within) => {
+                            let (line, column) =
+                                within.from_event_start(position.line, position.column);
+                            TextPosition::new(
+                                line,
+                                column,
+                                position.offset.saturating_add(within.bytes),
+                            )
+                        }
+                        None => position,
+                    };
                     let exception =
                         SaxParseException::new(other.to_string(), self.locator_at(position));
                     if let Some(error_handler) = reborrow(&mut handlers.error) {
@@ -416,8 +464,8 @@ impl Driver {
             }
             Event::PI(pi) => {
                 if let Some(content) = reborrow(&mut handlers.content) {
-                    let target = decode_utf8(pi.target())?;
-                    let data = decode_utf8(pi.content())?;
+                    let target = decode_owned(pi.target(), reader.decoder())?;
+                    let data = decode_owned(pi.content(), reader.decoder())?;
                     content.processing_instruction(&target, data.trim_start())?;
                 }
                 Ok(())
@@ -454,6 +502,7 @@ impl Driver {
         start: &BytesStart<'_>,
         handlers: &mut Handlers<'_>,
     ) -> Result<()> {
+        let decoder = reader.decoder();
         let mut declared_prefixes: Vec<Option<String>> = Vec::new();
         if self.namespaces {
             for attribute in start.attributes().with_checks(false) {
@@ -461,10 +510,10 @@ impl Driver {
                 let Some(declaration) = attribute.key.as_namespace_binding() else {
                     continue;
                 };
-                let uri = self.normalized_value(&attribute)?.into_owned();
+                let uri = self.normalized_value(&attribute, decoder)?.into_owned();
                 let prefix = match declaration {
                     PrefixDeclaration::Default => None,
-                    PrefixDeclaration::Named(name) => Some(decode_utf8(name)?),
+                    PrefixDeclaration::Named(name) => Some(decode_owned(name, decoder)?),
                 };
                 if let Some(content) = reborrow(&mut handlers.content) {
                     content.start_prefix_mapping(prefix.as_deref(), &uri)?;
@@ -511,29 +560,39 @@ impl Driver {
     /// XML 1.0 §4.4 has an internal general entity *included in literal* inside
     /// an attribute value, exactly as it is included in content, so an attribute
     /// that uses one must not be rejected as an unknown escape.
+    ///
+    /// The raw value is decoded with `decoder`, the reader's; the replacement
+    /// texts are already decoded, as the document type declaration they come
+    /// from was.
     fn normalized_value<'a>(
         &mut self,
         attribute: &oxixml_xml::events::attributes::Attribute<'a>,
+        decoder: Decoder,
     ) -> Result<std::borrow::Cow<'a, str>> {
         let entities = &self.entities;
         let expander = &mut self.expander;
-        // The budget is charged from inside the resolver because
-        // `normalized_value_with` walks the nested references itself: it is the
-        // only point at which each occurrence — including the ones it reaches
+        // The budget is charged from inside the resolver because the
+        // normalization walks the nested references itself: it is the only
+        // point at which each occurrence — including the ones it reaches
         // recursively — is visible. Refusing to resolve is how a spent budget is
         // signalled, and is reported as the well-formedness violation it is.
         let mut over_budget: Option<String> = None;
-        let value = attribute.normalized_value_with(self.xml_version, MAX_ENTITY_DEPTH, |name| {
-            if let Some(text) = resolve_xml_entity(name) {
-                return Some(text);
-            }
-            let text = entities.get(name)?;
-            if over_budget.is_some() || !expander.charge_attribute_expansion(name, text.len()) {
-                over_budget.get_or_insert_with(|| name.to_owned());
-                return None;
-            }
-            Some(text.as_str())
-        });
+        let value = attribute.decoded_and_normalized_value_with(
+            self.xml_version,
+            decoder,
+            MAX_ENTITY_DEPTH,
+            |name| {
+                if let Some(text) = resolve_xml_entity(name) {
+                    return Some(text);
+                }
+                let text = entities.get(name)?;
+                if over_budget.is_some() || !expander.charge_attribute_expansion(name, text.len()) {
+                    over_budget.get_or_insert_with(|| name.to_owned());
+                    return None;
+                }
+                Some(text.as_str())
+            },
+        );
         match (value, over_budget) {
             (Ok(value), _) => Ok(value),
             (Err(_), Some(entity)) => Err(SaxError::NotWellFormed(format!(
@@ -553,16 +612,17 @@ impl Driver {
         reader: &NsReader<PositionTrackingReader<R>>,
         name: QName<'_>,
     ) -> Result<(Option<String>, String, String)> {
-        let qname = decode_utf8(name.as_ref())?;
+        let decoder = reader.decoder();
+        let qname = decode_owned(name.as_ref(), decoder)?;
         if !self.namespaces {
             return Ok((None, qname.clone(), qname));
         }
         let (resolved, local) = reader.resolve(name, false);
         let uri = match resolved {
-            ResolveResult::Bound(Namespace(bytes)) => Some(decode_utf8(bytes)?),
+            ResolveResult::Bound(namespace) => Some(decode_namespace(reader, namespace)?),
             ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
         };
-        let local_name = decode_utf8(local.as_ref())?;
+        let local_name = decode_owned(local.as_ref(), decoder)?;
         Ok((uri, local_name, qname))
     }
 
@@ -571,6 +631,7 @@ impl Driver {
         reader: &NsReader<PositionTrackingReader<R>>,
         start: &BytesStart<'_>,
     ) -> Result<Attributes> {
+        let decoder = reader.decoder();
         let mut attributes = Attributes::new();
         for attribute in start.attributes() {
             let attribute = attribute.map_err(|e| SaxError::Xml(e.into()))?;
@@ -582,20 +643,23 @@ impl Driver {
                 continue;
             }
 
-            let qname = decode_utf8(attribute.key.as_ref())?;
-            let value = self.normalized_value(&attribute)?.into_owned();
+            let qname = decode_owned(attribute.key.as_ref(), decoder)?;
+            let value = self.normalized_value(&attribute, decoder)?.into_owned();
 
             let (uri, local_name) = if !self.namespaces {
                 (None, qname.clone())
             } else if is_namespace_decl {
-                (None, decode_utf8(attribute.key.local_name().as_ref())?)
+                (
+                    None,
+                    decode_owned(attribute.key.local_name().as_ref(), decoder)?,
+                )
             } else {
                 let (resolved, local) = reader.resolve(attribute.key, true);
                 let uri = match resolved {
-                    ResolveResult::Bound(Namespace(bytes)) => Some(decode_utf8(bytes)?),
+                    ResolveResult::Bound(namespace) => Some(decode_namespace(reader, namespace)?),
                     ResolveResult::Unbound | ResolveResult::Unknown(_) => None,
                 };
-                (uri, decode_utf8(local.as_ref())?)
+                (uri, decode_owned(local.as_ref(), decoder)?)
             };
 
             attributes.push(Attribute {

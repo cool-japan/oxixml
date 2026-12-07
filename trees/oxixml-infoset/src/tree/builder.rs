@@ -10,8 +10,23 @@ use crate::node::{NodeKind, NodeRef, XdmNode};
 use crate::sequence::Sequence;
 use oxixml_iri::{Iri, IriRef};
 use oxixml_qname::{ExpandedName, XML_NAMESPACE, XMLNS_NAMESPACE};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::hash::{BuildHasher, BuildHasherDefault, RandomState};
 use std::sync::Arc;
+
+/// Number of attributes of an element that [`TreeBuilder::annotated_attribute`] compares the
+/// name of a new one with one by one. A name given after them is compared with them too, and
+/// then looked up by hash among the attributes that came after them, so that giving an element
+/// many attributes takes time in proportion to their number, and an element just past this many
+/// costs about what it did: the table starts with the next attribute rather than being made from
+/// all the attributes before it. Also the number of namespace declarations past which
+/// `apply_declarations` merges them through a map.
+const SMALL_ATTRIBUTE_COUNT: usize = 32;
+
+/// Number of attributes an element has once the first [`SMALL_ATTRIBUTE_COUNT`] are put in the
+/// table too, so that each later one costs one lookup: by then comparing names with them one by
+/// one has cost much more than hashing them once does.
+const INDEX_ALL_AT: usize = 4 * SMALL_ATTRIBUTE_COUNT;
 
 /// The schema-derived properties a builder can attach to an element or attribute.
 ///
@@ -218,6 +233,99 @@ pub struct TreeBuilder {
     /// base inherits it in the ordinary way and is not listed, so the map holds one entry per
     /// splice rather than one per node — and stays empty for a document that splices nothing.
     entity_bases: BTreeMap<usize, String>,
+    /// The attributes of the element taking attributes by name, once it is given more than
+    /// [`SMALL_ATTRIBUTE_COUNT`] of them. One element is enough: an element takes no attribute
+    /// once it has a child, so no element ever goes back to taking attributes after another one
+    /// has, and the next element given that many takes the table over.
+    attribute_names: Option<NameIndex>,
+}
+
+/// The attributes of one element, by the hash of their names: those after its first
+/// [`SMALL_ATTRIBUTE_COUNT`], and from [`INDEX_ALL_AT`] on all of them.
+#[derive(Clone)]
+struct NameIndex {
+    /// The element, by *raw* node index.
+    owner: usize,
+    /// Hashes the names under a key chosen at random when the table is made, so that names
+    /// cannot be picked to share a slot of it.
+    hasher: RandomState,
+    /// For the hash of each name the table holds, where among the element's attributes the
+    /// first one with that hash is.
+    first: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>>,
+    /// How many of the element's attributes, from the first, the table accounts for.
+    covered: usize,
+    /// Whether the table holds the first [`SMALL_ATTRIBUTE_COUNT`] attributes too.
+    whole: bool,
+}
+
+/// Shows which element the table is for and how many of its attributes it accounts for, and
+/// nothing of the table, whose hashes and order depend on a key chosen at random.
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NameIndex")
+            .field("owner", &self.owner)
+            .field("covered", &self.covered)
+            .field("whole", &self.whole)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NameIndex {
+    /// A table for the element at raw index `owner`, accounting for its first
+    /// [`SMALL_ATTRIBUTE_COUNT`] attributes by comparing names with them rather than by holding
+    /// them.
+    fn new(owner: usize) -> Self {
+        Self {
+            owner,
+            hasher: RandomState::new(),
+            first: HashMap::with_capacity_and_hasher(
+                SMALL_ATTRIBUTE_COUNT,
+                BuildHasherDefault::default(),
+            ),
+            covered: SMALL_ATTRIBUTE_COUNT,
+            whole: false,
+        }
+    }
+
+    /// Makes the table the one of the element at raw index `owner`, holding nothing yet.
+    fn reuse(&mut self, owner: usize) {
+        self.owner = owner;
+        self.first.clear();
+        self.covered = SMALL_ATTRIBUTE_COUNT;
+        self.whole = false;
+    }
+
+    /// Records the attribute named `name`, at `position` among the element's attributes, unless
+    /// one before it has the same hash.
+    fn record(&mut self, name: &ExpandedName, position: usize) {
+        self.first
+            .entry(self.hasher.hash_one(name))
+            .and_modify(|first| *first = position.min(*first))
+            .or_insert(position);
+    }
+}
+
+/// A [`Hasher`](std::hash::Hasher) that passes on the value it is given, for a table whose keys
+/// are already hashes.
+#[derive(Clone, Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // The table only ever holds `u64` keys, which arrive through `write_u64`; anything else
+        // is folded in rather than relied upon.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
 }
 
 impl Default for TreeBuilder {
@@ -286,6 +394,7 @@ impl TreeBuilder {
             positions: BTreeMap::new(),
             entity_base: None,
             entity_bases: BTreeMap::new(),
+            attribute_names: None,
         }
     }
 
@@ -511,12 +620,7 @@ impl TreeBuilder {
                 "a namespace declaration is not an attribute; use declare_namespace",
             ));
         }
-        let already_present = self.raw.get(index).is_some_and(|element| {
-            element.attributes.iter().any(|attribute| {
-                self.raw.get(*attribute).and_then(|data| data.name.as_ref()) == Some(&name)
-            })
-        });
-        if already_present {
+        if self.has_attribute_named(index, &name) {
             return Err(XdmError::new(
                 ErrorCode::Fodc0006,
                 format!("the element already has an attribute named `{name}`"),
@@ -532,6 +636,97 @@ impl TreeBuilder {
             element.attributes.push(attribute_index);
         }
         Ok(self)
+    }
+
+    /// Whether the element at raw index `index` has an attribute named `name`: `name` is compared
+    /// with each of the first [`SMALL_ATTRIBUTE_COUNT`] attributes, and looked up by hash among
+    /// the attributes after them, so that adding many attributes to one element takes time in
+    /// proportion to their number. When it has not, the caller adds the attribute next, and the
+    /// table already holds it.
+    fn has_attribute_named(&mut self, index: usize, name: &ExpandedName) -> bool {
+        let raw = &self.raw;
+        let Some(element) = raw.get(index) else {
+            return false;
+        };
+        // An element with this few attributes has no table: they are compared one by one, and
+        // nothing else is done.
+        if element.attributes.len() <= SMALL_ATTRIBUTE_COUNT {
+            return element.attributes.iter().any(|attribute| {
+                raw.get(*attribute).and_then(|data| data.name.as_ref()) == Some(name)
+            });
+        }
+        self.has_attribute_named_by_hash(index, name)
+    }
+
+    /// [`has_attribute_named`](Self::has_attribute_named) for an element with more than
+    /// [`SMALL_ATTRIBUTE_COUNT`] attributes.
+    #[inline(never)]
+    fn has_attribute_named_by_hash(&mut self, index: usize, name: &ExpandedName) -> bool {
+        let raw = &self.raw;
+        let Some(element) = raw.get(index) else {
+            return false;
+        };
+        let attributes = &element.attributes;
+        let is_it = |attribute: &usize| {
+            raw.get(*attribute).and_then(|data| data.name.as_ref()) == Some(name)
+        };
+        let table = self
+            .attribute_names
+            .as_mut()
+            .filter(|table| table.owner == index);
+        let compared = match &table {
+            Some(table) if table.whole => &[][..],
+            _ => &attributes[..attributes.len().min(SMALL_ATTRIBUTE_COUNT)],
+        };
+        if compared.iter().any(is_it) {
+            return true;
+        }
+        if attributes.len() <= SMALL_ATTRIBUTE_COUNT {
+            return false;
+        }
+        let table = match table {
+            Some(table) => table,
+            None => match &mut self.attribute_names {
+                Some(table) => {
+                    table.reuse(index);
+                    table
+                }
+                none => none.insert(NameIndex::new(index)),
+            },
+        };
+        let name_at = |position: usize| {
+            attributes
+                .get(position)
+                .and_then(|attribute| raw.get(*attribute)?.name.as_ref())
+        };
+        if !table.whole && attributes.len() >= INDEX_ALL_AT {
+            for position in 0..SMALL_ATTRIBUTE_COUNT {
+                if let Some(held) = name_at(position) {
+                    table.record(held, position);
+                }
+            }
+            table.whole = true;
+        }
+        while table.covered < attributes.len() {
+            if let Some(held) = name_at(table.covered) {
+                table.record(held, table.covered);
+            }
+            table.covered += 1;
+        }
+        let hash = table.hasher.hash_one(name);
+        let taken = match table.first.get(&hash) {
+            None => false,
+            Some(&first) if attributes.get(first).is_some_and(is_it) => true,
+            // Another name has the same hash: look among all of them.
+            Some(_) => attributes.iter().any(is_it),
+        };
+        if !taken {
+            // The caller adds the attribute next, at the end: recorded now, it is not hashed
+            // again when the table catches up with it.
+            table.first.entry(hash).or_insert(attributes.len());
+            table.covered = attributes.len() + 1;
+        }
+        taken
     }
 
     /// Appends character data to the innermost open element.
@@ -1141,17 +1336,44 @@ impl TreeBuilder {
 ///
 /// The result is sorted by prefix, with the default namespace (if bound) first, which fixes an
 /// otherwise unspecified order for the resulting namespace nodes.
+///
+/// The last declaration of a prefix is the one that holds, and an empty namespace name removes
+/// the binding. An element with many declarations has them looked up by prefix in a hash map,
+/// so that the time this takes grows with the number of declarations and bindings rather than
+/// with their product.
 fn apply_declarations(
     in_scope: &[(Option<String>, String)],
     declarations: &[(Option<String>, String)],
 ) -> Vec<(Option<String>, String)> {
-    let mut scope = in_scope.to_vec();
-    for (prefix, namespace) in declarations {
-        scope.retain(|(existing, _)| existing != prefix);
-        if !namespace.is_empty() {
-            scope.push((prefix.clone(), namespace.clone()));
+    if declarations.len() <= SMALL_ATTRIBUTE_COUNT {
+        let mut scope = in_scope.to_vec();
+        for (prefix, namespace) in declarations {
+            scope.retain(|(existing, _)| existing != prefix);
+            if !namespace.is_empty() {
+                scope.push((prefix.clone(), namespace.clone()));
+            }
         }
+        scope.sort_by(|left, right| left.0.cmp(&right.0));
+        return scope;
     }
+    // Later declarations of a prefix replace earlier ones, as `insert` does.
+    let mut last: HashMap<&Option<String>, &String> = HashMap::with_capacity(declarations.len());
+    for (prefix, namespace) in declarations {
+        last.insert(prefix, namespace);
+    }
+    let mut scope: Vec<(Option<String>, String)> = in_scope
+        .iter()
+        .filter(|(prefix, _)| !last.contains_key(prefix))
+        .cloned()
+        .collect();
+    scope.extend(
+        last.into_iter()
+            .filter(|(_, namespace)| !namespace.is_empty())
+            .map(|(prefix, namespace)| (prefix.clone(), namespace.clone())),
+    );
+    // The declared prefixes are distinct from one another and from the inherited ones kept
+    // above, so sorting leaves no tie between a declaration and anything else, and the order in
+    // which the map yielded the declarations makes no difference.
     scope.sort_by(|left, right| left.0.cmp(&right.0));
     scope
 }
@@ -1376,5 +1598,223 @@ mod tests {
         );
         assert_eq!(child.namespaces()[0].base_uri(), None);
         Ok(())
+    }
+
+    /// The attribute names of `element`, as Clark names, in document order.
+    fn attribute_names_of(element: &crate::node::NodeRef) -> Vec<String> {
+        element
+            .attributes()
+            .iter()
+            .filter_map(|attribute| attribute.node_name())
+            .map(|name| name.to_string())
+            .collect()
+    }
+
+    /// The name of the `i`th attribute: in no namespace, or in one of two namespaces under one
+    /// of two prefixes, so that names differing only in their prefix meet in one element.
+    fn attribute_name(i: usize) -> ExpandedName {
+        match i % 3 {
+            0 => ExpandedName::new(None::<&str>, format!("a{i}")),
+            1 => ExpandedName::new(Some("urn:one"), format!("a{i}")).with_prefix("p"),
+            _ => ExpandedName::new(Some("urn:two"), format!("a{i}")).with_prefix("q"),
+        }
+    }
+
+    /// An attribute whose expanded name the element already has is refused, naming it, whether
+    /// the element has fewer attributes than are compared one by one or more, with the same
+    /// local name and namespace under another prefix counting as the same name; the refusal
+    /// leaves the element as it was, and it goes on taking other attributes.
+    #[test]
+    fn a_repeated_attribute_is_refused_however_many_the_element_has() -> Result<(), XdmError> {
+        for count in [
+            SMALL_ATTRIBUTE_COUNT - 1,
+            SMALL_ATTRIBUTE_COUNT,
+            SMALL_ATTRIBUTE_COUNT + 1,
+            SMALL_ATTRIBUTE_COUNT + 2,
+            3 * SMALL_ATTRIBUTE_COUNT,
+        ] {
+            let mut builder = TreeBuilder::new();
+            builder.start_element(ExpandedName::new(None::<&str>, "e"))?;
+            let mut expected = Vec::new();
+            for i in 0..count {
+                builder.attribute(attribute_name(i), "v")?;
+                expected.push(attribute_name(i).to_string());
+            }
+            for i in [0, 1, 2, count / 2, count - 1] {
+                let again = match attribute_name(i).namespace() {
+                    Some(namespace) => {
+                        ExpandedName::new(Some(namespace), format!("a{i}")).with_prefix("other")
+                    }
+                    None => attribute_name(i),
+                };
+                let refused = builder.attribute(again, "w").err();
+                assert_eq!(
+                    refused.map(|error| error.message().to_owned()),
+                    Some(format!(
+                        "the element already has an attribute named `{}`",
+                        attribute_name(i)
+                    )),
+                    "{count} attributes, the one at {i} repeated"
+                );
+            }
+            builder.attribute(ExpandedName::new(Some("urn:three"), "a0"), "v")?;
+            expected.push("{urn:three}a0".to_owned());
+            builder.end_element()?;
+            let tree = builder.build()?;
+            let element = tree.document_element().expect("a document element");
+            assert_eq!(attribute_names_of(&element), expected, "{count} attributes");
+        }
+        Ok(())
+    }
+
+    /// The element a table is for, how many of its attributes the table accounts for and holds,
+    /// and whether it holds the first ones too.
+    fn table_of(builder: &TreeBuilder) -> Option<(usize, usize, usize, bool)> {
+        let table = builder.attribute_names.as_ref()?;
+        Some((table.owner, table.covered, table.first.len(), table.whole))
+    }
+
+    /// An element compares the names of its first attributes one by one, keeps those after them
+    /// in a table that starts with the first attribute past them, and puts the first ones in it
+    /// too once it has many; the next element given that many takes the table over.
+    #[test]
+    fn many_attributes_are_looked_up_in_a_table_of_their_names() -> Result<(), XdmError> {
+        let mut builder = TreeBuilder::new();
+        builder.start_element(ExpandedName::new(None::<&str>, "parent"))?;
+        for i in 0..=SMALL_ATTRIBUTE_COUNT {
+            builder.attribute(attribute_name(i), "v")?;
+        }
+        assert!(builder.attribute_names.is_none());
+        builder.attribute(attribute_name(SMALL_ATTRIBUTE_COUNT + 1), "v")?;
+        // The table holds the attributes past the first ones: the one before the name looked up,
+        // and that name, which the element then took.
+        let parent = table_of(&builder);
+        assert!(
+            matches!(parent, Some((_, covered, 2, false)) if covered == SMALL_ATTRIBUTE_COUNT + 2),
+            "{parent:?}"
+        );
+        builder.start_element(ExpandedName::new(None::<&str>, "child"))?;
+        for i in 0..=INDEX_ALL_AT {
+            builder.attribute(attribute_name(i), "v")?;
+        }
+        let child = table_of(&builder);
+        assert!(
+            matches!((parent, child), (Some((first, ..)), Some((second, covered, held, true)))
+                if first != second && covered == INDEX_ALL_AT + 1 && held == INDEX_ALL_AT + 1),
+            "{parent:?} then {child:?}"
+        );
+        for i in [0, SMALL_ATTRIBUTE_COUNT, INDEX_ALL_AT] {
+            assert!(
+                builder.attribute(attribute_name(i), "again").is_err(),
+                "{i}"
+            );
+        }
+        Ok(())
+    }
+
+    /// Elements given many attributes one after another, a child after its parent and a sibling
+    /// after a sibling, each keep their own attributes: a name the previous element had is not
+    /// refused on the next one, a name the element itself has is, and an element that has a
+    /// child takes no more attributes.
+    #[test]
+    fn each_element_given_many_attributes_keeps_its_own() -> Result<(), XdmError> {
+        let many = 2 * SMALL_ATTRIBUTE_COUNT;
+        let mut builder = TreeBuilder::new();
+        builder.start_element(ExpandedName::new(None::<&str>, "parent"))?;
+        for i in 0..many {
+            builder.attribute(attribute_name(i), "v")?;
+        }
+        for child in ["first", "second"] {
+            builder.start_element(ExpandedName::new(None::<&str>, child))?;
+            for i in 0..many {
+                builder.attribute(attribute_name(i), child)?;
+            }
+            assert!(
+                builder
+                    .attribute(attribute_name(many - 1), "again")
+                    .is_err()
+            );
+            builder.end_element()?;
+        }
+        assert!(
+            builder
+                .attribute(ExpandedName::new(None::<&str>, "late"), "v")
+                .is_err(),
+            "the parent has children"
+        );
+        builder.end_element()?;
+        let tree = builder.build()?;
+        let parent = tree.document_element().expect("a document element");
+        let expected: Vec<String> = (0..many).map(|i| attribute_name(i).to_string()).collect();
+        assert_eq!(attribute_names_of(&parent), expected);
+        for child in parent.children() {
+            assert_eq!(attribute_names_of(&child), expected);
+        }
+        Ok(())
+    }
+
+    /// Applies `declarations` to `in_scope` by going through the bindings for each declaration,
+    /// which is what [`apply_declarations`] must agree with.
+    fn applied_one_by_one(
+        in_scope: &[(Option<String>, String)],
+        declarations: &[(Option<String>, String)],
+    ) -> Vec<(Option<String>, String)> {
+        let mut scope = in_scope.to_vec();
+        for (prefix, namespace) in declarations {
+            scope.retain(|(existing, _)| existing != prefix);
+            if !namespace.is_empty() {
+                scope.push((prefix.clone(), namespace.clone()));
+            }
+        }
+        scope.sort_by(|left, right| left.0.cmp(&right.0));
+        scope
+    }
+
+    /// The bindings an element's namespace declarations leave in scope are the same whether the
+    /// declarations are few enough to be applied one by one or are looked up by prefix: with
+    /// prefixes declared twice, the default namespace declared and undeclared, prefixes
+    /// undeclared, and inherited bindings kept, replaced and removed.
+    #[test]
+    fn namespace_declarations_apply_alike_however_many_there_are() {
+        let mut state: u64 = 5;
+        let mut below = |bound: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            usize::try_from(state >> 33).unwrap_or_default() % bound
+        };
+        for round in 0..200 {
+            let inherited_count = below(3 * SMALL_ATTRIBUTE_COUNT);
+            let mut in_scope: Vec<(Option<String>, String)> = (0..inherited_count)
+                .map(|i| (Some(format!("p{}", 2 * i)), format!("urn:inherited:{i}")))
+                .collect();
+            if below(2) == 0 {
+                in_scope.push((None, "urn:inherited:default".to_owned()));
+            }
+            in_scope.sort_by(|left, right| left.0.cmp(&right.0));
+            let count = match round % 5 {
+                0 => SMALL_ATTRIBUTE_COUNT,
+                1 => SMALL_ATTRIBUTE_COUNT + 1,
+                _ => below(4 * SMALL_ATTRIBUTE_COUNT),
+            };
+            let declarations: Vec<(Option<String>, String)> = (0..count)
+                .map(|_| {
+                    let prefix = match below(10) {
+                        0 => None,
+                        _ => Some(format!("p{}", below(4 * SMALL_ATTRIBUTE_COUNT))),
+                    };
+                    let namespace = match below(5) {
+                        0 => String::new(),
+                        _ => format!("urn:declared:{}", below(1000)),
+                    };
+                    (prefix, namespace)
+                })
+                .collect();
+            assert_eq!(
+                apply_declarations(&in_scope, &declarations),
+                applied_one_by_one(&in_scope, &declarations),
+                "round {round}: {count} declarations over {inherited_count} bindings"
+            );
+        }
     }
 }

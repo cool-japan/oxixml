@@ -45,7 +45,7 @@ pub(crate) fn check_grammar(element: &Element) -> Result<(), SchemaError> {
             "expected a grammar element, found `{}`",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
     check(element, Category::Pattern)
 }
@@ -62,7 +62,7 @@ fn check(element: &Element, category: Category) -> Result<(), SchemaError> {
             "the `{}` element must not have string children",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
 
     match category {
@@ -109,7 +109,7 @@ fn check_pattern_element(element: &Element) -> Result<(), SchemaError> {
                 return Err(grammar(format!(
                     "the type attribute of a value element must be an NCName, found `{value}`"
                 ))
-                .at(element.position));
+                .at_element(element));
             }
             require_children(element, children.len(), 0, Some(0))
         }
@@ -131,7 +131,7 @@ fn check_pattern_element(element: &Element) -> Result<(), SchemaError> {
         }
         other => Err(
             grammar(format!("`{other}` is not {}", Category::Pattern.describe()))
-                .at(element.position),
+                .at_element(element),
         ),
     }
 }
@@ -151,7 +151,7 @@ fn check_named_or_name_class(
                     "the name attribute of an {} element must be a QName, found `{name}`",
                     element.name
                 ))
-                .at(element.position));
+                .at_element(element));
             }
             children
         }
@@ -161,7 +161,7 @@ fn check_named_or_name_class(
                     "an {} element without a name attribute must start with a name class",
                     element.name
                 ))
-                .at(element.position));
+                .at_element(element));
             };
             check(first, Category::NameClass)?;
             rest
@@ -183,7 +183,7 @@ fn check_data_children(_element: &Element, children: &[&Element]) -> Result<(), 
                 require_ncname_attribute(child, "name")?;
                 if child.child_elements().next().is_some() {
                     return Err(
-                        grammar("a param element must not have child elements").at(child.position)
+                        grammar("a param element must not have child elements").at_element(child)
                     );
                 }
                 check_common_attributes(child)?;
@@ -191,7 +191,7 @@ fn check_data_children(_element: &Element, children: &[&Element]) -> Result<(), 
             "param" => {
                 return Err(
                     grammar("a param element must come before the except element")
-                        .at(child.position),
+                        .at_element(child),
                 );
             }
             "except" if !seen_except => {
@@ -208,7 +208,7 @@ fn check_data_children(_element: &Element, children: &[&Element]) -> Result<(), 
                 return Err(grammar(format!(
                     "a data element may only contain param and except elements, found `{other}`"
                 ))
-                .at(child.position));
+                .at_element(child));
             }
         }
     }
@@ -226,7 +226,7 @@ fn check_name_class_element(element: &Element) -> Result<(), SchemaError> {
                 return Err(grammar(format!(
                     "the content of a name element must be a QName, found `{text}`"
                 ))
-                .at(element.position));
+                .at_element(element));
             }
             Ok(())
         }
@@ -239,7 +239,7 @@ fn check_name_class_element(element: &Element) -> Result<(), SchemaError> {
                         "an {} element may only contain an except element, found `{}`",
                         element.name, except.name
                     ))
-                    .at(except.position));
+                    .at_element(except));
                 }
                 allow_attributes(except, &[])?;
                 check_common_attributes(except)?;
@@ -262,7 +262,7 @@ fn check_name_class_element(element: &Element) -> Result<(), SchemaError> {
             "`{other}` is not {}",
             Category::NameClass.describe()
         ))
-        .at(element.position)),
+        .at_element(element)),
     }
 }
 
@@ -303,7 +303,7 @@ fn check_grammar_content(element: &Element, include: bool) -> Result<(), SchemaE
                 .try_for_each(|child| check(child, Category::IncludeContent))
         }
         other => {
-            Err(grammar(format!("`{other}` is not {}", nested.describe())).at(element.position))
+            Err(grammar(format!("`{other}` is not {}", nested.describe())).at_element(element))
         }
     }
 }
@@ -314,7 +314,7 @@ fn check_combine(element: &Element) -> Result<(), SchemaError> {
         Some(other) => Err(grammar(format!(
             "the combine attribute must be `choice` or `interleave`, found `{other}`"
         ))
-        .at(element.position)),
+        .at_element(element)),
     }
 }
 
@@ -328,7 +328,7 @@ fn check_common_attributes(element: &Element) -> Result<(), SchemaError> {
                 "an attribute in the RELAX NG namespace is not allowed (`{}` on `{}`)",
                 attribute.local, element.name
             ))
-            .at(element.position));
+            .at_element(element));
         }
     }
     if let Some(value) = element.attribute("datatypeLibrary") {
@@ -346,19 +346,19 @@ fn check_datatype_library(element: &Element, value: &str) -> Result<(), SchemaEr
         return Err(grammar(format!(
             "the datatypeLibrary attribute must be a URI reference, found `{value}`"
         ))
-        .at(element.position));
+        .at_element(element));
     };
     if info.has_fragment {
         return Err(grammar(format!(
             "the datatypeLibrary attribute must not have a fragment identifier, found `{value}`"
         ))
-        .at(element.position));
+        .at_element(element));
     }
     if !info.absolute {
         return Err(grammar(format!(
             "the datatypeLibrary attribute must not be relative, found `{value}`"
         ))
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }
@@ -377,7 +377,7 @@ fn allow_attributes(element: &Element, allowed: &[&str]) -> Result<(), SchemaErr
             "the `{}` element must not have a `{}` attribute",
             element.name, attribute.local
         ))
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }
@@ -388,14 +388,14 @@ fn require_ncname_attribute(element: &Element, name: &str) -> Result<(), SchemaE
             "the `{}` element requires a `{name}` attribute",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     };
     if !is_ncname(value) {
         return Err(grammar(format!(
             "the {name} attribute of a `{}` element must be an NCName, found `{value}`",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }
@@ -406,14 +406,14 @@ fn require_uri_attribute(element: &Element, name: &str) -> Result<(), SchemaErro
             "the `{}` element requires a `{name}` attribute",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     };
     if parse_uri_reference(&xlink_escape(value)).is_none() {
         return Err(grammar(format!(
             "the {name} attribute of a `{}` element must be a URI reference, found `{value}`",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }
@@ -429,7 +429,7 @@ fn require_children(
             "the `{}` element requires at least {min} child element(s), found {count}",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
     if let Some(max) = max
         && count > max
@@ -438,7 +438,7 @@ fn require_children(
             "the `{}` element allows at most {max} child element(s), found {count}",
             element.name
         ))
-        .at(element.position));
+        .at_element(element));
     }
     Ok(())
 }

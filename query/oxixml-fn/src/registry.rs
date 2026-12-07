@@ -49,14 +49,23 @@ use oxixml_infoset::{
     XdmArray, XdmMap,
 };
 use std::collections::HashMap;
+use std::sync::{Arc, OnceLock};
+
+mod copies;
 
 /// The namespace name of the `fn:` functions.
 pub const FN_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions";
 
 /// A catalogue of built-in functions, keyed on expanded name and arity.
+///
+/// Cloning a registry is cheap: the entries are shared, and copied only when a clone is changed.
+/// A host that compiles many modules hands every one of them a clone of the same catalogue, so a
+/// clone that copied the two hundred or so built-ins each time would make compiling `n` modules
+/// cost `n` times the catalogue's size. [`Self::entries_copied_on_this_thread`] counts the
+/// copies that changes make.
 #[derive(Debug, Clone, Default)]
 pub struct FunctionRegistry {
-    entries: HashMap<(ExpandedName, usize), FunctionItem>,
+    entries: Arc<HashMap<(ExpandedName, usize), FunctionItem>>,
 }
 
 impl FunctionRegistry {
@@ -99,7 +108,21 @@ impl FunctionRegistry {
             }
             None => FunctionItem::new(name.clone(), arity, implementation),
         };
-        self.entries.insert((name, arity), function);
+        if Arc::get_mut(&mut self.entries).is_none() {
+            copies::record(self.entries.len());
+        }
+        Arc::make_mut(&mut self.entries).insert((name, arity), function);
+    }
+
+    /// The number of entries that registries have copied on the current thread so far, because
+    /// a registry sharing its entries with a clone was changed.
+    ///
+    /// A measure of copy-on-write work, for a host's tests to bound: a host that hands every
+    /// module it compiles a clone of one catalogue should copy entries in proportion to what it
+    /// adds, not once per module.
+    #[must_use]
+    pub fn entries_copied_on_this_thread() -> u64 {
+        copies::total()
     }
 
     /// [`fn:function-lookup`](https://www.w3.org/TR/xpath-functions-31/#func-function-lookup).
@@ -350,8 +373,19 @@ fn as_nodes(nodes: Vec<NodeRef>) -> Sequence {
 }
 
 /// The catalogue of every value-level built-in this crate implements.
+///
+/// The catalogue is built once per process and every call returns a clone of it, which shares
+/// its entries (see [`FunctionRegistry`]): a host builds a static context for every module or
+/// stylesheet it compiles, and registering two hundred or so functions each time made compiling
+/// a library of many small modules cost far more than the modules themselves.
 #[must_use]
 pub fn builtins() -> FunctionRegistry {
+    static CATALOGUE: OnceLock<FunctionRegistry> = OnceLock::new();
+    CATALOGUE.get_or_init(build_builtins).clone()
+}
+
+/// Registers every built-in into a new catalogue.
+fn build_builtins() -> FunctionRegistry {
     let mut registry = FunctionRegistry::new();
     register_accessors(&mut registry);
     register_numeric(&mut registry);

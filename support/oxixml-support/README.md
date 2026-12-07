@@ -29,12 +29,14 @@ let digest = sha256(b"abc");
 assert_eq!(digest[0], 0xba);
 assert_eq!(digest[1], 0x78);
 
-// Track line and column through mixed line endings.
+// Track line and column through mixed line endings. Line and column are 0-based in
+// storage; only `Display` renders the human-facing 1-based numbering.
 let mut tracker = LineColTracker::new();
 tracker.advance(b"first\r\nsecond");
 let position = tracker.position();
-assert_eq!(position.line, 2);
-assert_eq!(position.column, 7);
+assert_eq!(position.line, 1);
+assert_eq!(position.column, 6);
+assert_eq!(position.to_string(), "line 2, column 7");
 ```
 
 ## What it replaces

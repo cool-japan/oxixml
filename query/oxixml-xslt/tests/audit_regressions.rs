@@ -11,7 +11,8 @@
 //!   recognize the `Q{uri}local` spelling, and `$err:code` lost its prefix;
 //! * `element-available()` denied `xsl:try`, `xsl:catch` and `xsl:assert`;
 //! * `xsl:global-context-item` was parsed and then discarded;
-//! * the import-precedence consistency checks were quadratic in the declaration count;
+//! * the import-precedence consistency checks were quadratic in the declaration count (guarded
+//!   inside the crate, where the entries they examine are counted rather than timed);
 //! * an `as` attribute that was not a sequence type at all was silently left unchecked.
 
 use oxixml_infoset::Tree;
@@ -174,10 +175,11 @@ fn without_case_order_the_code_point_collation_is_unchanged() {
 
 // --- dynamic errors inside a pattern ------------------------------------------------------------
 
-/// XSLT 3.0 §5.5.3 lets a processor treat a dynamic error raised while matching a pattern as a
-/// non-match. Now that the XPath layer raises `FORG0001` for a non-numeric `xs:untypedAtomic`
-/// operand of a numeric comparison — instead of silently substituting `NaN` — the pattern
-/// `*[.=117]` would otherwise abort a transformation over any document holding non-numeric text.
+/// [XSLT 3.0 §5.5.4](https://www.w3.org/TR/xslt-30/#pattern-errors) makes a dynamic error raised
+/// while matching a pattern a non-match. Now that the XPath layer raises `FORG0001` for a
+/// non-numeric `xs:untypedAtomic` operand of a numeric comparison — instead of silently
+/// substituting `NaN` — the pattern `*[.=117]` would otherwise abort a transformation over any
+/// document holding non-numeric text.
 #[test]
 fn a_value_error_in_a_pattern_is_a_non_match() {
     check(
@@ -189,7 +191,8 @@ fn a_value_error_in_a_pattern_is_a_non_match() {
     );
 }
 
-/// An `XT…` error keeps its meaning: a circular `xsl:key` is still `XTDE0640`, not a non-match.
+/// A circularity is the exception §5.5.4 makes: a circular `xsl:key` is still `XTDE0640`, not a
+/// non-match.
 #[test]
 fn a_stylesheet_error_in_a_pattern_is_still_reported() {
     let body = r#"<xsl:key name="k" match="a[key('k','x')]" use="@id"/>
@@ -569,38 +572,6 @@ fn two_global_context_item_declarations_in_one_module_are_a_static_error() {
     assert_eq!(error.code(), Some("XTSE3087"), "{error}");
 }
 
-// --- the import-precedence consistency checks --------------------------------------------------
-
-/// The checks that ask whether the declarations winning on import precedence agree used to
-/// rescan the whole list once per declaration, which made compiling a machine-generated
-/// stylesheet quadratic in the number of declarations: four thousand agreeing `xsl:output`
-/// attributes took half a minute. They now cost one pass.
-#[test]
-fn many_agreeing_declarations_compile_in_linear_time() {
-    const COUNT: usize = 4_000;
-    let mut body = String::new();
-    for _ in 0..COUNT {
-        body.push_str(r#"<xsl:output method="xml" indent="yes"/>"#);
-        body.push_str(r#"<xsl:decimal-format name="d" decimal-separator="."/>"#);
-    }
-    body.push_str(r#"<xsl:template match="/"><out/></xsl:template>"#);
-    let started = std::time::Instant::now();
-    let compiled = Stylesheet::compile_str(&stylesheet(&body)).expect("the stylesheet compiles");
-    let elapsed = started.elapsed();
-    let tree = oxixml_infoset::Tree::parse_str("<r/>").expect("the source parses");
-    assert_eq!(
-        compiled
-            .transform_to_string(&tree.root())
-            .expect("the transformation runs")
-            .trim_end(),
-        "<out/>"
-    );
-    assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "compiling {COUNT} declarations took {elapsed:?}"
-    );
-}
-
 // --- the `as` attribute ------------------------------------------------------------------------
 
 #[test]
@@ -616,46 +587,6 @@ fn an_as_attribute_that_is_not_a_sequence_type_is_a_static_error() {
             Stylesheet::compile_str(&xsl).expect_err("`{text}` does not hold a sequence type");
         assert_eq!(error.phase(), oxixml_xslt::ErrorPhase::Static, "{error}");
     }
-}
-
-/// The same shape recurs in the checks that ask whether a *name* is declared twice at the
-/// winning import precedence, and in the one for `xsl:mode`: both used to rescan everything
-/// declared so far once per declaration.
-#[test]
-fn many_distinct_declarations_compile_in_linear_time() {
-    const COUNT: usize = 8_000;
-    let mut body = String::new();
-    for index in 0..COUNT {
-        body.push_str(&format!(
-            r#"<xsl:template name="t{index}"><out/></xsl:template>"#
-        ));
-    }
-    body.push_str(r#"<xsl:template match="/"><out/></xsl:template>"#);
-    let started = std::time::Instant::now();
-    Stylesheet::compile_str(&stylesheet(&body)).expect("the stylesheet compiles");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "compiling {COUNT} declarations took {elapsed:?}"
-    );
-}
-
-/// The `xsl:mode` check has the same shape.
-#[test]
-fn many_modes_compile_in_linear_time() {
-    const COUNT: usize = 4_000;
-    let mut body = String::new();
-    for index in 0..COUNT {
-        body.push_str(&format!(r#"<xsl:mode name="m{index}"/>"#));
-    }
-    body.push_str(r##"<xsl:template match="/" mode="#all"><out/></xsl:template>"##);
-    let started = std::time::Instant::now();
-    Stylesheet::compile_str(&stylesheet(&body)).expect("the stylesheet compiles");
-    let elapsed = started.elapsed();
-    assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "compiling {COUNT} modes took {elapsed:?}"
-    );
 }
 
 /// `use-character-maps` builds a graph of names, and checking it for cycles used to recurse once

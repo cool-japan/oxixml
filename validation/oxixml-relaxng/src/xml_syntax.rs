@@ -68,8 +68,15 @@ pub(crate) fn parse_str(text: &str, base: Option<&str>) -> Result<Element, Schem
         .with_cdata_as_text(true)
         .with_well_formedness_checks(true)
         .with_source_positions(true);
-    let document = oxixml_dom::build::parse_str_with(text, &options)
-        .map_err(|error| syntax(format!("the schema is not well-formed XML: {error}")))?;
+    let document = oxixml_dom::build::parse_str_with(text, &options).map_err(|error| {
+        // The position goes into the error's own slot, so the message is the
+        // parser's without the position it would add.
+        syntax(format!(
+            "the schema is not well-formed XML: {}",
+            error.without_position()
+        ))
+        .at(Position::of_build_error(&error))
+    })?;
     parse_document(&document, base)
 }
 

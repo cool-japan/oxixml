@@ -54,9 +54,33 @@ assert_eq!(String::from_utf8(stdout).expect("utf8 output"), "<a>\n  <b/>\n</a>\n
 | `sparql` | Parse a SPARQL query and print its algebra (SSE) | `oxixml-sparql-syntax` |
 | `svg` | SVG-aware lint, statistics, and pretty/minified re-serialization | `oxixml-svg` |
 
-Exit codes: `0` success, `1` the command line itself was invalid, `2` the input/schema/
-stylesheet could not be read or processed, `3` the check completed and found the input invalid
-or not well-formed. Run `oxixml <subcommand> --help` for a subcommand's full reference.
+## Cargo features
+
+| Feature | Default | What it enables |
+|---|---|---|
+| `rdf-12` | off | RDF 1.2 triple terms (`<<( s p o )>>`) and directional language-tagged strings (`"text"@en--ltr`) in `convert`, `canon` and `hdt`: both terms in the Turtle family and N-Quads and, for the latter, `@direction` in JSON-LD (`convert`); canonicalization of datasets holding them (`canon`); both terms in `hdt build` and `hdt dump`; `its:dir` and triple terms in SPARQL results (`convert --results`). RDF/XML and TriX have no syntax for either term, nor JSON-LD for a triple term, so converting one to them fails with `cannot convert to <format>`. It does not change `sparql --parse`, which reads SPARQL 1.1. |
+
+Without `rdf-12`, the Turtle-family and SPARQL results parsers reject both terms as syntax errors.
+
+```sh
+cargo install oxixml-cli --features rdf-12
+```
+
+Exit codes: `0` success, `1` the command line itself was invalid, `2` the input, schema or
+stylesheet could not be read or processed, `3` the check completed and found a problem: `lint`
+found the input not well-formed, `validate` found it not valid, `svg` found an error-severity
+problem. Run `oxixml <subcommand> --help` for a subcommand's full reference.
+
+For input that is not well-formed, the subcommands exit with:
+
+| Subcommand | Exit code | Notes |
+|---|---|---|
+| `lint` | `3` | The problem is printed to stdout as `<path>:<line>:<col>: error: …`. |
+| `validate` | `2` | With every schema kind, for the instance as for an XML schema (and for a DTD that cannot be read); `3` is reserved for a well-formed instance that is not valid. |
+| `fmt`, `canon`, `query`, `transform` | `2` | Also for a stylesheet (`transform`) that is not well-formed. |
+| `svg` | `2` | In every mode; `3` is reserved for an error-severity lint finding. |
+| `convert`, `hdt build` | `2` | For RDF/XML and TriX input. The SPARQL XML results reader of `convert --results` checks only what it reads: a repeated attribute on `<head>` or `<boolean>`, an element with an undeclared prefix (read by its local name), and a mismatched end tag after a boolean result are converted with exit `0`. |
+| `sparql`, `hdt dump`, `hdt stats` | — | They read no XML. |
 
 ## What it replaces
 

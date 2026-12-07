@@ -34,7 +34,9 @@ pub(crate) fn for_each_blank_node_in_term(term: &Term, visit: &mut impl FnMut(&s
         // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature,
         // which any other crate of the build may switch on through Cargo feature unification even
         // when this crate's `rdf-12` feature is off. Without this arm the match would then stop
-        // being exhaustive and the crate would fail to compile.
+        // being exhaustive and the crate would fail to compile. Canonicalization refuses a dataset
+        // holding a triple term in that build before this is ever called (see
+        // `CanonicalizationError::UnsupportedTripleTerm`).
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"

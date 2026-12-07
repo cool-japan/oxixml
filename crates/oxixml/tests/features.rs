@@ -481,6 +481,28 @@ fn rdf_12_forwards_to_model() {
     );
 }
 
+#[cfg(all(feature = "rdf-12", feature = "jsonld"))]
+#[test]
+fn rdf_12_forwards_to_jsonld() {
+    // A directional language-tagged string is written with `@direction` only when
+    // `oxixml-jsonld/rdf-12` is on; without it the serializer refuses the literal.
+    let quad = oxixml::model::Quad::new(
+        oxixml::model::NamedNode::new("http://example.com/s").expect("valid IRI"),
+        oxixml::model::NamedNode::new("http://example.com/p").expect("valid IRI"),
+        oxixml::model::Literal::new_directional_language_tagged_literal(
+            "hello",
+            "en",
+            oxixml::model::BaseDirection::Rtl,
+        )
+        .expect("valid language tag"),
+        oxixml::model::GraphName::DefaultGraph,
+    );
+    let mut serializer = oxixml::jsonld::JsonLdSerializer::new().for_writer(Vec::new());
+    serializer.serialize_quad(&quad).expect("buffered");
+    let document = String::from_utf8(serializer.finish().expect("serializable")).expect("UTF-8");
+    assert!(document.contains(r#""@direction":"rtl""#), "{document}");
+}
+
 #[cfg(all(feature = "rdfc-10", feature = "rdf"))]
 #[test]
 fn rdfc_10_forwards_to_model() {

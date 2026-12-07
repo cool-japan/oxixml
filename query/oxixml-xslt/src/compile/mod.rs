@@ -1,13 +1,18 @@
 //! Compiling a stylesheet module tree into the executable form the engine runs.
 
+#[cfg(test)]
+mod cost_tests;
 pub(crate) mod decl;
 mod env;
+mod examined;
+pub(crate) mod exclusion;
 mod instr;
 mod ir;
 mod statics;
 
 pub(crate) use env::{Avt, AvtPart};
 pub use env::{StaticEnv, XsltVersion};
+pub(crate) use examined::Examined;
 pub(crate) use ir::*;
 
 use crate::error::{XsltError, XsltResult};
@@ -57,64 +62,217 @@ struct Expansion {
     /// numbered from here on, until this frame finishes, is a descendant of it in the import
     /// tree, so this is its import subtree's floor.
     floor: usize,
+    /// The module element.
+    module: NodeRef,
+    /// The elements of the module that carry `[xsl:]use-when`, still to be decided.
+    conditions: exclusion::Conditions,
+    /// Whether the module is validated again once it is expanded: validating it beforehand
+    /// failed, and the error may concern an element that turns out to be excluded.
+    revalidate: bool,
+    /// How many elements of the module (not of the modules it refers to) were excluded.
+    excluded: usize,
+}
+
+/// What validating a module before it is expanded found.
+struct Survey {
+    /// Every element of the module that carries `[xsl:]use-when`, in document order.
+    conditional: Vec<NodeRef>,
+    /// Whether the validation failed, which is decided again after the expansion.
+    failed: bool,
+}
+
+impl Survey {
+    /// Validates `module` as written, noting which of its elements carry `[xsl:]use-when`.
+    ///
+    /// [XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation) applies the rules that make a
+    /// stylesheet valid "to the stylesheet content after preprocessing", and which
+    /// elements preprocessing excludes is only known as the module is expanded, in stylesheet
+    /// tree order. A module none of whose elements carries `[xsl:]use-when` has nothing excluded,
+    /// so its validation is final here; a failure in any other module is decided again once the
+    /// module is expanded, with the excluded elements left out.
+    ///
+    /// # Errors
+    ///
+    /// The validation error of a module that has no element carrying `[xsl:]use-when`.
+    fn of(module: &NodeRef) -> XsltResult<Self> {
+        let mut conditional = Vec::new();
+        match crate::validate::validate_module(module, &mut conditional) {
+            Ok(()) => Ok(Self {
+                conditional,
+                failed: false,
+            }),
+            Err(error) => {
+                let conditional = exclusion::conditional_elements(module);
+                if conditional.is_empty() {
+                    return Err(error);
+                }
+                Ok(Self {
+                    conditional,
+                    failed: true,
+                })
+            }
+        }
+    }
 }
 
 impl Expansion {
-    /// Starts expanding `element`.
+    /// Starts expanding `element`, the module element of a module `survey` was taken of.
     ///
     /// # Errors
     ///
     /// Whatever the module element's own attributes raise — `XTSE0125` for an unrecognized
-    /// `default-collation`, say.
+    /// `default-collation`, say — and whatever its `use-when` raises.
     fn begin(
         element: &NodeRef,
         env: &StaticEnv,
+        survey: Survey,
         loaded: Option<String>,
         fold: Fold,
         group: usize,
         floor: usize,
     ) -> XsltResult<Self> {
-        if !is_stylesheet_element(element) {
-            // A simplified stylesheet: the whole literal result element is one template, and it
-            // has no module structure to walk into.
-            return Ok(Self {
-                children: Vec::new().into_iter(),
-                env: env.clone(),
-                declarations: vec![(element.clone(), env.clone())],
-                loaded,
-                fold,
-                group,
-                floor,
-            });
-        }
-        // The module element carries the defaults its declarations are read under —
-        // `default-collation`, `xpath-default-namespace`, `expand-text`, `default-mode`,
-        // `version`. An imported or included module starts from a fresh environment, so
-        // without this its `xsl:stylesheet` attributes would reach nothing
-        // ([XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#stylesheet-element)); the suite's
-        // collations-0127 imports a module that sets `default-collation` on exactly this
-        // element.
-        let module_env = element_env(element, env)?;
-        // XSLT 3.0 §3.14.1: "If the xsl:stylesheet or xsl:transform element itself is effectively
-        // excluded, the effect is to exclude all the children of the xsl:stylesheet or
-        // xsl:transform element, but not the xsl:stylesheet or xsl:transform element or its
-        // attributes" — so the module still contributes its defaults, and declares nothing.
-        // `use-when-0116` includes a module whose element says `use-when="false()"`.
-        let children = if instr::use_when_holds(element, &module_env)? {
-            element.children()
-        } else {
-            Vec::new()
-        };
-        Ok(Self {
-            children: children.into_iter(),
-            env: module_env,
+        let mut conditions = exclusion::Conditions::new(survey.conditional);
+        let (conditional, within) = conditions.take(element);
+        let mut frame = Self {
+            children: Vec::new().into_iter(),
+            env: env.clone(),
             declarations: Vec::new(),
             loaded,
             fold,
             group,
             floor,
-        })
+            module: element.clone(),
+            conditions,
+            revalidate: survey.failed,
+            excluded: 0,
+        };
+        if !is_stylesheet_element(element) {
+            // A simplified stylesheet: the whole literal result element is one template, and it
+            // has no module structure to walk into. Its `xsl:use-when` decides whether there is
+            // a template at all.
+            let scope = scope_env(element, env)?;
+            if conditional && !exclusion::use_when_holds(element, &scope)? {
+                exclusion::exclude(element);
+                frame.excluded += 1;
+                return Ok(frame);
+            }
+            frame.excluded += exclusion::decide_within(element, &scope, &within)?;
+            frame.declarations.push((element.clone(), env.clone()));
+            return Ok(frame);
+        }
+        // The module element carries the defaults its declarations are read under —
+        // `default-collation`, `xpath-default-namespace`, `expand-text`, `default-mode`,
+        // `version`. An imported or included module starts from a fresh environment, so
+        // without this its `xsl:stylesheet` attributes would reach nothing
+        // ([XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#stylesheet-element)); the suite's
+        // collations-0127 imports a module that sets `default-collation` on exactly this
+        // element.
+        frame.env = element_env(element, env)?;
+        // XSLT 3.0 §3.13.1: "If the xsl:stylesheet or xsl:transform element itself is effectively
+        // excluded, the effect is to exclude all the children of the xsl:stylesheet or
+        // xsl:transform element, but not the xsl:stylesheet or xsl:transform element or its
+        // attributes" — so the module still contributes its defaults, and declares nothing.
+        // `use-when-0116` includes a module whose element says `use-when="false()"`.
+        if conditional && !exclusion::use_when_holds(element, &frame.env)? {
+            // Every child goes, a stray text node as much as a declaration: what is left of the
+            // module is its element and the element's attributes.
+            for child in element.children() {
+                exclusion::exclude(&child);
+                frame.excluded += 1;
+            }
+            return Ok(frame);
+        }
+        // The elements below the module element are decided as their top-level ancestors are
+        // reached, so `within` — every one of them — is handed out again from there.
+        frame.conditions = exclusion::Conditions::new(within);
+        frame.children = element.children().into_iter();
+        Ok(frame)
     }
+
+    /// Decides, as far as it can, every `[xsl:]use-when` of the module that the expansion has not
+    /// reached yet, without reading anything else: an expression that cannot be evaluated now,
+    /// because what it needs was never bound, leaves its element in.
+    fn decide_rest(&mut self) {
+        for child in self.children.by_ref() {
+            if child.node_kind() != NodeKind::Element {
+                continue;
+            }
+            let (conditional, within) = self.conditions.take(&child);
+            let Ok(scope) = scope_env(&child, &self.env) else {
+                continue;
+            };
+            let local = xslt_local_name(&child);
+            let xslt = local.is_some() || is_xslt(&child);
+            if is_ignored(&scope, xslt, local) {
+                continue;
+            }
+            if conditional && matches!(exclusion::use_when_holds(&child, &scope), Ok(false)) {
+                exclusion::exclude(&child);
+                self.excluded += 1;
+                continue;
+            }
+            if xslt {
+                self.excluded += exclusion::decide_leniently(&child, &scope, &within);
+            }
+        }
+    }
+
+    /// Finishes expanding the module: records what it declares that the transformation needs,
+    /// and decides the validity of the module as preprocessing left it.
+    ///
+    /// # Errors
+    ///
+    /// The validation error, when the module has one once its excluded elements are left out.
+    fn finish(&self, compiler: &mut Compiler) -> XsltResult<()> {
+        compiler.record_module(&self.module);
+        // A module that validated as written can still be invalid without what was excluded
+        // from it — an `xsl:choose` whose every `xsl:when` was — so one with an exclusion is
+        // validated again as well.
+        if (self.revalidate || self.excluded > 0) && !exclusion::is_excluded(&self.module) {
+            crate::validate::validate_module(&self.module, &mut Vec::new())?;
+        }
+        Ok(())
+    }
+}
+
+/// Whether the top-level element `element` is one [XSLT 3.0 §3.10](https://www.w3.org/TR/xslt-30/#forwards)
+/// ignores whole, `use-when` included: an element in the XSLT namespace that is not a declaration
+/// this processor recognizes, read with a later version in effect. `forwards-008` writes
+/// `<xsl:new-declaration use-when="fn:new-function()"/>`, whose expression belongs to that later
+/// version and names a function that does not exist here.
+fn is_ignored(scope: &StaticEnv, xslt: bool, local: Option<&str>) -> bool {
+    scope.forwards_compatible() && xslt && !local.is_some_and(crate::content::is_declaration)
+}
+
+/// `error`, raised while `module` was being begun, unless validating `module` fails — as it did
+/// before the module was begun when `failed` says so: what is wrong with a module as written is
+/// reported ahead of what reading it raises.
+fn validation_first(module: &NodeRef, failed: bool, error: XsltError) -> XsltError {
+    if failed && let Err(validation) = crate::validate::validate_module(module, &mut Vec::new()) {
+        return validation;
+    }
+    error
+}
+
+/// The error to report when expanding the modules on `stack` raised `error`.
+///
+/// Validation reads a module before its expansion does, so a validation error comes first, and
+/// the module lowest on the stack — the one whose expansion led to the others — first of all. A
+/// module validated beforehand has no such error left; one whose validation failed and was
+/// deferred until its exclusions were known has its remaining `[xsl:]use-when` attributes
+/// decided as far as they can be, then is validated as preprocessing leaves it. When nothing in
+/// it is excluded, that is the error the module as written has.
+fn settle(stack: &mut [Expansion], error: XsltError) -> XsltError {
+    for frame in stack.iter_mut() {
+        if !frame.revalidate {
+            continue;
+        }
+        frame.decide_rest();
+        if let Err(validation) = crate::validate::validate_module(&frame.module, &mut Vec::new()) {
+            return validation;
+        }
+    }
+    error
 }
 
 /// The highest import precedence each key was declared at.
@@ -160,17 +318,17 @@ pub(crate) struct Compiler {
     pub(crate) referenced_modes: Vec<ModeKey>,
     /// `(mode, import precedence)` for every `xsl:mode` declaration, so that two at the same
     /// precedence can be reported as `XTSE0545`.
-    pub(crate) mode_declarations: Vec<(ModeKey, usize)>,
+    pub(crate) mode_declarations: Examined<(ModeKey, usize)>,
     /// `(error code, kind, key, import precedence)` for every declaration whose name must be
     /// unique at the highest import precedence that declares it.
-    pub(crate) declarations: Vec<(&'static str, &'static str, String, usize)>,
+    pub(crate) declarations: Examined<(&'static str, &'static str, String, usize)>,
     /// Every `use-attribute-sets` reference, checked once all the sets are known.
     pub(crate) attribute_set_references: Vec<ExpandedName>,
     /// `(format, attribute, value, import precedence)` for every attribute written on an
     /// `xsl:decimal-format`, so that a conflict at the winning precedence can be reported.
-    pub(crate) decimal_format_attributes: Vec<(Option<ExpandedName>, String, String, usize)>,
+    pub(crate) decimal_format_attributes: Examined<(Option<ExpandedName>, String, String, usize)>,
     /// The same, for `xsl:output`.
-    pub(crate) output_attributes: Vec<(Option<ExpandedName>, String, String, usize)>,
+    pub(crate) output_attributes: Examined<(Option<ExpandedName>, String, String, usize)>,
     /// `(template, parameters, xslt10)` for every `xsl:call-template`: the name it calls, every
     /// non-tunnel `xsl:with-param` name *that one call site* supplies — kept per call site,
     /// rather than flattened across every call to the same template, so that one call site's
@@ -215,11 +373,11 @@ impl Compiler {
             pending_character_map_uses: Vec::new(),
             all_mode_rules: Vec::new(),
             referenced_modes: Vec::new(),
-            mode_declarations: Vec::new(),
-            declarations: Vec::new(),
+            mode_declarations: Examined::default(),
+            declarations: Examined::default(),
             attribute_set_references: Vec::new(),
-            decimal_format_attributes: Vec::new(),
-            output_attributes: Vec::new(),
+            decimal_format_attributes: Examined::default(),
+            output_attributes: Examined::default(),
             call_template_params: Vec::new(),
             input_type_annotations: Vec::new(),
             backwards_compatibility: true,
@@ -233,8 +391,12 @@ impl Compiler {
     }
 
     /// Records every namespace prefix declared anywhere in a module, and the module's
-    /// `input-type-annotations`.
+    /// `input-type-annotations` — leaving out, as everything else does, the elements
+    /// `[xsl:]use-when` excluded.
     fn record_module(&mut self, element: &NodeRef) {
+        if exclusion::is_excluded(element) {
+            return;
+        }
         if let Some(value) = attribute(element, "input-type-annotations") {
             let value = value.trim().to_owned();
             if value == "strip" || value == "preserve" {
@@ -250,7 +412,7 @@ impl Compiler {
                         .insert(name.local_name().to_owned());
                 }
             }
-            for child in node.children() {
+            for child in exclusion::children(&node) {
                 if child.node_kind() == NodeKind::Element {
                     stack.push(child);
                 }
@@ -277,6 +439,9 @@ impl Compiler {
     /// `XTSE0165` when the root is not a stylesheet, plus every static error the declarations
     /// raise.
     pub(crate) fn compile(&mut self, root: &NodeRef, base_uri: Option<String>) -> XsltResult<()> {
+        // What `[xsl:]use-when` excludes holds for this compilation only — not for one a static
+        // expression starts through `fn:transform` while this one runs, nor for the next.
+        let _exclusions = exclusion::enter();
         let element = document_element(root).ok_or_else(|| {
             XsltError::stat1c("XTSE0165", "a stylesheet must have a document element")
         })?;
@@ -315,11 +480,10 @@ impl Compiler {
         self.ir.version = env.version();
         self.ir.default_collation = env.default_collation().map(str::to_owned);
 
-        crate::validate::validate_module(&element)?;
-        self.record_module(&element);
+        let survey = Survey::of(&element)?;
         let mut modules = Vec::new();
         let mut visited = HashSet::new();
-        let principal = self.expand(&element, &env, &mut modules, &mut visited)?;
+        let principal = self.expand(&element, &env, survey, &mut modules, &mut visited)?;
         modules.push(principal);
         // The import tree, in the one form `xsl:apply-imports` needs it: each stylesheet level's
         // subtree is the band of precedences from its floor up to its own.
@@ -332,6 +496,9 @@ impl Compiler {
         // `xsl:function` is discovered before any expression is.
         self.bound_statics = env.statics().borrow().values();
         let user_functions = Arc::new(scan_user_functions(&modules)?);
+        // A pattern rooted at `key()` names its key with a literal, which can be checked against
+        // the declarations while the pattern is compiled once every `xsl:key` is known.
+        let declared_keys = Arc::new(scan_key_names(&modules));
         // `xsl:output` and `xsl:character-map` are compiled first, whatever order the
         // declarations were written in, so that an `xsl:result-document` can be resolved
         // against the named output definitions — character maps and all — however late they
@@ -352,6 +519,7 @@ impl Compiler {
                     continue;
                 }
                 env.set_user_functions(Arc::clone(&user_functions));
+                env.set_declared_keys(Arc::clone(&declared_keys));
                 self.order += 1;
                 decl::compile_declaration(self, node, env)?;
             }
@@ -370,18 +538,15 @@ impl Compiler {
         &mut self,
         element: &NodeRef,
         env: &StaticEnv,
+        survey: Survey,
         imports: &mut Vec<Module>,
         visited: &mut HashSet<String>,
     ) -> XsltResult<Module> {
         let floor = imports.len();
-        let mut stack = vec![Expansion::begin(
-            element,
-            env,
-            None,
-            Fold::Principal,
-            0,
-            floor,
-        )?];
+        let failed = survey.failed;
+        let first = Expansion::begin(element, env, survey, None, Fold::Principal, 0, floor)
+            .map_err(|error| validation_first(element, failed, error))?;
+        let mut stack = vec![first];
         let mut groups = 1_usize;
         let mut principal = Module {
             declarations: Vec::new(),
@@ -393,6 +558,9 @@ impl Compiler {
                 // The module is finished: it leaves the chain currently being expanded, and its
                 // declarations go wherever the module that asked for it puts them.
                 let Some(finished) = stack.pop() else { break };
+                if let Err(error) = finished.finish(self) {
+                    return Err(settle(&mut stack, error));
+                }
                 if let Some(loaded) = finished.loaded {
                     visited.remove(&loaded);
                 }
@@ -414,76 +582,118 @@ impl Compiler {
             if child.node_kind() != NodeKind::Element {
                 continue;
             }
-            let child_env = match stack.last() {
-                Some(frame) => element_env(&child, &frame.env)?,
-                None => break,
-            };
-            let local = xslt_local_name(&child);
-            if !matches!(local, Some("import") | Some("include")) {
-                let group = stack.last().map_or(0, |frame| frame.group);
-                // XSLT 3.0 §9.6 binds a static variable while the module tree is expanded, in
-                // stylesheet tree order, so that the next declaration's static expressions —
-                // and every shadow attribute after it — can already see its value. The
-                // declaration stays in the module: "static variables and parameters are global
-                // variables and can be used in the same way as other global variables", so it
-                // is compiled into the IR as well.
-                statics::collect_declaration(&child, &child_env, group)?;
-                if let Some(frame) = stack.last_mut() {
-                    frame.declarations.push((child, child_env));
-                }
-                continue;
+            let numbered = imports.len();
+            if let Err(error) = self.expand_child(&mut stack, child, numbered, visited, &mut groups)
+            {
+                return Err(settle(&mut stack, error));
             }
-            // §3.14.1 excludes the element "together with all the nodes having that element as
-            // an ancestor", and for `xsl:include`/`xsl:import` that is the whole module it names:
-            // `use-when-0220` includes a module under `use-when="false()"` and expects none of
-            // its declarations, whatever the module's own `use-when` says.
-            if !instr::use_when_holds(&child, &child_env)? {
-                continue;
-            }
-            let importing = local == Some("import");
-            let Some(href) = child_env.shadowed_attribute(&child, "href")? else {
-                return Err(XsltError::stat1c(
-                    "XTSE0165",
-                    "xsl:import and xsl:include require an href attribute",
-                ));
-            };
-            // `visited` records the chain currently being expanded, not every module ever
-            // loaded: XSLT 3.0 §3.10 forbids a module that *contains itself*, and says nothing
-            // against two modules that each import a third. The entry is dropped when the
-            // module's own subtree finishes, which keeps a diamond legal while a cycle is still
-            // caught on the way in.
-            let module = self.load_module(&href, &child_env, visited, importing)?;
-            let Some((root, module_env)) = module else {
-                return Err(XsltError::stat1c(
-                    "XTSE0165",
-                    format!("the stylesheet module `{href}` could not be retrieved"),
-                ));
-            };
-            let Some(module_element) = document_element(&root) else {
-                return Err(XsltError::stat1c(
-                    "XTSE0165",
-                    format!("the stylesheet module `{href}` has no document element"),
-                ));
-            };
-            crate::validate::validate_module(&module_element)?;
-            self.record_module(&module_element);
-            let loaded = module_env.base_uri().map(str::to_owned);
-            let (fold, group) = if importing {
-                groups += 1;
-                (Fold::Import, groups - 1)
-            } else {
-                (Fold::Include, stack.last().map_or(0, |frame| frame.group))
-            };
-            stack.push(Expansion::begin(
-                &module_element,
-                &module_env,
-                loaded,
-                fold,
-                group,
-                imports.len(),
-            )?);
         }
         Ok(principal)
+    }
+
+    /// Expands one top-level element of the module on top of `stack`: decides whether
+    /// `[xsl:]use-when` excludes it or anything inside it, binds it when it is a static variable
+    /// or parameter, and pushes the module an `xsl:import` or `xsl:include` names.
+    ///
+    /// # Errors
+    ///
+    /// Whatever reading the element raises, for [`settle`] to weigh against the validation
+    /// errors of the modules being expanded.
+    fn expand_child(
+        &mut self,
+        stack: &mut Vec<Expansion>,
+        child: NodeRef,
+        numbered: usize,
+        visited: &mut HashSet<String>,
+        groups: &mut usize,
+    ) -> XsltResult<()> {
+        let Some(frame) = stack.last_mut() else {
+            return Ok(());
+        };
+        let (conditional, within) = frame.conditions.take(&child);
+        // XSLT 3.0 §3.13.1 decides an element's inclusion before anything else about it is
+        // read, except what the decision itself needs: the namespaces, `[xsl:]version`,
+        // `[xsl:]xpath-default-namespace` and `xml:base` in force for the expression. An
+        // excluded element raises nothing else — not even for a `default-collation` this
+        // processor does not recognize.
+        let scope = scope_env(&child, &frame.env)?;
+        let local = xslt_local_name(&child);
+        let xslt = local.is_some() || is_xslt(&child);
+        if !is_ignored(&scope, xslt, local) {
+            // §3.13.1 excludes the element "together with all the nodes having that element
+            // as an ancestor", and for `xsl:include`/`xsl:import` that is the whole module it
+            // names, which is neither retrieved nor read: `use-when-0220` includes a module
+            // under `use-when="false()"` and expects none of its declarations, whatever the
+            // module's own `use-when` says.
+            if conditional && !exclusion::use_when_holds(&child, &scope)? {
+                exclusion::exclude(&child);
+                frame.excluded += 1;
+                return Ok(());
+            }
+            // A user-defined data element is ignored, content and all (§3.7.3): the
+            // processor does not read it, and so decides nothing within it either.
+            if xslt {
+                frame.excluded += exclusion::decide_within(&child, &scope, &within)?;
+            }
+        }
+        let child_env = element_settings(&child, scope)?;
+        if !matches!(local, Some("import") | Some("include")) {
+            // XSLT 3.0 §9.6 binds a static variable while the module tree is expanded, in
+            // stylesheet tree order, so that the next declaration's static expressions — and
+            // every shadow attribute after it — can already see its value. The declaration
+            // stays in the module: "static variables and parameters are global variables and
+            // can be used in the same way as other global variables", so it is compiled into
+            // the IR as well.
+            statics::collect_declaration(&child, &child_env, frame.group)?;
+            frame.declarations.push((child, child_env));
+            return Ok(());
+        }
+        let importing = local == Some("import");
+        let Some(href) = child_env.shadowed_attribute(&child, "href")? else {
+            return Err(XsltError::stat1c(
+                "XTSE0165",
+                "xsl:import and xsl:include require an href attribute",
+            ));
+        };
+        // `visited` records the chain currently being expanded, not every module ever loaded:
+        // XSLT 3.0 §3.11.2 forbids a module that *contains itself*, and says nothing against
+        // two modules that each import a third. The entry is dropped when the module's own
+        // subtree finishes, which keeps a diamond legal while a cycle is still caught on the
+        // way in.
+        let module = self.load_module(&href, &child_env, visited, importing)?;
+        let Some((root, module_env)) = module else {
+            return Err(XsltError::stat1c(
+                "XTSE0165",
+                format!("the stylesheet module `{href}` could not be retrieved"),
+            ));
+        };
+        let Some(module_element) = document_element(&root) else {
+            return Err(XsltError::stat1c(
+                "XTSE0165",
+                format!("the stylesheet module `{href}` has no document element"),
+            ));
+        };
+        let survey = Survey::of(&module_element)?;
+        let failed = survey.failed;
+        let loaded = module_env.base_uri().map(str::to_owned);
+        let (fold, group) = if importing {
+            *groups += 1;
+            (Fold::Import, *groups - 1)
+        } else {
+            (Fold::Include, frame.group)
+        };
+        let next = Expansion::begin(
+            &module_element,
+            &module_env,
+            survey,
+            loaded,
+            fold,
+            group,
+            numbered,
+        )
+        .map_err(|error| validation_first(&module_element, failed, error))?;
+        stack.push(next);
+        Ok(())
     }
 
     fn load_module(
@@ -659,7 +869,7 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// `XTSE1560`, from [XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#serialization).
+    /// `XTSE1560`, from [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization).
     fn check_output_declarations(&self) -> XsltResult<()> {
         // These two accumulate rather than conflict.
         let conflicting =
@@ -746,7 +956,7 @@ impl Compiler {
 
     /// Rejects a global variable or parameter whose own `select` refers to itself.
     ///
-    /// [XSLT 3.0 §9.9](https://www.w3.org/TR/xslt-30/#variable-scope): "A global variable
+    /// [XSLT 3.0 §9.9](https://www.w3.org/TR/xslt-30/#scope-of-variables): "A global variable
     /// binding element is visible everywhere in the containing package (including other
     /// stylesheet modules) **except within the `xsl:variable` or `xsl:param` element itself**
     /// and any region where it is shadowed by another variable binding." A declaration that
@@ -824,7 +1034,7 @@ impl Compiler {
     /// # Errors
     ///
     /// `XTSE1590` for a dangling reference, `XTSE1600` for a cycle
-    /// ([XSLT 3.0 §20.1](https://www.w3.org/TR/xslt-30/#character-maps)).
+    /// ([XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#character-maps)).
     fn check_character_maps(&self) -> XsltResult<()> {
         for (_, used) in &self.pending_character_map_uses {
             for name in used {
@@ -864,7 +1074,7 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// `XTSE0270`, which [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#strip) raises when "the
+    /// `XTSE0270`, which [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip) raises when "the
     /// same NameTest appears in both an xsl:strip-space and an xsl:preserve-space declaration
     /// [with] the same import precedence". Two name tests are the same when they match the same
     /// set of names, which is what `SpaceTest` equality decides — an `ExpandedName` compares by
@@ -970,7 +1180,7 @@ impl Compiler {
     ///
     /// # Errors
     ///
-    /// `XTSE0810`, from [XSLT 3.0 §11.1.5](https://www.w3.org/TR/xslt-30/#literal-result-element).
+    /// `XTSE0810`, from [XSLT 3.0 §11.1.4](https://www.w3.org/TR/xslt-30/#namespace-aliasing).
     fn check_namespace_aliases(&self) -> XsltResult<()> {
         let winning = winning_precedences(
             self.ir
@@ -1103,6 +1313,32 @@ fn check_reference_cycles<'a>(
     Ok(())
 }
 
+/// Collects the expanded name of every `xsl:key` the modules declare.
+///
+/// A declaration `use-when` excludes is not among the modules' declarations at all. One whose
+/// name cannot be read is left out rather than reported: compiling the declaration reports it in
+/// its turn, and in the order the stylesheet's other errors are reported in.
+fn scan_key_names(modules: &[Module]) -> Vec<ExpandedName> {
+    let mut out: Vec<ExpandedName> = Vec::new();
+    for module in modules {
+        for (node, env) in &module.declarations {
+            if xslt_local_name(node) != Some("key") {
+                continue;
+            }
+            let Ok(Some(lexical)) = env.shadowed_attribute(node, "name") else {
+                continue;
+            };
+            let Ok(name) = env.resolve_attribute_name(&lexical) else {
+                continue;
+            };
+            if !out.contains(&name) {
+                out.push(name);
+            }
+        }
+    }
+    out
+}
+
 /// Collects the name and arity of every `xsl:function` the modules declare.
 fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<FunctionSignature>> {
     let mut out: Vec<FunctionSignature> = Vec::new();
@@ -1118,8 +1354,8 @@ fn scan_user_functions(modules: &[Module]) -> XsltResult<Vec<FunctionSignature>>
                 continue;
             };
             let name = env.resolve_attribute_name(&lexical)?;
-            let parameters: Vec<NodeRef> = node
-                .children()
+            // A parameter `use-when` excludes is no parameter: the arity counts the others.
+            let parameters: Vec<NodeRef> = exclusion::children(node)
                 .into_iter()
                 .filter(|child| {
                     child.node_kind() == NodeKind::Element
@@ -1219,7 +1455,7 @@ pub(crate) fn xslt_local_name(element: &NodeRef) -> Option<&'static str> {
 /// property, which is a strictly larger set: it counts U+00A0 NO-BREAK SPACE, the ideographic
 /// space and the whole run of typographic spaces. XML recognizes only #x20, #x9, #xD and #xA, so
 /// a stylesheet that writes `&#xa0;` as the content of an element is writing *text*, and
-/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stripping-whitespace) — which strips only
+/// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) — which strips only
 /// "whitespace text nodes" — must keep it.
 pub(crate) fn is_xml_whitespace(text: &str) -> bool {
     text.chars().all(is_xml_whitespace_char)
@@ -1236,6 +1472,34 @@ pub(crate) const fn is_xml_whitespace_char(character: char) -> bool {
 /// any other character only Unicode counts as white space stays.
 pub(crate) fn trim_xml_whitespace(text: &str) -> &str {
     text.trim_matches(is_xml_whitespace_char)
+}
+
+/// `text` with every run of XML white space made one space and none left at either end — the
+/// `collapse` white-space facet of XML Schema, and what `fn:normalize-space` does. It is how
+/// [XPath 3.1 §2.4.5](https://www.w3.org/TR/xpath-31/#id-uri-literals) normalizes the URI inside
+/// a `BracedURILiteral`, so a `Q{uri}local` written in an attribute denotes the name it denotes
+/// in an expression.
+pub(crate) fn collapse_xml_whitespace(text: &str) -> String {
+    text.split(is_xml_whitespace_char)
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Whether `text` is an `EQName`
+/// ([XPath 3.1 §A.1](https://www.w3.org/TR/xpath-31/#prod-xpath31-EQName)): a lexical `QName`,
+/// or a `URIQualifiedName` — a `BracedURILiteral`, whose URI may hold anything but a brace,
+/// followed straight away by an `NCName`. Each is a single token, so no white space of any kind
+/// may stand between its parts or at either end; only the URI inside the braces may hold some,
+/// which [`collapse_xml_whitespace`] then normalizes.
+pub(crate) fn is_eqname(text: &str) -> bool {
+    match text
+        .strip_prefix("Q{")
+        .and_then(|rest| rest.split_once('}'))
+    {
+        Some((uri, local)) => !uri.contains('{') && oxixml_qname::is_ncname(local),
+        None => oxixml_qname::is_qname(text),
+    }
 }
 
 /// The value of an unprefixed attribute.
@@ -1264,6 +1528,23 @@ pub(crate) fn xslt_attribute(element: &NodeRef, name: &str) -> Option<String> {
 ///
 /// Any static error the attributes raise.
 pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<StaticEnv> {
+    element_settings(element, scope_env(element, parent)?)
+}
+
+/// The part of [`element_env`] that is read before the element's `[xsl:]use-when`: what the
+/// expression itself is compiled with.
+///
+/// [XSLT 3.0 §3.13.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion) reports nothing for
+/// an excluded element except errors in the `use-when` attribute, and notes the exception of
+/// "attributes that are necessarily processed before `[xsl:]use-when`, examples being `xml:space`
+/// and `[xsl:]xpath-default-namespace`". Those are the element's namespace declarations,
+/// `[xsl:]version` — which decides the language the expression is read in —
+/// `[xsl:]xpath-default-namespace` and `xml:base`, which supplies the static base URI.
+///
+/// # Errors
+///
+/// Any static error those attributes raise.
+pub(crate) fn scope_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<StaticEnv> {
     let mut env = parent.clone();
     let bindings: Vec<(Option<String>, String)> = element
         .namespaces()
@@ -1293,10 +1574,10 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
     // *output method* and has nothing to do with the XSLT language level.
     //
     // Each of the settings read here is a no-namespace attribute of an XSLT element whenever the
-    // element is one, so §3.14.2's shadow spelling reaches all of them: `shadow-003` writes
+    // element is one, so §3.13.2's shadow spelling reaches all of them: `shadow-003` writes
     // `_version="{system-property('xsl:version')}"` on the module element and `shadow-006` writes
     // `_xpath-default-namespace="{$ONE}"` on a template. The `xsl:`-prefixed spelling a *literal
-    // result element* uses is not shadowable — §3.14.2 excludes attributes in a namespace — so
+    // result element* uses is not shadowable — §3.13.2 excludes attributes in a namespace — so
     // that one is read as written.
     let version = match env.shadowed_attribute(element, "version")? {
         Some(version) if is_xslt(element) && xslt_local_name(element) != Some("output") => {
@@ -1324,6 +1605,33 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
     if let Some(uri) = default_namespace {
         env.set_default_element_namespace((!uri.is_empty()).then_some(uri));
     }
+    let base = element.attributes().into_iter().find_map(|attribute| {
+        let name = attribute.node_name()?;
+        (name.namespace() == Some(XML_NAMESPACE) && name.local_name() == "base")
+            .then(|| attribute.string_value())
+    });
+    if let Some(base) = base {
+        // XML Base §3 applies RFC 3986 §5.1.1 to the attribute itself: an `xml:base` that is a
+        // relative reference is resolved against the base URI already in scope, so
+        // `xml:base="Z/../Z"` under `.../d/e/` names `.../d/e/Z`. `resolve-uri-022` reads the
+        // result back out with `static-base-uri()`.
+        let resolved = crate::resolve::resolve_uri(&base, env.base_uri());
+        env.set_base_uri(Some(resolved));
+    } else if env.base_uri().is_none()
+        && let Some(uri) = element.base_uri()
+    {
+        env.set_base_uri(Some(uri));
+    }
+    Ok(env)
+}
+
+/// The rest of [`element_env`]: the settings an element's own content is compiled under, read
+/// only once the element is known to be included.
+///
+/// # Errors
+///
+/// Any static error those attributes raise.
+fn element_settings(element: &NodeRef, mut env: StaticEnv) -> XsltResult<StaticEnv> {
     let default_collation = match env.shadowed_attribute(element, "default-collation")? {
         Some(collation) if is_xslt(element) => Some(collation),
         _ => xslt_attribute(element, "default-collation"),
@@ -1365,34 +1673,18 @@ pub(crate) fn element_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<S
         _ => xslt_attribute(element, "default-mode"),
     };
     if let Some(mode) = default_mode {
-        let trimmed = mode.trim();
+        // An `EQName` or `#unnamed`, whose white space is XML white space alone.
+        let trimmed = trim_xml_whitespace(&mode);
         env.set_default_mode(match trimmed {
             "#unnamed" | "#default" => None,
             name => Some(env.resolve_attribute_name(name)?),
         });
     }
-    let base = element.attributes().into_iter().find_map(|attribute| {
-        let name = attribute.node_name()?;
-        (name.namespace() == Some(XML_NAMESPACE) && name.local_name() == "base")
-            .then(|| attribute.string_value())
-    });
-    if let Some(base) = base {
-        // XML Base §3 applies RFC 3986 §5.1.1 to the attribute itself: an `xml:base` that is a
-        // relative reference is resolved against the base URI already in scope, so
-        // `xml:base="Z/../Z"` under `.../d/e/` names `.../d/e/Z`. `resolve-uri-022` reads the
-        // result back out with `static-base-uri()`.
-        let resolved = crate::resolve::resolve_uri(&base, env.base_uri());
-        env.set_base_uri(Some(resolved));
-    } else if env.base_uri().is_none()
-        && let Some(uri) = element.base_uri()
-    {
-        env.set_base_uri(Some(uri));
-    }
     Ok(env)
 }
 
 /// The mode reference an absent `mode` attribute stands for, given the `default-mode` in
-/// scope — [XSLT 3.0 §6.6.1](https://www.w3.org/TR/xslt-30/#default-mode).
+/// scope — [XSLT 3.0 §3.7.2](https://www.w3.org/TR/xslt-30/#default-mode).
 pub(crate) fn default_mode_reference(env: &StaticEnv) -> ModeRef {
     match env.default_mode() {
         Some(name) => ModeRef::Named(name.clone()),
@@ -1408,20 +1700,50 @@ pub(crate) fn default_mode_key(env: &StaticEnv) -> ModeKey {
     }
 }
 
-/// Splits an attribute on whitespace.
+/// Splits a list-valued attribute into its tokens.
+///
+/// Every list an XSLT attribute holds — of `EQName`s, of prefixes, of name tests — is an XML
+/// Schema list type, whose items are separated by XML white space and by nothing else: a
+/// no-break space or an ideographic space is part of the token it stands in, which is then not
+/// a name at all, rather than a separator `str::split_whitespace` would make of it.
 pub(crate) fn tokens(value: &str) -> Vec<&str> {
-    value.split_whitespace().collect()
+    value
+        .split(is_xml_whitespace_char)
+        .filter(|token| !token.is_empty())
+        .collect()
 }
 
-/// Resolves a whitespace-separated list of `QName`s.
+/// Resolves a whitespace-separated list of `EQName`s naming declarations — the
+/// `use-attribute-sets` and `use-character-maps` attributes.
+///
+/// An unprefixed name is in no namespace, as the name of the attribute set or character map it
+/// refers to is: `[xsl:]xpath-default-namespace` applies to element and type names alone, and
+/// [XSLT 3.0 §5.1.2](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) leaves every other name
+/// to the rule of [§5.1.1](https://www.w3.org/TR/xslt-30/#qname), under which the default
+/// namespace is not used either.
 ///
 /// # Errors
 ///
-/// `XTSE0280` when a prefix is not bound.
-pub(crate) fn resolve_names(value: &str, env: &StaticEnv) -> XsltResult<Vec<ExpandedName>> {
+/// `invalid` when a token is not an `EQName` — `XTSE0710` for `use-attribute-sets`, whose
+/// definition covers a value that "is not a whitespace-separated sequence of EQNames", and
+/// `XTSE1590` for `use-character-maps`, since such a token matches the name of no
+/// `xsl:character-map` — and `XTSE0280` when a prefix is not bound.
+pub(crate) fn resolve_names(
+    value: &str,
+    env: &StaticEnv,
+    invalid: &str,
+) -> XsltResult<Vec<ExpandedName>> {
     tokens(value)
         .into_iter()
-        .map(|token| env.resolve_element_name(token))
+        .map(|token| {
+            if !is_eqname(token) {
+                return Err(XsltError::stat1c(
+                    invalid,
+                    format!("`{token}` in `{value}` is not an EQName"),
+                ));
+            }
+            env.resolve_attribute_name(token)
+        })
         .collect()
 }
 
@@ -1453,5 +1775,28 @@ mod tests {
     fn tokens_split_on_whitespace() {
         assert_eq!(tokens(" a  b\nc "), ["a", "b", "c"]);
         assert!(tokens("   ").is_empty());
+        // Only XML white space separates tokens.
+        assert_eq!(tokens("a\u{a0}b\tc\u{3000}"), ["a\u{a0}b", "c\u{3000}"]);
+    }
+
+    #[test]
+    fn eqnames_and_collapsed_uris() {
+        for name in ["a", "p:a", "Q{urn:x}a", "Q{}a", "Q{urn: x}a"] {
+            assert!(is_eqname(name), "{name}");
+        }
+        for name in [
+            "",
+            "\u{a0}a",
+            "a\u{a0}",
+            "p:",
+            "Q{urn:x} a",
+            "Q{urn:x}",
+            "Q{urn:{x}a",
+            "1a",
+        ] {
+            assert!(!is_eqname(name), "{name:?}");
+        }
+        assert_eq!(collapse_xml_whitespace(" \turn:a \n b "), "urn:a b");
+        assert_eq!(collapse_xml_whitespace("\u{a0}urn:a"), "\u{a0}urn:a");
     }
 }

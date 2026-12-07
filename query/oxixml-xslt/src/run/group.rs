@@ -71,7 +71,7 @@ impl Transformer {
         for (offset, item) in population.into_iter().enumerate() {
             let scoped = context.with_focus(item.clone(), offset + 1, size);
             let keys = self.evaluate(select, &scoped)?.into_sequence()?.atomize()?;
-            // XSLT 3.0 §14.2: with `composite="yes"` the whole atomized sequence is one
+            // XSLT 3.0 §14.1: with `composite="yes"` the whole atomized sequence is one
             // grouping key, so an item joins exactly one group whatever the key's length.
             if composite {
                 let key = atomics(&keys);
@@ -180,7 +180,7 @@ impl Transformer {
     ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
         let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
         let mut current: Vec<Item> = Vec::new();
-        let dynamic = self.pattern_context_for(context);
+        let dynamic = self.pattern_context_for(pattern, context);
         for item in population {
             // XSLT 3.0 §18.4: a pattern is evaluated with the captured substrings of
             // `fn:regex-group` empty, whatever `xsl:analyze-string` is in force around it.
@@ -216,8 +216,8 @@ fn atomics(keys: &Sequence) -> Vec<AtomicValue> {
 
 /// Whether two grouping keys are the same.
 ///
-/// [XSLT 3.0 §14.2](https://www.w3.org/TR/xslt-30/#grouping) compares key values "using the
-/// `fn:deep-equal` function with the collation in use", which is the `eq` operator with
+/// [XSLT 3.0 §14.1](https://www.w3.org/TR/xslt-30/#xsl-for-each-group) compares key values "using
+/// the `fn:deep-equal` function with the collation in use", which is the `eq` operator with
 /// `xs:untypedAtomic` treated as a string and two `NaN` values counted equal. Comparing by
 /// value rather than by lexical form is what puts two `xs:dateTime` values written in different
 /// time zones — or two `xs:QName` values written with different prefixes — in one group, and it
@@ -265,20 +265,22 @@ fn is_string_like(value: &AtomicValue) -> bool {
 }
 
 impl Transformer {
-    /// A dynamic context for matching a pattern against a node, sharing the engine's globals.
-    pub(crate) fn pattern_context_for(&self, context: &Context) -> oxixml_xpath::DynamicContext {
-        // The globals are already bound on the context the runtime shares, which is built over
-        // the very static context a pattern is evaluated against — see
-        // [`crate::run::Runtime::globals_context`].
-        let mut dynamic = self
-            .runtime
-            .globals_bound_context()
-            .with_fn_context(self.runtime.fn_context.clone());
+    /// A dynamic context for matching `pattern`, sharing the engine's globals.
+    ///
+    /// It is built on the static context the pattern holds — that of the element it is written
+    /// on — so a predicate is evaluated with the namespaces, default collation and static base
+    /// URI in scope there; a pattern that holds no expression, and so no static context, is
+    /// matched under the transformation's shared one (see
+    /// [`crate::run::Runtime::pattern_base_context`]). The context item and the local variables
+    /// of `context` are added.
+    pub(crate) fn pattern_context_for(
+        &self,
+        pattern: &crate::pattern::Pattern,
+        context: &Context,
+    ) -> oxixml_xpath::DynamicContext {
+        let mut dynamic = self.runtime.pattern_base_context(pattern.static_context());
         if let Some(item) = &context.item {
             dynamic = dynamic.with_context_item(item.clone());
-        }
-        if let Some(resolver) = &self.runtime.xpath_resolver {
-            dynamic = dynamic.with_document_resolver(std::sync::Arc::clone(resolver));
         }
         for (name, value) in context.bindings.visible().into_iter().rev() {
             dynamic = dynamic.with_variable_name(name.clone(), value.clone());

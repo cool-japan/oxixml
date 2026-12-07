@@ -17,14 +17,27 @@
 //!
 //! Every module path, type name and public method signature below mirrors the
 //! `quick-xml` 0.41 public API — including its optional `arbitrary` feature
-//! (see `README.md`) — so, with one exception, no source changes are required
-//! beyond that `Cargo.toml` edit: everywhere the downstream crate wrote
-//! `quick_xml::reader::Reader`, `quick_xml::events::Event` and so on keeps
-//! compiling and behaving the same way, backed by [`oxixml_xml`] underneath.
-//! The exception is [`Error`], which reports an additional `NotWellFormed`
-//! variant beyond quick-xml 0.41's seven: an exhaustive match with no
-//! wildcard arm needs one added, a one-time edit that [`Error`] being
-//! `#[non_exhaustive]` will not ask for again on a future release.
+//! (see `README.md`) — so code that wrote `quick_xml::reader::Reader`,
+//! `quick_xml::events::Event` and so on compiles after that `Cargo.toml` edit
+//! and behaves the same way, backed by [`oxixml_xml`] underneath, but for four
+//! differences. Two of them can ask for a source change, in an exhaustive
+//! match with no wildcard arm:
+//!
+//! - [`Error`] reports an additional `NotWellFormed` variant beyond quick-xml
+//!   0.41's seven, a one-time edit that [`Error`] being `#[non_exhaustive]`
+//!   will not ask for again on a future release;
+//! - `name::NamespaceError` reports one more variant, `TooDeeplyNested`.
+//!
+//! Two change what a program sees:
+//!
+//! - the reader and the deserializer bound how deeply a document may nest
+//!   (1,024 and 128 elements by default; `reader::Config::max_element_depth`
+//!   and `de::Deserializer::max_depth` set them);
+//! - `name::NamespaceResolver::push` binds the normalized value of an `xmlns`
+//!   attribute, its character references and predefined entities replaced,
+//!   where quick-xml binds the raw bytes (with the `encoding` feature, in the
+//!   document's encoding, or as UTF-8 when that encoding cannot spell it:
+//!   `NamespaceResolver::decode_namespace` decodes either).
 //!
 //! * [`events`] — the [`Event`](events::Event) enum and its `Bytes*` payloads
 //!   ([`BytesStart`](events::BytesStart), [`BytesText`](events::BytesText), …),

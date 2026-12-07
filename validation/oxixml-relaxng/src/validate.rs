@@ -18,9 +18,9 @@
 //!
 //! Each event carries the [`Position`] of the node it comes from, or
 //! [`Position::UNKNOWN`], and every error is reported at the node where
-//! validation failed: an element's start tag, or the first character of the
-//! character data that did not match. The rules are spelled out on
-//! [`RelaxNgError::position`].
+//! validation failed: an element's start tag, an attribute's name, or the first
+//! character of the character data that did not match. The rules are spelled
+//! out on [`RelaxNgError::position`].
 
 use std::rc::Rc;
 
@@ -42,6 +42,9 @@ pub(crate) struct Attribute<'a> {
     pub local: &'a str,
     /// The normalized value.
     pub value: &'a str,
+    /// Where the attribute's name is in the start tag, or
+    /// [`Position::UNKNOWN`].
+    pub position: Position,
 }
 
 struct Frame {
@@ -157,15 +160,22 @@ impl<'a> Validator<'a> {
                      `{}` does not match the schema",
                     attribute.value
                 );
-                // Attributes are not located individually, so the error points
-                // at the start tag that carries the attribute.
-                self.report(ValidationErrorKind::UnexpectedAttribute, message, position);
+                // At the attribute itself when it is located, otherwise at the
+                // start tag that carries it.
+                let at = if attribute.position.is_unknown() {
+                    position
+                } else {
+                    attribute.position
+                };
+                self.report(ValidationErrorKind::UnexpectedAttribute, message, at);
             } else {
                 pattern = derived;
             }
         }
 
         let closed = self.engine.start_tag_close_deriv(pattern);
+        // A missing attribute has no position of its own: it is reported at the
+        // start tag that should carry it.
         if closed == NOT_ALLOWED {
             let expected = self.engine.expected(pattern);
             let message = if expected.is_empty() {
@@ -382,8 +392,8 @@ fn walk(
     };
 
     let mut attributes = Vec::new();
-    for attribute in document.attributes(node) {
-        let Some(attribute) = document.attr(attribute) else {
+    for id in document.attributes(node) {
+        let Some(attribute) = document.attr(id) else {
             continue;
         };
         if attribute.namespace_uri() == Some(XMLNS_NAMESPACE)
@@ -395,6 +405,7 @@ fn walk(
             namespace: attribute.namespace_uri().unwrap_or_default(),
             local: attribute.local_name(),
             value: attribute.value(),
+            position: Position::of_node(document, id),
         });
     }
 

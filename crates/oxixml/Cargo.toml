@@ -168,12 +168,13 @@ sparql-syntax = ["dep:oxixml-sparql-syntax", "rdf"]
 # -------------------------------------------------------------------------------------------------
 
 ## RDF 1.2 / RDF-star: triple terms and base-direction language strings, across the data model,
-## the Turtle/TriG/N-Triples/N-Quads parsers, canonicalization, `rdfio`, and the SPARQL result
-## formats.
+## the Turtle/TriG/N-Triples/N-Quads parsers, canonicalization, the JSON-LD serializer (`@direction`),
+## `rdfio`, and the SPARQL result formats.
 rdf-12 = [
     "oxixml-model?/rdf-12",
     "oxixml-turtle?/rdf-12",
     "oxixml-canon?/rdf-12",
+    "oxixml-jsonld?/rdf-12",
     "oxixml-io?/rdf-12",
     "oxixml-sparql-results?/rdf-12",
 ]

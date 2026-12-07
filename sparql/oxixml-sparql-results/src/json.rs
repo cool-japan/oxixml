@@ -72,7 +72,7 @@ impl<W: Write> WriterJsonSolutionsSerializer<W> {
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
         let mut buffer = Vec::with_capacity(48);
-        self.inner.write(&mut buffer, solution);
+        self.inner.write(&mut buffer, solution)?;
         Self::do_write(&mut self.serializer, buffer)
     }
 
@@ -119,20 +119,14 @@ impl InnerJsonSolutionsSerializer {
         &self,
         output: &mut Vec<JsonEvent<'a>>,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
-    ) {
+    ) -> io::Result<()> {
         output.push(JsonEvent::StartObject);
         for (variable, value) in solution {
-            // The key is pushed speculatively and rolled back if `write_json_term` reports that
-            // `value` has no representation in this build configuration: per the SPARQL Query
-            // Results JSON Format, an unbound variable is represented by omitting its key from the
-            // binding object entirely, so a dangling key with no value would be invalid JSON.
-            let key_position = output.len();
             output.push(JsonEvent::ObjectKey(variable.as_str().into()));
-            if !write_json_term(output, value) {
-                output.truncate(key_position);
-            }
+            write_json_term(output, value)?;
         }
         output.push(JsonEvent::EndObject);
+        Ok(())
     }
 
     fn finish(self, output: &mut Vec<JsonEvent<'_>>) {
@@ -144,20 +138,29 @@ impl InnerJsonSolutionsSerializer {
 
 /// Writes `term` as a SPARQL Results JSON term object.
 ///
-/// Returns `true` if a value was written, or `false` if `term` has no representation in this
-/// build configuration (see the fallback arm below), in which case the caller must not emit a
-/// dangling object key.
-fn write_json_term<'a>(output: &mut Vec<JsonEvent<'a>>, term: &'a Term) -> bool {
+/// Fails, having pushed only events the caller discards, if `term` cannot be written faithfully
+/// in this build configuration (see the directional literal check and the fallback arm below).
+fn write_json_term<'a>(output: &mut Vec<JsonEvent<'a>>, term: &'a Term) -> io::Result<()> {
     match term {
         Term::NamedNode(uri) => {
             write_json_named_node(output, uri);
-            true
+            Ok(())
         }
         Term::BlankNode(bnode) => {
             write_json_blank_node(output, bnode);
-            true
+            Ok(())
         }
         Term::Literal(literal) => {
+            // `oxixml-model` may have been built with its own `rdf-12` feature by another crate of
+            // the build (Cargo feature unification), so a literal can be a directional
+            // language-tagged string even though this crate cannot read its direction. Writing
+            // it as a plain language-tagged string would state a different literal.
+            #[cfg(not(feature = "rdf-12"))]
+            if crate::serializer::is_directional(literal) {
+                return Err(crate::serializer::rdf_12_required(
+                    "a directional language-tagged string",
+                ));
+            }
             output.push(JsonEvent::StartObject);
             output.push(JsonEvent::ObjectKey("type".into()));
             output.push(JsonEvent::String("literal".into()));
@@ -182,7 +185,7 @@ fn write_json_term<'a>(output: &mut Vec<JsonEvent<'a>>, term: &'a Term) -> bool 
                 output.push(JsonEvent::String(literal.datatype().as_str().into()));
             }
             output.push(JsonEvent::EndObject);
-            true
+            Ok(())
         }
         #[cfg(feature = "rdf-12")]
         Term::Triple(triple) => {
@@ -199,22 +202,22 @@ fn write_json_term<'a>(output: &mut Vec<JsonEvent<'a>>, term: &'a Term) -> bool 
             output.push(JsonEvent::ObjectKey("predicate".into()));
             write_json_named_node(output, &triple.predicate);
             output.push(JsonEvent::ObjectKey("object".into()));
-            write_json_term(output, &triple.object);
+            write_json_term(output, &triple.object)?;
             output.push(JsonEvent::EndObject);
             output.push(JsonEvent::EndObject);
-            true
+            Ok(())
         }
         // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature,
         // which any other crate of the build may switch on through Cargo feature unification even
         // when this crate's `rdf-12` feature is off. Without this arm the match would then stop
-        // being exhaustive and the crate would fail to compile. Per the SPARQL Query Results JSON
-        // Format, an unbound variable is represented by omitting its key entirely from the binding
-        // object, so report "wrote nothing" to the caller instead of emitting a dangling key.
+        // being exhaustive and the crate would fail to compile. This crate cannot read the parts
+        // of the triple term then, and leaving the key out would claim the variable is unbound,
+        // so the solution is refused instead.
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build without this crate's own rdf-12"
         )]
-        _ => false,
+        _ => Err(crate::serializer::rdf_12_required("a triple term")),
     }
 }
 
@@ -259,7 +262,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterJsonSolutionsSerializer<W> {
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
         let mut buffer = Vec::with_capacity(48);
-        self.inner.write(&mut buffer, solution);
+        self.inner.write(&mut buffer, solution)?;
         Self::do_write(&mut self.serializer, buffer).await
     }
 

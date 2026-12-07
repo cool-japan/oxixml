@@ -61,7 +61,7 @@ impl CatchTest {
 
 /// The `xsl:result-document` attributes that only settle when the instruction runs.
 ///
-/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-result-document) makes `format` and
+/// [XSLT 3.0 §25.1](https://www.w3.org/TR/xslt-30/#element-result-document) makes `format` and
 /// every serialization parameter on the instruction an *attribute value template*, so a value
 /// carrying an embedded expression is not there to be judged while the stylesheet is read. Only
 /// those attributes are held here — a constant is folded into the instruction's
@@ -111,7 +111,7 @@ pub(crate) struct ParamDecl {
 
 impl ParamDecl {
     /// Whether the parameter is *implicitly mandatory* —
-    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#parameters): "If a parameter that is not
+    /// [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#parameters): "If a parameter that is not
     /// explicitly mandatory has no explicit default value, then it has an implicit default
     /// value, which is the empty sequence if there is an `as` attribute … If a parameter has an
     /// implicit default value which cannot be converted to the required type (that is, if it
@@ -207,7 +207,7 @@ pub(crate) struct LiteralElement {
     pub(crate) attributes: Vec<(ExpandedName, Option<String>, Avt)>,
     pub(crate) use_attribute_sets: Vec<ExpandedName>,
     /// `xsl:inherit-namespaces`: whether the elements built inside the content see this
-    /// element's namespaces — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+    /// element's namespaces — [XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#lre-namespaces).
     /// The default is `yes`.
     pub(crate) inherit_namespaces: bool,
     pub(crate) content: Vec<Instruction>,
@@ -221,7 +221,8 @@ pub(crate) struct VariableDecl {
     pub(crate) content: Vec<Instruction>,
     pub(crate) as_type: Option<Arc<RequiredType>>,
     /// The static base URI of the binding element, which is the base URI of the temporary tree
-    /// its sequence constructor builds — [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees).
+    /// its sequence constructor builds — [XSLT 3.0
+    /// §9.4](https://www.w3.org/TR/xslt-30/#temporary-trees).
     pub(crate) base_uri: Option<Arc<str>>,
 }
 
@@ -240,7 +241,8 @@ pub(crate) enum Instruction {
         disable_escaping: bool,
     },
     /// A *text value template* — a text node compiled under `expand-text="yes"`, whose
-    /// `{…}` parts are expressions ([XSLT 3.0 §5.7](https://www.w3.org/TR/xslt-30/#text-value-templates)).
+    /// `{…}` parts are expressions ([XSLT 3.0
+    /// §5.6.2](https://www.w3.org/TR/xslt-30/#text-value-templates)).
     TextTemplate {
         template: Avt,
         disable_escaping: bool,
@@ -269,7 +271,7 @@ pub(crate) enum Instruction {
         content: Vec<Instruction>,
         use_attribute_sets: Vec<ExpandedName>,
         copy_namespaces: bool,
-        /// `inherit-namespaces` — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+        /// `inherit-namespaces` — [XSLT 3.0 §11.9.1](https://www.w3.org/TR/xslt-30/#shallow-copy).
         inherit_namespaces: bool,
     },
     /// `xsl:apply-templates`.
@@ -322,7 +324,8 @@ pub(crate) enum Instruction {
         /// The namespace bindings in scope on the instruction, for resolving the computed name.
         prefixes: Arc<Vec<(String, String)>>,
         use_attribute_sets: Vec<ExpandedName>,
-        /// `inherit-namespaces` — [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+        /// `inherit-namespaces` — [XSLT 3.0
+        /// §11.2.3](https://www.w3.org/TR/xslt-30/#xsl-element-properties).
         inherit_namespaces: bool,
         content: Vec<Instruction>,
     },
@@ -428,7 +431,7 @@ pub(crate) enum Instruction {
     /// into the single map this instruction evaluates to.
     Map { content: Vec<Instruction> },
     /// `xsl:map-entry`: a single-entry map, built from `key` and — using exactly the rules
-    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#creating-values) gives a variable's value
+    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#variable-values) gives a variable's value
     /// — `select` or `content`.
     MapEntry {
         key: CompiledXPath,
@@ -461,10 +464,11 @@ pub(crate) enum Instruction {
     /// An instruction this processor does not implement: its `xsl:fallback` children run, and
     /// it is an error when the element has no `xsl:fallback` child at all.
     ///
-    /// The two conditions are not the same one. [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#fallback)
-    /// instantiates "the `xsl:fallback` children of the instruction", which an `<xsl:fallback/>`
-    /// with no content satisfies by instantiating nothing — the stylesheet has said what to do
-    /// instead, and the answer is "nothing" (`extension-functions-0106`).
+    /// The two conditions are not the same one. [XSLT 3.0
+    /// §24.2.3](https://www.w3.org/TR/xslt-30/#fallback) instantiates "the `xsl:fallback` children
+    /// of the instruction", which an `<xsl:fallback/>` with no content satisfies by instantiating
+    /// nothing — the stylesheet has said what to do instead, and the answer is "nothing"
+    /// (`extension-functions-0106`).
     Unknown {
         name: ExpandedName,
         /// Whether the element carries at least one `xsl:fallback` child.
@@ -474,7 +478,7 @@ pub(crate) enum Instruction {
 }
 
 /// What `xsl:context-item/@use` asks of the caller —
-/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#context-item).
+/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#declaring-context-item).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ContextItemUse {
     /// `use="required"`: "there must be a context item".
@@ -518,10 +522,11 @@ pub(crate) struct Template {
 ///
 /// A call must compile wherever it is written, so the name and arity are needed early; a
 /// *reference* to the function — `local:f#2` — additionally has to be judged against the types
-/// the declaration gives, because [XPath 3.1 §3.6.1](https://www.w3.org/TR/xpath-31/#id-sequencetype-syntax)
-/// makes `instance of function(…) as …` compare parameter and result types and not only arity
-/// (`higher-order-functions-032` … `-034`). The declared types travel here so that
-/// [`oxixml_xpath::StaticContext::with_host_signatures`] can answer for them.
+/// the declaration gives, because [XPath 3.1
+/// §2.5.5.7](https://www.w3.org/TR/xpath-31/#id-function-test) makes `instance of function(…) as …`
+/// compare parameter and result types and not only arity (`higher-order-functions-032` … `-034`).
+/// The declared types travel here so that [`oxixml_xpath::StaticContext::with_host_signatures`] can
+/// answer for them.
 #[derive(Debug, Clone)]
 pub(crate) struct FunctionSignature {
     pub(crate) name: ExpandedName,
@@ -555,7 +560,7 @@ pub(crate) struct UserFunction {
     pub(crate) params: Vec<ParamDecl>,
     pub(crate) content: Vec<Instruction>,
     pub(crate) import_precedence: usize,
-    /// `cache="yes"`: [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching)
+    /// `cache="yes"`: [XSLT 3.0 §10.3.8](https://www.w3.org/TR/xslt-30/#memoization)
     /// invites the processor to memoize the function's results. It is only a hint, so the engine
     /// honours it just for calls it can prove observe nothing but their arguments — a call whose
     /// arguments are all atomic values, memoized within a single transformation so that every
@@ -629,7 +634,7 @@ pub(crate) struct GlobalVariable {
 
 impl GlobalVariable {
     /// Whether the declaration is an *implicitly mandatory* stylesheet parameter — the same
-    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#parameters) rule [`ParamDecl`] applies,
+    /// [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#parameters) rule [`ParamDecl`] applies,
     /// read for a top-level `xsl:param`.
     pub(crate) fn is_implicitly_mandatory(&self) -> bool {
         self.is_parameter
@@ -658,7 +663,7 @@ pub(crate) struct SpaceControl {
 pub(crate) enum SpaceTest {
     /// `*`.
     Any,
-    /// `prefix:*`.
+    /// `prefix:*` or `Q{uri}*`, the empty string standing for no namespace (`Q{}*`).
     AnyLocal(String),
     /// `*:local`.
     AnyNamespace(String),
@@ -757,14 +762,17 @@ pub(crate) struct StylesheetIr {
     pub(crate) output: OutputProperties,
     pub(crate) named_outputs: HashMap<ExpandedName, Arc<OutputProperties>>,
     pub(crate) decimal_formats: HashMap<Option<ExpandedName>, oxixml_fn::numeric::DecimalFormat>,
-    pub(crate) namespace_aliases: Vec<(String, String, usize)>,
+    pub(crate) namespace_aliases: super::Examined<(String, String, usize)>,
     pub(crate) strips_any_space: bool,
     pub(crate) default_collation: Option<String>,
     /// The `xsl:global-context-item` declaration, which constrains the item the global
     /// variables and parameters are evaluated with.
     pub(crate) global_context_item: Option<Arc<ContextItemDecl>>,
-    /// Every namespace prefix any module of the stylesheet declares, which the availability
-    /// functions need to tell an unbound prefix from a bound one at run time.
+    /// Every namespace prefix any module of the stylesheet declares.
+    ///
+    /// The availability functions check a prefix against the namespaces in scope for the
+    /// expression that calls them; this table is their fallback for a call with no expression
+    /// around it, such as a registered function invoked directly during a transformation.
     pub(crate) declared_prefixes: std::collections::HashSet<String>,
     /// For each stylesheet level, indexed by its import precedence, the lowest import precedence
     /// in its own import subtree.

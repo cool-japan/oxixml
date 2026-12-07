@@ -1,8 +1,8 @@
 //! The focus a template's `xsl:context-item` declaration asks for.
 //!
-//! [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#context-item) lets a template state whether
-//! it needs a context item, whether it wants none at all, and what type it must be. The rules
-//! are settled *before* the template's parameters are bound, because `use="absent"` evaluates
+//! [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#declaring-context-item) lets a template state
+//! whether it needs a context item, whether it wants none at all, and what type it must be. The
+//! rules are settled *before* the template's parameters are bound, because `use="absent"` evaluates
 //! "the contained sequence constructor, **and any `xsl:param` elements**, with an absent focus".
 
 use super::Context;
@@ -15,8 +15,8 @@ use oxixml_xpath::XpathValue;
 /// supplied, returning the *global context item* — the focus every global variable and
 /// parameter is evaluated with.
 ///
-/// [XSLT 3.0 §3.13](https://www.w3.org/TR/xslt-30/#global-context-item) reads the same way as
-/// the per-template declaration of §10.1.1, with its own codes: `use="required"` and nothing
+/// [XSLT 3.0 §3.5.6](https://www.w3.org/TR/xslt-30/#declaring-global-context-item) reads the same
+/// way as the per-template declaration of §10.1.1, with its own codes: `use="required"` and nothing
 /// supplied is `XTDE3086`, an item outside `as` is `XTTE0590`, and `use="absent"` drops the
 /// item, so that a global variable reading `.` reports an absent focus rather than quietly
 /// seeing the source document.
@@ -57,7 +57,7 @@ pub(crate) fn apply_global_context_item(
 
 /// Applies a template's `xsl:context-item` declaration to the context it is about to run in.
 ///
-/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#context-item):
+/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#declaring-context-item):
 ///
 /// * `use="required"` — "there must be a context item"; when none was supplied, `XTTE3090`.
 /// * `use="absent"` — "the contained sequence constructor, and any `xsl:param` elements, are

@@ -373,11 +373,176 @@ mod rdf_12 {
         Ok(())
     }
 
+    /// A blank node nested under a subject IRI that reads like the opening of a triple term
+    /// and a string keeps its link with the same blank node outside.
+    #[test]
+    fn a_blank_node_under_a_misleading_iri_keeps_its_link() -> Result<(), Box<dyn Error>> {
+        let p = NamedNode::new("http://example.com/p")?;
+        let b = BlankNode::new("b")?;
+        let nested = Term::Triple(Box::new(Triple::new(
+            b.clone(),
+            p.clone(),
+            NamedNode::new("http://example.com/o")?,
+        )));
+        let quads = vec![
+            Quad::new(
+                NamedNode::new("http://example.com/s")?,
+                p.clone(),
+                Term::Triple(Box::new(Triple::new(
+                    NamedNode::new_unchecked("<(\""),
+                    p.clone(),
+                    nested,
+                ))),
+                GraphName::DefaultGraph,
+            ),
+            Quad::new(
+                b,
+                p,
+                NamedNode::new("http://example.com/o")?,
+                GraphName::DefaultGraph,
+            ),
+        ];
+        let result = canonicalize_quads(quads)?;
+        let canonical = result.canonical_n_quads();
+        assert_eq!(canonical.matches("_:c14n0").count(), 2, "{canonical}");
+        assert!(!canonical.contains("_:b"), "{canonical}");
+        Ok(())
+    }
+
     #[test]
     fn triple_terms_are_invariant_under_relabeling() -> Result<(), Box<dyn Error>> {
         let original = canonicalize_quads(triple_term_quads("e0", "e1")?)?;
         let renamed = canonicalize_quads(triple_term_quads("zzz", "aaa")?)?;
         assert_eq!(original.canonical_n_quads(), renamed.canonical_n_quads());
+        Ok(())
+    }
+}
+
+/// The build in which another crate switches `oxixml-model/rdf-12` on while this crate's own
+/// `rdf-12` stays off (`--features rdf-12-unification-guard`).
+#[cfg(all(feature = "rdf-12-unification-guard", not(feature = "rdf-12")))]
+mod rdf_12_unification_guard {
+    use oxixml_canon::{CanonicalizationError, canonicalize_quads};
+    use oxixml_model::{
+        BaseDirection, BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple,
+    };
+    use std::error::Error;
+
+    fn ex(local: &str) -> Result<NamedNode, Box<dyn Error>> {
+        Ok(NamedNode::new(format!("http://example.com/{local}"))?)
+    }
+
+    fn triple_term(
+        subject: impl Into<oxixml_model::NamedOrBlankNode>,
+        object: impl Into<Term>,
+    ) -> Result<Term, Box<dyn Error>> {
+        Ok(Term::Triple(Box::new(Triple::new(
+            subject,
+            ex("p")?,
+            object,
+        ))))
+    }
+
+    /// A triple term holding a blank node is refused: its blank nodes could be neither hashed nor
+    /// relabeled, and the result would break the link between `_:b` inside the triple term and
+    /// outside it. That holds however deep the blank node sits.
+    #[test]
+    fn a_triple_term_with_a_blank_node_is_refused() -> Result<(), Box<dyn Error>> {
+        let b = BlankNode::new("b")?;
+        for object in [
+            triple_term(b.clone(), ex("o")?)?,
+            triple_term(ex("s")?, b.clone())?,
+            triple_term(ex("s")?, triple_term(b.clone(), ex("o")?)?)?,
+            triple_term(ex("s")?, triple_term(ex("t")?, b.clone())?)?,
+            // An unchecked IRI that reads like the opening of a nested triple term and a string.
+            triple_term(
+                NamedNode::new_unchecked("<(\""),
+                triple_term(b.clone(), Literal::new_simple_literal("z"))?,
+            )?,
+        ] {
+            let quads = vec![
+                Quad::new(b.clone(), ex("p")?, ex("o")?, GraphName::DefaultGraph),
+                Quad::new(ex("s")?, ex("p")?, object.clone(), GraphName::DefaultGraph),
+            ];
+            let error = canonicalize_quads(quads)
+                .err()
+                .ok_or_else(|| format!("expected {object} to be refused"))?;
+            assert_eq!(error, CanonicalizationError::UnsupportedTripleTerm);
+            assert_eq!(
+                error.to_string(),
+                "canonicalizing an RDF 1.2 triple term that holds a blank node requires the \
+                 `rdf-12` feature of oxixml-canon, without which its blank nodes could be neither \
+                 hashed nor relabeled"
+            );
+        }
+        Ok(())
+    }
+
+    /// A directional language-tagged string is written in full.
+    #[test]
+    fn a_directional_literal_is_written_in_full() -> Result<(), Box<dyn Error>> {
+        let quads = vec![Quad::new(
+            BlankNode::new("b")?,
+            NamedNode::new("http://example.com/p")?,
+            Literal::new_directional_language_tagged_literal("hello", "en", BaseDirection::Rtl)?,
+            GraphName::DefaultGraph,
+        )];
+        assert_eq!(
+            canonicalize_quads(quads)?.canonical_n_quads(),
+            "_:c14n0 <http://example.com/p> \"hello\"@en--rtl .\n"
+        );
+        Ok(())
+    }
+}
+
+/// Ground triple terms, in the `rdf-12` build and in the build where only `oxixml-model/rdf-12`
+/// is on: both must give the same canonical form.
+#[cfg(any(feature = "rdf-12", feature = "rdf-12-unification-guard"))]
+mod ground_triple_terms {
+    use oxixml_canon::canonicalize_quads;
+    use oxixml_model::{BlankNode, GraphName, Literal, NamedNode, Quad, Term, Triple};
+    use std::error::Error;
+
+    fn ex(local: &str) -> Result<NamedNode, Box<dyn Error>> {
+        Ok(NamedNode::new(format!("http://example.com/{local}"))?)
+    }
+
+    fn triple_term(
+        subject: impl Into<oxixml_model::NamedOrBlankNode>,
+        object: impl Into<Term>,
+    ) -> Result<Term, Box<dyn Error>> {
+        Ok(Term::Triple(Box::new(Triple::new(
+            subject,
+            ex("p")?,
+            object,
+        ))))
+    }
+
+    /// A triple term without blank nodes is canonicalized to the same result with and without
+    /// this crate's `rdf-12` feature, as it was before triple terms holding blank nodes were
+    /// refused: its N-Quads text is already canonical. `_:` inside an IRI or a literal is
+    /// no blank node. Blank nodes elsewhere in the dataset are relabeled as usual.
+    #[test]
+    fn a_ground_triple_term_is_canonicalized() -> Result<(), Box<dyn Error>> {
+        let nested = triple_term(ex("s")?, triple_term(ex("t")?, ex("o")?)?)?;
+        let in_literal = triple_term(ex("s")?, Literal::new_simple_literal("_:b \" <x> _:c"))?;
+        let in_iri = triple_term(NamedNode::new("http://example.com/_:b")?, ex("o")?)?;
+        let quads = vec![
+            Quad::new(
+                BlankNode::new("x")?,
+                ex("p")?,
+                nested,
+                GraphName::DefaultGraph,
+            ),
+            Quad::new(ex("s")?, ex("p")?, in_literal, GraphName::DefaultGraph),
+            Quad::new(ex("s")?, ex("p")?, in_iri, GraphName::DefaultGraph),
+        ];
+        assert_eq!(
+            canonicalize_quads(quads)?.canonical_n_quads(),
+            "<http://example.com/s> <http://example.com/p> <<( <http://example.com/_:b> <http://example.com/p> <http://example.com/o> )>> .\n\
+             <http://example.com/s> <http://example.com/p> <<( <http://example.com/s> <http://example.com/p> \"_:b \\\" <x> _:c\" )>> .\n\
+             _:c14n0 <http://example.com/p> <<( <http://example.com/s> <http://example.com/p> <<( <http://example.com/t> <http://example.com/p> <http://example.com/o> )>> )>> .\n"
+        );
         Ok(())
     }
 }

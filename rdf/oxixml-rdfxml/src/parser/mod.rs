@@ -328,7 +328,9 @@ impl<R: Read> ReaderRdfXmlParser<R> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data.
+    /// The current byte position in the input data, as the XML reader counts it: a leading byte
+    /// order mark is not counted, so in an input that begins with one the position falls short
+    /// of the place in the input by the length of the mark.
     pub fn buffer_position(&self) -> u64 {
         self.parser.reader.buffer_position()
     }
@@ -386,7 +388,9 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderRdfXmlParser<R> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data.
+    /// The current byte position in the input data, as the XML reader counts it: a leading byte
+    /// order mark is not counted, so in an input that begins with one the position falls short
+    /// of the place in the input by the length of the mark.
     pub fn buffer_position(&self) -> u64 {
         self.parser.reader.buffer_position()
     }
@@ -517,7 +521,9 @@ impl SliceRdfXmlParser<'_> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data.
+    /// The current byte position in the input data, as the XML reader counts it: a leading byte
+    /// order mark is not counted, so in an input that begins with one the position falls short
+    /// of the place in the input by the length of the mark.
     pub fn buffer_position(&self) -> u64 {
         self.parser.reader.buffer_position()
     }

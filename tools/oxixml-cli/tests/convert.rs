@@ -109,3 +109,16 @@ fn a_syntax_error_in_the_rdf_input_is_a_processing_error() {
     assert!(stdout.is_empty());
     assert!(!stderr.is_empty());
 }
+
+#[test]
+fn data_the_target_format_cannot_hold_is_a_processing_error_with_no_output() {
+    // JSON-LD writes an `rdf:JSON` literal as a JSON value, so a lexical form that is not JSON
+    // cannot be written; the serializer only finds out when it lays the document out.
+    let (status, stdout, stderr) = run(
+        &["convert", "--from", "ntriples", "--to", "jsonld", "-"],
+        b"<http://example.com/s> <http://example.com/p> \"{\"^^<http://www.w3.org/1999/02/22-rdf-syntax-ns#JSON> .\n",
+    );
+    assert_eq!(status, 2);
+    assert!(stdout.is_empty(), "{stdout}");
+    assert!(stderr.contains("cannot convert to JSON-LD: "), "{stderr}");
+}

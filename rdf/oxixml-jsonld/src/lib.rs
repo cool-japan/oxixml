@@ -67,6 +67,23 @@
 //! `@default`, `@omitDefault`, `@requireAll`) are consequently not recognised, and
 //! [`JsonLdProfile::Frame`] / [`JsonLdProfile::Framed`] exist only as profile identifiers.
 //!
+//! # RDF 1.2
+//!
+//! With the `rdf-12` feature, [`JsonLdSerializer`] and [`from_rdf`] write an RDF 1.2 directional
+//! language-tagged string (`"text"@en--ltr`) as `{"@value": "text", "@language": "en",
+//! "@direction": "ltr"}`, whatever [`JsonLdOptions::rdf_direction`] is set to: that option keeps
+//! governing only the RDF 1.1 encodings of a base direction (`https://www.w3.org/ns/i18n#`
+//! datatypes and compound literals). Without the feature, a build in which another crate switches
+//! `oxixml-model/rdf-12` on gets a [`JsonLdErrorCode::UnsupportedDirectionalLiteral`] error for
+//! such a literal rather than output without its direction. RDF 1.2 triple terms have no JSON-LD
+//! 1.1 syntax and are refused in every build with [`JsonLdErrorCode::UnsupportedTripleTerm`].
+//!
+//! Reading stays exactly as JSON-LD 1.1 defines it, with or without the feature: with the default
+//! `rdfDirection` of null ([`RdfDirection::None`]) a value object's `@direction` is dropped and
+//! the value becomes an ordinary language-tagged string, so a directional literal written by the
+//! serializer reads back without its direction unless the parser is asked for one of the RDF 1.1
+//! encodings.
+//!
 //! # Features
 //!
 //! * `async-tokio` — asynchronous parsing and serialization on top of `tokio`'s `AsyncRead` and
@@ -82,6 +99,8 @@
 //!   JSON-LD expansion and *fromRdf* both need the whole document in hand before they can produce
 //!   anything, so — exactly as in the blocking paths — the async wrappers await only the I/O and
 //!   then run the very same cores. Off by default, keeping the default build third-party-free.
+//! * `rdf-12` — writes RDF 1.2 directional language-tagged strings with `@direction` (see
+//!   [RDF 1.2](#rdf-12) above); enables `oxixml-model/rdf-12`. Off by default.
 //!
 //! # Example
 //!

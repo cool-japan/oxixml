@@ -480,9 +480,10 @@ fn issue_4_kind_test_arguments_are_trimmed_of_xml_white_space_only() -> Result<(
 // Regression test for the same change: the name in a kind test's argument is now checked as an
 // `EQName` before it is resolved, so an argument that is not one is a pattern syntax error.
 // `element(foo bar)` used to compile and match nothing, and `attribute(foo bar)` was `XTSE0020`.
-// The braced form of a name is still a name, and the `schema-element(…)` that `document-node(…)`
-// may hold is read as `element(…)`, as it is on its own, instead of as a name that matched
-// nothing.
+// The braced form of a name is still a name, and XML white space may stand between the
+// `element` that `document-node(…)` holds and its parenthesis. (A `schema-element(…)` there is
+// `XPST0008`, as it is on its own; see
+// `issue_4_schema_element_and_schema_attribute_in_a_pattern_are_xpst0008`.)
 #[test]
 fn issue_4_a_kind_test_argument_that_is_not_a_name_is_xtse0340() -> Result<(), XsltError> {
     for pattern in ["element(foo bar)", "attribute(foo bar)", "element(xs:*)"] {
@@ -498,16 +499,586 @@ fn issue_4_a_kind_test_argument_that_is_not_a_name_is_xtse0340() -> Result<(), X
     for (pattern, expected) in [
         ("element(Q{}foo)", "[foo]"),
         ("document-node(element(r))", "[]"),
-        ("document-node(schema-element(r))", "[]"),
-        ("document-node(schema-element (r))", "[]"),
         ("document-node(element (r))", "[]"),
-        ("document-node(schema-element(e))", ""),
+        ("document-node(element(e))", ""),
     ] {
         for version in ["1.0", "3.0"] {
             assert_eq!(
                 kind_matches(version, pattern)?,
                 expected,
                 "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Compiles a stylesheet of `version` whose only template writes the value of `expression`.
+fn compile_select(version: &str, expression: &str) -> Result<(), XsltError> {
+    Stylesheet::compile_str(&stylesheet(
+        version,
+        &format!(r#"<xsl:template match="/"><xsl:value-of select="{expression}"/></xsl:template>"#),
+    ))
+    .map(drop)
+}
+
+/// The value of `expression` in a stylesheet of `version`, over the document [`kind_matches`]
+/// uses.
+fn select_value(version: &str, expression: &str) -> Result<String, XsltError> {
+    run(
+        &stylesheet(
+            version,
+            &format!(
+                r#"<xsl:template match="/"><xsl:value-of select="{expression}"/></xsl:template>"#
+            ),
+        ),
+        r#"<?pi?><r x="1" y="2"><foo/><e/></r>"#,
+    )
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: `schema-element(N)` and
+// `schema-attribute(N)` name a declaration in the in-scope schema definitions, and this processor
+// imports no schema, so a pattern holding either is the static error `XPST0008` (XPath 3.1
+// §2.5.5.4 and §2.5.5.6), worded as the same test is in an expression. A pattern used to read
+// them as `element(N)` and `attribute(N)`. The pattern grammar is that of XSLT 3.0 whatever the
+// stylesheet's version, so a 1.0 stylesheet gets the same error. The argument is checked first:
+// anything but a single name is `XTSE0340`, and a name with an unbound prefix `XTSE0280`.
+#[test]
+fn issue_4_schema_element_and_schema_attribute_in_a_pattern_are_xpst0008() -> Result<(), XsltError>
+{
+    for pattern in [
+        "schema-element(foo)",
+        "schema-attribute(x)",
+        "@schema-attribute(x)",
+        "attribute::schema-attribute(x)",
+        "document-node(schema-element(r))",
+        "document-node( schema-element (r) )",
+        "r/schema-element(foo)",
+        "schema-element(foo)[1]",
+        "element(foo) | schema-element(e)",
+        "(schema-element(foo))",
+        "* except schema-element(foo)",
+        "descendant::schema-element(foo)",
+        "schema-element(Q{}foo)",
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                "XPST0008",
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    match compile_pattern("3.0", "schema-attribute(x)") {
+        Ok(()) => panic!("`schema-attribute(x)` compiled"),
+        Err(error) => assert!(
+            error
+                .message()
+                .contains("the attribute declaration `x` is not in scope"),
+            "{error}"
+        ),
+    }
+    for (pattern, code) in [
+        ("schema-element(*)", "XTSE0340"),
+        ("schema-element()", "XTSE0340"),
+        ("schema-element(foo bar)", "XTSE0340"),
+        ("schema-attribute(x&#xA0;)", "XTSE0340"),
+        ("document-node(schema-element(*))", "XTSE0340"),
+        ("schema-element(nope:foo)", "XTSE0280"),
+    ] {
+        for version in ["1.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                code,
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    // An expression of a 2.0 or 3.0 stylesheet holding the same test is the same error.
+    for expression in [
+        "count(//schema-element(foo))",
+        "count(//@schema-attribute(x))",
+        "count(/self::document-node(schema-element(r)))",
+    ] {
+        for version in ["2.0", "3.0"] {
+            assert_static_error(
+                compile_select(version, expression),
+                "XPST0008",
+                &format!("{version} select: {expression}"),
+            );
+        }
+    }
+    // The tests that need no schema still match.
+    for (pattern, expected) in [
+        ("element(foo)", "[foo]"),
+        ("attribute(x)", "[x]"),
+        ("document-node(element(r))", "[]"),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                expected,
+                "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: the argument of
+// `processing-instruction(…)` is a single `NCName` or a single string literal. Two literals side
+// by side used to pass as one — the pattern took everything between the outermost quotes — so
+// `processing-instruction('a' 'b')` compiled with XSLT 1.0 behavior and was `XPTY0004` in a 2.0 or
+// 3.0 stylesheet. It is now the pattern syntax error `XTSE0340` in every version, as the same test
+// is a syntax error in an expression. A doubled delimiter inside one literal still stands for the
+// delimiter, as the expression parser reads it.
+#[test]
+fn issue_4_a_pi_test_takes_a_single_literal() -> Result<(), XsltError> {
+    for argument in [
+        "'a' 'b'",
+        "'a','b'",
+        "&quot;a&quot;'b'",
+        "'a' b",
+        "a 'b'",
+        "a b",
+    ] {
+        let pattern = format!("processing-instruction({argument})");
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, &pattern),
+                "XTSE0340",
+                &format!("{version}: {pattern}"),
+            );
+            assert_static_error(
+                compile_select(version, &format!("count(//{pattern})")),
+                "XPST0003",
+                &format!("{version} select: {pattern}"),
+            );
+        }
+    }
+    // `'p''i'` is the one literal `p'i`: with XSLT 1.0 behavior a target no processing
+    // instruction has, and in a 2.0 or 3.0 stylesheet not an `NCName` at all.
+    let doubled = "processing-instruction('p''i')";
+    assert_eq!(kind_matches("1.0", doubled)?, "", "1.0: {doubled}");
+    assert_eq!(select_value("1.0", &format!("count(//{doubled})"))?, "0");
+    for version in ["2.0", "3.0"] {
+        assert_static_error(
+            compile_pattern(version, doubled),
+            "XPTY0004",
+            &format!("{version}: {doubled}"),
+        );
+        assert_static_error(
+            compile_select(version, &format!("count(//{doubled})")),
+            "XPTY0004",
+            &format!("{version} select: {doubled}"),
+        );
+    }
+    for pattern in [
+        "processing-instruction('pi')",
+        "processing-instruction(&quot;pi&quot;)",
+        "processing-instruction( pi )",
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                "[pi]",
+                "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: `document-node(…)` holds
+// nothing, or a single `element(…)` or `schema-element(…)` test (`DocumentTest`, XPath 3.1
+// §2.5.4). Any other argument used to be read as an element name, so `document-node(r)` matched
+// what `document-node(element(r))` matches; it is now the pattern syntax error `XTSE0340` in every
+// version, as the same test is a syntax error in an expression.
+#[test]
+fn issue_4_document_node_holds_only_an_element_test() -> Result<(), XsltError> {
+    for argument in [
+        "r",
+        "*",
+        "text()",
+        "attribute(x)",
+        "document-node()",
+        "element(r)x",
+        "element(r), element(e)",
+        "element(r) element(e)",
+    ] {
+        let pattern = format!("document-node({argument})");
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, &pattern),
+                "XTSE0340",
+                &format!("{version}: {pattern}"),
+            );
+        }
+        for version in ["2.0", "3.0"] {
+            assert_static_error(
+                compile_select(version, &format!("count(/self::{pattern})")),
+                "XPST0003",
+                &format!("{version} select: {pattern}"),
+            );
+        }
+    }
+    for (pattern, expected) in [
+        ("document-node()", "[]"),
+        ("document-node(element(r))", "[]"),
+        ("document-node(&#x9;element&#xA;(r) )", "[]"),
+        ("document-node(element(*))", "[]"),
+        ("document-node(element(e))", ""),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                expected,
+                "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for the same defect: `document-node(E)` matches a document node whose one
+// element child `E` matches (XPath 3.1 §2.5.5.2), in a pattern as in an expression. A document
+// node with two element children used to match when either of them did.
+#[test]
+fn issue_4_a_document_test_matches_a_single_element_child() {
+    let body = r#"<xsl:template match="/">
+          <xsl:variable name="two"><r/><e/></xsl:variable>
+          <xsl:variable name="one"><xsl:comment>c</xsl:comment><r/></xsl:variable>
+          <xsl:apply-templates select="$two, $one" mode="m"/>
+          <xsl:value-of select="$two instance of document-node(element(r)),
+                                $one instance of document-node(element(r))"/>
+        </xsl:template>
+        <xsl:template match="document-node(element(r))" mode="m">[r]</xsl:template>
+        <xsl:template match="document-node()" mode="m" priority="-9">[other]</xsl:template>"#;
+    check("3.0", body, "[other][r]false true");
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: `node()`, `text()`,
+// `comment()` and `namespace-node()` take no argument. One used to be ignored, so `node(x)`
+// matched every node and `text(foo)` every text node; it is now `XTSE0340` in every version, as
+// the same test is a syntax error in an expression.
+#[test]
+fn issue_4_a_kind_test_without_an_argument_list_refuses_an_argument() -> Result<(), XsltError> {
+    for pattern in [
+        "node(x)",
+        "text(foo)",
+        "comment('c')",
+        "namespace-node(x)",
+        "text( x )",
+        "r/node(*)",
+        "(node(x))",
+        "* except text(foo)",
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                "XTSE0340",
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    for expression in [
+        "count(//node(x))",
+        "count(//text(foo))",
+        "count(//comment('c'))",
+    ] {
+        for version in ["1.0", "3.0"] {
+            assert_static_error(
+                compile_select(version, expression),
+                "XPST0003",
+                &format!("{version} select: {expression}"),
+            );
+        }
+    }
+    for (pattern, expected) in [
+        ("node(&#x9;)", "[pi][r][foo][e]"),
+        ("text( )", ""),
+        ("comment((: none :))", ""),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                expected,
+                "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: the type name of
+// `element(N, T)` and `attribute(N, T)` used to be skipped unread. It is now read as in an
+// expression (XPath 3.1 §2.5.5.3 and §2.5.5.5): once XML white space is trimmed it must be an
+// `EQName` — followed, in an element test only, by an optional `?` — or the pattern is
+// `XTSE0340`; its prefix must be bound (`XTSE0280`); and it must name a type in scope, which
+// without a schema import is one of XML Schema's built-in types, or the pattern is `XPST0008`.
+#[test]
+fn issue_4_the_type_name_of_an_element_or_attribute_test_is_read() {
+    for pattern in [
+        "element(foo, xs:string&#xA0;)",
+        "element(foo, &#xA0;xs:string)",
+        "element(foo, xs:string&#x3000;?)",
+        "element(foo, xs:string &#xA0;?)",
+        "element(foo, 1)",
+        "element(foo, 'x')",
+        "element(foo, xs:*)",
+        "element(foo,)",
+        "element(foo, ?)",
+        "element(, xs:untyped)",
+        "element(foo, xs:untyped, x)",
+        "element(foo, xs:untyped??)",
+        "attribute(x, xs:untypedAtomic?)",
+        "attribute(x, xs:string&#xA0;)",
+        "attribute(x,)",
+        "attribute(x, xs:untypedAtomic, y)",
+        "document-node(element(r, xs:untyped&#xA0;))",
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                "XTSE0340",
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    for (pattern, code) in [
+        ("element(foo, nope:t)", "XTSE0280"),
+        ("element(foo, xs:nonesuch)", "XPST0008"),
+        ("element(foo, untyped)", "XPST0008"),
+        ("element(*, Q{urn:x}t)", "XPST0008"),
+        ("attribute(x, xs:nonesuch)", "XPST0008"),
+        ("document-node(element(r, xs:nonesuch))", "XPST0008"),
+        ("* except element(foo, xs:nonesuch)", "XPST0008"),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                code,
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    // An expression holding the same test fails the same way, except that the XPath parser
+    // reports a syntax error as `XPST0003`.
+    for (expression, code) in [
+        ("count(//element(foo, xs:string&#xA0;))", "XPST0003"),
+        ("count(//@attribute(x, xs:untypedAtomic?))", "XPST0003"),
+        ("count(//element(foo, xs:nonesuch))", "XPST0008"),
+        ("count(//element(foo, untyped))", "XPST0008"),
+    ] {
+        for version in ["2.0", "3.0"] {
+            assert_static_error(
+                compile_select(version, expression),
+                code,
+                &format!("{version} select: {expression}"),
+            );
+        }
+    }
+}
+
+// Regression test for the same defect: a pattern holding a type name matches what the same test
+// selects in an expression. In a tree that was never validated every element is annotated
+// `xs:untyped` and every attribute `xs:untypedAtomic`, so `element(foo, xs:string)` matches
+// nothing — it used to match every `foo` element — while `element(foo, xs:untyped)` and
+// `element(foo, xs:anyType)` match `foo`. The `?` changes nothing here, since such a tree has no
+// nilled element.
+#[test]
+fn issue_4_a_typed_element_or_attribute_test_matches_by_type_annotation() -> Result<(), XsltError> {
+    for (pattern, expected) in [
+        ("element(foo, xs:untyped)", "[foo]"),
+        ("element(foo, xs:anyType)", "[foo]"),
+        ("element(foo, xs:untyped?)", "[foo]"),
+        ("element(foo,&#x9;xs:untyped&#xA;?&#xD;)", "[foo]"),
+        (
+            "element(foo, Q{http://www.w3.org/2001/XMLSchema}untyped)",
+            "[foo]",
+        ),
+        ("element(*, xs:untyped)", "[r][foo][e]"),
+        ("element(foo, xs:string)", ""),
+        ("attribute(x, xs:untypedAtomic)", "[x]"),
+        ("attribute(*, xs:untypedAtomic)", "[x][y]"),
+        ("attribute(x, xs:anyAtomicType)", "[x]"),
+        ("attribute(x, xs:string)", ""),
+        ("document-node(element(r, xs:untyped))", "[]"),
+        ("document-node(element(r, xs:string))", ""),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                expected,
+                "{version}: {pattern}"
+            );
+        }
+    }
+    for (expression, expected) in [
+        ("count(//element(foo, xs:untyped))", "1"),
+        ("count(//element(foo, xs:anyType))", "1"),
+        ("count(//element(*, xs:untyped))", "3"),
+        ("count(//element(foo, xs:string))", "0"),
+        ("count(//@attribute(x, xs:untypedAtomic))", "1"),
+        ("count(//@attribute(*, xs:untypedAtomic))", "2"),
+        ("count(//@attribute(x, xs:anyAtomicType))", "1"),
+        ("count(//@attribute(x, xs:string))", "0"),
+        ("count(/self::document-node(element(r, xs:untyped)))", "1"),
+    ] {
+        for version in ["2.0", "3.0"] {
+            assert_eq!(
+                select_value(version, expression)?,
+                expected,
+                "{version} select: {expression}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for the same defect: a typed test takes the default priority XSLT 3.0 §6.5
+// gives it — 0 for `element(*, T)`, 0.25 for `element(E, T)` and `attribute(A, T)`, and for
+// `document-node(E)` the priority of `E` — where each used to take the priority of the same test
+// without its type, and every document test −0.5. Each rule below used to tie with the one
+// declared after it, which then won.
+#[test]
+fn issue_4_a_typed_kind_test_takes_its_default_priority() -> Result<(), XsltError> {
+    let body = r#"<xsl:template match="/">
+          <xsl:apply-templates select="/ | //foo | //e | //@x" mode="m"/>
+        </xsl:template>
+        <xsl:template match="document-node(element(r))" mode="m">[document-node(element(r))]</xsl:template>
+        <xsl:template match="document-node()" mode="m">[document-node()]</xsl:template>
+        <xsl:template match="element(foo, xs:untyped)" mode="m">[element(foo, xs:untyped)]</xsl:template>
+        <xsl:template match="foo" mode="m">[foo]</xsl:template>
+        <xsl:template match="element(*, xs:untyped)" mode="m">[element(*, xs:untyped)]</xsl:template>
+        <xsl:template match="*" mode="m">[*]</xsl:template>
+        <xsl:template match="attribute(x, xs:untypedAtomic)" mode="m">[attribute(x, xs:untypedAtomic)]</xsl:template>
+        <xsl:template match="@x" mode="m">[@x]</xsl:template>"#;
+    for version in ["1.0", "2.0", "3.0"] {
+        assert_eq!(
+            run(
+                &stylesheet(version, body),
+                r#"<r x="1" y="2"><foo/><e/></r>"#
+            )?,
+            concat!(
+                "[document-node(element(r))][attribute(x, xs:untypedAtomic)]",
+                "[element(foo, xs:untyped)][element(*, xs:untyped)]"
+            ),
+            "{version}"
+        );
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: only XML white space —
+// the `S` production — separates the tokens of a pattern, as XPath 3.1 §A.2.4.1 has it for an
+// expression. A no-break space, an ideographic space, a line separator or a next-line character
+// between two steps, around a `|` or at either end used to be skipped as white space, so
+// `r&#xA0;/foo` matched what `r/foo` matches. It is now the pattern syntax error `XTSE0340`, with
+// XSLT 1.0 behavior and in 2.0 and 3.0 alike, as the same text is a syntax error in an expression.
+// XML white space — written as character references, which attribute-value normalization keeps —
+// still separates tokens.
+#[test]
+fn issue_4_only_xml_white_space_separates_pattern_tokens() -> Result<(), XsltError> {
+    for pattern in [
+        "r&#xA0;/foo",
+        "r/&#xA0;foo",
+        "r&#xA0;//foo",
+        "foo&#xA0;|&#xA0;e",
+        "foo&#x3000;|e",
+        "foo&#x2028;|e",
+        "foo&#x85;|e",
+        "foo&#xA0;union&#xA0;e",
+        "&#xA0;foo",
+        "foo&#xA0;",
+        "foo[1]&#xA0;",
+        "@&#xA0;x",
+        "child::&#xA0;foo",
+        "element&#xA0;(foo)",
+        "key('k',&#xA0;'v')",
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_static_error(
+                compile_pattern(version, pattern),
+                "XTSE0340",
+                &format!("{version}: {pattern}"),
+            );
+        }
+    }
+    for expression in [
+        "count(r&#xA0;/foo)",
+        "count(foo&#xA0;|&#xA0;e)",
+        "count(&#xA0;foo)",
+    ] {
+        for version in ["1.0", "3.0"] {
+            assert_static_error(
+                compile_select(version, expression),
+                "XPST0003",
+                &format!("{version} select: {expression}"),
+            );
+        }
+    }
+    for (pattern, expected) in [
+        ("r&#x9;/&#xA;foo", "[foo]"),
+        ("r&#xD;//&#x9;foo", "[foo]"),
+        ("&#xA;foo&#x9;|&#xD;&#xA;e&#x20;", "[foo][e]"),
+        ("foo&#x9;union&#xA;e", "[foo][e]"),
+        ("@&#x9;x", "[x]"),
+        ("child::&#xA;foo", "[foo]"),
+        ("foo[1]&#x9;", "[foo]"),
+        ("element&#x9;(foo)", "[foo]"),
+    ] {
+        for version in ["1.0", "2.0", "3.0"] {
+            assert_eq!(
+                kind_matches(version, pattern)?,
+                expected,
+                "{version}: {pattern}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for a defect found while fixing cool-japan/oxixml#4: `document-node(E)` matches
+// a document node that holds exactly one element, which `E` matches, and otherwise nothing but
+// comments and processing instructions (XPath 3.1 §2.5.5.2). A temporary tree may hold text beside
+// its element — white space only included — and then it matches no `document-node(E)`, in a
+// pattern and in an expression alike. Both used to look at the element children alone, so a tree
+// holding text and `<r/>` matched `document-node(element(r))`.
+#[test]
+fn issue_4_a_document_test_with_an_element_test_admits_no_text_child() -> Result<(), XsltError> {
+    let comment = "<xsl:comment>c</xsl:comment>";
+    let instruction = r#"<xsl:processing-instruction name="p">x</xsl:processing-instruction>"#;
+    for (content, matches) in [
+        ("<r/>".to_owned(), true),
+        (format!("{comment}<r/>{instruction}"), true),
+        (format!("{instruction}<r>t</r>{comment}"), true),
+        ("<xsl:text>t</xsl:text><r/>".to_owned(), false),
+        ("<r/><xsl:text>t</xsl:text>".to_owned(), false),
+        ("<xsl:text> </xsl:text><r/>".to_owned(), false),
+        (format!("{comment}<xsl:text>&#xA;</xsl:text><r/>"), false),
+        ("<r/><r/>".to_owned(), false),
+    ] {
+        let body = format!(
+            r#"<xsl:variable name="tree">{content}</xsl:variable>
+               <xsl:template match="/">
+                 <xsl:value-of select="$tree instance of document-node(element(r))"/>
+                 <xsl:text> </xsl:text>
+                 <xsl:apply-templates select="$tree" mode="m"/>
+               </xsl:template>
+               <xsl:template match="document-node(element(r))" mode="m">[document-node(element(r))]</xsl:template>
+               <xsl:template match="document-node()" mode="m">[document-node()]</xsl:template>"#
+        );
+        let expected = if matches {
+            "true [document-node(element(r))]"
+        } else {
+            "false [document-node()]"
+        };
+        for version in ["2.0", "3.0"] {
+            assert_eq!(
+                run(&stylesheet(version, &body), "<a/>")?,
+                expected,
+                "{version}: {content}"
             );
         }
     }

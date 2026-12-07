@@ -4,14 +4,18 @@
 //! The two attacks these tests pin down are the ones every XML processor has to
 //! survive: exponential ("billion laughs") expansion, and quadratic expansion
 //! of one large entity referenced many times. Both must produce
-//! [`DtdErrorKind::EntityExpansionLimit`] promptly — never a hang, never an
+//! [`DtdErrorKind::EntityExpansionLimit`] — never a hang, never an
 //! out-of-memory abort.
-
-use std::time::{Duration, Instant};
+//!
+//! "Promptly" is asserted through the budget rather than a clock: each test
+//! checks which limit refused the bomb, and, where the [`Budget`] is in the
+//! caller's hands, how much work had been charged when it did. Expansion is
+//! charged one entity at a time, so the work done before the refusal is bounded
+//! by the configured limits, whatever the machine's speed or load.
 
 use oxixml_dtd::{
-    DocumentValidator, DtdError, DtdErrorKind, DtdParser, Error, ExpansionLimit, ExpansionLimits,
-    MemoryResolver,
+    Budget, DocumentValidator, DtdError, DtdErrorKind, DtdParser, Error, ExpansionLimit,
+    ExpansionLimits, MemoryResolver,
 };
 
 /// The declarations of the classic "billion laughs" bomb, `depth` levels deep.
@@ -32,16 +36,45 @@ fn billion_laughs(depth: usize) -> String {
     text
 }
 
-/// Runs `body`, asserting that it finishes well inside `limit`.
-fn within<T>(limit: Duration, body: impl FnOnce() -> T) -> T {
-    let started = Instant::now();
-    let value = body();
-    let elapsed = started.elapsed();
+/// Limits with values no default uses, so an error naming one of them can only
+/// come from the limits the test configured.
+const DISTINCT_LIMITS: ExpansionLimits = ExpansionLimits {
+    max_depth: 40,
+    max_expansions: 1_234,
+    max_expanded_size: 65_536,
+};
+
+/// Asserts that `error` is the expansion limit `expected`.
+fn assert_limit(error: &DtdError, expected: ExpansionLimit) {
     assert!(
-        elapsed < limit,
-        "took {elapsed:?}, which is longer than {limit:?}"
+        matches!(error.kind(), DtdErrorKind::EntityExpansionLimit(limit) if *limit == expected),
+        "expected {expected:?}, got {error}"
     );
-    value
+}
+
+/// Unwraps the DTD error of a document validation.
+fn dtd_error(error: Error) -> DtdError {
+    match error {
+        Error::Dtd(error) => *error,
+        other => panic!("expected a DTD error, got {other:?}"),
+    }
+}
+
+/// Asserts that the count limit stopped expansion at the first expansion past it,
+/// before anything near the bomb's full size was produced.
+fn assert_stopped_by_count(budget: &Budget) {
+    let limits = budget.limits();
+    assert_eq!(budget.expansions(), limits.max_expansions + 1);
+    assert!(budget.expanded_size() <= limits.max_expanded_size);
+}
+
+/// Asserts that the size limit stopped expansion at the first charge past it: the budget holds
+/// the refused copy of `last_charge` bytes, and was still within the limit without it.
+fn assert_stopped_by_size(budget: &Budget, last_charge: usize) {
+    let limits = budget.limits();
+    assert!(budget.expanded_size() > limits.max_expanded_size);
+    assert!(budget.expanded_size() - last_charge <= limits.max_expanded_size);
+    assert!(budget.expansions() <= limits.max_expansions);
 }
 
 #[test]
@@ -52,15 +85,19 @@ fn declaring_a_billion_laughs_bomb_is_cheap_but_expanding_it_is_refused() {
     assert!(dtd.general_entity("lol9").is_some());
 
     let mut budget = ExpansionLimits::default().budget();
-    let error = within(Duration::from_secs(5), || {
-        dtd.expand_general_entity("lol9", &mut budget)
-            .expect_err("the bomb must be refused")
-    });
+    let error = dtd
+        .expand_general_entity("lol9", &mut budget)
+        .expect_err("the bomb must be refused");
     assert!(error.is_expansion_limit(), "{error}");
-    assert!(matches!(
-        error.kind(),
-        DtdErrorKind::EntityExpansionLimit(ExpansionLimit::Count(_) | ExpansionLimit::TotalSize(_))
-    ));
+    assert_limit(&error, ExpansionLimit::Count(10_000));
+    assert_stopped_by_count(&budget);
+
+    let mut budget = DISTINCT_LIMITS.budget();
+    let error = dtd
+        .expand_general_entity("lol9", &mut budget)
+        .expect_err("the bomb must be refused");
+    assert_limit(&error, ExpansionLimit::Count(1_234));
+    assert_stopped_by_count(&budget);
 }
 
 #[test]
@@ -69,15 +106,24 @@ fn a_billion_laughs_bomb_in_a_document_is_refused_too() {
         "<!DOCTYPE a [<!ELEMENT a (#PCDATA)>{}]><a>&lol9;</a>",
         billion_laughs(9)
     );
-    let error = within(Duration::from_secs(5), || {
-        DocumentValidator::new()
+    let mut validator = DocumentValidator::new();
+    let error = dtd_error(
+        validator
             .validate_str(&xml)
-            .expect_err("the bomb must be refused")
-    });
-    let Error::Dtd(error) = error else {
-        panic!("expected a DTD error, got {error:?}");
-    };
+            .expect_err("the bomb must be refused"),
+    );
     assert!(error.is_expansion_limit(), "{error}");
+    assert_limit(&error, ExpansionLimit::Count(10_000));
+    assert_stopped_by_count(&validator.budget());
+
+    let mut validator = DocumentValidator::new().with_limits(DISTINCT_LIMITS);
+    let error = dtd_error(
+        validator
+            .validate_str(&xml)
+            .expect_err("the bomb must be refused"),
+    );
+    assert_limit(&error, ExpansionLimit::Count(1_234));
+    assert_stopped_by_count(&validator.budget());
 }
 
 #[test]
@@ -86,26 +132,43 @@ fn a_billion_laughs_bomb_in_an_attribute_value_is_refused() {
         r#"<!DOCTYPE a [<!ELEMENT a EMPTY><!ATTLIST a x CDATA #IMPLIED>{}]><a x="&lol9;"/>"#,
         billion_laughs(9)
     );
-    let error = within(Duration::from_secs(5), || {
-        DocumentValidator::new()
+    let mut validator = DocumentValidator::new();
+    let error = dtd_error(
+        validator
             .validate_str(&xml)
-            .expect_err("the bomb must be refused")
-    });
-    let Error::Dtd(error) = error else {
-        panic!("expected a DTD error, got {error:?}");
-    };
+            .expect_err("the bomb must be refused"),
+    );
     assert!(error.is_expansion_limit(), "{error}");
+    assert_limit(&error, ExpansionLimit::Count(10_000));
+    assert_stopped_by_count(&validator.budget());
+
+    let mut validator = DocumentValidator::new().with_limits(DISTINCT_LIMITS);
+    let error = dtd_error(
+        validator
+            .validate_str(&xml)
+            .expect_err("the bomb must be refused"),
+    );
+    assert_limit(&error, ExpansionLimit::Count(1_234));
+    assert_stopped_by_count(&validator.budget());
 }
 
 #[test]
 fn a_bomb_hidden_in_an_attribute_default_is_refused_while_reading_the_dtd() {
     let subset = format!(r#"{}<!ATTLIST a x CDATA "&lol9;">"#, billion_laughs(9));
-    let error = within(Duration::from_secs(5), || {
-        DtdParser::new()
-            .parse_internal_subset(&subset)
-            .expect_err("the bomb must be refused")
-    });
+    let mut parser = DtdParser::new();
+    let error = parser
+        .parse_internal_subset(&subset)
+        .expect_err("the bomb must be refused");
     assert!(error.is_expansion_limit(), "{error}");
+    assert_limit(&error, ExpansionLimit::Count(10_000));
+    assert_stopped_by_count(&parser.budget());
+
+    let mut parser = DtdParser::new().with_limits(DISTINCT_LIMITS);
+    let error = parser
+        .parse_internal_subset(&subset)
+        .expect_err("the bomb must be refused");
+    assert_limit(&error, ExpansionLimit::Count(1_234));
+    assert_stopped_by_count(&parser.budget());
 }
 
 #[test]
@@ -122,14 +185,14 @@ fn quadratic_blow_up_is_refused_by_the_total_size_budget() {
         .expect("valid DTD");
 
     let mut budget = ExpansionLimits::default().budget();
-    let error = within(Duration::from_secs(5), || {
-        dtd.expand_general_entity("blow", &mut budget)
-            .expect_err("over the size budget")
-    });
-    assert!(matches!(
-        error.kind(),
-        DtdErrorKind::EntityExpansionLimit(ExpansionLimit::TotalSize(_))
-    ));
+    let error = dtd
+        .expand_general_entity("blow", &mut budget)
+        .expect_err("over the size budget");
+    assert_limit(&error, ExpansionLimit::TotalSize(10_485_760));
+    // Charged one `big` at a time: refused at the first copy past the 10 MiB budget, not after
+    // building the whole 50 MiB.
+    assert!(budget.expanded_size() <= 10_485_760 + payload.len());
+    assert!(budget.expansions() <= 10_485_760 / payload.len() + 2);
 }
 
 #[test]
@@ -148,12 +211,33 @@ fn a_parameter_entity_bomb_is_refused_while_reading_the_dtd() {
     }
     subset.push_str("%lol9;");
 
-    let error = within(Duration::from_secs(5), || {
-        DtdParser::new()
-            .parse_external_subset(&subset)
-            .expect_err("the bomb must be refused")
-    });
+    // A parameter entity reference in an entity value is included as the value is declared, so
+    // each level's value is ten copies of the one below and the size budget is what trips.
+    // Declaring level `n` charges ten inclusions of level `n - 1`, whose value is `3 × 10^(n-1)`
+    // bytes. Under the default 10 MiB budget, levels 1-6 cost 60 inclusions and 3,333,330 bytes;
+    // level 7 then includes copies of the 3,000,000-byte level 6, and the third of them, which
+    // takes the total to 12,333,330 bytes, is refused — after 63 inclusions, long before
+    // anything near the bomb's 3 × 10^9 bytes.
+    let mut parser = DtdParser::new();
+    let error = parser
+        .parse_external_subset(&subset)
+        .expect_err("the bomb must be refused");
     assert!(error.is_expansion_limit(), "{error}");
+    assert_limit(&error, ExpansionLimit::TotalSize(10_485_760));
+    assert_stopped_by_size(&parser.budget(), 3_000_000);
+    assert_eq!(parser.budget().expansions(), 63);
+    assert_eq!(parser.budget().expanded_size(), 12_333_330);
+
+    // Under 65,536 bytes: levels 1-4 cost 40 inclusions and 33,330 bytes, and the second
+    // 30,000-byte copy of level 4 inside level 5 is refused.
+    let mut parser = DtdParser::new().with_limits(DISTINCT_LIMITS);
+    let error = parser
+        .parse_external_subset(&subset)
+        .expect_err("the bomb must be refused");
+    assert_limit(&error, ExpansionLimit::TotalSize(65_536));
+    assert_stopped_by_size(&parser.budget(), 30_000);
+    assert_eq!(parser.budget().expansions(), 42);
+    assert_eq!(parser.budget().expanded_size(), 93_330);
 }
 
 #[test]

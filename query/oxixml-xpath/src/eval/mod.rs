@@ -720,7 +720,7 @@ mod tests {
         let compiled = crate::XPath::compile_31("count(for $i in 1 to 1000 return $i * 2)")?;
         let context = compiled.context();
         let _limits = EvaluationLimits::declare_deadline(
-            Instant::now() + std::time::Duration::from_secs(600),
+            Instant::now() + std::time::Duration::from_secs(3600),
         );
         assert_eq!(compiled.evaluate_to_string_in(&context)?, "1000");
         Ok(())
@@ -728,7 +728,7 @@ mod tests {
 
     #[test]
     fn a_declaration_restores_the_deadline_it_found() {
-        let deadline = Instant::now() + std::time::Duration::from_secs(600);
+        let deadline = Instant::now() + std::time::Duration::from_secs(3600);
         {
             let _outer = EvaluationLimits::declare_deadline(deadline);
             assert_eq!(EvaluationLimits::deadline(), Some(deadline));

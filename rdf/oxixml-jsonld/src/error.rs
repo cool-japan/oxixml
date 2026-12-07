@@ -126,6 +126,14 @@ pub enum JsonLdErrorCode {
     /// terms no syntax, so this code marks input that cannot be represented rather than dropping
     /// the statement. It is only reachable when `oxixml-model` is built with its `rdf-12` feature.
     UnsupportedTripleTerm,
+    /// An RDF 1.2 directional language-tagged string was met while serializing RDF as JSON-LD in
+    /// a build where this crate's `rdf-12` feature is off.
+    ///
+    /// This is not a JSON-LD 1.1 error code. JSON-LD writes such a literal with `@direction`, which
+    /// this crate does once its `rdf-12` feature is on; without it, the literal can only exist
+    /// because another crate of the build switched `oxixml-model/rdf-12` on, and it is refused
+    /// rather than written without its base direction.
+    UnsupportedDirectionalLiteral,
     /// The document nests arrays/objects deeper than the processor accepts.
     ///
     /// This is not a JSON-LD 1.1 error code: the specification's algorithms are defined
@@ -187,6 +195,7 @@ impl fmt::Display for JsonLdErrorCode {
             Self::ProcessingModeConflict => "processing mode conflict",
             Self::ProtectedTermRedefinition => "protected term redefinition",
             Self::UnsupportedTripleTerm => "unsupported triple term",
+            Self::UnsupportedDirectionalLiteral => "unsupported directional literal",
             Self::DocumentNestingTooDeep => "document nesting too deep",
         })
     }

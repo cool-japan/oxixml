@@ -5,7 +5,10 @@ A drop-in [`quick-xml`](https://docs.rs/quick-xml) compatibility shim over
 public method signature mirrors the `quick-xml` 0.41 public API exactly, so
 downstream code that depends on `quick_xml::*` keeps compiling and behaving
 the same way once the dependency is repointed at this crate under the
-`quick_xml` package alias — no source changes required.
+`quick_xml` package alias, but for four differences that the
+[crate documentation](https://docs.rs/oxixml-quickxml-compat) lists: two can
+ask for a source change, in an exhaustive `match` with no wildcard arm, and
+two change what a program sees.
 
 ## Install
 

@@ -25,7 +25,11 @@ use crate::reader::NsReader;
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
-/// Deserialize an instance of type `T` from a string of XML text.
+/// Deserialize an instance of type `T` from a string of XML text, nested at most
+/// [`DEFAULT_MAX_DEPTH`] elements deep; for another limit, make a [`Deserializer`] and
+/// set it with [`Deserializer::max_depth`].
+///
+/// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
 pub fn from_str<'de, T>(s: &'de str) -> Result<T, DeError>
 where
     T: Deserialize<'de>,
@@ -36,7 +40,18 @@ where
 
 /// Deserialize from a reader. This method will do internal copies of data
 /// read from `reader`. If you want have a `&str` input and want to borrow
-/// as much as possible, use [`from_str`].
+/// as much as possible, use [`from_str`]. The document may nest at most
+/// [`DEFAULT_MAX_DEPTH`] elements; for another limit, make a [`Deserializer`] and set it
+/// with [`Deserializer::max_depth`].
+///
+/// The reader holds the document as written, as for [`Reader::from_reader`]. For
+/// a source that has already been transcoded to UTF-8, such as the output of the
+/// `encoding` feature's `DecodingReader`, make the reader with
+/// [`NsReader::from_utf8_reader`] and deserialize through
+/// [`Deserializer::buffering`], so that the text is not decoded a second time.
+///
+/// [`Reader::from_reader`]: crate::reader::Reader::from_reader
+/// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
 pub fn from_reader<R, T>(reader: R) -> Result<T, DeError>
 where
     R: BufRead,
@@ -236,6 +251,53 @@ where
         self
     }
 
+    /// Set the greatest number of elements the document may nest, [`DEFAULT_MAX_DEPTH`]
+    /// unless set with this method, whichever constructor made the deserializer and
+    /// whatever reader it was given. An element nested more deeply is refused with a
+    /// [`DeError::Custom`] that names the limit: "element nesting exceeds the
+    /// deserializer's maximum depth of 128 elements; raise the limit with
+    /// Deserializer::max_depth".
+    ///
+    /// The limit bounds the recursion: each nested element is read by a call of the
+    /// [`Deserialize`] implementation of the type it is deserialized into, and the stack a
+    /// call takes depends on that type and on the build profile ([`DEFAULT_MAX_DEPTH`] gives
+    /// figures). Lower it for heavy types read on a small stack; raise it for input that is
+    /// trusted, on a thread with stack enough for the depth allowed. The reader's own
+    /// [`Config::max_element_depth`] (1024 by default) applies as well: to read a document
+    /// nested more deeply than that, raise it too.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xml::de::{Deserializer, DEFAULT_MAX_DEPTH};
+    /// use serde::Deserialize;
+    ///
+    /// #[derive(Deserialize)]
+    /// struct Node {
+    ///     #[serde(default)]
+    ///     node: Option<Box<Node>>,
+    /// }
+    ///
+    /// let depth = DEFAULT_MAX_DEPTH + 10;
+    /// let xml = format!("{}{}", "<node>".repeat(depth), "</node>".repeat(depth));
+    ///
+    /// // Deeper than a deserializer allows by default...
+    /// assert!(Node::deserialize(&mut Deserializer::from_str(&xml)).is_err());
+    ///
+    /// // ...and as deep as this one allows.
+    /// let mut de = Deserializer::from_str(&xml);
+    /// de.max_depth(depth);
+    /// assert!(Node::deserialize(&mut de).is_ok());
+    /// ```
+    ///
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
+    /// [`Deserialize`]: serde::Deserialize
+    /// [`Config::max_element_depth`]: crate::reader::Config::max_element_depth
+    pub fn max_depth(&mut self, depth: usize) -> &mut Self {
+        self.reader.max_depth = depth;
+        self
+    }
+
     #[cfg(feature = "overlapped-lists")]
     pub(crate) fn peek(&mut self) -> Result<&DeEvent<'de>, DeError> {
         if self.read.is_empty() {
@@ -300,7 +362,27 @@ where
         }
     }
 
+    /// Takes the next event as content: the element a start tag begins is entered, and counted
+    /// against [`max_depth`](Self::max_depth) until it is left at its end tag or skipped to its
+    /// end by [`Self::read_to_end`]. An event read ahead, by [`Self::peek`] or to be replayed
+    /// later, counts only when it is taken here.
+    // Inlined everywhere: every event the deserializer reads as content passes here.
+    #[inline(always)]
     pub(crate) fn next(&mut self) -> Result<DeEvent<'de>, DeError> {
+        // The event is looked at where it lies, and returned as it was read, not moved again.
+        let event = self.next_raw();
+        match &event {
+            Ok(DeEvent::Start(start)) => self.reader.enter(start)?,
+            Ok(DeEvent::End(_)) => self.reader.leave_innermost(),
+            Ok(DeEvent::Text(_) | DeEvent::Eof) | Err(_) => {}
+        }
+        event
+    }
+
+    /// The next event, from those read ahead first, without taking it as content: for events
+    /// that are kept to be replayed, or skipped.
+    #[inline]
+    fn next_raw(&mut self) -> Result<DeEvent<'de>, DeError> {
         // Replay skipped or peeked events
         #[cfg(feature = "overlapped-lists")]
         if let Some(event) = self.read.pop_front() {
@@ -342,14 +424,15 @@ where
     /// events and release internal buffers.
     #[cfg(feature = "overlapped-lists")]
     pub(crate) fn skip(&mut self) -> Result<(), DeError> {
-        let event = self.next()?;
+        // The events kept are not taken as content: they count when they are replayed.
+        let event = self.next_raw()?;
         self.skip_event(event)?;
         // Skip all subtree, if we skip a start event
         if let Some(DeEvent::Start(e)) = self.write.back() {
             let end = e.name().as_ref().to_owned();
             let mut depth = 0;
             loop {
-                let event = self.next()?;
+                let event = self.next_raw()?;
                 match event {
                     DeEvent::Start(ref e) if e.name().as_ref() == end => {
                         self.skip_event(event)?;
@@ -501,9 +584,18 @@ where
     }
 
     /// Drops all events until event with [name](BytesEnd::name()) `name` won't be
-    /// dropped. This method should be called after [`Self::next()`]
+    /// dropped. This method should be called after [`Self::next()`] has taken the start
+    /// tag of `name`; the deserializer leaves that element, and any it is inside within it.
     #[cfg(feature = "overlapped-lists")]
     pub(crate) fn read_to_end(&mut self, name: QName) -> Result<(), DeError> {
+        let result = self.drop_to_end(name);
+        self.reader.leave(name.as_ref());
+        result
+    }
+
+    /// The events of [`Self::read_to_end`], dropped.
+    #[cfg(feature = "overlapped-lists")]
+    fn drop_to_end(&mut self, name: QName) -> Result<(), DeError> {
         let mut depth = 0;
         loop {
             match self.read.pop_front() {
@@ -548,8 +640,16 @@ where
     }
     #[cfg(not(feature = "overlapped-lists"))]
     pub(crate) fn read_to_end(&mut self, name: QName) -> Result<(), DeError> {
+        let result = self.drop_to_end(name);
+        self.reader.leave(name.as_ref());
+        result
+    }
+
+    /// The events of [`Self::read_to_end`], dropped.
+    #[cfg(not(feature = "overlapped-lists"))]
+    fn drop_to_end(&mut self, name: QName) -> Result<(), DeError> {
         // First one might be in self.peek
-        match self.next()? {
+        match self.next_raw()? {
             DeEvent::Start(e) => self.reader.read_to_end(e.name())?,
             DeEvent::End(e) if e.name() == name => return Ok(()),
             _ => (),
@@ -584,7 +684,11 @@ where
 impl<'de> Deserializer<'de, SliceReader<'de>> {
     /// Create a new deserializer that will borrow data from the specified string.
     ///
-    /// Deserializer created with this method will not resolve custom entities.
+    /// Deserializer created with this method will not resolve custom entities. Like
+    /// every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements
+    /// unless [`Self::max_depth`] sets another limit.
+    ///
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(source: &'de str) -> Self {
         Self::from_str_with_resolver(source, PredefinedEntityResolver)
@@ -596,6 +700,10 @@ impl<'de> Deserializer<'de, SliceReader<'de>> {
     /// Deserializer created with this method will not resolve custom entities.
     ///
     /// Note, that config option [`Config::expand_empty_elements`] will be set to `true`.
+    ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements,
+    /// whatever the reader allows, unless [`Self::max_depth`] sets another limit; the
+    /// reader's own [`Config::max_element_depth`] applies as well.
     ///
     /// # Example
     ///
@@ -623,6 +731,8 @@ impl<'de> Deserializer<'de, SliceReader<'de>> {
     /// ```
     ///
     /// [`Config::expand_empty_elements`]: crate::reader::Config::expand_empty_elements
+    /// [`Config::max_element_depth`]: crate::reader::Config::max_element_depth
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     #[inline]
     pub fn borrowing(reader: NsReader<&'de [u8]>) -> Self {
         Self::borrowing_with_resolver(reader, PredefinedEntityResolver)
@@ -635,6 +745,11 @@ where
 {
     /// Create a new deserializer that will borrow data from the specified string
     /// and use the specified entity resolver.
+    ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements
+    /// unless [`Self::max_depth`] sets another limit.
+    ///
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     pub fn from_str_with_resolver(source: &'de str, entity_resolver: E) -> Self {
         Self::borrowing_with_resolver(NsReader::from_str(source), entity_resolver)
     }
@@ -644,7 +759,13 @@ where
     ///
     /// Note, that config option [`Config::expand_empty_elements`] will be set to `true`.
     ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements,
+    /// whatever the reader allows, unless [`Self::max_depth`] sets another limit; the
+    /// reader's own [`Config::max_element_depth`] applies as well.
+    ///
     /// [`Config::expand_empty_elements`]: crate::reader::Config::expand_empty_elements
+    /// [`Config::max_element_depth`]: crate::reader::Config::max_element_depth
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     pub fn borrowing_with_resolver(mut reader: NsReader<&'de [u8]>, entity_resolver: E) -> Self {
         let config = reader.config_mut();
         config.expand_empty_elements = true;
@@ -670,7 +791,17 @@ where
     /// will borrow instead of copy. If you have `&[u8]` which is known to represent
     /// UTF-8, you can decode it first before using [`from_str`].
     ///
-    /// Deserializer created with this method will not resolve custom entities.
+    /// The reader holds the document as written, as for [`Reader::from_reader`].
+    /// For a source that has already been transcoded to UTF-8, such as the output
+    /// of the `encoding` feature's `DecodingReader`, pass a reader made with
+    /// [`NsReader::from_utf8_reader`] to [`Self::buffering`] instead.
+    ///
+    /// Deserializer created with this method will not resolve custom entities. Like
+    /// every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements
+    /// unless [`Self::max_depth`] sets another limit.
+    ///
+    /// [`Reader::from_reader`]: crate::reader::Reader::from_reader
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     pub fn from_reader(reader: R) -> Self {
         Self::with_resolver(reader, PredefinedEntityResolver)
     }
@@ -681,6 +812,10 @@ where
     /// Deserializer created with this method will not resolve custom entities.
     ///
     /// Note, that config option [`Config::expand_empty_elements`] will be set to `true`.
+    ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements,
+    /// whatever the reader allows, unless [`Self::max_depth`] sets another limit; the
+    /// reader's own [`Config::max_element_depth`] applies as well.
     ///
     /// # Example
     ///
@@ -708,6 +843,8 @@ where
     /// ```
     ///
     /// [`Config::expand_empty_elements`]: crate::reader::Config::expand_empty_elements
+    /// [`Config::max_element_depth`]: crate::reader::Config::max_element_depth
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     #[inline]
     pub fn buffering(reader: NsReader<R>) -> Self {
         Self::buffering_with_resolver(reader, PredefinedEntityResolver)
@@ -725,6 +862,11 @@ where
     /// If you already have a string use [`Self::from_str`] instead, because it
     /// will borrow instead of copy. If you have `&[u8]` which is known to represent
     /// UTF-8, you can decode it first before using [`from_str`].
+    ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements
+    /// unless [`Self::max_depth`] sets another limit.
+    ///
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     pub fn with_resolver(reader: R, entity_resolver: E) -> Self {
         let mut reader = NsReader::from_reader(reader);
         let config = reader.config_mut();
@@ -745,7 +887,13 @@ where
     ///
     /// Note, that config option [`Config::expand_empty_elements`] will be set to `true`.
     ///
+    /// Like every deserializer, it reads at most [`DEFAULT_MAX_DEPTH`] nested elements,
+    /// whatever the reader allows, unless [`Self::max_depth`] sets another limit; the
+    /// reader's own [`Config::max_element_depth`] applies as well.
+    ///
     /// [`Config::expand_empty_elements`]: crate::reader::Config::expand_empty_elements
+    /// [`Config::max_element_depth`]: crate::reader::Config::max_element_depth
+    /// [`DEFAULT_MAX_DEPTH`]: crate::de::DEFAULT_MAX_DEPTH
     pub fn buffering_with_resolver(mut reader: NsReader<R>, entity_resolver: E) -> Self {
         let config = reader.config_mut();
         config.expand_empty_elements = true;

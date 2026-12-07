@@ -1,6 +1,6 @@
 //! The functions XSLT adds to the XPath library.
 //!
-//! [XSLT 3.0 §18](https://www.w3.org/TR/xslt-30/#add-func) defines a handful of functions that
+//! [XSLT 3.0 §20](https://www.w3.org/TR/xslt-30/#add-func) defines a handful of functions that
 //! only a *transformation* can answer — `current()`, `key()`, `document()`,
 //! `current-group()`, `regex-group()`, `system-property()` and the availability tests. They are
 //! registered in the `fn:` namespace alongside the F&O library, so an unprefixed call finds
@@ -12,7 +12,7 @@
 //! a transformation they raise `XPST0017`, which is what a conforming processor reports for a
 //! function that is not available.
 
-use super::{Runtime, Transformer, current_runtime};
+use super::{Runtime, Transformer, calling_static_context, current_runtime};
 use crate::compile::XsltVersion;
 use crate::error::XsltError;
 use crate::names::is_available_instruction;
@@ -159,39 +159,6 @@ fn base() -> &'static FunctionRegistry {
 }
 
 thread_local! {
-    /// The static context of the *compile-time* expression being evaluated, if any.
-    ///
-    /// A `use-when` attribute and a static variable's `select` are evaluated while the
-    /// stylesheet is still being compiled, so there is no [`Runtime`] to read a static context
-    /// from — and the availability functions need one, because
-    /// [XSLT 3.0 §23.1.4](https://www.w3.org/TR/xslt-30/#function-available) expands their
-    /// argument "using the in-scope namespaces of the element containing the expression". The
-    /// compiler publishes it here for the duration of the evaluation.
-    static STATIC_EXPRESSION_CONTEXT: std::cell::RefCell<Vec<std::sync::Arc<oxixml_xpath::StaticContext>>> =
-        const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// Publishes `context` as the static context of the compile-time expression about to be
-/// evaluated, until the returned guard is dropped.
-pub(crate) fn enter_static_expression(
-    context: std::sync::Arc<oxixml_xpath::StaticContext>,
-) -> StaticExpressionScope {
-    STATIC_EXPRESSION_CONTEXT.with(|stack| stack.borrow_mut().push(context));
-    StaticExpressionScope
-}
-
-/// The guard [`enter_static_expression`] returns; dropping it withdraws the context.
-pub(crate) struct StaticExpressionScope;
-
-impl Drop for StaticExpressionScope {
-    fn drop(&mut self) {
-        STATIC_EXPRESSION_CONTEXT.with(|stack| {
-            stack.borrow_mut().pop();
-        });
-    }
-}
-
-thread_local! {
     /// The base URI and resolver of the stylesheet currently being *compiled*.
     ///
     /// A static expression can invoke a whole transformation — `fn:transform` is an ordinary
@@ -233,17 +200,6 @@ impl Drop for CompilationScope {
 /// The environment of the compilation running on this thread, if one is.
 pub(crate) fn compiling() -> Option<CompilationEnvironment> {
     COMPILATION.with(|stack| stack.borrow().last().cloned())
-}
-
-/// The static context the expression the running function was called from compiled against.
-///
-/// Inside a transformation that is the context the evaluator was handed; while the stylesheet is
-/// still compiling it is the one the compiler published for a `use-when` or a static variable.
-fn calling_static_context() -> Option<std::sync::Arc<oxixml_xpath::StaticContext>> {
-    if let Some(context) = current_runtime().and_then(|runtime| runtime.calling_static_context()) {
-        return Some(context);
-    }
-    STATIC_EXPRESSION_CONTEXT.with(|stack| stack.borrow().last().map(std::sync::Arc::clone))
 }
 
 /// The node in focus where the registered function currently running was called, if that focus
@@ -461,7 +417,7 @@ fn snapshot(node: &NodeRef) -> FnResult<NodeRef> {
 
 /// The snapshot of an attribute or namespace node that has a parent element.
 ///
-/// [XSLT 3.0 §21.2](https://www.w3.org/TR/xslt-30/#func-snapshot) keeps "the ancestors of the
+/// [XSLT 3.0 §18.4](https://www.w3.org/TR/xslt-30/#func-snapshot) keeps "the ancestors of the
 /// supplied node with their attributes and namespaces" and nothing else of them, so the copy is
 /// one element per ancestor, each carrying its own attributes and in-scope namespaces, with the
 /// origin attached to the innermost.
@@ -611,10 +567,10 @@ fn convert_to_fn_error(error: XsltError) -> FnError {
 /// specification prescribes a specific dynamic error for exactly the situation that always
 /// holds here: the accumulator is not declared, the merge group is absent.
 ///
-/// [XSLT 3.0 §18.4.2](https://www.w3.org/TR/xslt-30/#func-accumulator-before) makes a name
+/// [XSLT 3.0 §18.2.6](https://www.w3.org/TR/xslt-30/#func-accumulator-before) makes a name
 /// that matches no visible `xsl:accumulator` `XTDE3340`;
-/// [§18.5.1](https://www.w3.org/TR/xslt-30/#func-current-merge-group) and
-/// [§18.5.2](https://www.w3.org/TR/xslt-30/#func-current-merge-key) make an absent merge group
+/// [§15.6.1](https://www.w3.org/TR/xslt-30/#func-current-merge-group) and
+/// [§15.6.2](https://www.w3.org/TR/xslt-30/#func-current-merge-key) make an absent merge group
 /// `XTDE3480` and an absent merge key `XTDE3510`.
 fn register_documented_gaps(registry: &mut FunctionRegistry) {
     for name in ["accumulator-before", "accumulator-after"] {
@@ -679,7 +635,7 @@ fn register_current(registry: &mut FunctionRegistry) {
     // principal output destination — and nothing at all for that destination when the invocation
     // declared no base output URI.
     //
-    // [§24.3](https://www.w3.org/TR/xslt-30/#current-output-uri) also clears the URI for a
+    // [§25.3](https://www.w3.org/TR/xslt-30/#current-output-uri) also clears the URI for a
     // *dynamic function call*, which is the only one of its five clauses that is a property of
     // how this function was reached rather than of where the engine is: `current-output-uri#0`
     // is a legal function item whose invocation must answer the empty sequence
@@ -697,59 +653,69 @@ fn register_current(registry: &mut FunctionRegistry) {
 }
 
 /// The lexical name an availability function was handed, checked against the `EQName`
-/// production and against the prefixes the stylesheet declares.
+/// production and against the namespace declarations in scope for the expression the call is
+/// written in.
 ///
-/// [XSLT 3.0 §18.2](https://www.w3.org/TR/xslt-30/#function-available) makes a name that is
-/// not an `EQName`, or one whose prefix is not in scope, a dynamic error under the code the
-/// caller names.
+/// [XSLT 3.0 §24.1.1](https://www.w3.org/TR/xslt-30/#func-function-available) makes a name that
+/// is not an `EQName`, or one whose prefix is not in scope, a dynamic error under the code the
+/// caller names; [§24.1.4](https://www.w3.org/TR/xslt-30/#func-type-available),
+/// [§24.2.2](https://www.w3.org/TR/xslt-30/#func-element-available) and
+/// [§20.4.4](https://www.w3.org/TR/xslt-30/#func-system-property) say the same of the other
+/// three. Only XML white space is trimmed from the ends: a no-break space or an ideographic space
+/// is not white space in a name, so a name padded with one is not an `EQName`.
 fn check_lexical_name(lexical: &str, code: &str) -> FnResult<()> {
-    let trimmed = lexical.trim();
-    if trimmed.starts_with("Q{") {
-        return Ok(());
-    }
-    if !oxixml_qname::is_qname(trimmed) {
+    let trimmed = crate::compile::trim_xml_whitespace(lexical);
+    if !crate::compile::is_eqname(trimmed) {
         return Err(xslt_error(
             code,
             &format!("`{lexical}` is not a valid EQName"),
         ));
     }
+    // The braced form `Q{uri}local` carries its namespace with it, so there is no prefix to look
+    // up.
+    if trimmed.starts_with("Q{") {
+        return Ok(());
+    }
     let Some((prefix, _)) = trimmed.split_once(':') else {
         return Ok(());
     };
-    if prefix == "xml" || prefix == "xsl" || prefix == "fn" || prefix == "xs" {
-        return Ok(());
-    }
-    // Outside a transformation the caller is a `use-when` expression, or a static variable's
-    // `select`, evaluated while the stylesheet is still being compiled: the table of declared
-    // prefixes does not exist yet, but the expression's own static context does, and it is the
-    // one §23.1.4 asks about (`extension-functions-0104` calls
-    // `function-available('test:foo')` under a `use-when` with no `test` prefix in scope). With
-    // neither available the prefix is taken on trust rather than reported as undeclared.
-    let Some(runtime) = current_runtime() else {
-        return match calling_static_context() {
-            None => Ok(()),
-            Some(context) => {
-                if context
-                    .namespace(prefix)
-                    .is_some_and(|namespace| !namespace.is_empty())
-                {
-                    Ok(())
-                } else {
-                    Err(xslt_error(
-                        code,
-                        &format!("no namespace declaration is in scope for the prefix `{prefix}`"),
-                    ))
-                }
-            }
-        };
+    let undeclared = || {
+        Err(xslt_error(
+            code,
+            &format!("no namespace declaration is in scope for the prefix `{prefix}`"),
+        ))
     };
-    if runtime.ir.declared_prefixes.contains(prefix) {
+    // The prefix has to be bound where the call is written, which is a property of the calling
+    // expression and not of the stylesheet: a prefix declared on some other element is no more in
+    // scope here than one declared nowhere, and `function-available('p:f')` under it is the
+    // function's own error rather than `false`. Every expression that can make the call
+    // publishes its static context while it is evaluated — an ordinary expression, the
+    // predicates of a pattern, and a `use-when` expression or a static variable's `select`, which
+    // are evaluated while the stylesheet is still being compiled (`extension-functions-0104`
+    // calls `function-available('test:foo')` under a `use-when` with no `test` prefix in scope).
+    if let Some(context) = calling_static_context() {
+        return if context
+            .namespace(prefix)
+            .is_some_and(|namespace| !namespace.is_empty())
+        {
+            Ok(())
+        } else {
+            undeclared()
+        };
+    }
+    // A registered function invoked directly has no expression around it, and so no namespace
+    // declarations to consult. During a transformation the prefixes the stylesheet declares
+    // anywhere are the best approximation there is; with no transformation either, the prefix is
+    // taken on trust rather than reported as undeclared.
+    let Some(runtime) = current_runtime() else {
+        return Ok(());
+    };
+    if matches!(prefix, "xml" | "xsl" | "fn" | "xs")
+        || runtime.ir.declared_prefixes.contains(prefix)
+    {
         return Ok(());
     }
-    Err(xslt_error(
-        code,
-        &format!("no namespace declaration is in scope for the prefix `{prefix}`"),
-    ))
+    undeclared()
 }
 
 fn register_key(registry: &mut FunctionRegistry) {
@@ -802,33 +768,75 @@ fn register_key(registry: &mut FunctionRegistry) {
     }
 }
 
-/// Parses the lexical `QName` a `key()` call names its key with.
+/// Expands the name a `key()` call gives its key.
 ///
-/// The prefix is resolved against the namespaces the *stylesheet* declared, which the runtime
-/// knows through the key declarations themselves: a key is looked up by expanded name, and an
-/// unprefixed name is in no namespace.
+/// [XSLT 3.0 §20.2.2](https://www.w3.org/TR/xslt-30/#func-key): the value "must be a string
+/// containing an EQName. If it is a lexical QName, then it is expanded as described in 5.1.1
+/// Qualified Names (no prefix means no namespace)" — against the namespace declarations in scope
+/// for the expression that makes the call. The evaluator publishes that expression's static
+/// context while it runs, and a pattern publishes the static context of the element it is written
+/// on while it is matched, so a prefix declared only on some other element of the stylesheet is
+/// not in scope. A value that is not an `EQName`, and a prefix with no namespace declaration in
+/// scope, are `XTDE1260`, as is a name no `xsl:key` declares, which
+/// [`Transformer::key_index`] reports. Only XML white space is trimmed from the ends, and the URI
+/// of a `Q{uri}local` name is whitespace-collapsed as in an expression.
+///
+/// A registered function invoked directly has no calling expression, and so no namespace
+/// declarations to consult. As for the availability functions (`check_lexical_name`), a prefix
+/// must then be one the stylesheet declares somewhere, or `xml`, `xsl`, `fn` or `xs`, and the name
+/// is matched against the key declarations by its local part, as it was before calls published
+/// their static context.
 fn parse_key_name(lexical: &str) -> FnResult<ExpandedName> {
     let runtime = current_runtime().ok_or_else(|| outside_transformation("fn:key"))?;
-    let lexical = lexical.trim();
-    match lexical.split_once(':') {
-        None => Ok(ExpandedName::new(None::<&str>, lexical)),
-        Some((prefix, local)) => runtime
-            .ir
-            .keys
-            .iter()
-            .map(|definition| &definition.name)
-            // A prefixed `EQName` always expands to a non-empty namespace, so a key declared
-            // in no namespace is not the one `my:k` names — `error-1260e` turns on exactly
-            // that distinction.
-            .find(|name| name.local_name() == local && name.namespace().is_some())
-            .cloned()
-            .ok_or_else(|| {
-                FnError::with_name(
-                    ExpandedName::new(Some(crate::error::ERROR_NAMESPACE), "XTDE1260"),
-                    format!("no xsl:key named `{prefix}:{local}` is declared"),
-                )
-            }),
+    let unusable = |reason: String| {
+        FnError::with_name(
+            ExpandedName::new(Some(crate::error::ERROR_NAMESPACE), "XTDE1260"),
+            reason,
+        )
+    };
+    let trimmed = crate::compile::trim_xml_whitespace(lexical);
+    if !crate::compile::is_eqname(trimmed) {
+        return Err(unusable(format!("`{lexical}` is not a valid EQName")));
     }
+    let (prefix, local) = match split_eqname(trimmed) {
+        Name::Expanded(namespace, local) => {
+            return Ok(ExpandedName::new(
+                (!namespace.is_empty()).then_some(namespace),
+                local,
+            ));
+        }
+        Name::Unprefixed(local) => return Ok(ExpandedName::new(None::<&str>, local)),
+        Name::Prefixed(prefix, local) => (prefix, local),
+    };
+    if let Some(context) = calling_static_context() {
+        return match context
+            .namespace(&prefix)
+            .filter(|namespace| !namespace.is_empty())
+        {
+            Some(namespace) => Ok(ExpandedName::new(Some(namespace), local.as_str())),
+            None => Err(unusable(format!(
+                "no namespace declaration is in scope for the prefix `{prefix}`"
+            ))),
+        };
+    }
+    if !(matches!(prefix.as_str(), "xml" | "xsl" | "fn" | "xs")
+        || runtime.ir.declared_prefixes.contains(prefix.as_str()))
+    {
+        return Err(unusable(format!(
+            "no namespace declaration is in scope for the prefix `{prefix}`"
+        )));
+    }
+    runtime
+        .ir
+        .keys
+        .iter()
+        .map(|definition| &definition.name)
+        // A prefixed `EQName` always expands to a non-empty namespace, so a key declared in no
+        // namespace is not the one `my:k` names — `error-1260e` turns on exactly that
+        // distinction.
+        .find(|name| name.local_name() == local && name.namespace().is_some())
+        .cloned()
+        .ok_or_else(|| unusable(format!("no xsl:key named `{prefix}:{local}` is declared")))
 }
 
 fn register_document(registry: &mut FunctionRegistry) {
@@ -913,8 +921,9 @@ fn register_document(registry: &mut FunctionRegistry) {
 ///
 /// Every name is in the XSLT namespace. `fn:system-property` looks a name up here and
 /// `fn:available-system-properties` returns these very names as QNames, so the two functions
-/// agree by construction — the requirement [XSLT 3.0 §18.2](https://www.w3.org/TR/xslt-30/#function-library)
-/// places on them. Only `xsl:version` varies with the stylesheet.
+/// agree by construction — the requirement [XSLT 3.0
+/// §20.4.5](https://www.w3.org/TR/xslt-30/#func-available-system-properties) places on them. Only
+/// `xsl:version` varies with the stylesheet.
 fn recognized_system_properties(version: XsltVersion) -> [(&'static str, String); 14] {
     [
         ("version", version.as_str().to_owned()),
@@ -955,7 +964,7 @@ enum Library {
 
 /// The function library a *static expression* is compiled and evaluated against.
 ///
-/// [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expressions) names it exactly: "the
+/// [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expression) names it exactly: "the
 /// core functions defined in [Functions and Operators], together with the functions
 /// `element-available`, `function-available`, `type-available`, and `system-property`". The rest
 /// of the XSLT library — `current`, `key`, `document`, the grouping and accumulator accessors —
@@ -985,14 +994,16 @@ fn register_availability_in(registry: &mut FunctionRegistry, library: Library) {
     registry.add(FN_NAMESPACE, "system-property", 1, |_, arguments| {
         let lexical = string_of(arguments, 0)?;
         check_lexical_name(&lexical, "XTDE1390")?;
-        let local = lexical.rsplit(':').next().unwrap_or(&lexical);
-        let prefixed = lexical.contains(':');
+        // XSLT 3.0 §20.4.4: a prefixed name is expanded "using the namespace declarations in the
+        // static context of the expression", an unprefixed one is in no namespace, and every
+        // property this processor defines is in the XSLT namespace — so an unrecognized name, a
+        // name in another namespace and every unprefixed name give the empty string.
+        let name = expand_availability_name(&split_eqname(&lexical), UnprefixedIn::NoNamespaceUri);
         let version = current_runtime().map_or(XsltVersion::V30, |runtime| runtime.ir.version);
-        // An unrecognized property, and every unprefixed name, is the empty string.
-        let value = if prefixed {
+        let value = if name.namespace() == Some(crate::names::XSLT_NAMESPACE) {
             recognized_system_properties(version)
                 .into_iter()
-                .find(|(name, _)| *name == local)
+                .find(|(local, _)| *local == name.local_name())
                 .map_or_else(String::new, |(_, value)| value)
         } else {
             String::new()
@@ -1021,19 +1032,14 @@ fn register_availability_in(registry: &mut FunctionRegistry, library: Library) {
     registry.add(FN_NAMESPACE, "element-available", 1, |_, arguments| {
         let lexical = string_of(arguments, 0)?;
         check_lexical_name(&lexical, "XTDE1440")?;
-        // XSLT 3.0 §23.2.2: a name in the XSLT namespace names an instruction this processor
+        // XSLT 3.0 §24.2.2: a name in the XSLT namespace names an instruction this processor
         // implements; "if the expanded QName has a null namespace URI, the function will return
         // false"; and this processor implements no extension instruction, so no other namespace
         // can answer true either.
-        let available =
-            match expand_availability_name(&split_eqname(&lexical), UnprefixedIn::DefaultNamespace)
-            {
-                Expanded::Resolved(namespace, local) => {
-                    namespace.as_deref() == Some(crate::names::XSLT_NAMESPACE)
-                        && is_available_xslt_element(&local)
-                }
-                Expanded::ByLocalName(local) => is_available_xslt_element(&local),
-            };
+        let name =
+            expand_availability_name(&split_eqname(&lexical), UnprefixedIn::DefaultNamespace);
+        let available = name.namespace() == Some(crate::names::XSLT_NAMESPACE)
+            && is_available_xslt_element(name.local_name());
         Ok(Sequence::from(AtomicValue::boolean(available)))
     });
 
@@ -1063,17 +1069,13 @@ fn register_availability_in(registry: &mut FunctionRegistry, library: Library) {
         let lexical = string_of(arguments, 0)?;
         check_lexical_name(&lexical, "XTDE1428")?;
         // A type name is always in a namespace: the schema namespace for the built-in types,
-        // which are the only ones a processor that is not schema-aware has. XSLT 3.0 §23.1.4
+        // which are the only ones a processor that is not schema-aware has. XSLT 3.0 §24.1.4
         // expands the name against the namespace declarations in scope for the expression, and
         // gives an unprefixed one the default namespace.
+        let name =
+            expand_availability_name(&split_eqname(&lexical), UnprefixedIn::DefaultNamespace);
         let available =
-            match expand_availability_name(&split_eqname(&lexical), UnprefixedIn::DefaultNamespace)
-            {
-                Expanded::Resolved(namespace, local) => {
-                    namespace.as_deref() == Some(XSD_NAMESPACE) && is_schema_type(&local)
-                }
-                Expanded::ByLocalName(local) => is_schema_type(&local),
-            };
+            name.namespace() == Some(XSD_NAMESPACE) && is_schema_type(name.local_name());
         Ok(Sequence::from(AtomicValue::boolean(available)))
     });
 
@@ -1127,12 +1129,13 @@ fn register_availability_in(registry: &mut FunctionRegistry, library: Library) {
 /// The absolute URI of the unparsed entity `name`, or the zero-length string when the document
 /// declares no such entity.
 ///
-/// [XSLT 3.0 §20.4](https://www.w3.org/TR/xslt-30/#unparsed-entity-uri) asks for "the URI of the
-/// unparsed entity", which [XDM 3.1 §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode)
-/// defines as the system identifier *resolved against the document's base URI*. That absolute
-/// form is what the tree carries; a system identifier that could not be resolved — a relative
-/// reference in a tree with no URI of its own — is reported as it was written, which locates the
-/// resource as well as anything else available can.
+/// [XSLT 3.0 §20.4.2](https://www.w3.org/TR/xslt-30/#func-unparsed-entity-uri) asks for "the URI of
+/// the unparsed entity", which [XDM 3.1
+/// §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode) defines as the system identifier
+/// *resolved against the document's base URI*. That absolute form is what the tree carries; a
+/// system identifier that could not be resolved — a relative reference in a tree with no URI of its
+/// own — is reported as it was written, which locates the resource as well as anything else
+/// available can.
 fn unparsed_entity_uri(document: &NodeRef, name: &str) -> String {
     document
         .root()
@@ -1154,7 +1157,7 @@ fn unparsed_entity_public_id(document: &NodeRef, name: &str) -> String {
 /// The document whose unparsed entities an accessor reads: the node the two-argument form
 /// names, or the context node when there is no second argument at all.
 ///
-/// [XSLT 3.0 §20.4](https://www.w3.org/TR/xslt-30/#unparsed-entity-uri) makes it `XTDE1370`
+/// [XSLT 3.0 §20.4.2](https://www.w3.org/TR/xslt-30/#func-unparsed-entity-uri) makes it `XTDE1370`
 /// (`XTDE1380` for the public identifier) if that node's tree is not rooted at a document node —
 /// the same condition for both forms, since only a document node carries the
 /// `[unparsed entities]` property at all. It also declares the second argument `node()`, not
@@ -1227,7 +1230,7 @@ fn is_absolute_uri(reference: &str) -> bool {
 /// The schema namespace, whose type names double as constructor functions.
 const XSD_NAMESPACE: &str = "http://www.w3.org/2001/XMLSchema";
 
-/// A name written the three ways `function-available()` and its siblings accept.
+/// A name written the three ways `function-available()`, its siblings and `key()` accept.
 enum Name {
     /// `Q{uri}local`, whose namespace is written out.
     Expanded(String, String),
@@ -1239,7 +1242,7 @@ enum Name {
 
 /// Whether `local` names an XSLT element this processor implements.
 ///
-/// [XSLT 3.0 §23.2.2](https://www.w3.org/TR/xslt-30/#func-element-available) asks about an
+/// [XSLT 3.0 §24.2.2](https://www.w3.org/TR/xslt-30/#func-element-available) asks about an
 /// *element*, not only an instruction: the function "returns true if and only if the local name
 /// matches the name of an XSLT element that is defined in this specification and implemented by
 /// the XSLT processor". So the declarations count as well as the instructions —
@@ -1247,7 +1250,7 @@ enum Name {
 /// assert — while the elements this processor declines (`xsl:package` and the rest of the
 /// packaging vocabulary, accumulators, streaming, `xsl:evaluate`) are not implemented and answer
 /// false. [`crate::names::is_available_instruction`] stays the narrower predicate the
-/// `xsl:fallback` rule of §23.2.3 needs, which is about instructions alone.
+/// `xsl:fallback` rule of §24.2.3 needs, which is about instructions alone.
 fn is_available_xslt_element(local: &str) -> bool {
     is_available_instruction(local)
         || matches!(
@@ -1288,82 +1291,88 @@ fn is_available_xslt_element(local: &str) -> bool {
 ///
 /// The three availability functions differ here, and the difference is what
 /// `function-available-1006`, `function-0302b` and `function-0303` are about. XSLT 3.0
-/// [§23.1.1](https://www.w3.org/TR/xslt-30/#func-function-available): "If the value is an
+/// [§24.1.1](https://www.w3.org/TR/xslt-30/#func-function-available): "If the value is an
 /// unprefixed lexical QName, then the standard function namespace is used";
-/// [§23.2.2](https://www.w3.org/TR/xslt-30/#func-element-available) and
-/// [§23.1.4](https://www.w3.org/TR/xslt-30/#func-type-available): "If there is a default
-/// namespace in scope, then it is used to expand an unprefixed lexical QName."
+/// [§24.2.2](https://www.w3.org/TR/xslt-30/#func-element-available) and
+/// [§24.1.4](https://www.w3.org/TR/xslt-30/#func-type-available): "If there is a default
+/// namespace in scope, then it is used to expand an unprefixed lexical QName";
+/// [§20.4.4](https://www.w3.org/TR/xslt-30/#func-system-property): "If there is no prefix, the
+/// name is taken as being in no namespace."
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnprefixedIn {
     /// The standard function namespace — `function-available`.
     FunctionNamespace,
+    /// No namespace at all — `system-property`.
+    NoNamespaceUri,
     /// The default namespace declaration in scope where the call was written —
     /// `element-available`, `type-available`. [XSLT 3.0
-    /// §5.1](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) means by this the `xmlns="…"` of
+    /// §5.1.1](https://www.w3.org/TR/xslt-30/#qname) means by this the `xmlns="…"` of
     /// the defining element, not `[xsl:]xpath-default-namespace`: it lists the argument of
     /// `element-available` among the places where "the default namespace of the defining element
     /// is used", and leaves `xpath-default-namespace` to name tests inside XPath expressions.
     DefaultNamespace,
 }
 
-/// What expanding a lexical name against the static context of the call produced.
-enum Expanded {
-    /// The name, with the namespace it denotes — `None` for a name in no namespace, which is an
-    /// unprefixed name with no default namespace in scope or the explicit `Q{}local` spelling.
-    Resolved(Option<String>, String),
-    /// The prefix could not be resolved because no static context was published: the call was
-    /// made from a `use-when` expression, which the compiler evaluates before there is a
-    /// transformation, or from a pattern predicate, which the matcher evaluates itself. The
-    /// local name is all there is to go on, so the caller answers as it did before the static
-    /// context was available at all.
-    ByLocalName(String),
-}
-
-/// Expands a lexical name the way the availability functions do: against the namespace
-/// declarations in scope *for the expression the call is written in*.
+/// Expands a lexical name the way the availability functions and `system-property` do: against
+/// the namespace declarations in scope *for the expression the call is written in*. The result
+/// has no namespace for an unprefixed name that takes no default namespace and for the explicit
+/// `Q{}local` spelling.
 ///
-/// (A prefix declared nowhere in the stylesheet is rejected earlier, by `check_lexical_name`,
-/// under the error code each function names.)
-fn expand_availability_name(name: &Name, default: UnprefixedIn) -> Expanded {
+/// Every expression that can call one of these functions publishes its static context while it
+/// is evaluated: [`Transformer::evaluate`] publishes that of an ordinary expression, a pattern
+/// publishes that of the element it is written on while its predicates are evaluated, and the
+/// compiler publishes that of a static expression through
+/// [`enter_static_expression`](super::enter_static_expression) — which, being innermost, is the
+/// one read even when the compilation runs inside a transformation, as one `fn:transform`
+/// starts does. A registered function invoked directly, with no expression around it, finds no
+/// static context and therefore no namespace declaration: a prefixed name then expands to no
+/// namespace, and names nothing any of these functions reports on.
+///
+/// (A prefix with no namespace declaration in scope for the calling expression is rejected
+/// earlier, by `check_lexical_name`, under the error code each function names.)
+fn expand_availability_name(name: &Name, default: UnprefixedIn) -> ExpandedName {
     let static_context = calling_static_context();
     match name {
-        Name::Expanded(namespace, local) => Expanded::Resolved(
-            (!namespace.is_empty()).then(|| namespace.clone()),
-            local.clone(),
+        Name::Expanded(namespace, local) => ExpandedName::new(
+            (!namespace.is_empty()).then_some(namespace.as_str()),
+            local.as_str(),
         ),
-        Name::Prefixed(prefix, local) => match &static_context {
-            None => Expanded::ByLocalName(local.clone()),
-            Some(context) => Expanded::Resolved(
-                context
-                    .namespace(prefix)
-                    .map(str::to_owned)
-                    .filter(|namespace| !namespace.is_empty()),
-                local.clone(),
-            ),
-        },
+        Name::Prefixed(prefix, local) => ExpandedName::new(
+            static_context
+                .as_deref()
+                .and_then(|context| context.namespace(prefix))
+                .filter(|namespace| !namespace.is_empty()),
+            local.as_str(),
+        ),
         Name::Unprefixed(local) => {
             let namespace = match default {
-                UnprefixedIn::FunctionNamespace => Some(FN_NAMESPACE.to_owned()),
+                UnprefixedIn::FunctionNamespace => Some(FN_NAMESPACE),
+                UnprefixedIn::NoNamespaceUri => None,
                 UnprefixedIn::DefaultNamespace => static_context
-                    .and_then(|context| {
-                        context
-                            .namespace(crate::names::DEFAULT_NAMESPACE_KEY)
-                            .map(str::to_owned)
-                    })
+                    .as_deref()
+                    .and_then(|context| context.namespace(crate::names::DEFAULT_NAMESPACE_KEY))
                     .filter(|namespace| !namespace.is_empty()),
             };
-            Expanded::Resolved(namespace, local.clone())
+            ExpandedName::new(namespace, local.as_str())
         }
     }
 }
 
-/// Splits a name the availability functions were handed.
+/// Splits a name the availability functions or `key()` were handed.
+///
+/// Like `check_lexical_name`, which has already accepted it, this trims XML white space only.
+/// The URI of a `Q{uri}local` name is whitespace-collapsed, as
+/// [XPath 3.1 §2.4.5](https://www.w3.org/TR/xpath-31/#id-uri-literals) has it and as the
+/// compiler reads a braced name an attribute holds.
 fn split_eqname(lexical: &str) -> Name {
-    let trimmed = lexical.trim();
+    let trimmed = crate::compile::trim_xml_whitespace(lexical);
     if let Some(rest) = trimmed.strip_prefix("Q{")
         && let Some((namespace, local)) = rest.split_once('}')
     {
-        return Name::Expanded(namespace.to_owned(), local.trim().to_owned());
+        return Name::Expanded(
+            crate::compile::collapse_xml_whitespace(namespace),
+            local.to_owned(),
+        );
     }
     match trimmed.split_once(':') {
         Some((prefix, local)) => Name::Prefixed(prefix.to_owned(), local.to_owned()),
@@ -1398,7 +1407,7 @@ fn is_schema_type(local: &str) -> bool {
 
 /// Whether `local` names a schema type that has a constructor function.
 ///
-/// [XPath 3.1 §18.4](https://www.w3.org/TR/xpath-31/#id-constructor-functions) gives every
+/// [XPath 3.1 §3.14.4](https://www.w3.org/TR/xpath-31/#id-constructor-functions) gives every
 /// built-in *concrete* atomic type a one-argument constructor, and the three built-in list types
 /// one as well; the abstract ones — `xs:anyAtomicType`, `xs:anySimpleType`, `xs:anyType`,
 /// `xs:untyped` and `xs:NOTATION` — have none, which is what the suite's function-available-1016
@@ -1422,22 +1431,18 @@ fn has_constructor_function(local: &str) -> bool {
 
 /// Whether `function-available()` should say yes.
 ///
-/// [XSLT 3.0 §18.1.1](https://www.w3.org/TR/xslt-30/#function-available) asks about the
+/// [XSLT 3.0 §24.1.1](https://www.w3.org/TR/xslt-30/#func-function-available) asks about the
 /// *function*, name and arity together: a stylesheet function the stylesheet declares, a
 /// constructor function for a schema type, or an entry of the function library.
 fn function_available(lexical: &str, arity: Option<usize>, library: Library) -> bool {
-    // XSLT 3.0 §23.1.1: "The lexical QName is expanded into an expanded QName using the
+    // XSLT 3.0 §24.1.1: "The lexical QName is expanded into an expanded QName using the
     // namespace declarations in scope for the expression. If the value is an unprefixed lexical
     // QName, then the standard function namespace is used." A prefix bound to something other
     // than the namespace the local name belongs to therefore answers `false`, which is what
     // `function-available-1006` asks — its `fn` prefix is bound to the obsolete 2003/05
     // namespace, where `implicit-timezone` does not live.
-    let (namespace, local, resolved) =
-        match expand_availability_name(&split_eqname(lexical), UnprefixedIn::FunctionNamespace) {
-            Expanded::Resolved(namespace, local) => (namespace, local, true),
-            Expanded::ByLocalName(local) => (None, local, false),
-        };
-    let namespace = namespace.as_deref();
+    let name = expand_availability_name(&split_eqname(lexical), UnprefixedIn::FunctionNamespace);
+    let (namespace, local) = (name.namespace(), name.local_name());
     // §9.7: "stylesheet functions are not included in the context, which means that the function
     // `function-available` will return false in respect of such functions" when it is asked from
     // inside a static expression.
@@ -1447,32 +1452,31 @@ fn function_available(lexical: &str, arity: Option<usize>, library: Library) -> 
             .functions
             .keys()
             .any(|(declared, declared_arity)| {
-                (declared.namespace() == namespace || !resolved)
-                    && declared.local_name() == local
-                    && arity.is_none_or(|wanted| wanted == *declared_arity)
+                *declared == name && arity.is_none_or(|wanted| wanted == *declared_arity)
             });
         if declared {
             return true;
         }
     }
-    if host_function_available(library, namespace, &local, resolved, arity) {
+    if host_function_available(library, &name, arity) {
         return true;
     }
-    // XSLT 3.0 §23.1.1: the XSLT namespace names no function this processor makes available.
-    if namespace == Some(crate::names::XSLT_NAMESPACE) {
-        return false;
-    }
-    let local = local.as_str();
-    // A schema type's constructor function takes exactly one argument.
-    if arity.is_none_or(|wanted| wanted == 1)
-        && (!resolved || namespace == Some(XSD_NAMESPACE))
-        && has_constructor_function(local)
-    {
-        return true;
-    }
+    let namespace = match namespace {
+        // A name that expands into no namespace at all denotes no function: every function this
+        // processor serves is in one.
+        None => return false,
+        // XSLT 3.0 §24.1.1: the XSLT namespace names no function this processor makes available.
+        Some(crate::names::XSLT_NAMESPACE) => return false,
+        // A schema type's constructor function takes exactly one argument, and the schema
+        // namespace holds nothing else.
+        Some(XSD_NAMESPACE) => {
+            return arity.is_none_or(|wanted| wanted == 1) && has_constructor_function(local);
+        }
+        Some(namespace) => namespace,
+    };
     // `fn:concat` is the one variadic function in the library, available at every arity of two
     // upwards ([F&O 3.1 §5.4.1](https://www.w3.org/TR/xpath-functions-31/#func-concat)).
-    if (!resolved || namespace == Some(FN_NAMESPACE)) && local == "concat" {
+    if namespace == FN_NAMESPACE && local == "concat" {
         return arity.is_none_or(|wanted| wanted >= 2);
     }
     let whole;
@@ -1483,73 +1487,43 @@ fn function_available(lexical: &str, arity: Option<usize>, library: Library) -> 
         }
         Library::Static => static_registry(),
     };
-    let candidates: Vec<&str> = match (resolved, namespace) {
-        // A name that resolves into no namespace at all denotes no function: every function
-        // this processor serves is in one.
-        (true, None) => return false,
-        (true, Some(XSD_NAMESPACE)) => return false,
-        (true, Some(namespace)) => vec![namespace],
-        // With no static context published — a `use-when` expression, evaluated before there is
-        // a transformation, or a pattern predicate — the prefix cannot be resolved, so every
-        // namespace the library uses is a candidate, as it was before the static context was
-        // available at all.
-        (false, _) => vec![
-            FN_NAMESPACE,
-            oxixml_fn::maps::MAP_NAMESPACE,
-            oxixml_fn::arrays::ARRAY_NAMESPACE,
-            MATH_NAMESPACE,
-        ],
-    };
-    candidates.iter().any(|namespace| {
-        let name = ExpandedName::new(Some(*namespace), local);
-        match arity {
-            // The higher-order functions — `map:for-each`, the `array:` set, `fn:for-each`,
-            // `fn:filter`, `fn:fold-left`, `fn:sort`, `fn:apply`, the `math:` set — are served
-            // by the XPath evaluator rather than by an entry of the function library, because a
-            // library entry receives its arguments as sequences and could not be handed a
-            // function item. They are functions all the same, and `fn:function-available` says
-            // so: `function-available-1017` and `-1018` ask about them one by one, and
-            // `function-2001` walks the whole XSLT 3.0 function list.
-            Some(arity) => {
-                library.contains(&name, arity) || oxixml_xpath::supports_function(&name, arity)
-            }
-            None => (0..=8).any(|arity| {
-                library.contains(&name, arity) || oxixml_xpath::supports_function(&name, arity)
-            }),
+    match arity {
+        // The higher-order functions — `map:for-each`, the `array:` set, `fn:for-each`,
+        // `fn:filter`, `fn:fold-left`, `fn:sort`, `fn:apply`, the `math:` set — are served by the
+        // XPath evaluator rather than by an entry of the function library, because a library
+        // entry receives its arguments as sequences and could not be handed a function item.
+        // They are functions all the same, and `fn:function-available` says so:
+        // `function-available-1017` and `-1018` ask about them one by one, and `function-2001`
+        // walks the whole XSLT 3.0 function list.
+        Some(arity) => {
+            library.contains(&name, arity) || oxixml_xpath::supports_function(&name, arity)
         }
-    })
+        None => (0..=8).any(|arity| {
+            library.contains(&name, arity) || oxixml_xpath::supports_function(&name, arity)
+        }),
+    }
 }
 
-/// Whether the host supplied an extension function of this name — and of this arity, when one is
+/// Whether the host supplied an extension function named `name` — and of this arity, when one is
 /// asked about — through [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
 ///
 /// The transformation knows the host's functions; a static expression, evaluated before there is
-/// one, reads them from the compilation, since §9.7 puts them in its static context too. A name
-/// whose prefix could not be resolved matches by its local name, as a stylesheet function does.
-fn host_function_available(
-    library: Library,
-    namespace: Option<&str>,
-    local: &str,
-    resolved: bool,
-    arity: Option<usize>,
-) -> bool {
+/// one, reads them from the compilation, since §9.7 puts them in its static context too.
+fn host_function_available(library: Library, name: &ExpandedName, arity: Option<usize>) -> bool {
     let host = match library {
         Library::Whole => current_runtime().and_then(|runtime| runtime.ir.host_functions.clone()),
         Library::Static => compiling().and_then(|environment| environment.host_functions),
     };
     host.is_some_and(|host| {
-        host.names().any(|(name, declared_arity)| {
-            name.namespace()
+        host.names().any(|(declared, declared_arity)| {
+            declared
+                .namespace()
                 .is_some_and(crate::names::is_extension_namespace)
-                && (name.namespace() == namespace || !resolved)
-                && name.local_name() == local
+                && declared == name
                 && arity.is_none_or(|wanted| wanted == declared_arity)
         })
     })
 }
-
-/// The namespace of the `math:` functions.
-const MATH_NAMESPACE: &str = "http://www.w3.org/2005/xpath-functions/math";
 
 fn register_grouping(registry: &mut FunctionRegistry) {
     registry.add(FN_NAMESPACE, "current-group", 0, |_, _| {
@@ -1600,6 +1574,7 @@ fn register_grouping(registry: &mut FunctionRegistry) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::run::enter_static_expression;
 
     #[test]
     fn the_xslt_additions_are_registered() {
@@ -1632,6 +1607,131 @@ mod tests {
         assert!(function_available("substring", Some(2), Library::Whole));
         assert!(!function_available("nonesuch", None, Library::Whole));
         assert!(!function_available("xsl:nonesuch", None, Library::Whole));
+    }
+
+    /// XSLT 3.0 §24.1.1 expands the prefix with the namespace declarations in scope for the
+    /// expression the call is written in, so the same local name answers differently under two
+    /// prefixes bound to different namespaces.
+    #[test]
+    fn availability_expands_a_prefix_with_the_calling_static_context() {
+        let context = std::sync::Arc::new(
+            oxixml_xpath::StaticContext::new()
+                .with_namespace("m", "http://www.w3.org/2005/xpath-functions/math")
+                .with_namespace("other", "urn:other"),
+        );
+        let _scope = enter_static_expression(context);
+        assert!(function_available("m:pi", Some(0), Library::Whole));
+        assert!(!function_available("other:pi", Some(0), Library::Whole));
+        assert!(!function_available("other:concat", None, Library::Whole));
+        assert!(!function_available("other:string", Some(1), Library::Whole));
+        assert!(function_available(
+            "Q{http://www.w3.org/2005/xpath-functions/math}pi",
+            Some(0),
+            Library::Whole
+        ));
+    }
+
+    /// Called with no expression around it there is no static context, so a prefix has no
+    /// namespace declaration to expand with: the name denotes nothing, rather than whatever some
+    /// namespace happens to define under the same local name.
+    #[test]
+    fn without_a_static_context_a_prefixed_name_denotes_nothing() {
+        assert!(!function_available("other:concat", None, Library::Whole));
+        assert!(!function_available("other:string", Some(1), Library::Whole));
+        assert!(!function_available("other:pi", Some(0), Library::Whole));
+        // An unprefixed name and the braced form need no namespace declaration.
+        assert!(function_available("concat", Some(3), Library::Whole));
+        assert!(function_available(
+            "Q{http://www.w3.org/2005/xpath-functions/math}pi",
+            Some(0),
+            Library::Whole
+        ));
+    }
+
+    /// The name is trimmed of XML white space only — a no-break space or an ideographic space
+    /// beside it leaves a string that is not an `EQName` at all.
+    #[test]
+    fn availability_names_are_trimmed_of_xml_white_space_only() {
+        assert!(check_lexical_name(" \t concat \r\n", "XTDE1400").is_ok());
+        assert!(check_lexical_name("Q{urn:x}local", "XTDE1400").is_ok());
+        assert!(check_lexical_name("Q{}local", "XTDE1400").is_ok());
+        for lexical in [
+            "\u{a0}concat",
+            "concat\u{a0}",
+            "\u{3000}concat",
+            "Q{urn:x}\u{a0}local",
+            "Q{urn:x}local\u{3000}",
+            "Q{urn:x}",
+            "Q{urn:{x}local",
+        ] {
+            assert!(
+                check_lexical_name(lexical, "XTDE1400").is_err(),
+                "{lexical:?} should not be an EQName"
+            );
+        }
+        assert!(
+            matches!(split_eqname(" \tconcat\n"), Name::Unprefixed(local) if local == "concat")
+        );
+    }
+
+    /// With an expression around the call, a prefix must be bound in that expression's static
+    /// context and nowhere else counts — not even for the prefix the XSLT namespace is customarily
+    /// bound to. With neither an expression nor a transformation around it, the prefix is taken on
+    /// trust.
+    #[test]
+    fn a_prefix_is_checked_against_the_calling_static_context() {
+        assert!(check_lexical_name("q:f", "XTDE1400").is_ok());
+        assert!(check_lexical_name("xsl:version", "XTDE1390").is_ok());
+        let _scope = enter_static_expression(std::sync::Arc::new(
+            oxixml_xpath::StaticContext::new().with_namespace("q", "urn:q"),
+        ));
+        assert!(check_lexical_name("q:f", "XTDE1400").is_ok());
+        assert!(check_lexical_name("xml:lang", "XTDE1440").is_ok());
+        for (lexical, code) in [
+            ("p:f", "XTDE1400"),
+            ("xsl:version", "XTDE1390"),
+            ("p:t", "XTDE1428"),
+        ] {
+            let local_code = check_lexical_name(lexical, code)
+                .err()
+                .map(|error| error.name().local_name().to_owned());
+            assert_eq!(local_code.as_deref(), Some(code), "{lexical}");
+        }
+    }
+
+    /// XSLT 3.0 §20.4.4: `system-property` expands a prefix with the namespace declarations in
+    /// scope for the calling expression, takes an unprefixed name to be in no namespace, and knows
+    /// properties in the XSLT namespace only.
+    #[test]
+    fn system_property_expands_its_name_with_the_calling_static_context() {
+        let property = |lexical: &str| -> String {
+            registry()
+                .lookup(&ExpandedName::new(Some(FN_NAMESPACE), "system-property"), 1)
+                .and_then(|function| {
+                    function
+                        .call(
+                            &oxixml_fn::FnContext::new(),
+                            &[Sequence::from(AtomicValue::string(lexical))],
+                        )
+                        .ok()
+                })
+                .and_then(|value| value.first().and_then(Item::as_atomic).cloned())
+                .map(|value| value.string_value())
+                .unwrap_or_default()
+        };
+        let _scope = enter_static_expression(std::sync::Arc::new(
+            oxixml_xpath::StaticContext::new()
+                .with_namespace("t", crate::names::XSLT_NAMESPACE)
+                .with_namespace("other", "urn:other"),
+        ));
+        assert_eq!(property("t:version"), "3.0");
+        assert_eq!(property(" t:version\t"), "3.0");
+        assert_eq!(
+            property("Q{http://www.w3.org/1999/XSL/Transform}version"),
+            "3.0"
+        );
+        assert_eq!(property("other:version"), "");
+        assert_eq!(property("version"), "");
     }
 
     /// XSLT 3.0 §9.7 gives a static expression F&O plus four availability functions and nothing
@@ -1685,6 +1785,11 @@ mod tests {
         let system_property = library
             .lookup(&ExpandedName::new(Some(FN_NAMESPACE), "system-property"), 1)
             .expect("fn:system-property is registered");
+        // The `xsl` prefix is expanded with the static context of the calling expression, which
+        // this one stands in for.
+        let _scope = enter_static_expression(std::sync::Arc::new(
+            oxixml_xpath::StaticContext::new().with_namespace("xsl", crate::names::XSLT_NAMESPACE),
+        ));
         for item in names.iter() {
             let qname = item
                 .as_atomic()

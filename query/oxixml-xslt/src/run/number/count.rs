@@ -2,9 +2,9 @@
 //!
 //! The counting forms of the instruction (`level`, `count`, `from`) produce positions within a
 //! tree, which fit a machine integer with room to spare. The `value` attribute does not:
-//! [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number) converts its result to an
-//! `xs:integer`, and XPath's integers are unbounded — `number-0807` writes `value="1e100"` and
-//! wants the hundred-and-one digits back rather than a saturated `i64`.
+//! [XSLT 3.0 §12.2](https://www.w3.org/TR/xslt-30/#formatting-supplied-number) converts its result
+//! to an `xs:integer`, and XPath's integers are unbounded — `number-0807` writes `value="1e100"`
+//! and wants the hundred-and-one digits back rather than a saturated `i64`.
 //!
 //! So a place-marker value is either a machine integer or the decimal digits of one that is not.
 //! Every numbering sequence that has a range of its own — Roman numerals, words, the alphabetic

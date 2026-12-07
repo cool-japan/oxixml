@@ -2,13 +2,14 @@
 //! relation `op:same-key`, and the collations they consult.
 
 use super::bignum::BigDecimal;
+use super::numeric_key;
 use super::types::AtomicType;
 use super::value::{AtomicData, AtomicValue};
 use crate::error::{ErrorCode, XdmError};
-use oxixml_support::bigint::BigUint;
 use oxixml_xsd::{Decimal, Double, Duration, Float, TimezoneOffset};
 use std::cmp::Ordering;
-use std::hash::{Hash, Hasher};
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
+use std::sync::OnceLock;
 
 /// The Unicode codepoint collation,
 /// `http://www.w3.org/2005/xpath-functions/collation/codepoint`, which every conforming
@@ -526,85 +527,43 @@ fn f64_exact_key(value: f64) -> Option<ExactKey> {
     }
 }
 
-/// Hashes a numeric value whose magnitude is past the `f64` range: an arbitrary-precision value
-/// on its exact magnitude (so distinct huge keys land in distinct buckets), and a genuine
-/// infinity on its sign. `as_f64` is the payload's already-computed (non-finite) double.
-fn hash_beyond_double(data: &AtomicData, as_f64: f64, hasher: &mut impl Hasher) {
-    match data {
-        AtomicData::BigInteger(value) => {
-            hash_exact_magnitude(value.is_negative(), value.magnitude(), 0, hasher);
-        }
-        AtomicData::BigDecimal(value) => {
-            hash_exact_magnitude(
-                value.is_negative(),
-                value.unscaled().magnitude(),
-                value.scale(),
-                hasher,
-            );
-        }
-        // A genuine `±∞` (an `xs:double`/`xs:float`); its sign keeps the two apart, and the tag
-        // keeps both apart from every finite big magnitude above.
-        _ => {
-            "\u{0}inf".hash(hasher);
-            as_f64.is_sign_positive().hash(hasher);
-        }
-    }
-}
-
-/// Hashes an arbitrary-precision value on its canonical `(sign, magnitude, scale)`, so that a
-/// [`AtomicData::BigInteger`] and a numerically equal [`AtomicData::BigDecimal`] — one key — hash
-/// identically.
-fn hash_exact_magnitude(negative: bool, magnitude: &BigUint, scale: u32, hasher: &mut impl Hasher) {
-    "\u{0}big".hash(hasher);
-    negative.hash(hasher);
-    magnitude.to_be_bytes().hash(hasher);
-    scale.hash(hasher);
+/// The key every [`same_key_hash`] in this process is computed under: drawn at random the first
+/// time a key is hashed, and kept for the life of the process.
+///
+/// There is one key for the whole process rather than one per map because maps share
+/// structure: a map derived by `map:put` or `map:remove` keeps every node it did not change, and
+/// equality and merging look the keys of one map up in another. All of that needs the same key
+/// to hash to the same value in every map.
+fn process_key() -> &'static RandomState {
+    static KEY: OnceLock<RandomState> = OnceLock::new();
+    KEY.get_or_init(RandomState::new)
 }
 
 /// A hash that is *consistent* with [`same_key`]: whenever `same_key(a, b)` holds,
 /// `same_key_hash(a) == same_key_hash(b)`.
 ///
-/// Cross-type numeric keys make this subtler than it looks. Two numeric values are one key when
-/// they are the same *value*, so `xs:integer 1`, `xs:decimal 1.0` and `xs:double 1.0E0` hash
-/// alike, and so must an `xs:integer` and the `xs:double` it is exactly equal to — including the
-/// large ones that only `xs:float` rounding, not the value, would merge. The hash therefore keys
-/// on the coarsest float rounding, `xs:float`, which any two equal values share; where that
-/// rounding is an infinity or a zero it falls through to the exact `xs:double`. A big value
-/// beyond even the double range would all round to `±∞` there, funnelling unboundedly many
-/// distinct keys into one bucket, so those are hashed on their exact magnitude instead. Unequal
-/// values may of course still collide, which is all a bucket asks: [`crate::XdmMap`] confirms
-/// every candidate with [`same_key`].
+/// The hash is keyed with a key drawn at random once per process, so that keys cannot be chosen
+/// in advance to share hashes. Its values therefore differ from one process to the next: do not
+/// store them, or compare them across processes. Within one process a value's hash never
+/// changes, and it stays consistent with [`same_key`].
+///
+/// Two numeric values are one key when they are the same *value*, so `xs:integer 1`,
+/// `xs:decimal 1.0` and `xs:double 1.0E0` hash alike, as do the two zeros, every `NaN`, and the
+/// `xs:float` and `xs:double` infinities. A number is hashed through its exact value, written as
+/// a fraction in lowest terms — never through a rounding of it — so two different numbers never
+/// give the hasher the same input, and they share a hash only by chance. Unequal values may of
+/// course still collide, which is all a bucket asks: [`crate::XdmMap`] confirms every candidate
+/// with [`same_key`].
 ///
 /// Date and time keys are hashed through their position on the timeline, matching the
 /// normalization `same_key` compares them by, so `2020-01-01T00:00:00Z` and
 /// `2020-01-01T09:00:00+09:00` — one key — also hash alike.
 #[must_use]
 pub fn same_key_hash(value: &AtomicValue) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = process_key().build_hasher();
     let data = value.data();
     if data.is_numeric() {
-        if data.is_nan() {
-            "\u{0}nan".hash(&mut hasher);
-        } else {
-            "\u{0}num".hash(&mut hasher);
-            let as_f32 = to_float(data).map_or(0.0_f32, f32::from);
-            if as_f32.is_finite() && as_f32 != 0.0 {
-                as_f32.to_bits().hash(&mut hasher);
-            } else {
-                // The float rounding is an infinity or a zero. Two values that are one key share
-                // it, so they reach here together; hash the exact `xs:double` when it is finite
-                // (this keeps large or tiny doubles, and every fixed-width integer and decimal,
-                // apart). When even the double is non-finite the value is either a genuine
-                // infinity or an arbitrary-precision magnitude past the double range: hash those
-                // exactly, so distinct huge keys do not all collapse onto `±∞`'s bucket.
-                let as_f64 = data.as_f64().unwrap_or(0.0);
-                if as_f64.is_finite() {
-                    (as_f64 + 0.0).to_bits().hash(&mut hasher);
-                } else {
-                    hash_beyond_double(data, as_f64, &mut hasher);
-                }
-            }
-        }
+        numeric_key::feed(data, &mut hasher);
         return hasher.finish();
     }
     // The duration family shares one value space and one same-key relation, so the three types

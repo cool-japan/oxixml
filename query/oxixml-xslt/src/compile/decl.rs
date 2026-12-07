@@ -5,7 +5,10 @@ use super::instr::{
     optional_expression, params_and_body, required_setting, sequence_constructor, yes,
 };
 use super::ir::*;
-use super::{Compiler, attribute, is_xml_whitespace, resolve_names, tokens, xslt_local_name};
+use super::{
+    Compiler, attribute, collapse_xml_whitespace, is_eqname, is_xml_whitespace,
+    is_xml_whitespace_char, resolve_names, tokens, trim_xml_whitespace, xslt_local_name,
+};
 use crate::error::{XsltError, XsltResult};
 use crate::names::XSLT_NAMESPACE;
 use crate::output::{OutputMethod, OutputProperties, Standalone};
@@ -23,24 +26,22 @@ pub(crate) fn compile_declaration(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<()> {
-    // XSLT 3.0 §3.9 ignores a top-level element that is not a declaration this processor
-    // recognizes when the element's effective version is a later one — and ignores it *whole*.
-    // Its `use-when` is not evaluated either: the expression belongs to the same later version
-    // and may name a function that does not exist here, which is precisely what `forwards-008`
-    // writes (`<xsl:new-declaration use-when="fn:new-function()"/>`).
+    // XSLT 3.0 §3.10 ignores a top-level element that is not a declaration this processor
+    // recognizes when the element's effective version is a later one — and ignores it *whole*,
+    // which is why the expansion left its `use-when` unevaluated too. A declaration
+    // `[xsl:]use-when` excluded never gets this far, on any load of its module: the expansion
+    // evaluates the condition again each time the module is reached, and excludes the element
+    // each time.
     if env.forwards_compatible()
         && crate::names::is_xslt(element)
         && !xslt_local_name(element).is_some_and(crate::content::is_declaration)
     {
         return Ok(());
     }
-    if !super::instr::use_when_holds(element, env)? {
-        return Ok(());
-    }
     let Some(local) = xslt_local_name(element) else {
         if crate::names::is_xslt(element) {
             // A top-level element in the XSLT namespace whose name XSLT does not define.
-            // XSLT 3.0 §3.9 ignores it, with its content, in forwards-compatible mode; outside
+            // XSLT 3.0 §3.10 ignores it, with its content, in forwards-compatible mode; outside
             // that mode it is `XTSE0010`.
             if env.forwards_compatible() {
                 return Ok(());
@@ -51,12 +52,12 @@ pub(crate) fn compile_declaration(
             ));
         }
         // A top-level element in a namespace of its own is a *user-defined data element*
-        // ([XSLT 3.0 §3.6.2](https://www.w3.org/TR/xslt-30/#user-defined-top-level)): data the
+        // ([XSLT 3.0 §3.7.3](https://www.w3.org/TR/xslt-30/#user-defined-top-level)): data the
         // stylesheet carries for itself, which "must be ignored by the XSLT processor" and is
         // reached — content and all — through `document('')`. It declares nothing.
         //
         // A literal result element that is the module's *own document element* is a different
-        // construct: a simplified stylesheet (§3.7), whose whole element is the body of a
+        // construct: a simplified stylesheet (§3.8), whose whole element is the body of a
         // template matching the root. The two are told apart by what encloses the element,
         // because `Expansion::begin` hands the module element itself here when the module has no
         // `xsl:stylesheet`.
@@ -64,7 +65,7 @@ pub(crate) fn compile_declaration(
             .parent()
             .is_some_and(|parent| super::is_stylesheet_element(&parent))
         {
-            // §3.6.2: "It is a static error if the name of the element has a null namespace URI."
+            // §3.7.3: "It is a static error if the name of the element has a null namespace URI."
             // Such an element is neither an XSLT declaration nor stylesheet data.
             if element
                 .node_name()
@@ -113,7 +114,7 @@ pub(crate) fn compile_declaration(
                 format!("`xsl:{local}` is not implemented"),
             ))
         }
-        // XSLT 3.0 §3.9: a top-level element the processor does not recognize is ignored,
+        // XSLT 3.0 §3.10: a top-level element the processor does not recognize is ignored,
         // together with its content, when the module states a later version than this one.
         other if env.forwards_compatible() => {
             let _ = other;
@@ -134,17 +135,17 @@ pub(crate) fn compile_declaration(
 ///
 /// # Errors
 ///
-/// `XTSE3051` — [XSLT 3.0 §3.5.2](https://www.w3.org/TR/xslt-30/#element-accept): "It is a
+/// `XTSE3051` — [XSLT 3.0 §3.5.3.2](https://www.w3.org/TR/xslt-30/#element-accept): "It is a
 /// static error if a token in the `names` attribute of `xsl:accept`, other than a wildcard,
 /// matches the symbolic name of a component declared within an `xsl:override` child of the same
 /// `xsl:use-package` element."
 fn check_use_package(element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
     let mut overridden: Vec<(&'static str, String)> = Vec::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if xslt_local_name(&child) != Some("override") {
             continue;
         }
-        for declaration in child.children() {
+        for declaration in super::exclusion::children(&child) {
             let Some(kind) = xslt_local_name(&declaration).and_then(component_kind) else {
                 continue;
             };
@@ -157,7 +158,7 @@ fn check_use_package(element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
     if overridden.is_empty() {
         return Ok(());
     }
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if xslt_local_name(&child) != Some("accept") {
             continue;
         }
@@ -240,7 +241,7 @@ fn simplified_stylesheet(
 
 /// Compiles the `xsl:context-item` child of `xsl:template`, when it has one.
 ///
-/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#context-item). Where the element may
+/// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#declaring-context-item). Where the element may
 /// stand (first child element, at most one, only under `xsl:template`) and which values `use`
 /// admits are settled by [`crate::validate`] before compilation starts; what is left here is
 /// the interaction between the two attributes and the containing template.
@@ -250,10 +251,14 @@ fn simplified_stylesheet(
 /// `XTSE3088` for `as` together with `use="absent"`, `XTSE0020` for an `as` that is not a
 /// single `ItemType` or for a `use` other than `required` on a template rule with no name.
 fn context_item(element: &NodeRef, env: &StaticEnv) -> XsltResult<Option<ContextItemDecl>> {
-    let Some(declaration) = element.children().into_iter().find(|child| {
-        child.node_kind() == NodeKind::Element
-            || (child.node_kind() == NodeKind::Text && !is_xml_whitespace(&child.string_value()))
-    }) else {
+    let Some(declaration) = super::exclusion::children(element)
+        .into_iter()
+        .find(|child| {
+            child.node_kind() == NodeKind::Element
+                || (child.node_kind() == NodeKind::Text
+                    && !is_xml_whitespace(&child.string_value()))
+        })
+    else {
         return Ok(None);
     };
     if xslt_local_name(&declaration) != Some("context-item") {
@@ -316,7 +321,7 @@ fn context_item(element: &NodeRef, env: &StaticEnv) -> XsltResult<Option<Context
 
 /// Compiles the `xsl:global-context-item` declaration.
 ///
-/// [XSLT 3.0 §3.13](https://www.w3.org/TR/xslt-30/#global-context-item) states what the
+/// [XSLT 3.0 §3.5.6](https://www.w3.org/TR/xslt-30/#declaring-global-context-item) states what the
 /// invocation must supply as the *global context item* — the focus every global variable and
 /// parameter is evaluated with — and, unlike the per-template `xsl:context-item`, there may be
 /// only one of it per module and every module of the package must agree.
@@ -681,7 +686,7 @@ fn key(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResul
 ///
 /// # Errors
 ///
-/// `XTSE0020`, which [XSLT 3.0 §3.5](https://www.w3.org/TR/xslt-30/#attribute-values) makes a
+/// `XTSE0020`, which [XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation) makes a
 /// static error for any attribute whose value is constrained to a fixed set.
 fn boolean_parameter(
     name: &str,
@@ -757,7 +762,7 @@ fn resolve_output_names(
 /// the name and a bad value is a *static* error. The effective value of an attribute value
 /// template is only known once the instruction runs, so it is expanded against a snapshot of the
 /// bindings that were in scope where the instruction is written — [XSLT 3.0
-/// §23.1](https://www.w3.org/TR/xslt-30/#element-result-document) — and a bad value is a
+/// §25.1](https://www.w3.org/TR/xslt-30/#element-result-document) — and a bad value is a
 /// *dynamic* error under the code the serialization specification gives that parameter.
 pub(crate) enum OutputNames<'a> {
     /// The compiler's static environment.
@@ -772,19 +777,27 @@ impl OutputNames<'_> {
     ///
     /// # Errors
     ///
-    /// `XTSE0280` (statically) or `SEPM0017` (dynamically) when the prefix is not bound.
+    /// `XTSE0020` (statically) or `SEPM0016` (dynamically) when the value is not an `EQName` —
+    /// trimmed of XML white space only, as the type's `collapse` facet has it — and `XTSE0280`
+    /// (statically) or `SEPM0017` (dynamically) when the prefix is not bound.
     fn resolve(&self, lexical: &str) -> XsltResult<oxixml_infoset::ExpandedName> {
         match self {
             Self::Static(env) => env.resolve_output_name(lexical),
             Self::Snapshot(bindings) => {
-                let lexical = lexical.trim();
+                let lexical = trim_xml_whitespace(lexical);
+                if !is_eqname(lexical) {
+                    return Err(XsltError::dynamic(
+                        "SEPM0016",
+                        format!("`{lexical}` is not an EQName"),
+                    ));
+                }
                 if let Some(rest) = lexical.strip_prefix("Q{")
                     && let Some((namespace, local)) = rest.split_once('}')
                 {
-                    let namespace = namespace.trim();
+                    let namespace = collapse_xml_whitespace(namespace);
                     return Ok(oxixml_infoset::ExpandedName::new(
                         (!namespace.is_empty()).then_some(namespace),
-                        local.trim(),
+                        local,
                     ));
                 }
                 let (prefix, local) = match lexical.split_once(':') {
@@ -820,13 +833,13 @@ impl OutputNames<'_> {
     /// # Errors
     ///
     /// `XTDE1460` when the value is not an `EQName`, or carries a prefix that is not bound —
-    /// which [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-result-document) makes the
+    /// which [XSLT 3.0 §25.1](https://www.w3.org/TR/xslt-30/#element-result-document) makes the
     /// same fault as naming no output definition at all (`error-0290a`, `error-1460d`).
     pub(crate) fn resolve_output_definition(
         &self,
         lexical: &str,
     ) -> XsltResult<oxixml_infoset::ExpandedName> {
-        let lexical = lexical.trim();
+        let lexical = trim_xml_whitespace(lexical);
         // An unprefixed `format` is in no namespace, not in the default namespace: it names an
         // `xsl:output` whose own `name` was expanded the same way.
         let expanded = match self {
@@ -918,7 +931,8 @@ pub(crate) fn apply_output_attribute(
             // Serialization 3.1 §3 gives the run-time form of this fault its own code:
             // `result-document-1405` states the method through an attribute value template,
             // so the value is not there to be judged until the instruction runs.
-            let method = OutputMethod::parse(value).ok_or_else(|| {
+            // The method is an `EQName`, trimmed of XML white space alone.
+            let method = OutputMethod::parse(trim_xml_whitespace(&owned)).ok_or_else(|| {
                 names.reject(
                     "XTSE1570",
                     "SERE0022",
@@ -976,7 +990,7 @@ pub(crate) fn apply_output_attribute(
             properties.doctype_public = Some(owned);
         }
         "doctype-system" => properties.doctype_system = Some(owned),
-        // [XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#serialization-parameters): an
+        // [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization): an
         // unprefixed name in these lists is in the default namespace of the element the
         // attribute is written on, not in no namespace.
         "cdata-section-elements" => {
@@ -1023,7 +1037,8 @@ pub(crate) fn apply_output_attribute(
         // and the text written as a JSON string. `result-document-1402b` asks for `html`, whose
         // `include-content-type` rule is what puts the `<meta http-equiv>` in the string.
         "json-node-output-method" => {
-            properties.json_node_output_method = OutputMethod::parse(value).ok_or_else(|| {
+            properties.json_node_output_method = OutputMethod::parse(trim_xml_whitespace(&owned))
+                .ok_or_else(|| {
                 names.reject(
                     "XTSE1570",
                     "SERE0022",
@@ -1041,8 +1056,11 @@ pub(crate) fn apply_output_attribute(
 }
 
 fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
+    // The name of an output definition is not an element or type name, so
+    // `[xsl:]xpath-default-namespace` does not apply to it (XSLT 3.0 §5.1.2): unprefixed, it is
+    // in no namespace, as the `format` of an `xsl:result-document` naming it is.
     let name = match env.shadowed_attribute(element, "name")? {
-        Some(text) => Some(env.resolve_element_name(&text)?),
+        Some(text) => Some(env.resolve_attribute_name(&text)?),
         None => None,
     };
     match name.clone() {
@@ -1080,14 +1098,8 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
     }
     // `use-character-maps` is resolved after all character maps have been seen.
     if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {
-        let names = resolve_names(&value, env)?;
-        compiler.pending_character_maps.push((
-            match env.shadowed_attribute(element, "name")? {
-                Some(text) => Some(env.resolve_element_name(&text)?),
-                None => None,
-            },
-            names,
-        ));
+        let names = resolve_names(&value, env, "XTSE1590")?;
+        compiler.pending_character_maps.push((name, names));
     }
     Ok(())
 }
@@ -1144,7 +1156,7 @@ fn decimal_format(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -
             _ => format,
         };
     }
-    // XSLT 3.0 §18.3.1: two `xsl:decimal-format` declarations for the same name and the same
+    // XSLT 3.0 §5.4: two `xsl:decimal-format` declarations for the same name and the same
     // import precedence may not give the same attribute different values. The judgement is
     // deferred to `Compiler::finish`, where the whole set is known.
     for attribute_node in element.attributes() {
@@ -1171,7 +1183,7 @@ fn decimal_format(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -
 ///
 /// `XTSE1295` when `zero-digit` is not the zero of a decimal digit family, `XTSE1300` when two
 /// of the characters a picture string uses are the same
-/// ([XSLT 3.0 §18.3.1](https://www.w3.org/TR/xslt-30/#defining-decimal-format)).
+/// ([XSLT 3.0 §5.4](https://www.w3.org/TR/xslt-30/#defining-decimal-format)).
 pub(crate) fn check_decimal_format(format: &oxixml_fn::numeric::DecimalFormat) -> XsltResult<()> {
     let zero = format.zero_digit();
     // A digit family is ten consecutive code points in category `Nd`, the first of them the
@@ -1212,8 +1224,9 @@ pub(crate) fn check_decimal_format(format: &oxixml_fn::numeric::DecimalFormat) -
 
 /// Splits the `elements` attribute of `xsl:strip-space` or `xsl:preserve-space` into name tests.
 ///
-/// The list is whitespace-separated, but the `BracedURILiteral` of an `EQName` may itself contain
-/// whitespace ([XPath 3.1 §2.4.5](https://www.w3.org/TR/xpath-31/#doc-xpath31-BracedURILiteral)),
+/// The list is separated by XML white space — and by nothing else, so a no-break space stays in
+/// the token it is written in — but the `BracedURILiteral` of an `EQName` may itself contain
+/// whitespace ([XPath 3.1 §2.4.5](https://www.w3.org/TR/xpath-31/#id-uri-literals)),
 /// so the braces are what a token really ends at. A `}` with no `Q{` before it is ordinary text
 /// and splits as usual, which keeps a malformed value from swallowing the rest of the list.
 fn name_tests(value: &str) -> Vec<&str> {
@@ -1225,7 +1238,7 @@ fn name_tests(value: &str) -> Vec<&str> {
             braced = character != '}';
             continue;
         }
-        if character.is_whitespace() {
+        if is_xml_whitespace_char(character) {
             if let Some(from) = start.take() {
                 out.push(&value[from..offset]);
             }
@@ -1241,14 +1254,14 @@ fn name_tests(value: &str) -> Vec<&str> {
 }
 
 /// The namespace of a `Q{uri}*` name test, which the `elements` attribute admits wherever a
-/// `prefix:*` wildcard is allowed — [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stylesheet-stripping)
+/// `prefix:*` wildcard is allowed — [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip)
 /// types the attribute as a list of `NameTest`s, and XPath 3.1's `Wildcard` production includes
-/// the braced form. An empty `Q{}` names no namespace at all, which the space tests cannot yet
-/// express, so it is left to the ordinary name path rather than being silently widened.
-fn braced_wildcard(token: &str) -> Option<&str> {
+/// the braced form. The URI is collapsed as XPath collapses the URI of any `BracedURILiteral`;
+/// an empty one, `Q{}*`, stands for the elements in no namespace, which [`SpaceTest::AnyLocal`]
+/// spells with the empty string since no namespace URI is empty.
+fn braced_wildcard(token: &str) -> Option<String> {
     let (namespace, local) = token.strip_prefix("Q{")?.split_once('}')?;
-    let namespace = namespace.trim();
-    (local == "*" && !namespace.is_empty()).then_some(namespace)
+    (local == "*" && !namespace.contains('{')).then(|| collapse_xml_whitespace(namespace))
 }
 
 fn space_control(
@@ -1261,8 +1274,7 @@ fn space_control(
     // than comments or processing instructions, including any whitespace text node preserved
     // using the xml:space="preserve" attribute, is a static error." `error-0260d` writes an
     // `xsl:strip-space` carrying `xml:space="preserve"` around a run of blank lines.
-    if element
-        .children()
+    if super::exclusion::children(element)
         .iter()
         .any(|child| matches!(child.node_kind(), NodeKind::Text | NodeKind::Element))
     {
@@ -1275,15 +1287,29 @@ fn space_control(
         ));
     }
     let value = required_setting(element, "elements", env)?;
+    // A token that is no name test is outside the attribute's value space: `XTSE0020`, which is
+    // also what the last branch reports for a token that is not an `EQName`.
+    let not_a_name_test = |token: &str| {
+        XsltError::stat1c(
+            "XTSE0020",
+            format!("`{token}` in the `elements` attribute is not a name test"),
+        )
+    };
     for token in name_tests(&value) {
         let (test, priority) = if token == "*" {
             (SpaceTest::Any, -0.5)
         } else if let Some(prefix) = token.strip_suffix(":*") {
+            if !oxixml_qname::is_ncname(prefix) {
+                return Err(not_a_name_test(token));
+            }
             (SpaceTest::AnyLocal(env.resolve_prefix(prefix)?), -0.25)
         } else if let Some(local) = token.strip_prefix("*:") {
+            if !oxixml_qname::is_ncname(local) {
+                return Err(not_a_name_test(token));
+            }
             (SpaceTest::AnyNamespace(local.to_owned()), -0.25)
         } else if let Some(namespace) = braced_wildcard(token) {
-            (SpaceTest::AnyLocal(namespace.to_owned()), -0.25)
+            (SpaceTest::AnyLocal(namespace), -0.25)
         } else {
             (SpaceTest::Name(env.resolve_element_name(token)?), 0.0)
         };
@@ -1300,7 +1326,7 @@ fn space_control(
 fn attribute_set(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
     let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
     let uses = match env.shadowed_attribute(element, "use-attribute-sets")? {
-        Some(value) => resolve_names(&value, env)?,
+        Some(value) => resolve_names(&value, env, "XTSE0710")?,
         None => Vec::new(),
     };
     compiler
@@ -1412,7 +1438,7 @@ fn namespace_alias(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) 
 
 fn mode(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
     let key = match env.shadowed_attribute(element, "name")? {
-        Some(text) if !matches!(text.trim(), "#default" | "#unnamed") => {
+        Some(text) if !matches!(trim_xml_whitespace(&text), "#default" | "#unnamed") => {
             ModeKey::Named(env.resolve_attribute_name(&text)?)
         }
         _ => ModeKey::Default,
@@ -1469,10 +1495,12 @@ fn mode(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResu
 }
 
 fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
-    let name = env.resolve_element_name(&required_setting(element, "name", env)?)?;
+    // Unprefixed, the name is in no namespace, as a `use-character-maps` naming it is
+    // ([`crate::compile::resolve_names`]).
+    let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
     compiler.declare("XTSE1580", "character-map", name.to_string());
     let mut map = std::collections::BTreeMap::new();
-    for child in element.children() {
+    for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element
             || child.node_name().is_none_or(|name| {
                 name.namespace() != Some(XSLT_NAMESPACE) || name.local_name() != "output-character"
@@ -1498,7 +1526,7 @@ fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
     if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {
         compiler
             .pending_character_map_uses
-            .push((name.clone(), resolve_names(&value, env)?));
+            .push((name.clone(), resolve_names(&value, env, "XTSE1590")?));
     }
     compiler.character_maps.insert(name, map);
     Ok(())

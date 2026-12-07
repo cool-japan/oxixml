@@ -4,9 +4,13 @@
 //! quick-xml 0.41 `utils` module.
 
 use std::borrow::{Borrow, Cow};
+use std::collections::HashSet;
 use std::fmt::{self, Debug, Formatter};
+use std::hash::Hash;
 use std::iter::FusedIterator;
 use std::ops::Deref;
+
+use crate::events::attributes::SMALL_ATTRIBUTE_COUNT;
 
 use oxixml_support::bytes::{memchr, memchr3};
 
@@ -270,6 +274,71 @@ pub const fn is_whitespace(b: u8) -> bool {
     matches!(b, b' ' | b'\r' | b'\n' | b'\t')
 }
 
+/// Number of names a start tag has once [`SeenNames`] puts the first
+/// [`SMALL_ATTRIBUTE_COUNT`] in its set too, so that each later name costs one
+/// lookup: by then comparing names with them one by one has cost much more
+/// than hashing them once does.
+pub(crate) const INDEX_ALL_AT: usize = 4 * SMALL_ATTRIBUTE_COUNT;
+
+/// The names already given in one start tag, so that a name given twice is
+/// noticed at a cost that does not grow with the number of names.
+///
+/// The first [`SMALL_ATTRIBUTE_COUNT`] names are kept in a list and a new one
+/// is compared with each of them, which is the cheapest way for the tags almost
+/// every document has. The names after them go into a [`HashSet`] with the
+/// standard library's hasher, whose key is chosen at random, so names cannot be
+/// picked to collide in it. The set starts with the first name past the list,
+/// so that a tag just past that many names costs about what comparing them did,
+/// and takes in the list too once the tag has [`INDEX_ALL_AT`] names.
+pub(crate) struct SeenNames<T> {
+    /// The first names.
+    list: Vec<T>,
+    /// The names after the first, and all of them from [`INDEX_ALL_AT`] on.
+    set: Option<HashSet<T>>,
+}
+
+/// Shows how many names there are, not the names: a set of them would print in
+/// an order that depends on a key chosen at random.
+impl<T> Debug for SeenNames<T> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let count = self.list.len() + self.set.as_ref().map_or(0, HashSet::len);
+        f.debug_struct("SeenNames")
+            .field("count", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<T: Eq + Hash> SeenNames<T> {
+    /// No names yet.
+    pub(crate) const fn new() -> Self {
+        Self {
+            list: Vec::new(),
+            set: None,
+        }
+    }
+
+    /// Records `name`, returning `false` when it had been recorded already.
+    pub(crate) fn insert(&mut self, name: T) -> bool {
+        if self.list.contains(&name) {
+            return false;
+        }
+        let Some(set) = &mut self.set else {
+            if self.list.len() < SMALL_ATTRIBUTE_COUNT {
+                self.list.push(name);
+            } else {
+                let mut set = HashSet::with_capacity(SMALL_ATTRIBUTE_COUNT);
+                set.insert(name);
+                self.set = Some(set);
+            }
+            return true;
+        };
+        if !self.list.is_empty() && self.list.len() + set.len() >= INDEX_ALL_AT {
+            set.extend(self.list.drain(..));
+        }
+        set.insert(name)
+    }
+}
+
 /// Iterator over the byte offsets of every occurrence of a needle byte in a
 /// haystack, mirroring `memchr::memchr_iter` used by quick-xml 0.41. Built on
 /// top of the Pure-Rust [`memchr`](oxixml_support::bytes::memchr).
@@ -512,6 +581,89 @@ mod tests {
             Bytes(super::trim_xml_end(b"\r\n\t ab \t\r\nc \t\r\n")),
             Bytes(b"\r\n\t ab \t\r\nc")
         );
+    }
+
+    /// A name that counts how often it is compared with another.
+    #[derive(Debug)]
+    struct Counted {
+        name: usize,
+        comparisons: std::rc::Rc<std::cell::Cell<usize>>,
+    }
+
+    impl PartialEq for Counted {
+        fn eq(&self, other: &Self) -> bool {
+            self.comparisons.set(self.comparisons.get() + 1);
+            self.name == other.name
+        }
+    }
+
+    impl Eq for Counted {}
+
+    impl std::hash::Hash for Counted {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.name.hash(state);
+        }
+    }
+
+    /// Recording many names costs a bounded number of comparisons per name, and a repeat is
+    /// found on either side of the change from a list to a set and of the set taking in the
+    /// list.
+    #[test]
+    fn seen_names_compare_each_name_a_bounded_number_of_times() {
+        let comparisons = std::rc::Rc::new(std::cell::Cell::new(0));
+        let name = |name: usize| Counted {
+            name,
+            comparisons: std::rc::Rc::clone(&comparisons),
+        };
+        let count = 50_000;
+        let mut seen = SeenNames::new();
+        for i in 0..count {
+            assert!(seen.insert(name(i)), "{i} was taken for a repeat");
+        }
+        // A list of `SMALL_ATTRIBUTE_COUNT` names costs at most that many comparisons per
+        // name, up to `INDEX_ALL_AT` names; a hash set costs about one per name.
+        let budget = INDEX_ALL_AT * SMALL_ATTRIBUTE_COUNT + 2 * count;
+        assert!(
+            comparisons.get() <= budget,
+            "{} comparisons for {count} names, past {budget}",
+            comparisons.get()
+        );
+        assert!(seen.list.is_empty(), "the set has not taken in the list");
+        for repeated in [
+            0,
+            SMALL_ATTRIBUTE_COUNT - 1,
+            SMALL_ATTRIBUTE_COUNT,
+            INDEX_ALL_AT,
+            count - 1,
+        ] {
+            assert!(
+                !seen.insert(name(repeated)),
+                "{repeated} was not taken for a repeat"
+            );
+        }
+        let mut few = SeenNames::new();
+        for i in 0..SMALL_ATTRIBUTE_COUNT {
+            assert!(few.insert(i));
+        }
+        assert!(!few.insert(0));
+        assert!(!few.insert(SMALL_ATTRIBUTE_COUNT - 1));
+        assert!(few.set.is_none());
+        assert!(few.insert(SMALL_ATTRIBUTE_COUNT));
+        // The set starts with the name past the list and the list stays as it is.
+        assert_eq!(few.set.as_ref().map(HashSet::len), Some(1));
+        assert_eq!(few.list.len(), SMALL_ATTRIBUTE_COUNT);
+        assert!(!few.insert(SMALL_ATTRIBUTE_COUNT));
+        assert!(!few.insert(0));
+        for i in SMALL_ATTRIBUTE_COUNT + 1..INDEX_ALL_AT {
+            assert!(few.insert(i));
+        }
+        assert_eq!(few.list.len(), SMALL_ATTRIBUTE_COUNT);
+        assert!(few.insert(INDEX_ALL_AT));
+        assert!(few.list.is_empty());
+        assert_eq!(few.set.as_ref().map(HashSet::len), Some(INDEX_ALL_AT + 1));
+        for i in [0, SMALL_ATTRIBUTE_COUNT, INDEX_ALL_AT] {
+            assert!(!few.insert(i));
+        }
     }
 
     #[test]

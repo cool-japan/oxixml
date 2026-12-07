@@ -34,6 +34,113 @@ pub fn read_string(path: &str, stdin: &mut dyn Read) -> io::Result<String> {
     String::from_utf8(bytes).map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
 }
 
+/// Reads `path` as an XML document, as [`read_bytes`] does, and returns its text: UTF-8 as it
+/// stands, and a document in any other encoding — named by its byte order mark or by its XML
+/// declaration — decoded, so that every command reads a document as the parser reading its bytes
+/// would.
+///
+/// A declaration that contradicts the encoding the bytes are in is refused (XML 1.0 §4.3.3): one
+/// naming UTF-16 in a document read one byte per character, which an entity in UTF-16, beginning
+/// with its byte order mark, never is; and one naming another encoding than the byte order mark
+/// of the document.
+///
+/// # Errors
+///
+/// Any [`io::Error`] the underlying read raises, and [`io::ErrorKind::InvalidData`] when the
+/// bytes do not decode in the document's encoding or do not match its declaration.
+pub fn read_xml_text(path: &str, stdin: &mut dyn Read) -> io::Result<String> {
+    xml_text(read_bytes(path, stdin)?)
+}
+
+/// An [`io::ErrorKind::InvalidData`] error saying `message`.
+fn invalid_data(message: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+/// The text of the XML document `bytes`; see [`read_xml_text`].
+fn xml_text(bytes: Vec<u8>) -> io::Result<String> {
+    use oxixml_xml::encoding::{DetectedEncoding, decode, detect_encoding};
+
+    let detected = detect_encoding(&bytes);
+    let text = match detected {
+        Some(
+            found @ (DetectedEncoding::Utf16LeBom
+            | DetectedEncoding::Utf16BeBom
+            | DetectedEncoding::Utf16LeLike
+            | DetectedEncoding::Utf16BeLike),
+        ) => decode(
+            bytes.get(found.bom_len()..).unwrap_or_default(),
+            found.encoding(),
+        )
+        .map_err(|error| invalid_data(error.to_string()))?
+        .into_owned(),
+        Some(DetectedEncoding::Utf8Bom) => {
+            String::from_utf8(bytes).map_err(|error| invalid_data(error.to_string()))?
+        }
+        Some(DetectedEncoding::AsciiCompatible) | None => return declared_text(bytes),
+    };
+    // The byte order mark, or UTF-16's first characters, decided the encoding: a declaration must
+    // name that encoding, if it names one.
+    let mut reader = oxixml_xml::reader::Reader::from_str(&text);
+    if let Ok(oxixml_xml::events::Event::Decl(declaration)) = reader.read_event()
+        && let Some(declared) = declaration.encoder()
+        && let Some(found) = detected
+        && family(declared.name()) != family(found.encoding().name())
+    {
+        return Err(invalid_data(format!(
+            "the XML declaration names {}, but the document is in {}",
+            declared.name(),
+            found.encoding().name()
+        )));
+    }
+    Ok(text)
+}
+
+/// The encoding named `name`, with the two byte orders of UTF-16 taken for one: a declaration
+/// names UTF-16, and the byte order mark says which.
+fn family(name: &str) -> &str {
+    if name.starts_with("UTF-16") {
+        "UTF-16"
+    } else {
+        name
+    }
+}
+
+/// The text of the XML document `bytes`, with neither a byte order mark nor UTF-16's first
+/// characters: in the encoding its XML declaration names, UTF-8 when it names none.
+fn declared_text(bytes: Vec<u8>) -> io::Result<String> {
+    use oxixml_xml::events::Event;
+
+    let mut reader = oxixml_xml::reader::Reader::from_reader(bytes.as_slice());
+    let mut buffer = Vec::new();
+    // Reading the first event settles the encoding: the XML declaration, if there is one. What
+    // decides is the encoding its label names, not how the label is spelt: `UTF-16LE`, `ucs-2`
+    // and `unicode` name UTF-16 as `UTF-16` does.
+    let declared_utf16 = match reader.read_event_into(&mut buffer) {
+        Ok(Event::Decl(declaration)) => declaration
+            .encoder()
+            .filter(|encoding| family(encoding.name()) == "UTF-16")
+            .and_then(|_| declaration.encoding())
+            .and_then(Result::ok)
+            .map(|label| String::from_utf8_lossy(&label).into_owned()),
+        _ => None,
+    };
+    let decoder = reader.decoder();
+    if decoder.encoding().name() == "UTF-8" {
+        if let Some(label) = declared_utf16 {
+            return Err(invalid_data(format!(
+                "the XML declaration names {label}, a UTF-16 encoding, but the document is not in \
+                 UTF-16: it has no UTF-16 byte order mark"
+            )));
+        }
+        return String::from_utf8(bytes).map_err(|error| invalid_data(error.to_string()));
+    }
+    let text = decoder
+        .decode(&bytes)
+        .map_err(|error| invalid_data(error.to_string()))?;
+    Ok(text.into_owned())
+}
+
 /// The label used in diagnostics and error messages for `path`: `<stdin>` for [`STDIN`], the
 /// path itself otherwise.
 #[must_use]

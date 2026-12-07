@@ -10,6 +10,32 @@ use crate::error::SchemaError;
 use crate::names::{XSD_NS, XsdVersion};
 use crate::value::{NamespaceContext, collapse};
 
+/// Parses the text of the schema document `uri`.
+///
+/// # Errors
+///
+/// Returns `src-schema` when the text is not well-formed XML, located at the
+/// line and column where the parser found the problem.
+pub(crate) fn parse_document(uri: &str, text: &str) -> Result<Document, SchemaError> {
+    oxixml_dom::build::parse_str(text).map_err(|error| {
+        // Source positions are recorded only by a second parse, which fails
+        // the same way: nothing else needs them, so a well-formed schema
+        // document is parsed without the cost of recording them.
+        let options = oxixml_dom::BuilderOptions::new().with_source_positions(true);
+        let error = oxixml_dom::build::parse_str_with(text, &options)
+            .err()
+            .unwrap_or(error);
+        let not_well_formed = SchemaError::new(
+            "src-schema",
+            format!("`{uri}` is not well-formed: {}", error.without_position()),
+        );
+        match error.position() {
+            Some(position) => not_well_formed.at(position.to_string()),
+            None => not_well_formed,
+        }
+    })
+}
+
 /// The child elements of `node`, in document order.
 #[must_use]
 pub(crate) fn child_elements(doc: &Document, node: NodeId) -> Vec<NodeId> {

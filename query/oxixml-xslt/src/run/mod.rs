@@ -2,6 +2,8 @@
 
 mod analyze;
 mod context_item;
+#[cfg(test)]
+mod cost_tests;
 mod emit;
 mod exec;
 pub(crate) mod functions;
@@ -32,28 +34,87 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 thread_local! {
-    /// The transformation whose XSLT-specific functions — `current()`, `key()`,
-    /// `current-group()` — are in scope on this thread.
+    /// What is being evaluated on this thread, innermost last: a transformation in progress, or
+    /// a *static expression* the compiler is evaluating — an `[xsl:]use-when` attribute, the
+    /// `select` of a static variable or parameter, an expression in a shadow attribute.
     ///
     /// The function library is a set of plain closures with no place to hang a transformation
-    /// on, so the engine publishes itself here for the duration of a run. The value is only
-    /// ever read while the engine is on the stack.
-    static ACTIVE: RefCell<Vec<Rc<Runtime>>> = const { RefCell::new(Vec::new()) };
+    /// on, so the engine publishes itself here for the duration of a run, and the compiler
+    /// publishes the static context of a static expression for the duration of its evaluation.
+    /// One stack holds both because the two nest: `fn:transform` compiles a stylesheet while a
+    /// transformation is running, and a static expression of that stylesheet is evaluated
+    /// against its own static context — its namespaces, its function library, the version of
+    /// XSLT the processor implements — exactly as it would be had the compilation been started
+    /// on its own ([XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expression)), not
+    /// against the transformation that happens to be running around it. A static-expression
+    /// frame therefore hides every frame below it, and a transformation that the expression
+    /// itself starts is pushed above it in turn.
+    static ACTIVE: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
 }
 
-/// The transformation currently running on this thread.
+/// One entry of [`ACTIVE`].
+enum Frame {
+    /// A transformation in progress, whose XSLT-specific functions — `current()`, `key()`,
+    /// `current-group()` — are in scope.
+    Runtime(Rc<Runtime>),
+    /// A static expression being evaluated, with the static context it was compiled against.
+    StaticExpression(Arc<oxixml_xpath::StaticContext>),
+}
+
+/// The transformation currently running on this thread — `None` outside a transformation, and
+/// while a static expression is evaluated, even one of a stylesheet that `fn:transform` is
+/// compiling in the middle of a transformation.
 pub(crate) fn current_runtime() -> Option<Rc<Runtime>> {
-    ACTIVE.with(|stack| stack.borrow().last().map(Rc::clone))
+    ACTIVE.with(|stack| match stack.borrow().last() {
+        Some(Frame::Runtime(runtime)) => Some(Rc::clone(runtime)),
+        Some(Frame::StaticExpression(_)) | None => None,
+    })
+}
+
+/// The static context of the expression the function now running was called from: the one the
+/// running transformation published for the expression it is evaluating, or that of the static
+/// expression the compiler is evaluating — whichever is innermost.
+pub(crate) fn calling_static_context() -> Option<Arc<oxixml_xpath::StaticContext>> {
+    ACTIVE.with(|stack| match stack.borrow().last() {
+        Some(Frame::Runtime(runtime)) => runtime.calling_static_context(),
+        Some(Frame::StaticExpression(context)) => Some(Arc::clone(context)),
+        None => None,
+    })
 }
 
 /// Runs `body` with `runtime` published as the active transformation.
 pub(crate) fn with_runtime<R>(runtime: Rc<Runtime>, body: impl FnOnce() -> R) -> R {
-    ACTIVE.with(|stack| stack.borrow_mut().push(runtime));
+    ACTIVE.with(|stack| stack.borrow_mut().push(Frame::Runtime(runtime)));
     let result = body();
     ACTIVE.with(|stack| {
         stack.borrow_mut().pop();
     });
     result
+}
+
+/// Publishes `context` as the static context of the static expression about to be evaluated,
+/// until the returned guard is dropped.
+///
+/// While the guard lives, the expression's calls see that static context and no transformation
+/// ([`ACTIVE`]): the availability functions expand a name against its namespaces, and
+/// `system-property` reports the properties of the processor rather than those of a
+/// transformation that may be running around the compilation.
+pub(crate) fn enter_static_expression(
+    context: Arc<oxixml_xpath::StaticContext>,
+) -> StaticExpressionScope {
+    ACTIVE.with(|stack| stack.borrow_mut().push(Frame::StaticExpression(context)));
+    StaticExpressionScope
+}
+
+/// The guard [`enter_static_expression`] returns; dropping it withdraws the static context.
+pub(crate) struct StaticExpressionScope;
+
+impl Drop for StaticExpressionScope {
+    fn drop(&mut self) {
+        ACTIVE.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
 }
 
 /// A chain of variable bindings, cheap to extend and to clone.
@@ -138,7 +199,7 @@ impl Context {
 
     /// The same context with a new focus.
     ///
-    /// [XSLT 3.0 §6.7](https://www.w3.org/TR/xslt-30/#current-template-rule): "The current
+    /// [XSLT 3.0 §6.8](https://www.w3.org/TR/xslt-30/#apply-imports): "The current
     /// template rule is cleared (becomes absent) by any instruction that evaluates an operand
     /// with changed focus" — the spec then lists `xsl:for-each`, `xsl:for-each-group`,
     /// `xsl:analyze-string`, `xsl:iterate`, `xsl:sort`, `xsl:key` and `xsl:copy` with a
@@ -165,8 +226,8 @@ pub(crate) type FunctionCacheKey = Vec<Vec<AtomicValue>>;
 
 /// The absolute URIs a transformation has read a document from.
 ///
-/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#result-document) forbids writing a final
-/// result tree to a URI the same transformation also reads (`XTDE1500`), so every resolution
+/// [XSLT 3.0 §25.2](https://www.w3.org/TR/xslt-30/#result-document-restrictions) forbids writing a
+/// final result tree to a URI the same transformation also reads (`XTDE1500`), so every resolution
 /// `fn:doc` and `fn:document` perform is recorded here. A [`oxixml_xpath::DocumentResolver`]
 /// has to be `Send + Sync`, hence the mutex rather than a `RefCell`.
 #[derive(Debug, Default)]
@@ -230,8 +291,11 @@ pub(crate) struct Runtime {
     /// Applies `xsl:strip-space` to documents loaded during the run.
     pub(crate) stripper: Arc<DocumentStripper>,
     pub(crate) fn_context: FnContext,
-    /// The static context pattern predicates are compiled and evaluated against, built once so
-    /// that matching a rule does not rebuild the function library.
+    /// The static context [`Runtime::globals_context`] is built on, which carries the whole
+    /// function library — the stylesheet's functions and the host's included — and is built once
+    /// per transformation. Every expression, and every pattern that holds one, puts its own
+    /// static context over it before it is evaluated; a pattern that holds none is matched under
+    /// this one.
     pub(crate) pattern_static: Arc<oxixml_xpath::StaticContext>,
     pub(crate) base_uri: Option<String>,
     /// The base output URI the invocation declared — see
@@ -263,16 +327,24 @@ pub(crate) struct Runtime {
     /// transformation; each site retargets the copy at its own static context and XPath version,
     /// both of which are properties of the expression rather than of the bindings.
     pub(crate) globals_context: RefCell<Option<(u64, DynamicContext)>>,
+    /// The dynamic context the patterns written under one static context are matched in, built
+    /// at most once per generation of [`Runtime::globals`] and keyed by the address of that
+    /// static context — which the entry holds, so the address cannot be reused while the entry
+    /// exists. See [`Runtime::pattern_base_context`].
+    pub(crate) pattern_contexts: RefCell<HashMap<usize, (u64, DynamicContext)>>,
+    /// What the patterns matched as expressions select from each tree — see `pattern::selections`.
+    pub(crate) pattern_selections: RefCell<crate::pattern::Selections>,
     pub(crate) current: RefCell<Vec<Option<Item>>>,
     /// The static context of every expression being evaluated, innermost last.
     ///
     /// `fn:function-available`, `fn:element-available` and `fn:type-available` expand the
     /// lexical name they are handed "using the namespace declarations in scope for the
-    /// expression" ([XSLT 3.0 §23.1.1](https://www.w3.org/TR/xslt-30/#func-function-available)),
+    /// expression" ([XSLT 3.0 §24.1.1](https://www.w3.org/TR/xslt-30/#func-function-available)),
     /// which is a property of the call site rather than of the transformation — two expressions
     /// in one stylesheet may bind the same prefix differently. A registered function is handed
     /// nothing but its arguments, so the evaluator publishes the static context here for the
-    /// duration of the call.
+    /// duration of the call: [`Transformer::evaluate`] for an ordinary expression, and
+    /// [`PublishedStaticContext`] for the predicates of a pattern.
     pub(crate) static_contexts: RefCell<Vec<Arc<oxixml_xpath::StaticContext>>>,
     /// The `(current group, current grouping key)` of every `xsl:for-each-group` in force,
     /// innermost last. The key is absent when the grouping was positional.
@@ -295,12 +367,13 @@ pub(crate) struct Runtime {
     pub(crate) messages: RefCell<Vec<String>>,
     pub(crate) result_documents: RefCell<Vec<(String, String)>>,
     /// Serialization properties an `xsl:result-document` without an `href` imposed on the
-    /// principal result, which [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#result-document)
-    /// says apply to that destination.
+    /// principal result, which [XSLT 3.0
+    /// §25.1](https://www.w3.org/TR/xslt-30/#creating-result-trees) says apply to that destination.
     pub(crate) principal_output: RefCell<Option<std::sync::Arc<OutputProperties>>>,
     /// The final result tree an `xsl:result-document` without an `href` built for the principal
-    /// result destination, which [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#result-document)
-    /// makes a result tree of its own rather than content of the tree in force around it.
+    /// result destination, which [XSLT 3.0
+    /// §25.1](https://www.w3.org/TR/xslt-30/#creating-result-trees) makes a result tree of its own
+    /// rather than content of the tree in force around it.
     pub(crate) principal_result: RefCell<Option<ResultTree>>,
     /// Whether an `xsl:result-document` has already claimed the principal result destination,
     /// so that a second one is the `XTDE1490` two-trees-one-URI error.
@@ -310,9 +383,9 @@ pub(crate) struct Runtime {
     pub(crate) documents_read: Arc<DocumentLog>,
     /// The resolved `href` of every `xsl:result-document` instruction currently being
     /// evaluated, innermost last — what `fn:current-output-uri()` reports while it is not in
-    /// *temporary output state*. [XSLT 3.0 §18.9](https://www.w3.org/TR/xslt-30/#func-current-output-uri).
-    /// `None` stands for the principal result destination, whose URI this processor does not
-    /// publish.
+    /// *temporary output state*. [XSLT 3.0
+    /// §25.3.1](https://www.w3.org/TR/xslt-30/#func-current-output-uri). `None` stands for the
+    /// principal result destination, whose URI this processor does not publish.
     pub(crate) open_result_document_uris: RefCell<Vec<Option<String>>>,
     pub(crate) recursion: RefCell<usize>,
     /// How deeply the engine is inside *temporary output state* — the content of a variable,
@@ -321,7 +394,7 @@ pub(crate) struct Runtime {
     /// How deeply the engine is inside a construct that *clears the current output URI* without
     /// changing the output state.
     ///
-    /// [XSLT 3.0 §24.3](https://www.w3.org/TR/xslt-30/#current-output-uri) clears the current
+    /// [XSLT 3.0 §25.3](https://www.w3.org/TR/xslt-30/#current-output-uri) clears the current
     /// output URI "while evaluating stylesheet functions, dynamic function calls, evaluation of
     /// global variables, stylesheet parameters, and patterns". The first three of those are
     /// already temporary output state, which is not; a pattern is evaluated in whatever state
@@ -424,9 +497,89 @@ impl Runtime {
         }
         let mut context = DynamicContext::new(Arc::clone(&self.pattern_static));
         for (name, value) in self.globals.borrow().iter() {
+            #[cfg(test)]
+            cost_tests::note_items_bound(value.len());
             context = context.with_variable_name(name.clone(), value.clone());
         }
         *self.globals_context.borrow_mut() = Some((generation, context.clone()));
+        context
+    }
+
+    /// The function context an expression compiled under `static_context` is evaluated with.
+    ///
+    /// Everything in the function context but the collation and the base URI belongs to the
+    /// transformation as a whole — the decimal formats, the implicit timezone, the pinned
+    /// current dateTime, the message sink — so the runtime's is the one to carry. Two properties
+    /// are the exception, and both are *static*, so the one the expression compiled under is put
+    /// back rather than the transformation's:
+    ///
+    /// * the default collation, because
+    ///   [XSLT 3.0 §3.7.1](https://www.w3.org/TR/xslt-30/#default-collation-attribute) lets
+    ///   `[xsl:]default-collation` on any ancestor of the expression override the
+    ///   stylesheet-wide one;
+    /// * the static base URI, because
+    ///   [XSLT 3.0 §5.3.1](https://www.w3.org/TR/xslt-30/#static-context) makes it the base URI
+    ///   of the *element containing the expression*, which `xml:base` and an included module
+    ///   both move away from the principal module's URI.
+    pub(crate) fn fn_context_under(
+        &self,
+        static_context: &oxixml_xpath::StaticContext,
+    ) -> FnContext {
+        let mut fn_context = self.fn_context.clone();
+        let declared = static_context.default_collation();
+        if declared != fn_context.default_collation().uri()
+            && let Ok(updated) = fn_context.clone().with_default_collation(declared)
+        {
+            fn_context = updated;
+        }
+        if let Some(base) = static_context.base_uri() {
+            fn_context = fn_context.with_static_base_uri(base);
+        }
+        fn_context
+    }
+
+    /// The dynamic context a pattern compiled under `static_context` is matched in, before the
+    /// focus and the local variables of the instruction that matches it are added.
+    ///
+    /// A pattern's predicates are expressions of the element the pattern is written on, and
+    /// [XSLT 3.0 §5.5.3](https://www.w3.org/TR/xslt-30/#pattern-semantics) defines matching by
+    /// evaluating them: so a predicate sees the static context an expression of that element
+    /// sees — the namespaces a runtime cast to `xs:QName` resolves a prefix with, the default
+    /// collation a comparison uses, the static base URI — and not the stylesheet's. A pattern
+    /// that holds no expression evaluates nothing, holds no static context, and passes `None`:
+    /// it is matched under the transformation's shared [`Runtime::pattern_static`].
+    ///
+    /// The context is the shared globals context ([`Runtime::globals_bound_context`]) put under
+    /// the static context, with [`Runtime::fn_context_under`] as its function context and the
+    /// transformation's document resolver. Building the function context copies the
+    /// transformation's, which matching a template rule used to do once per rule it tried; the
+    /// result is cached per static context instead, so a match now costs a lookup and a
+    /// handful of reference-count increments. A pattern holds the static context the
+    /// environment of its element caches, so patterns written under the same environment share
+    /// one, and every pattern that holds none shares the entry for `pattern_static`: the cache
+    /// holds at most one entry per pattern, and usually far fewer.
+    pub(crate) fn pattern_base_context(
+        &self,
+        static_context: Option<&Arc<oxixml_xpath::StaticContext>>,
+    ) -> DynamicContext {
+        let static_context = static_context.unwrap_or(&self.pattern_static);
+        let generation = self.globals_generation.get();
+        let key = Arc::as_ptr(static_context) as usize;
+        if let Some((built, context)) = self.pattern_contexts.borrow().get(&key)
+            && *built == generation
+        {
+            return context.clone();
+        }
+        let mut context = self
+            .globals_bound_context()
+            .with_static_context(Arc::clone(static_context))
+            .with_fn_context(self.fn_context_under(static_context));
+        if let Some(resolver) = &self.xpath_resolver {
+            context = context.with_document_resolver(Arc::clone(resolver));
+        }
+        self.pattern_contexts
+            .borrow_mut()
+            .insert(key, (generation, context.clone()));
         context
     }
 
@@ -448,7 +601,7 @@ impl Runtime {
 
     /// What `fn:current-output-uri()` reports.
     ///
-    /// [XSLT 3.0 §18.9](https://www.w3.org/TR/xslt-30/#func-current-output-uri): the URI of the
+    /// [XSLT 3.0 §25.3.1](https://www.w3.org/TR/xslt-30/#func-current-output-uri): the URI of the
     /// innermost `xsl:result-document` instruction currently being evaluated; the empty
     /// sequence in *temporary output state* (constructing a variable, a parameter, a
     /// stylesheet function's result, an attribute and the like — never a final result tree),
@@ -456,7 +609,7 @@ impl Runtime {
     /// declared, which is the URI the principal result is notionally written to (§23.1). A
     /// caller that declared none leaves the principal destination with no URI to report.
     ///
-    /// [§24.3](https://www.w3.org/TR/xslt-30/#current-output-uri) adds one construct that is not
+    /// [§25.3](https://www.w3.org/TR/xslt-30/#current-output-uri) adds one construct that is not
     /// an output state of its own: while a **pattern** is evaluated the URI is cleared, so that
     /// a rule may be selected by whether the transformation has one — see
     /// [`Runtime::output_uri_cleared`].
@@ -501,7 +654,7 @@ impl Drop for TemporaryOutput {
 
 /// Clears the current output URI for as long as it is held.
 ///
-/// [XSLT 3.0 §24.3](https://www.w3.org/TR/xslt-30/#current-output-uri) clears the URI while a
+/// [XSLT 3.0 §25.3](https://www.w3.org/TR/xslt-30/#current-output-uri) clears the URI while a
 /// **pattern** is evaluated, which is not a change of output state: the instruction that is
 /// matching the pattern goes on writing to the destination it was writing to, so
 /// `disable-output-escaping` and the `XTDE1480` prohibition on `xsl:result-document` are decided
@@ -533,6 +686,43 @@ impl Drop for ClearedOutputUri {
             runtime
                 .output_uri_cleared
                 .set(runtime.output_uri_cleared.get().saturating_sub(1));
+        }
+    }
+}
+
+/// Publishes a static context on [`Runtime::static_contexts`] for as long as it is held.
+///
+/// [`Transformer::evaluate`] publishes the static context of every expression it evaluates. The
+/// predicates of a pattern are evaluated by the matcher instead, against the dynamic context
+/// [`Runtime::pattern_base_context`] builds, so the pattern publishes the static context of the
+/// element it is written on through this guard while it is matched. A call such as
+/// `function-available('p:f')` in a predicate then expands `p` with the namespace declarations in
+/// scope for the pattern, as
+/// [XSLT 3.0 §24.1.1](https://www.w3.org/TR/xslt-30/#func-function-available) requires of any
+/// expression — not with those of whatever expression happens to be running around the match,
+/// and not by its local name alone when none is.
+///
+/// Like [`ClearedOutputUri`], it holds nothing when there is no transformation in progress.
+pub(crate) struct PublishedStaticContext(Option<Rc<Runtime>>);
+
+impl PublishedStaticContext {
+    /// Publishes `context` until the returned guard is dropped.
+    pub(crate) fn enter(context: &Arc<oxixml_xpath::StaticContext>) -> Self {
+        let runtime = current_runtime();
+        if let Some(runtime) = &runtime {
+            runtime
+                .static_contexts
+                .borrow_mut()
+                .push(Arc::clone(context));
+        }
+        Self(runtime)
+    }
+}
+
+impl Drop for PublishedStaticContext {
+    fn drop(&mut self) {
+        if let Some(runtime) = &self.0 {
+            runtime.static_contexts.borrow_mut().pop();
         }
     }
 }
@@ -595,9 +785,13 @@ impl Transformer {
         {
             fn_context = updated;
         }
-        // A pattern predicate may call an `xsl:function`, so the static context patterns are
-        // evaluated against needs the same stylesheet functions the compiler saw; without them
-        // a call such as `match="A[my:test(.)]"` reports `XPST0017` at match time.
+        // The static context under the shared globals context (`Runtime::globals_bound_context`).
+        // Every expression and every pattern puts its own static context over it before it is
+        // evaluated, and that context already holds the functions its compilation resolved, so
+        // nothing is looked up in this one during a transformation. It carries the complete
+        // library all the same, so that the shared context is a complete one by itself: the
+        // stylesheet's functions, the host's extension functions, and the XSLT 1.0 fallback for
+        // a call to an unavailable one.
         let user_functions: Vec<crate::compile::FunctionSignature> = ir
             .functions
             .iter()
@@ -610,9 +804,6 @@ impl Transformer {
                 },
             )
             .collect();
-        // The host's extension functions too, and the XSLT 1.0 fallback for a call to an
-        // unavailable one: a pattern compiled with XSLT 1.0 behavior may hold such a call, and
-        // no other pattern can, since its compilation rejected it.
         let pattern_static = Arc::new(
             oxixml_xpath::StaticContext::new()
                 .with_functions(functions::registry_with(
@@ -653,6 +844,8 @@ impl Transformer {
                 globals: RefCell::new(Vec::new()),
                 globals_generation: std::cell::Cell::new(0),
                 globals_context: RefCell::new(None),
+                pattern_contexts: RefCell::new(HashMap::new()),
+                pattern_selections: RefCell::default(),
                 current: RefCell::new(Vec::new()),
                 static_contexts: RefCell::new(Vec::new()),
                 groups: RefCell::new(Vec::new()),
@@ -703,31 +896,9 @@ impl Transformer {
         if let Some(item) = &context.item {
             dynamic = dynamic.with_focus(Focus::new(item.clone(), context.position, context.size));
         }
-        // Everything in the function context but the collation and the base URI belongs to the
-        // transformation as a whole — the decimal formats, the implicit timezone, the pinned
-        // current dateTime, the message sink — so the runtime's is the one to carry. Two
-        // properties are the exception, and both are *static*, so the one the expression
-        // compiled under is put back rather than the transformation's:
-        //
-        // * the default collation, because
-        //   [XSLT 3.0 §5.4.4](https://www.w3.org/TR/xslt-30/#dt-default-collation) lets
-        //   `[xsl:]default-collation` on any ancestor of the expression override the
-        //   stylesheet-wide one;
-        // * the static base URI, because
-        //   [XSLT 3.0 §5.4.3](https://www.w3.org/TR/xslt-30/#dt-static-base-uri) makes it the
-        //   base URI of the *element containing the expression*, which `xml:base` and an
-        //   included module both move away from the principal module's URI.
-        let mut fn_context = self.runtime.fn_context.clone();
-        let declared = compiled.static_context().default_collation();
-        if declared != fn_context.default_collation().uri()
-            && let Ok(updated) = fn_context.clone().with_default_collation(declared)
-        {
-            fn_context = updated;
-        }
-        if let Some(base) = compiled.static_context().base_uri() {
-            fn_context = fn_context.with_static_base_uri(base);
-        }
-        dynamic = dynamic.with_fn_context(fn_context);
+        // The default collation and the static base URI are the expression's own; see
+        // [`Runtime::fn_context_under`].
+        dynamic = dynamic.with_fn_context(self.runtime.fn_context_under(compiled.static_context()));
         if let Some(resolver) = &self.runtime.xpath_resolver {
             dynamic = dynamic.with_document_resolver(Arc::clone(resolver));
         }
@@ -776,13 +947,14 @@ impl Transformer {
 
     /// The item an initial match selection contributes, space-stripped.
     ///
-    /// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stripping) applies `xsl:strip-space` and
-    /// `xsl:preserve-space` to "all documents used as input to a transformation", the initial
-    /// match selection among them — the caller has already stripped the global context item, but
-    /// a node the invocation names separately arrives from a tree the engine has never seen.
-    /// The tree is stripped once and remembered, so a selection of many nodes from one document
-    /// still yields nodes of one tree; a node whose counterpart cannot be located is left as it
-    /// came, which matches on the unstripped tree rather than failing the transformation.
+    /// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#preprocessing-source-docs) applies
+    /// `xsl:strip-space` and `xsl:preserve-space` to "all documents used as input to a
+    /// transformation", the initial match selection among them — the caller has already stripped
+    /// the global context item, but a node the invocation names separately arrives from a tree the
+    /// engine has never seen. The tree is stripped once and remembered, so a selection of many
+    /// nodes from one document still yields nodes of one tree; a node whose counterpart cannot be
+    /// located is left as it came, which matches on the unstripped tree rather than failing the
+    /// transformation.
     pub(crate) fn stripped_selection_item(&self, item: &Item) -> Item {
         if !self.runtime.ir.strips_any_space {
             return item.clone();
@@ -1049,14 +1221,14 @@ impl Transformer {
     /// result before writing it, and `xsl:try` has to be able to discard its result if the body
     /// fails. Neither is temporary output state — the body still writes to the destination its
     /// caller was writing to — and the difference is observable, because
-    /// [XSLT 3.0 §11.4.4](https://www.w3.org/TR/xslt-30/#disable-output-escaping) ignores
+    /// [XSLT 3.0 §26.2](https://www.w3.org/TR/xslt-30/#disable-output-escaping) ignores
     /// `disable-output-escaping` exactly in temporary output state. `doe-0184` pins the
     /// distinction from the other side: a *stylesheet function* body genuinely is temporary
     /// output state, and there the request is ignored.
     ///
     /// The [`Flow`] the body ended on is answered along with the sequence: an `xsl:break` inside
     /// an `xsl:try` inside an `xsl:iterate` still ends the iteration
-    /// ([XSLT 3.0 §8.8](https://www.w3.org/TR/xslt-30/#iterate)), so a caller that collects a
+    /// ([XSLT 3.0 §7.2](https://www.w3.org/TR/xslt-30/#iterate)), so a caller that collects a
     /// body has to hand the outcome on rather than settle it.
     ///
     /// # Errors
@@ -1076,7 +1248,7 @@ impl Transformer {
     /// Whether a `disable-output-escaping` request written on the instruction now being
     /// evaluated has any effect.
     ///
-    /// [XSLT 3.0 §11.4.4](https://www.w3.org/TR/xslt-30/#disable-output-escaping) ignores the
+    /// [XSLT 3.0 §26.2](https://www.w3.org/TR/xslt-30/#disable-output-escaping) ignores the
     /// attribute in temporary output state: the text node is not on its way to a serializer, so
     /// there is no escaping to disable, and a copy of it made later must not resurrect the
     /// request either.
@@ -1216,8 +1388,7 @@ impl Transformer {
         while !pending.is_empty() {
             let mut deferred = Vec::new();
             let mut progressed = false;
-            let mut last_error = None;
-            let mut unresolved_reference = false;
+            let mut failures = Vec::new();
             let pending_names: Vec<ExpandedName> = pending
                 .iter()
                 .filter_map(|index| self.runtime.ir.globals.get(*index))
@@ -1283,17 +1454,28 @@ impl Transformer {
                     Err(error) => {
                         // A declaration that refers to its own name never reaches here:
                         // `Compiler::check_global_self_reference` has already rejected it as
-                        // the static error `XPST0008` (XSLT 3.0 §9.9). What is left is a
-                        // genuine dependency on another declaration.
+                        // the static error `XPST0008` (XSLT 3.0 §9.9). What is left is either
+                        // a dependency on another declaration that has no value yet, or a
+                        // failure of the declaration's own.
                         //
-                        // A reference to a global that is still waiting its turn is what a
-                        // cycle looks like from inside the fixpoint loop; a reference to a
-                        // name the stylesheet never declares stays `XPST0008`.
-                        unresolved_reference |= error.is("XPST0008")
-                            && pending_names.iter().any(|name: &ExpandedName| {
-                                error.message().contains(&format!("${name}"))
-                            });
-                        last_error = Some(error);
+                        // A reference to a global that has no value yet reads as `XPST0008`
+                        // naming it; a reference to a name the stylesheet never declares names
+                        // no pending global, and is a failure like any other.
+                        let waiting_on = if error.is("XPST0008") {
+                            pending_names
+                                .iter()
+                                .find(|name| error.message().contains(&format!("`${name}`")))
+                                .cloned()
+                        } else {
+                            None
+                        };
+                        failures.push((
+                            global.name.clone(),
+                            match waiting_on {
+                                Some(name) => GlobalFailure::Waiting(name),
+                                None => GlobalFailure::Failed(error),
+                            },
+                        ));
                         deferred.push(index);
                     }
                 }
@@ -1302,15 +1484,7 @@ impl Transformer {
                 break;
             }
             if !progressed {
-                if unresolved_reference {
-                    return Err(XsltError::dynamic(
-                        "XTDE0640",
-                        "the global variable declarations are circular",
-                    ));
-                }
-                return Err(last_error.unwrap_or_else(|| {
-                    XsltError::dynamic("XTDE0640", "the global variable declarations are circular")
-                }));
+                return Err(unsettled_globals_error(failures));
             }
             pending = deferred;
         }
@@ -1372,7 +1546,7 @@ impl Transformer {
 
     /// Runs `body` with the captured substrings of `fn:regex-group` empty.
     ///
-    /// [XSLT 3.0 §18.4](https://www.w3.org/TR/xslt-30/#func-regex-group): the set of captured
+    /// [XSLT 3.0 §17.2](https://www.w3.org/TR/xslt-30/#func-regex-group): the set of captured
     /// substrings is "set to an empty sequence" while a pattern or the body of a stylesheet
     /// function is evaluated, so a `regex-group()` call reached from either — even from inside
     /// an `xsl:matching-substring` — reports nothing rather than the enclosing match's groups.
@@ -1526,7 +1700,7 @@ pub(crate) fn strips_whitespace(ir: &StylesheetIr, element: &NodeRef) -> bool {
         let matched = match &control.test {
             crate::compile::SpaceTest::Any => true,
             crate::compile::SpaceTest::AnyLocal(namespace) => {
-                name.namespace() == Some(namespace.as_str())
+                name.namespace().unwrap_or_default() == namespace
             }
             crate::compile::SpaceTest::AnyNamespace(local) => name.local_name() == local,
             crate::compile::SpaceTest::Name(wanted) => *wanted == name,
@@ -1593,7 +1767,7 @@ fn locate_in_stripped(
 
 /// Applies the whitespace-stripping rules to a source tree, producing a stripped copy.
 ///
-/// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#strip) removes a whitespace-only text node
+/// [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip) removes a whitespace-only text node
 /// unless its parent preserves space, `xml:space="preserve"` is in force, or the node is the
 /// only text in an element that `xsl:preserve-space` names.
 ///
@@ -1651,7 +1825,7 @@ fn copy_stripped(
                 {
                     preserve_here = attribute.string_value() == "preserve";
                 }
-                // Stripping whitespace does not make a new document: §4.4 removes text nodes
+                // Stripping whitespace does not make a new document: §4.4.2 removes text nodes
                 // from the one that was parsed, so an attribute the DTD declared `ID` is still
                 // an ID here. `fn:id` and an `id(…)` pattern read exactly that property
                 // (`id-028` … `id-031` strip space and then match on `id('id2')`).
@@ -1697,6 +1871,49 @@ fn copy_stripped(
 pub(crate) fn serialize(tree: &ResultTree, properties: &OutputProperties) -> XsltResult<String> {
     crate::serialize::check(tree, properties)?;
     Ok(crate::serialize::serialize(tree, properties))
+}
+
+/// Why a global variable or parameter has no value after a pass of
+/// [`Transformer::evaluate_globals`].
+enum GlobalFailure {
+    /// Its evaluation read another global that had no value yet, the one named.
+    Waiting(ExpandedName),
+    /// Its evaluation failed for a reason of its own, with this error.
+    Failed(XsltError),
+}
+
+/// The error a pass of [`Transformer::evaluate_globals`] that settled nothing reports, given why
+/// each global still without a value has none, in declaration order.
+///
+/// It is the error the first of them would raise if it were evaluated on its own, reading every
+/// global it depends on as it went — what a processor that evaluates a global on first use
+/// reports. A global that failed for a reason of its own reports that error, and so does one
+/// that waited on it, directly or through others: a global whose evaluation failed is no more
+/// "in progress" than one never started, so `$h + 1` over a `$h` that raises `FORG0001` raises
+/// `FORG0001`. Only a chain of globals that leads back to itself is a circularity, `XTDE0640`
+/// ([XSLT 3.0 §9.11](https://www.w3.org/TR/xslt-30/#circularity)).
+fn unsettled_globals_error(failures: Vec<(ExpandedName, GlobalFailure)>) -> XsltError {
+    let circular =
+        || XsltError::dynamic("XTDE0640", "the global variable declarations are circular");
+    let mut visited = Vec::new();
+    let mut at = 0;
+    loop {
+        match failures.get(at) {
+            Some((_, GlobalFailure::Failed(_))) => break,
+            Some((_, GlobalFailure::Waiting(on))) if !visited.contains(&at) => {
+                visited.push(at);
+                match failures.iter().position(|(name, _)| name == on) {
+                    Some(next) => at = next,
+                    None => return circular(),
+                }
+            }
+            _ => return circular(),
+        }
+    }
+    match failures.into_iter().nth(at) {
+        Some((_, GlobalFailure::Failed(error))) => error,
+        _ => circular(),
+    }
 }
 
 #[cfg(test)]

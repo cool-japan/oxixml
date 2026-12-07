@@ -290,9 +290,10 @@ fn a_named_call_still_sees_the_xslt_dynamic_context() {
 
 // --- the `from` boundary of `xsl:number` ---------------------------------------------------
 
-/// `number-3227` and `number-4001`: [XSLT 3.0 §12.3](https://www.w3.org/TR/xslt-30/#number-level-single)
-/// keeps the counted node when the `from` node is an **ancestor-or-self** of it, so a node that
-/// matches both patterns numbers itself instead of being cut off by its own boundary.
+/// `number-3227` and `number-4001`: [XSLT 3.0
+/// §12.3](https://www.w3.org/TR/xslt-30/#numbering-based-on-position) keeps the counted node when
+/// the `from` node is an **ancestor-or-self** of it, so a node that matches both patterns numbers
+/// itself instead of being cut off by its own boundary.
 #[test]
 fn a_node_matching_both_count_and_from_is_still_numbered() {
     let source = "<doc><a><t/><b><t/><c><t/><d><t/></d></c></b></a><a><t/></a></doc>";

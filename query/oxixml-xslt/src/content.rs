@@ -1,8 +1,8 @@
 //! The content models of the XSLT vocabulary.
 //!
-//! [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#element-syntax-summary) gives, for every
+//! [XSLT 3.0 §D](https://www.w3.org/TR/xslt-30/#element-syntax-summary) gives, for every
 //! element in the XSLT namespace, the children it may have and the order they must come in.
-//! [§2.9](https://www.w3.org/TR/xslt-30/#stylesheet-element) makes a violation `XTSE0010`:
+//! [§2.2](https://www.w3.org/TR/xslt-30/#notation) makes a violation `XTSE0010`:
 //! *"it is a static error if an XSLT-defined element is used in a context where it is not
 //! permitted, if a required attribute is omitted, or if the content of the element does not
 //! correspond to the content that is allowed for the element"*.
@@ -75,7 +75,7 @@ const ANALYZE_STRING_SLOTS: &[Slot] = &[
 const ATTRIBUTE_SET_SLOTS: &[Slot] = &[many(&["attribute"])];
 const CHARACTER_MAP_SLOTS: &[Slot] = &[many(&["output-character"])];
 const EVALUATE_SLOTS: &[Slot] = &[many(&["with-param"]), many(&["fallback"])];
-/// [XSLT 3.0 §15.1](https://www.w3.org/TR/xslt-30/#element-merge) writes the content of
+/// [XSLT 3.0 §15.2](https://www.w3.org/TR/xslt-30/#element-merge) writes the content of
 /// `xsl:merge` as `(xsl:merge-source+, xsl:merge-action, xsl:fallback*)`, so an `xsl:fallback`
 /// may appear only after the merge action, and nothing else may appear at all.
 const MERGE_SLOTS: &[Slot] = &[
@@ -156,7 +156,7 @@ pub(crate) fn model_of(local: &str) -> Model {
 }
 
 /// The XSLT elements that may appear in a sequence constructor —
-/// [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#element-syntax-summary) calls these the
+/// [XSLT 3.0 §D](https://www.w3.org/TR/xslt-30/#element-syntax-summary) calls these the
 /// *instructions*.
 #[must_use]
 pub(crate) fn is_instruction(local: &str) -> bool {
@@ -206,7 +206,7 @@ pub(crate) fn is_instruction(local: &str) -> bool {
 }
 
 /// The XSLT elements that may appear at the top level of a stylesheet module —
-/// [XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#stylesheet-element).
+/// [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#stylesheet-element).
 #[must_use]
 pub(crate) fn is_declaration(local: &str) -> bool {
     matches!(
@@ -249,9 +249,9 @@ enum Item {
 
 /// The children of `element` that a content model constrains: elements, plus text nodes that
 /// carry something other than whitespace. Comments and processing instructions are ignored,
-/// as [XSLT 3.0 §4.2](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) directs.
+/// as [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) directs.
 fn items(element: &NodeRef) -> Vec<Item> {
-    items_of(element.children())
+    items_of(crate::compile::exclusion::children(element))
 }
 
 /// [`items`], over a list of children a caller has already filtered.
@@ -265,7 +265,7 @@ fn items_of(children: Vec<NodeRef>) -> Vec<Item> {
                         Some(local) => out.push(Item::Xslt(local)),
                         // In forwards-compatible mode an element XSLT 3.0 does not define is
                         // not an error: it stands for a later version's instruction, and
-                        // XSLT 3.0 §3.9 has the `xsl:fallback` machinery deal with it.
+                        // XSLT 3.0 §3.10 has the `xsl:fallback` machinery deal with it.
                         None if forwards_compatible(&child) => out.push(Item::Other(child)),
                         None => out.push(Item::UnknownXslt(name.local_name().to_owned())),
                     }
@@ -281,7 +281,7 @@ fn items_of(children: Vec<NodeRef>) -> Vec<Item> {
 
 /// Whether the element states a version later than the one this processor implements, putting
 /// it in the forwards-compatible mode of
-/// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#forwards).
+/// [XSLT 3.0 §3.10](https://www.w3.org/TR/xslt-30/#forwards).
 fn forwards_compatible(element: &NodeRef) -> bool {
     element.attributes().into_iter().any(|attribute| {
         let Some(name) = attribute.node_name() else {
@@ -395,14 +395,13 @@ fn check_sequence_item(owner: &str, item: &Item) -> XsltResult<()> {
 }
 
 fn check_declarations(element: &NodeRef) -> XsltResult<()> {
-    // [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#forwards): an element whose *effective
+    // [XSLT 3.0 §3.10](https://www.w3.org/TR/xslt-30/#forwards): an element whose *effective
     // version* is later than the one this processor implements is read in forwards-compatible
     // mode, and at the top level that means it is ignored — whatever it is. `forwards-005`
     // writes `<xsl:value-of select="$x" version="4.0"/>` beside the template declarations of a
     // 3.0 module: a recognized element in a position 3.0 does not allow, standing for something
     // a later version does.
-    let admitted: Vec<NodeRef> = element
-        .children()
+    let admitted: Vec<NodeRef> = crate::compile::exclusion::children(element)
         .into_iter()
         .filter(|child| !forwards_compatible(child))
         .collect();
@@ -496,7 +495,7 @@ mod tests {
         assert!(matches!(model_of("choose"), Model::Ordered(_, false)));
         assert!(matches!(model_of("template"), Model::Ordered(_, true)));
         // `xsl:merge` is a documented gap, but its *content model* is checked all the same:
-        // XSLT 3.0 §15.1 puts `xsl:fallback` after the merge action, and a stylesheet that gets
+        // XSLT 3.0 §15.2 puts `xsl:fallback` after the merge action, and a stylesheet that gets
         // that wrong is `XTSE0010` whether or not the instruction is implemented.
         assert!(matches!(model_of("merge"), Model::Ordered(_, false)));
         assert!(matches!(model_of("merge-action"), Model::Unchecked));
@@ -504,7 +503,7 @@ mod tests {
 }
 
 /// Where an `xsl:break` or `xsl:next-iteration` element stands relative to the `xsl:iterate`
-/// that governs it — [XSLT 3.0 §8.8](https://www.w3.org/TR/xslt-30/#iterate).
+/// that governs it — [XSLT 3.0 §7.2](https://www.w3.org/TR/xslt-30/#iterate).
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BreakPosition {
     /// Not lexically within any `xsl:iterate`.
@@ -550,7 +549,7 @@ pub(crate) fn child_break_position(
 /// elements of the same name, `XTSE3130` for an `xsl:with-param` on `xsl:next-iteration` that
 /// names no parameter of the governing `xsl:iterate`.
 pub(crate) fn check_static_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
-    // XSLT 3.0 §8.8: `xsl:break` and `xsl:on-completion` take a value either from `select` or
+    // XSLT 3.0 §7.2: `xsl:break` and `xsl:on-completion` take a value either from `select` or
     // from their content, never from both.
     if matches!(local, "break" | "on-completion")
         && has_attribute(element, "select")
@@ -727,7 +726,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 ))
             }
         }
-        // XSLT 3.0 §15.1: the content of `xsl:merge` is `(xsl:merge-source+, xsl:merge-action,
+        // XSLT 3.0 §15.2: the content of `xsl:merge` is `(xsl:merge-source+, xsl:merge-action,
         // xsl:fallback*)`. The ordering — which is what puts a stray `xsl:fallback` before the
         // action in the wrong place — is the business of `MERGE_SLOTS`; the *number* of each is
         // checked here, because a slot says nothing about how few of an element there may be.
@@ -784,10 +783,10 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 "only a parameter of a template may be a tunnel parameter",
             ))
         }
-        // XSLT 3.0 §8.8: a parameter of `xsl:iterate` always has a value on the first
+        // XSLT 3.0 §7.2: a parameter of `xsl:iterate` always has a value on the first
         // iteration, so it may not be implicitly mandatory.
         "iterate" => {
-            for child in element.children() {
+            for child in crate::compile::exclusion::children(element) {
                 if child.node_kind() != NodeKind::Element
                     || xslt_local_name(&child) != Some("param")
                 {
@@ -806,7 +805,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
             }
             Ok(())
         }
-        // XSLT 3.0 §27.1: a processor without schema support must reject a schema import.
+        // XSLT 3.0 §27.2: a processor without schema support must reject a schema import.
         "import-schema" => Err(XsltError::stat1c(
             "XTSE1650",
             "`xsl:import-schema` needs a schema-aware processor",
@@ -814,7 +813,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
         // XSLT 3.0 §10.3: every argument of a stylesheet function is supplied by the caller,
         // so its parameters may not have defaults.
         "function" => {
-            for child in element.children() {
+            for child in crate::compile::exclusion::children(element) {
                 if child.node_kind() != NodeKind::Element
                     || xslt_local_name(&child) != Some("param")
                 {
@@ -834,10 +833,10 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
 }
 
 /// Rejects a `stable` attribute on any but the first of a run of sibling `xsl:sort` elements —
-/// [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#sorting) raises `XTSE1017`.
+/// [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#xsl-sort) raises `XTSE1017`.
 fn check_sort_children(element: &NodeRef) -> XsltResult<()> {
     let mut seen = false;
-    for child in element.children() {
+    for child in crate::compile::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element || xslt_local_name(&child) != Some("sort") {
             continue;
         }
@@ -874,8 +873,8 @@ const LITERAL_RESULT_ATTRIBUTES: &[&str] = &[
 ///
 /// # Errors
 ///
-/// `XTSE0805` for an attribute in the XSLT namespace that XSLT does not define there,
-/// `XTSE0809` for `#default` in `exclude-result-prefixes` with no default namespace in scope.
+/// `XTSE0805` for an attribute in the XSLT namespace that XSLT does not define there. Its prefix
+/// lists are checked by [`check_prefix_lists`], as those of an XSLT element are.
 pub(crate) fn check_literal_result_element(element: &NodeRef) -> XsltResult<()> {
     for attribute in element.attributes() {
         let Some(name) = attribute.node_name() else {
@@ -893,101 +892,193 @@ pub(crate) fn check_literal_result_element(element: &NodeRef) -> XsltResult<()> 
             ));
         }
     }
-    check_excluded_prefixes(element)
+    Ok(())
 }
 
-/// Rejects `#default` in `[xsl:]exclude-result-prefixes` where no default namespace is in
-/// scope — [XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#literal-namespace-uri) raises
-/// `XTSE0809`.
-pub(crate) fn check_excluded_prefixes(element: &NodeRef) -> XsltResult<()> {
-    let mentions_default = element.attributes().into_iter().any(|attribute| {
-        let Some(name) = attribute.node_name() else {
-            return false;
-        };
-        let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
-        owned
-            && name.local_name() == "exclude-result-prefixes"
-            && attribute
-                .string_value()
-                .split_whitespace()
-                .any(|token| token == "#default")
-    });
-    if !mentions_default || has_default_namespace(element) {
-        return Ok(());
+/// One of the two attributes whose value is a list of namespace prefixes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrefixList {
+    /// `[xsl:]exclude-result-prefixes`
+    /// ([XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#lre-namespaces)).
+    ExcludeResultPrefixes,
+    /// `[xsl:]extension-element-prefixes`
+    /// ([XSLT 3.0 §24.2](https://www.w3.org/TR/xslt-30/#extension-instruction)).
+    ExtensionElementPrefixes,
+}
+
+impl PrefixList {
+    /// The local name of the attribute.
+    const fn local_name(self) -> &'static str {
+        match self {
+            Self::ExcludeResultPrefixes => "exclude-result-prefixes",
+            Self::ExtensionElementPrefixes => "extension-element-prefixes",
+        }
     }
-    Err(XsltError::stat1c(
-        "XTSE0809",
-        "`#default` needs a default namespace to exclude",
-    ))
+
+    /// The error for a token that is not a prefix with a namespace binding in scope.
+    const fn unbound_prefix_code(self) -> &'static str {
+        match self {
+            Self::ExcludeResultPrefixes => "XTSE0808",
+            Self::ExtensionElementPrefixes => "XTSE1430",
+        }
+    }
+
+    /// The error for `#default` where no default namespace is in scope.
+    const fn no_default_namespace_code(self) -> &'static str {
+        match self {
+            Self::ExcludeResultPrefixes => "XTSE0809",
+            Self::ExtensionElementPrefixes => "XTSE1430",
+        }
+    }
 }
 
-/// `(attribute, error code)` for the attributes that name namespace prefixes and whose
-/// unbound prefixes have their own error codes in
-/// [XSLT 3.0 Appendix G](https://www.w3.org/TR/xslt-30/#error-summary).
-const PREFIX_LIST_ATTRIBUTES: &[(&str, &str)] = &[
-    ("exclude-result-prefixes", "XTSE0808"),
-    ("extension-element-prefixes", "XTSE1430"),
-];
+/// The prefix lists `element` carries, as `(list, value)` pairs.
+///
+/// The attribute is unprefixed on an element in the XSLT namespace and in the XSLT namespace on
+/// any other element: "The attribute must be in the XSLT namespace only if its parent element is
+/// not in the XSLT namespace" ([XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#lre-namespaces),
+/// [§24.2](https://www.w3.org/TR/xslt-30/#extension-instruction)). So an unprefixed
+/// `exclude-result-prefixes` on a literal result element is an attribute of the result element
+/// like any other, and neither designates nor is checked as a prefix list.
+pub(crate) fn prefix_lists(element: &NodeRef) -> Vec<(PrefixList, String)> {
+    let owner = if crate::names::is_xslt(element) {
+        None
+    } else {
+        Some(XSLT_NAMESPACE)
+    };
+    element
+        .attributes()
+        .into_iter()
+        .filter_map(|attribute| {
+            let name = attribute.node_name()?;
+            if name.namespace() != owner {
+                return None;
+            }
+            let list = [
+                PrefixList::ExcludeResultPrefixes,
+                PrefixList::ExtensionElementPrefixes,
+            ]
+            .into_iter()
+            .find(|list| list.local_name() == name.local_name())?;
+            Some((list, attribute.string_value()))
+        })
+        .collect()
+}
 
-/// Rejects a prefix named by `exclude-result-prefixes` or `extension-element-prefixes` that
-/// no namespace declaration in scope binds.
+/// The namespace URIs a prefix list designates, written as `value` on `carrier`.
+///
+/// This is the one reading of a prefix list: the validator checks every list with it, whether or
+/// not anything goes on to use it, and the compiler takes the namespaces a literal result element
+/// excludes and the extension namespaces from it, so a list is accepted or rejected alike wherever
+/// it is read. The tokens are separated by XML white space only, as a list type's `collapse`
+/// facet has it — a no-break space joins two prefixes into one token, which is no prefix — and
+/// each is resolved against the namespaces in scope on `carrier`:
+///
+/// * `#all`, in `exclude-result-prefixes`, stands for every namespace in scope on `carrier`
+///   ([XSLT 3.0 §11.1.3](https://www.w3.org/TR/xslt-30/#lre-namespaces)). The section makes the
+///   value "either `#all`, or a whitespace-separated list" of prefixes and `#default`, so `#all`
+///   stands alone: written beside any other token — another prefix, `#default`, a second
+///   `#all` — it is a value outside the attribute's permitted values, `XTSE0020`;
+/// * `#default` stands for the default namespace, and is `XTSE0809` in
+///   `exclude-result-prefixes` and `XTSE1430` in `extension-element-prefixes` where none is in
+///   scope;
+/// * any other token is a prefix, which must have a namespace binding in scope (`xml` always
+///   has), or the list is `XTSE0808` in `exclude-result-prefixes` and `XTSE1430` in
+///   `extension-element-prefixes`. That includes a token that is no `NCName` at all, and so can
+///   name no binding: `#all` in `extension-element-prefixes`, `one,` (the W3C case
+///   `error-0808b` writes `exclude-result-prefixes="one, two, three"` and expects `XTSE0808`),
+///   and two prefixes joined by a no-break space.
 ///
 /// # Errors
 ///
-/// `XTSE0808` for the first attribute, `XTSE1430` for the second.
+/// `XTSE0020` for `#all` beside another token in `exclude-result-prefixes`, `XTSE0808` or
+/// `XTSE0809` for `exclude-result-prefixes`, `XTSE1430` for `extension-element-prefixes`.
+pub(crate) fn prefix_list_namespaces(
+    carrier: &NodeRef,
+    list: PrefixList,
+    value: &str,
+) -> XsltResult<Vec<String>> {
+    let tokens = crate::compile::tokens(value);
+    if list == PrefixList::ExcludeResultPrefixes && tokens.len() > 1 && tokens.contains(&"#all") {
+        return Err(XsltError::stat1c(
+            "XTSE0020",
+            format!(
+                "`#all` in `{}` stands alone, and `{}` writes other tokens beside it",
+                list.local_name(),
+                tokens.join(" ")
+            ),
+        ));
+    }
+    let mut namespaces = Vec::new();
+    for token in tokens {
+        match token {
+            "#all" if list == PrefixList::ExcludeResultPrefixes => namespaces.extend(
+                carrier
+                    .namespaces()
+                    .into_iter()
+                    .map(|binding| binding.string_value()),
+            ),
+            "#default" => match namespace_in_scope(carrier, "") {
+                Some(uri) => namespaces.push(uri),
+                None => {
+                    return Err(XsltError::stat1c(
+                        list.no_default_namespace_code(),
+                        format!(
+                            "`#default` in `{}` needs a default namespace in scope",
+                            list.local_name()
+                        ),
+                    ));
+                }
+            },
+            "xml" => namespaces.push(oxixml_qname::XML_NAMESPACE.to_owned()),
+            prefix => match namespace_in_scope(carrier, prefix) {
+                Some(uri) => namespaces.push(uri),
+                None => {
+                    return Err(XsltError::stat1c(
+                        list.unbound_prefix_code(),
+                        format!(
+                            "`{prefix}` in `{}` is not a prefix with a namespace binding in scope",
+                            list.local_name()
+                        ),
+                    ));
+                }
+            },
+        }
+    }
+    Ok(namespaces)
+}
+
+/// Checks every prefix list `element` carries ([`prefix_list_namespaces`]).
+///
+/// # Errors
+///
+/// `XTSE0020`, `XTSE0808` or `XTSE0809` for `exclude-result-prefixes`, `XTSE1430` for
+/// `extension-element-prefixes`.
 pub(crate) fn check_prefix_lists(element: &NodeRef) -> XsltResult<()> {
-    for attribute in element.attributes() {
-        let Some(name) = attribute.node_name() else {
-            continue;
-        };
-        let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
-        if !owned {
-            continue;
-        }
-        let Some((_, code)) = PREFIX_LIST_ATTRIBUTES
-            .iter()
-            .find(|(candidate, _)| *candidate == name.local_name())
-        else {
-            continue;
-        };
-        for token in attribute.string_value().split_whitespace() {
-            if matches!(token, "#default" | "#all") || token == "xml" {
-                continue;
-            }
-            if !is_prefix_in_scope(element, token) {
-                return Err(XsltError::stat1c(
-                    *code,
-                    format!("no namespace is bound to the prefix `{token}`"),
-                ));
-            }
-        }
+    for (list, value) in prefix_lists(element) {
+        prefix_list_namespaces(element, list, &value)?;
     }
     Ok(())
 }
 
-/// Whether a namespace declaration in scope binds `prefix`.
-fn is_prefix_in_scope(element: &NodeRef, prefix: &str) -> bool {
-    let mut current = Some(element.clone());
-    while let Some(node) = current {
-        for namespace in node.namespaces() {
-            if namespace
-                .node_name()
-                .is_some_and(|name| name.local_name() == prefix)
-            {
-                return !namespace.string_value().is_empty();
-            }
-        }
-        current = node.parent();
-    }
-    false
+/// The non-empty namespace URI bound to `prefix` in scope on `element`, the empty prefix
+/// standing for the default namespace.
+fn namespace_in_scope(element: &NodeRef, prefix: &str) -> Option<String> {
+    element.namespaces().into_iter().find_map(|binding| {
+        let bound = binding
+            .node_name()
+            .map_or_else(String::new, |name| name.local_name().to_owned());
+        let uri = binding.string_value();
+        (bound == prefix && !uri.is_empty()).then_some(uri)
+    })
 }
 
 /// Rejects the schema-awareness attributes a non-schema-aware processor may not honour.
 ///
 /// # Errors
 ///
-/// `XTSE1660`, which [XSLT 3.0 §27.1](https://www.w3.org/TR/xslt-30/#conformance) requires a
-/// processor without schema support to raise for an `[xsl:]type` attribute, or for a
+/// `XTSE1660`, which [XSLT 3.0 §27.2](https://www.w3.org/TR/xslt-30/#schema-aware-conformance)
+/// requires a processor without schema support to raise for an `[xsl:]type` attribute, or for a
 /// `[xsl:]validation` or `default-validation` attribute asking for anything but `strip`,
 /// `preserve` or `lax`.
 pub(crate) fn check_schema_awareness(element: &NodeRef, xslt_owned: bool) -> XsltResult<()> {
@@ -1030,20 +1121,6 @@ pub(crate) fn check_schema_awareness(element: &NodeRef, xslt_owned: bool) -> Xsl
     Ok(())
 }
 
-/// Whether a non-empty default namespace is in scope on the element.
-fn has_default_namespace(element: &NodeRef) -> bool {
-    let mut current = Some(element.clone());
-    while let Some(node) = current {
-        for namespace in node.namespaces() {
-            if namespace.node_name().is_none() {
-                return !namespace.string_value().is_empty();
-            }
-        }
-        current = node.parent();
-    }
-    false
-}
-
 /// Whether the element carries an unprefixed attribute of that name.
 fn has_attribute(element: &NodeRef, wanted: &str) -> bool {
     element.attributes().into_iter().any(|attribute| {
@@ -1064,8 +1141,7 @@ fn attribute_value(element: &NodeRef, wanted: &str) -> Option<String> {
 
 /// The `name` attributes of the XSLT children of `element` with that local name.
 fn child_names(element: &NodeRef, local: &str) -> Vec<String> {
-    element
-        .children()
+    crate::compile::exclusion::children(element)
         .into_iter()
         .filter(|child| child.node_kind() == NodeKind::Element)
         .filter(|child| xslt_local_name(child) == Some(local))
@@ -1093,7 +1169,7 @@ fn check_duplicate_names(element: &NodeRef, local: &str, code: &str) -> XsltResu
 }
 
 /// Rejects an `xsl:with-param` on `xsl:next-iteration` that names no parameter of the
-/// `xsl:iterate` it belongs to — [XSLT 3.0 §8.8](https://www.w3.org/TR/xslt-30/#iterate)
+/// `xsl:iterate` it belongs to — [XSLT 3.0 §7.2](https://www.w3.org/TR/xslt-30/#iterate)
 /// raises `XTSE3130`.
 fn check_next_iteration_params(element: &NodeRef) -> XsltResult<()> {
     let mut ancestor = element.parent();

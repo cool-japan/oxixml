@@ -731,17 +731,17 @@ fn issue_6_current_is_not_available_under_the_xpath_only_bindings() {
 }
 
 #[test]
-fn issue_6_current_is_not_available_in_a_rule_context_pattern() {
-    // A `context` is evaluated as a path selected from the document root, so there is no node
-    // being matched for `current()` to name — and XSLT 1.0 forbids it in a pattern anyway.
-    // Better a compile error than a silently different match set.
+fn issue_6_current_is_rejected_in_an_xslt_1_0_rule_context() {
+    // Under `xslt` a rule's `context` is an XSLT 1.0 pattern, and XSLT 1.0 §12.4 makes it an
+    // error to use the current function in a pattern. (`xslt2` and `xslt3` allow it, as the node
+    // being matched: see `tests/rule_context_patterns.rs`.)
     let error = Schematron::compile(
         r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt">
              <pattern><rule context="item[@k = current()/@k]"><assert test="true()">m</assert></rule></pattern>
            </schema>"#,
         None,
     )
-    .expect_err("`current()` has no meaning in a context pattern here");
+    .expect_err("XSLT 1.0 forbids `current()` in a pattern");
     assert_eq!(compile_error_code(&error), Some(XPathErrorCode::Xpst0017));
 }
 

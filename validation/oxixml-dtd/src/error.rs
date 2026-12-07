@@ -799,7 +799,8 @@ pub enum Error {
     Dtd(Box<DtdError>),
     /// The document was well formed but not valid.
     Validity(Box<ValidityError>),
-    /// The XML document itself could not be parsed.
+    /// The XML document itself could not be parsed, or is not well formed. When the problem
+    /// is in the document, the message ends with where: `(at line 3, column 5)`.
     Xml(String),
 }
 

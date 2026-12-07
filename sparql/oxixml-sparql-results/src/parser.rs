@@ -102,7 +102,7 @@ impl QueryResultsParser {
                     variables,
                 } => ReaderQueryResultsParserOutput::Solutions(ReaderSolutionsParser {
                     variables: variables.into(),
-                    solutions: ReaderSolutionsParserKind::Xml(solutions),
+                    solutions: ReaderSolutionsParserKind::Xml(Box::new(solutions)),
                 }),
             },
             QueryResultsFormat::Json => match ReaderJsonQueryResultsParserOutput::read(reader)? {
@@ -114,7 +114,7 @@ impl QueryResultsParser {
                     variables,
                 } => ReaderQueryResultsParserOutput::Solutions(ReaderSolutionsParser {
                     variables: variables.into(),
-                    solutions: ReaderSolutionsParserKind::Json(solutions),
+                    solutions: ReaderSolutionsParserKind::Json(Box::new(solutions)),
                 }),
             },
             QueryResultsFormat::Csv => {
@@ -166,7 +166,9 @@ impl QueryResultsParser {
                     } => TokioAsyncReaderQueryResultsParserOutput::Solutions(
                         TokioAsyncReaderSolutionsParser {
                             variables: variables.into(),
-                            solutions: TokioAsyncReaderSolutionsParserKind::Xml(solutions),
+                            solutions: TokioAsyncReaderSolutionsParserKind::Xml(Box::new(
+                                solutions,
+                            )),
                         },
                     ),
                 }
@@ -182,7 +184,9 @@ impl QueryResultsParser {
                     } => TokioAsyncReaderQueryResultsParserOutput::Solutions(
                         TokioAsyncReaderSolutionsParser {
                             variables: variables.into(),
-                            solutions: TokioAsyncReaderSolutionsParserKind::Json(solutions),
+                            solutions: TokioAsyncReaderSolutionsParserKind::Json(Box::new(
+                                solutions,
+                            )),
                         },
                     ),
                 }
@@ -228,7 +232,7 @@ impl QueryResultsParser {
                         variables,
                     } => SliceQueryResultsParserOutput::Solutions(SliceSolutionsParser {
                         variables: variables.into(),
-                        solutions: SliceSolutionsParserKind::Xml(solutions),
+                        solutions: SliceSolutionsParserKind::Xml(Box::new(solutions)),
                     }),
                 }
             }
@@ -242,7 +246,7 @@ impl QueryResultsParser {
                         variables,
                     } => SliceQueryResultsParserOutput::Solutions(SliceSolutionsParser {
                         variables: variables.into(),
-                        solutions: SliceSolutionsParserKind::Json(solutions),
+                        solutions: SliceSolutionsParserKind::Json(Box::new(solutions)),
                     }),
                 }
             }
@@ -281,7 +285,6 @@ impl From<QueryResultsFormat> for QueryResultsParser {
 ///
 /// It is either a read boolean ([`bool`], from an `ASK` query) or a streaming reader of a set of
 /// solutions ([`ReaderSolutionsParser`], from a `SELECT` query).
-#[allow(clippy::large_enum_variant)]
 pub enum ReaderQueryResultsParserOutput<R: Read> {
     /// The streaming solutions of a `SELECT` query, with their declared variables.
     Solutions(ReaderSolutionsParser<R>),
@@ -298,9 +301,14 @@ pub struct ReaderSolutionsParser<R: Read> {
     solutions: ReaderSolutionsParserKind<R>,
 }
 
+/// Which syntax the solutions are read from.
+///
+/// The XML and JSON readers are boxed: each carries buffers and parser state hundreds of bytes
+/// larger than the TSV reader's, and the XML reader's state grows with the XML layer, so held
+/// inline they would make every parser of any syntax as large as the largest.
 enum ReaderSolutionsParserKind<R: Read> {
-    Xml(ReaderXmlSolutionsParser<R>),
-    Json(ReaderJsonSolutionsParser<R>),
+    Xml(Box<ReaderXmlSolutionsParser<R>>),
+    Json(Box<ReaderJsonSolutionsParser<R>>),
     Tsv(ReaderTsvSolutionsParser<R>),
 }
 
@@ -335,7 +343,6 @@ impl<R: Read> Iterator for ReaderSolutionsParser<R> {
 /// It is either a read boolean ([`bool`], from an `ASK` query) or a streaming reader of a set of
 /// solutions ([`TokioAsyncReaderSolutionsParser`], from a `SELECT` query).
 #[cfg(feature = "async-tokio")]
-#[allow(clippy::large_enum_variant)]
 pub enum TokioAsyncReaderQueryResultsParserOutput<R: AsyncRead + Unpin> {
     /// The streaming solutions of a `SELECT` query, with their declared variables.
     Solutions(TokioAsyncReaderSolutionsParser<R>),
@@ -353,10 +360,12 @@ pub struct TokioAsyncReaderSolutionsParser<R: AsyncRead + Unpin> {
     solutions: TokioAsyncReaderSolutionsParserKind<R>,
 }
 
+/// Which syntax the solutions are read from; boxed for the reason given on
+/// `ReaderSolutionsParserKind`.
 #[cfg(feature = "async-tokio")]
 enum TokioAsyncReaderSolutionsParserKind<R: AsyncRead + Unpin> {
-    Xml(TokioAsyncReaderXmlSolutionsParser<R>),
-    Json(TokioAsyncReaderJsonSolutionsParser<R>),
+    Xml(Box<TokioAsyncReaderXmlSolutionsParser<R>>),
+    Json(Box<TokioAsyncReaderJsonSolutionsParser<R>>),
     Tsv(TokioAsyncReaderTsvSolutionsParser<R>),
 }
 
@@ -388,7 +397,6 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderSolutionsParser<R> {
 ///
 /// It is either a read boolean ([`bool`], from an `ASK` query) or a streaming reader of a set of
 /// solutions ([`SliceSolutionsParser`], from a `SELECT` query).
-#[allow(clippy::large_enum_variant)]
 pub enum SliceQueryResultsParserOutput<'a> {
     /// The streaming solutions of a `SELECT` query, with their declared variables.
     Solutions(SliceSolutionsParser<'a>),
@@ -404,10 +412,11 @@ pub struct SliceSolutionsParser<'a> {
     solutions: SliceSolutionsParserKind<'a>,
 }
 
-#[allow(clippy::large_enum_variant)]
+/// Which syntax the solutions are read from; boxed for the reason given on
+/// `ReaderSolutionsParserKind`.
 enum SliceSolutionsParserKind<'a> {
-    Xml(SliceXmlSolutionsParser<'a>),
-    Json(SliceJsonSolutionsParser<'a>),
+    Xml(Box<SliceXmlSolutionsParser<'a>>),
+    Json(Box<SliceJsonSolutionsParser<'a>>),
     Tsv(SliceTsvSolutionsParser<'a>),
 }
 

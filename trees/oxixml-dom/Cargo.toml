@@ -21,5 +21,19 @@ oxixml-support = { workspace = true }
 oxixml-xml = { workspace = true }
 oxixml-qname = { workspace = true }
 
+[features]
+default = []
+
+## Reads a document in the encoding it declares — ISO-8859-*, windows-125x,
+## Shift_JIS, EUC-JP, GBK, Big5, EUC-KR and the rest of `oxixml-encoding`'s
+## set — rather than as UTF-8 only, by enabling the `encoding` feature of
+## `oxixml-xml`.
+encoding = ["oxixml-xml/encoding"]
+
+[[test]]
+name = "encoded_documents"
+required-features = ["encoding"]
+path = "tests/encoded_documents.rs"
+
 [lints]
 workspace = true
