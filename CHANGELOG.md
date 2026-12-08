@@ -3,6 +3,8 @@
 All notable changes to the OxiXML workspace are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJAPAN branch policy.
 
+## 0.1.4 - Unreleased
+
 ## 0.1.3 - 2026-12-08
 
 ### Breaking
