@@ -59,15 +59,16 @@
 //! ```
 
 use std::collections::HashMap;
+use std::hash::{BuildHasher, BuildHasherDefault, RandomState};
 use std::io::BufRead;
 
-use oxixml_xml::XmlVersion;
-use oxixml_xml::encoding::EncodingError;
+use oxixml_support::pos::TextPosition;
 use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::Event;
 use oxixml_xml::events::attributes::Attribute;
-use oxixml_xml::name::ResolveResult;
+use oxixml_xml::name::{NamespaceResolver, ResolveResult};
 use oxixml_xml::reader::{DEFAULT_MAX_ELEMENT_DEPTH, NsReader};
+use oxixml_xml::{Decoder, XmlVersion};
 
 use crate::document::Document;
 use crate::dtd::{Declaration, parse_doctype, scan_internal_subset};
@@ -75,7 +76,8 @@ use crate::entity::{ExpandError, Expander, Limit, MAX_ENTITY_DEPTH};
 use crate::error::{BuildError, DomError};
 use crate::external::{ExternalEntity, ExternalEntityResolver};
 use crate::names::{XMLNS_NAMESPACE, first_restricted_char};
-use crate::node::NodeId;
+use crate::node::{ElementData, NodeId};
+use crate::position::{PositionTrackingReader, TextCursor, advance, offset_within};
 
 /// The maximum depth to which an external parsed general entity may reference
 /// further external entities.
@@ -112,6 +114,7 @@ pub struct BuilderOptions {
     check_well_formedness: bool,
     xml_version: Option<XmlVersion>,
     max_element_depth: usize,
+    record_source_positions: bool,
 }
 
 impl Default for BuilderOptions {
@@ -124,6 +127,7 @@ impl Default for BuilderOptions {
             check_well_formedness: false,
             xml_version: None,
             max_element_depth: DEFAULT_MAX_ELEMENT_DEPTH,
+            record_source_positions: false,
         }
     }
 }
@@ -201,6 +205,68 @@ impl BuilderOptions {
     pub const fn max_element_depth(&self) -> usize {
         self.max_element_depth
     }
+
+    /// Selects whether the parsing functions of this module record where each
+    /// node begins in the source text, for [`Document::source_position`] to
+    /// report. Off by default: the positions live in a table on the document,
+    /// which costs memory that most callers have no use for.
+    ///
+    /// When it is on, [`parse_str_with`], [`parse_reader_with`] and their
+    /// `_with_resolver` variants record, for each node they create:
+    ///
+    /// * for an element, the `<` of its start tag;
+    /// * for an attribute — `xmlns` and `xmlns:*` ones included — the first
+    ///   character of its name in the start tag, wherever in the tag it stands,
+    ///   counted exactly as elements are, line breaks within the tag included;
+    /// * for a comment, a processing instruction, a CDATA section, an entity
+    ///   reference or the document type declaration, the first character of its
+    ///   markup (the `<` of `<!--`, `<?`, `<![CDATA[` or `<!DOCTYPE`, or the `&`
+    ///   of `&name;`);
+    /// * for a text node, the start of the first thing that contributed
+    ///   character data to it: the first character of the text itself, the `&`
+    ///   of a character or entity reference, or the `<` of a CDATA section merged
+    ///   into it by [`with_cdata_as_text`](Self::with_cdata_as_text) — any
+    ///   leading white space included;
+    /// * for a node that comes from an external parsed entity, attributes
+    ///   included, the `&` of the reference to that entity.
+    ///
+    /// The document node is given no position, and neither is anything built by
+    /// a [`DocumentBuilder`] driven by some other event source, which is never
+    /// told where its events begin.
+    ///
+    /// The error those functions fail with is then located too, as a
+    /// [`BuildError::Located`] whose [`position`](BuildError::position) is where
+    /// the parser found the problem: the start of the construct it was reading
+    /// — the `<` of a tag or of other markup, the `&` of a reference, the first
+    /// character of character data — so that a diagnostic points at the
+    /// construct rather than past it. Character data that may not appear outside
+    /// the document element, or that holds a character text may not hold —
+    /// written as itself or as a character reference — is located where it
+    /// begins, a problem that only the end of the input reveals (an element left
+    /// open, no document element at all) at the end of the input, and a problem
+    /// in the content of an external entity at the reference to that entity.
+    ///
+    /// The recorded [`TextPosition`] is 0-based (see
+    /// [`Document::source_position`](crate::Document::source_position)); its
+    /// `Display`, used below, is 1-based.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuilderOptions, build};
+    ///
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let doc = build::parse_str_with("<?xml version=\"1.0\"?>\n<greeting/>", &options)?;
+    /// let greeting = doc.document_element().expect("a document element");
+    /// let position = doc.source_position(greeting).expect("recorded");
+    /// assert_eq!(position.to_string(), "line 2, column 1");
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_source_positions(mut self, record: bool) -> Self {
+        self.record_source_positions = record;
+        self
+    }
 }
 
 /// Parses a whole document held in memory.
@@ -218,7 +284,9 @@ pub fn parse_str(text: &str) -> Result<Document, BuildError> {
 ///
 /// # Errors
 ///
-/// See [`parse_str`].
+/// See [`parse_str`]. With
+/// [`BuilderOptions::with_source_positions`] on, the error is located: see
+/// [`BuildError::position`].
 pub fn parse_str_with(text: &str, options: &BuilderOptions) -> Result<Document, BuildError> {
     parse_str_inner(text, options, None)
 }
@@ -255,16 +323,59 @@ fn parse_str_inner(
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
     let mut builder = StreamBuilder::new(options.clone(), resolver);
+    let mut cursor = options
+        .record_source_positions
+        .then(|| TextCursor::new(text));
     loop {
-        let event = reader.read_event()?;
-        if !builder.handle(&reader, event)? {
-            break;
+        // Where the previous event ended is where this one begins.
+        let position = cursor
+            .as_mut()
+            .map(|cursor| cursor.position_at(reader.buffer_position()));
+        builder.builder.set_event_position(position);
+        let event = reader
+            .read_event()
+            .map_err(|error| locate_read_error(error, position))?;
+        if !builder
+            .handle(&reader, event)
+            .map_err(|error| locate(error, position))?
+        {
+            // The end of the input, where whatever is still missing is missed.
+            return builder.finish().map_err(|error| locate(error, position));
         }
     }
-    builder.finish()
 }
 
-/// Parses a whole document from a buffered UTF-8 reader.
+/// Locates `error`, met reading the event that starts at `position`, where in
+/// the event it lies when it says, and at `position` otherwise.
+fn locate_read_error(error: oxixml_xml::Error, position: Option<TextPosition>) -> BuildError {
+    let position = position.map(|start| match error.position_in_event() {
+        Some(within) => {
+            let (line, column) = within.from_event_start(start.line, start.column);
+            TextPosition::new(line, column, start.offset.saturating_add(within.bytes))
+        }
+        None => start,
+    });
+    locate(error.into(), position)
+}
+
+/// Locates `error` at `position`, the start of the event it was found in,
+/// when source positions are recorded and the error is not located already.
+fn locate(error: BuildError, position: Option<TextPosition>) -> BuildError {
+    match position {
+        Some(position) => error.located_at(position),
+        None => error,
+    }
+}
+
+/// Parses a whole document from a buffered reader.
+///
+/// The document is read as UTF-8 unless the `encoding` feature is enabled
+/// (this crate's, which enables the one of `oxixml-xml`). Then the encoding the
+/// document declares, or its byte order mark, decides how its names, attribute
+/// values and character data are decoded. That works for every encoding in
+/// which the characters of the markup are single ASCII bytes; a document in
+/// UTF-16 is read through `oxixml_xml::encoding::DecodingReader`, which
+/// transcodes it to UTF-8 first.
 ///
 /// # Errors
 ///
@@ -273,11 +384,13 @@ pub fn parse_reader<R: BufRead>(reader: R) -> Result<Document, BuildError> {
     parse_reader_with(reader, &BuilderOptions::default())
 }
 
-/// Parses a whole document from a buffered UTF-8 reader, with explicit options.
+/// Parses a whole document from a buffered reader, with explicit options.
+///
+/// The encoding is decided as for [`parse_reader`].
 ///
 /// # Errors
 ///
-/// See [`parse_str`].
+/// See [`parse_str_with`].
 pub fn parse_reader_with<R: BufRead>(
     reader: R,
     options: &BuilderOptions,
@@ -285,8 +398,10 @@ pub fn parse_reader_with<R: BufRead>(
     parse_reader_inner(reader, options, None)
 }
 
-/// Parses a whole document from a buffered UTF-8 reader, retrieving external
-/// parsed general entities through `resolver`.
+/// Parses a whole document from a buffered reader, retrieving external parsed
+/// general entities through `resolver`.
+///
+/// The encoding is decided as for [`parse_reader`].
 ///
 /// # Errors
 ///
@@ -304,19 +419,32 @@ fn parse_reader_inner<R: BufRead>(
     options: &BuilderOptions,
     resolver: Option<&mut dyn ExternalEntityResolver>,
 ) -> Result<Document, BuildError> {
-    let mut reader = NsReader::from_reader(reader);
+    let mut reader = NsReader::from_reader(PositionTrackingReader::new(
+        reader,
+        options.record_source_positions,
+    ));
     reader.config_mut().check_well_formedness = options.check_well_formedness;
     reader.config_mut().max_element_depth = options.max_element_depth;
     let mut builder = StreamBuilder::new(options.clone(), resolver);
     let mut buffer = Vec::new();
     loop {
-        let event = reader.read_event_into(&mut buffer)?;
-        if !builder.handle(&reader, event)? {
-            break;
+        // The reader consumes exactly the bytes of each event, so what it has
+        // consumed so far ends where this event begins — past a byte order mark,
+        // which it consumes along with the first event.
+        let before = reader.get_ref().position();
+        let event = reader.read_event_into(&mut buffer);
+        let position = reader.get_ref().event_start(before);
+        builder.builder.set_event_position(position);
+        let event = event.map_err(|error| locate_read_error(error, position))?;
+        if !builder
+            .handle(&reader, event)
+            .map_err(|error| locate(error, position))?
+        {
+            // The end of the input, where whatever is still missing is missed.
+            return builder.finish().map_err(|error| locate(error, position));
         }
         buffer.clear();
     }
-    builder.finish()
 }
 
 /// The state machine that turns a stream of parser events into a tree.
@@ -345,9 +473,194 @@ fn parse_reader_inner<R: BufRead>(
 #[derive(Debug)]
 pub struct DocumentBuilder {
     doc: Document,
-    stack: Vec<NodeId>,
+    stack: Vec<OpenElement>,
     pending_text: String,
     options: BuilderOptions,
+    /// Where the event now being turned into nodes begins in the source text,
+    /// when the driver records source positions.
+    event_position: Option<TextPosition>,
+    /// Where the first contribution to `pending_text` began.
+    pending_text_position: Option<TextPosition>,
+}
+
+/// Number of attributes of an element that [`DocumentBuilder::push_attribute`]
+/// compares the name of a new one with one by one. A name given after them is
+/// compared with them too, and then looked up by hash among the attributes that
+/// came after them, so that giving an element many attributes takes time in
+/// proportion to their number, and an element just past this many costs about
+/// what it did: the table starts with the next attribute rather than being made
+/// from all the attributes before it.
+const SMALL_ATTRIBUTE_COUNT: usize = 32;
+
+/// Number of attributes an element has once the first [`SMALL_ATTRIBUTE_COUNT`]
+/// are put in the table too, so that each later one costs one lookup: by then
+/// comparing names with them one by one has cost much more than hashing them
+/// once does.
+const INDEX_ALL_AT: usize = 4 * SMALL_ATTRIBUTE_COUNT;
+
+/// An element the builder has opened and not closed yet.
+#[derive(Debug)]
+struct OpenElement {
+    node: NodeId,
+    /// The attributes of the element after the first [`SMALL_ATTRIBUTE_COUNT`]
+    /// by name, once it has more than that many. Kept for each open element,
+    /// as an element may be given attributes again after a child has been
+    /// built.
+    names: Option<NameIndex>,
+}
+
+/// The attributes of an element being built, by the hash of their expanded
+/// names: those after its first [`SMALL_ATTRIBUTE_COUNT`], and from
+/// [`INDEX_ALL_AT`] on all of them.
+struct NameIndex {
+    /// Hashes the names under a key chosen at random when the table is made,
+    /// so that names cannot be picked to share a slot of it.
+    hasher: RandomState,
+    /// For the hash of each name the table holds, where among the element's
+    /// attributes the first one with that hash is.
+    first: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>>,
+    /// How many of the element's attributes, from the first, the table
+    /// accounts for.
+    covered: usize,
+    /// Whether the table holds the first [`SMALL_ATTRIBUTE_COUNT`] attributes
+    /// too.
+    whole: bool,
+    /// The hash of the name last looked up and found free, with the position
+    /// the attribute takes if it is added.
+    pending: Option<(u64, usize)>,
+}
+
+/// Shows how many attributes the table accounts for and nothing of the table,
+/// whose hashes and order depend on a key chosen at random.
+impl std::fmt::Debug for NameIndex {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NameIndex")
+            .field("covered", &self.covered)
+            .field("whole", &self.whole)
+            .finish_non_exhaustive()
+    }
+}
+
+impl NameIndex {
+    /// A table accounting for the first [`SMALL_ATTRIBUTE_COUNT`] attributes,
+    /// by comparing names with them rather than by holding them.
+    fn new() -> Self {
+        Self {
+            hasher: RandomState::new(),
+            first: HashMap::with_capacity_and_hasher(
+                SMALL_ATTRIBUTE_COUNT,
+                BuildHasherDefault::default(),
+            ),
+            covered: SMALL_ATTRIBUTE_COUNT,
+            whole: false,
+            pending: None,
+        }
+    }
+
+    /// The hash of the expanded name of `namespace` and `local`.
+    fn hash(&self, namespace: Option<&str>, local: &str) -> u64 {
+        self.hasher.hash_one((namespace, local))
+    }
+
+    /// Records the attribute `id`, at `position` among the element's, unless
+    /// one before it has the same hash.
+    fn record(&mut self, doc: &Document, id: NodeId, position: usize) {
+        if let Some(data) = doc.attr(id) {
+            let hash = self.hash(data.name.namespace(), data.name.local_name());
+            self.first
+                .entry(hash)
+                .and_modify(|first| *first = position.min(*first))
+                .or_insert(position);
+        }
+    }
+}
+
+/// A [`Hasher`](std::hash::Hasher) that passes on the value it is given, for a
+/// table whose keys are already hashes.
+#[derive(Default)]
+struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        // The table only ever holds `u64` keys, which arrive through
+        // `write_u64`; anything else is folded in rather than relied upon.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
+    }
+
+    fn write_u64(&mut self, n: u64) {
+        self.0 = n;
+    }
+}
+
+impl OpenElement {
+    const fn new(node: NodeId) -> Self {
+        Self { node, names: None }
+    }
+
+    /// Whether the element has an attribute with the expanded name of
+    /// `namespace` and `local`: the name is compared with each of the first
+    /// [`SMALL_ATTRIBUTE_COUNT`] attributes, and looked up by hash among the
+    /// attributes after them. The hash, when the name was looked up and is not
+    /// taken, is kept for [`Self::added`].
+    fn has_attribute(&mut self, doc: &Document, namespace: Option<&str>, local: &str) -> bool {
+        let attributes = doc
+            .element(self.node)
+            .map_or(&[][..], ElementData::attribute_ids);
+        let is_it = |id: &NodeId| {
+            doc.attr(*id).is_some_and(|data| {
+                data.name.namespace() == namespace && data.name.local_name() == local
+            })
+        };
+        let compared = match &self.names {
+            Some(names) if names.whole => &[][..],
+            _ => &attributes[..attributes.len().min(SMALL_ATTRIBUTE_COUNT)],
+        };
+        if compared.iter().any(is_it) {
+            return true;
+        }
+        if attributes.len() <= SMALL_ATTRIBUTE_COUNT {
+            return false;
+        }
+        let names = self.names.get_or_insert_with(NameIndex::new);
+        if !names.whole && attributes.len() >= INDEX_ALL_AT {
+            for (position, id) in attributes.iter().take(SMALL_ATTRIBUTE_COUNT).enumerate() {
+                names.record(doc, *id, position);
+            }
+            names.whole = true;
+        }
+        while let Some(id) = attributes.get(names.covered) {
+            names.record(doc, *id, names.covered);
+            names.covered += 1;
+        }
+        let hash = names.hash(namespace, local);
+        let taken = match names.first.get(&hash) {
+            None => false,
+            Some(&first) if attributes.get(first).is_some_and(is_it) => true,
+            // Another name has the same hash: look among all of them.
+            Some(_) => attributes.iter().any(is_it),
+        };
+        names.pending = (!taken).then_some((hash, attributes.len()));
+        taken
+    }
+
+    /// Records that the attribute last looked up and found free has been added,
+    /// at `position`, so that the table does not hash its name again.
+    fn added(&mut self, position: usize) {
+        if let Some(names) = &mut self.names
+            && let Some((hash, at)) = names.pending.take()
+            && at == position
+            && names.covered == position
+        {
+            names.first.entry(hash).or_insert(position);
+            names.covered = position + 1;
+        }
+    }
 }
 
 impl Default for DocumentBuilder {
@@ -377,6 +690,8 @@ impl DocumentBuilder {
             stack: Vec::new(),
             pending_text: String::new(),
             options,
+            event_position: None,
+            pending_text_position: None,
         }
     }
 
@@ -389,7 +704,7 @@ impl DocumentBuilder {
     /// Returns the element currently being built, if any.
     #[must_use]
     pub fn current_element(&self) -> Option<NodeId> {
-        self.stack.last().copied()
+        self.stack.last().map(|open| open.node)
     }
 
     /// Records the contents of the XML declaration.
@@ -433,6 +748,7 @@ impl DocumentBuilder {
         }
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        self.record_event_position(node);
         Ok(node)
     }
 
@@ -452,11 +768,21 @@ impl DocumentBuilder {
         let node = self.doc.create_element_ns(namespace, qualified_name)?;
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
-        self.stack.push(node);
+        self.record_event_position(node);
+        self.stack.push(OpenElement::new(node));
         Ok(node)
     }
 
     /// Adds an attribute to the current element.
+    ///
+    /// Takes about the same time for each attribute however many the element
+    /// has: the name is compared with those of the element's first few dozen
+    /// attributes, and looked up in a table of the names of the attributes
+    /// after them, rather than compared with every one of them as
+    /// [`Document::set_attribute_ns`] does. The empty namespace name is no
+    /// namespace, as everywhere in the DOM: an attribute pushed with
+    /// `Some("")` and one of the same local name pushed with `None` are the
+    /// same attribute.
     ///
     /// # Errors
     ///
@@ -470,26 +796,43 @@ impl DocumentBuilder {
         qualified_name: &str,
         value: &str,
     ) -> Result<NodeId, BuildError> {
-        let element = self
-            .current_element()
-            .ok_or(BuildError::Dom(DomError::InvalidState {
+        // The attribute is stored with no namespace, and compared as stored.
+        let namespace = namespace.filter(|namespace| !namespace.is_empty());
+        self.push_resolved_attribute(namespace, qualified_name, value)
+    }
+
+    /// [`push_attribute`](Self::push_attribute) for a namespace name that is not
+    /// empty, or none, as every one the parser resolves is.
+    fn push_resolved_attribute(
+        &mut self,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: &str,
+    ) -> Result<NodeId, BuildError> {
+        let Some(open) = self.stack.last_mut() else {
+            return Err(BuildError::Dom(DomError::InvalidState {
                 detail: "an attribute was pushed while no element was open",
-            }))?;
-        let local = local_name_of(qualified_name);
-        if self
-            .doc
-            .get_attribute_node_ns(element, namespace, local)
-            .is_some()
-        {
+            }));
+        };
+        let element = open.node;
+        if open.has_attribute(&self.doc, namespace, local_name_of(qualified_name)) {
             // `set_attribute_ns` would silently overwrite the earlier
             // attribute; a *parsed* document must be rejected instead.
             return Err(BuildError::DuplicateAttribute {
                 qualified_name: qualified_name.to_owned(),
             });
         }
-        Ok(self
+        let attribute = self
             .doc
-            .set_attribute_ns(element, namespace, qualified_name, value)?)
+            .append_attribute_ns(element, namespace, qualified_name, value)?;
+        if let Some(open) = self.stack.last_mut() {
+            let position = self
+                .doc
+                .element(open.node)
+                .map_or(0, |data| data.attribute_ids().len().saturating_sub(1));
+            open.added(position);
+        }
+        Ok(attribute)
     }
 
     /// Closes the current element.
@@ -509,6 +852,9 @@ impl DocumentBuilder {
 
     /// Appends character data to the pending text node.
     pub fn push_text(&mut self, text: &str) {
+        if self.pending_text.is_empty() {
+            self.pending_text_position = self.event_position;
+        }
         self.pending_text.push_str(text);
     }
 
@@ -522,7 +868,7 @@ impl DocumentBuilder {
     /// Returns [`BuildError::Dom`] when the content cannot be represented.
     pub fn push_cdata(&mut self, text: &str) -> Result<(), BuildError> {
         if self.options.cdata_as_text {
-            self.pending_text.push_str(text);
+            self.push_text(text);
             return Ok(());
         }
         self.flush_text()?;
@@ -599,13 +945,26 @@ impl DocumentBuilder {
     fn parent(&self) -> NodeId {
         self.stack
             .last()
-            .copied()
-            .unwrap_or_else(|| self.doc.root())
+            .map_or_else(|| self.doc.root(), |open| open.node)
+    }
+
+    /// Sets where the event about to be pushed begins in the source text; the
+    /// nodes the following pushes create are given that position.
+    pub(crate) const fn set_event_position(&mut self, position: Option<TextPosition>) {
+        self.event_position = position;
+    }
+
+    /// Records where the current event began as the source position of `node`.
+    fn record_event_position(&mut self, node: NodeId) {
+        if let Some(position) = self.event_position {
+            self.doc.record_source_position(node, position);
+        }
     }
 
     fn append(&mut self, node: NodeId) -> Result<(), BuildError> {
         let parent = self.parent();
         self.doc.append_child(parent, node)?;
+        self.record_event_position(node);
         Ok(())
     }
 
@@ -619,6 +978,7 @@ impl DocumentBuilder {
     /// are reported as [`BuildError::ContentOutsideDocumentElement`] rather than
     /// silently discarded.
     fn flush_text(&mut self) -> Result<(), BuildError> {
+        let position = self.pending_text_position.take();
         if self.pending_text.is_empty() {
             return Ok(());
         }
@@ -627,11 +987,26 @@ impl DocumentBuilder {
             if text.trim_matches(is_xml_whitespace).is_empty() {
                 return Ok(());
             }
-            return Err(BuildError::ContentOutsideDocumentElement { text });
+            // The character data is what is out of place, not the markup or the
+            // end of input that made it be flushed.
+            return Err(locate(
+                BuildError::ContentOutsideDocumentElement { text },
+                position,
+            ));
         }
-        let node = self.doc.create_text_node(text)?;
+        // A character the text may not hold is in the text, not in the markup
+        // or at the end of input that made it be flushed.
+        let node = self
+            .doc
+            .create_text_node(text)
+            .map_err(|error| locate(error.into(), position))?;
         let parent = self.parent();
-        self.doc.append_child(parent, node)?;
+        self.doc
+            .append_child(parent, node)
+            .map_err(|error| locate(error.into(), position))?;
+        if let Some(position) = position {
+            self.doc.record_source_position(node, position);
+        }
         Ok(())
     }
 }
@@ -652,6 +1027,10 @@ struct StreamBuilder<'resolver> {
     expander: Expander,
     version: XmlVersion,
     saw_document_element: bool,
+    /// Where the attributes of the start tag being read begin, when source
+    /// positions are recorded: kept from one tag to the next so that its
+    /// storage is reused.
+    attribute_positions: Vec<TextPosition>,
 }
 
 impl<'resolver> StreamBuilder<'resolver> {
@@ -671,6 +1050,7 @@ impl<'resolver> StreamBuilder<'resolver> {
             expander,
             version,
             saw_document_element: false,
+            attribute_positions: Vec::new(),
         }
     }
 
@@ -686,16 +1066,19 @@ impl<'resolver> StreamBuilder<'resolver> {
         match event {
             Event::Eof => return Ok(false),
             Event::Decl(decl) => {
-                let version = decode_owned(&decl.version()?)?;
+                let decoder = reader.decoder();
+                let version = decode_owned(&decl.version()?, decoder)?;
                 let encoding = match decl.encoding() {
-                    Some(encoding) => {
-                        Some(decode_owned(&encoding.map_err(oxixml_xml::Error::from)?)?)
-                    }
+                    Some(encoding) => Some(decode_owned(
+                        &encoding.map_err(oxixml_xml::Error::from)?,
+                        decoder,
+                    )?),
                     None => None,
                 };
                 let standalone = match decl.standalone() {
                     Some(value) => {
-                        let value = decode_owned(&value.map_err(oxixml_xml::Error::from)?)?;
+                        let value =
+                            decode_owned(&value.map_err(oxixml_xml::Error::from)?, decoder)?;
                         Some(value.eq_ignore_ascii_case("yes"))
                     }
                     None => None,
@@ -772,8 +1155,11 @@ impl<'resolver> StreamBuilder<'resolver> {
                 self.builder.push_comment(&text)?;
             }
             Event::PI(pi) => {
-                let target = decode_owned(pi.target())?;
-                let data = normalize_line_endings(&decode_owned(pi.content())?, self.version);
+                let target = decode_owned(pi.target(), reader.decoder())?;
+                let data = normalize_line_endings(
+                    &decode_owned(pi.content(), reader.decoder())?,
+                    self.version,
+                );
                 self.reject_restricted(&data)?;
                 self.builder
                     .push_processing_instruction(&target, data.trim_start())?;
@@ -784,7 +1170,7 @@ impl<'resolver> StreamBuilder<'resolver> {
                     self.builder.push_text(character.encode_utf8(&mut buffer));
                     return Ok(true);
                 }
-                let name = decode_owned(&reference)?;
+                let name = decode_owned(&reference, reader.decoder())?;
                 self.push_entity(&name)?;
             }
         }
@@ -1038,51 +1424,80 @@ impl<'resolver> StreamBuilder<'resolver> {
         reader: &NsReader<R>,
         start: &oxixml_xml::events::BytesStart<'_>,
     ) -> Result<(), BuildError> {
+        // The names and values of the tag are in the encoding of the document,
+        // which is the one the reader decodes with — UTF-8 for the reader over
+        // an external entity's text, whatever the document's encoding is.
+        let decoder = reader.decoder();
         let raw_name = start.name();
-        let qualified_name = decode_owned(raw_name.0)?;
-        let namespace = resolved_namespace(reader.resolve_element(raw_name).0)?;
+        let qualified_name = decode_owned(raw_name.0, decoder)?;
+        let namespace = resolved_namespace(
+            reader.resolve_element(raw_name).0,
+            reader.resolver(),
+            decoder,
+        )?;
 
         let mut attributes: Vec<(Option<String>, String, String)> = Vec::new();
+        let mut locator = self.attribute_locator();
+        // Filled, in step with `attributes`, only when source positions are
+        // recorded, in storage kept from one start tag to the next.
+        let mut positions = if locator.is_some() {
+            std::mem::take(&mut self.attribute_positions)
+        } else {
+            Vec::new()
+        };
         for attribute in start.attributes() {
             let attribute: Attribute<'_> = attribute.map_err(oxixml_xml::Error::from)?;
-            let name = decode_owned(attribute.key.0)?;
+            let name = decode_owned(attribute.key.0, decoder)?;
+            if let Some(locator) = locator.as_mut() {
+                positions.push(locator.locate(start, attribute.key.0));
+            }
             // The *raw* value is the only place an attribute's provenance is
             // still visible: `&#x7;` is five characters here and one character
             // after normalization. A literal restricted character is a fatal
-            // error under XML 1.1 exactly as it is in content.
-            if let Ok(raw) = std::str::from_utf8(&attribute.value) {
-                self.reject_restricted(raw)?;
+            // error under XML 1.1 exactly as it is in content; XML 1.0 has none.
+            // Bytes that do not decode are reported by the normalization below.
+            if matches!(self.version, XmlVersion::Explicit1_1)
+                && let Ok(raw) = decoder.decode(&attribute.value)
+            {
+                self.reject_restricted(&raw)?;
             }
             let entities = &self.entities;
             let expander = &mut self.expander;
-            // The budget is charged from inside the resolver because
-            // `normalized_value_with` walks the nested references itself: it is
-            // the only point at which each occurrence — including the ones it
-            // reaches recursively — is visible. Refusing to resolve is how a
-            // spent budget is signalled, which surfaces as an `Escape` error and
-            // is turned back into the right diagnosis below.
+            // The budget is charged from inside the resolver because the
+            // normalization walks the nested references itself: it is the only
+            // point at which each occurrence — including the ones it reaches
+            // recursively — is visible. Refusing to resolve is how a spent
+            // budget is signalled, which surfaces as an `Escape` error and is
+            // turned back into the right diagnosis below. The replacement texts
+            // are already decoded, as the document type declaration they come
+            // from was, so only the raw value goes through the decoder.
             let mut over_budget: Option<String> = None;
             let value = attribute
-                .normalized_value_with(self.version, MAX_ENTITY_DEPTH, |entity| {
-                    if let Some(text) = resolve_predefined(entity) {
-                        return Some(text);
-                    }
-                    let text = entities.get(entity)?;
-                    if over_budget.is_some()
-                        || !expander.charge_attribute_expansion(entity, text.len())
-                    {
-                        over_budget.get_or_insert_with(|| entity.to_owned());
-                        return None;
-                    }
-                    Some(text.as_str())
-                })
+                .decoded_and_normalized_value_with(
+                    self.version,
+                    decoder,
+                    MAX_ENTITY_DEPTH,
+                    |entity| {
+                        if let Some(text) = resolve_predefined(entity) {
+                            return Some(text);
+                        }
+                        let text = entities.get(entity)?;
+                        if over_budget.is_some()
+                            || !expander.charge_attribute_expansion(entity, text.len())
+                        {
+                            over_budget.get_or_insert_with(|| entity.to_owned());
+                            return None;
+                        }
+                        Some(text.as_str())
+                    },
+                )
                 .map_err(|error| match error {
                     // The expansion ran past `MAX_ENTITY_DEPTH`, which only a
                     // recursive or pathologically nested declaration does; it is
                     // the same condition `push_entity` reports for content, and
                     // is not an *unknown* entity.
                     oxixml_xml::Error::Escape(EscapeError::TooManyNestedEntities) => {
-                        let raw = String::from_utf8_lossy(&attribute.value);
+                        let raw = decode_lossy(&attribute.value, decoder);
                         let entity = first_general_entity(&raw).unwrap_or_else(|| name.clone());
                         BuildError::EntityExpansion {
                             detail: format!(
@@ -1101,7 +1516,7 @@ impl<'resolver> StreamBuilder<'resolver> {
                             name: entity,
                         },
                         None => {
-                            let raw = String::from_utf8_lossy(&attribute.value);
+                            let raw = decode_lossy(&attribute.value, decoder);
                             BuildError::UnknownEntity {
                                 name: first_unresolvable_entity(&raw, entities)
                                     .unwrap_or_else(|| name.clone()),
@@ -1114,7 +1529,11 @@ impl<'resolver> StreamBuilder<'resolver> {
             let namespace = if attribute.key.as_namespace_binding().is_some() {
                 Some(XMLNS_NAMESPACE.to_owned())
             } else {
-                resolved_namespace(reader.resolve_attribute(attribute.key).0)?
+                resolved_namespace(
+                    reader.resolve_attribute(attribute.key).0,
+                    reader.resolver(),
+                    decoder,
+                )?
             };
             attributes.push((namespace, name, value));
         }
@@ -1124,30 +1543,119 @@ impl<'resolver> StreamBuilder<'resolver> {
         if self.builder.stack.len() == 1 {
             self.saw_document_element = true;
         }
-        for (namespace, name, value) in attributes {
-            self.builder
-                .push_attribute(namespace.as_deref(), &name, &value)?;
+        if locator.is_none() {
+            for (namespace, name, value) in attributes {
+                self.builder
+                    .push_resolved_attribute(namespace.as_deref(), &name, &value)?;
+            }
+            return Ok(());
         }
+        for ((namespace, name, value), position) in attributes.into_iter().zip(positions.drain(..))
+        {
+            let node = self
+                .builder
+                .push_resolved_attribute(namespace.as_deref(), &name, &value)?;
+            self.builder.doc.record_source_position(node, position);
+        }
+        self.attribute_positions = positions;
         Ok(())
+    }
+
+    /// What locates the attributes of the start tag being read, when source
+    /// positions are recorded.
+    ///
+    /// An element spliced in from an external entity was not read from the
+    /// document text, so its attributes are located where the element is, at
+    /// the reference to the entity.
+    fn attribute_locator(&self) -> Option<AttributeLocator> {
+        let tag = self.builder.event_position?;
+        Some(if self.open_external.is_empty() {
+            // The event holds the tag without its `<`, starting with the name of
+            // the element.
+            AttributeLocator::Counting {
+                position: advance(tag, b"<"),
+                offset: 0,
+            }
+        } else {
+            AttributeLocator::Fixed(tag)
+        })
     }
 }
 
-fn resolved_namespace(result: ResolveResult<'_>) -> Result<Option<String>, BuildError> {
+/// Locates the attributes of one start tag, in the order the tag spells them.
+enum AttributeLocator {
+    /// The tag was read from the document text: each attribute name is located
+    /// by counting on from the name before it — the element name for the first
+    /// one — over the bytes between the two, so that the whole tag is counted
+    /// once however many attributes it has.
+    Counting {
+        /// Where the name last located begins in the source text.
+        position: TextPosition,
+        /// How far into the tag, as the event holds it, that name begins.
+        offset: usize,
+    },
+    /// The element did not come from the document text, and every attribute is
+    /// located at this position.
+    Fixed(TextPosition),
+}
+
+impl AttributeLocator {
+    /// Where the attribute whose name is `name`, a slice of the start tag
+    /// `tag`, begins in the source text. The names must be asked for in the
+    /// order they appear in the tag.
+    fn locate(&mut self, tag: &[u8], name: &[u8]) -> TextPosition {
+        match self {
+            Self::Fixed(position) => *position,
+            Self::Counting { position, offset } => {
+                // A name never starts with a line feed, so the bytes counted
+                // never split a CRLF line break, at either end.
+                if let Some(name_offset) = offset_within(tag, name)
+                    && let Some(between) = tag.get(*offset..name_offset)
+                {
+                    *position = advance(*position, between);
+                    *offset = name_offset;
+                }
+                *position
+            }
+        }
+    }
+}
+
+/// Turns a resolved namespace into its name, which `resolver` decodes with
+/// `decoder`: it binds namespace names in the encoding of the document, except
+/// one that encoding cannot spell, which it binds as UTF-8.
+fn resolved_namespace(
+    result: ResolveResult<'_>,
+    resolver: &NamespaceResolver,
+    decoder: Decoder,
+) -> Result<Option<String>, BuildError> {
     match result {
         ResolveResult::Unbound => Ok(None),
-        ResolveResult::Bound(namespace) => Ok(Some(decode_owned(namespace.into_inner())?)),
+        ResolveResult::Bound(namespace) => match resolver.decode_namespace(namespace, decoder) {
+            Ok(name) => Ok(Some(name.into_owned())),
+            Err(error) => Err(BuildError::Xml(oxixml_xml::Error::from(error))),
+        },
         ResolveResult::Unknown(prefix) => Err(BuildError::UnboundPrefix {
-            prefix: String::from_utf8_lossy(&prefix).into_owned(),
+            prefix: decode_lossy(&prefix, decoder),
         }),
     }
 }
 
-fn decode_owned(bytes: &[u8]) -> Result<String, BuildError> {
-    match std::str::from_utf8(bytes) {
-        Ok(text) => Ok(text.to_owned()),
-        Err(error) => Err(BuildError::Xml(oxixml_xml::Error::from(
-            EncodingError::Utf8(error),
-        ))),
+/// Decodes `bytes` of the document with `decoder`, the decoder of the reader
+/// they were read by.
+fn decode_owned(bytes: &[u8], decoder: Decoder) -> Result<String, BuildError> {
+    match decoder.decode(bytes) {
+        Ok(text) => Ok(text.into_owned()),
+        Err(error) => Err(BuildError::Xml(oxixml_xml::Error::from(error))),
+    }
+}
+
+/// Decodes `bytes` of the document with `decoder` for a diagnostic, replacing
+/// what does not decode.
+fn decode_lossy(bytes: &[u8], decoder: Decoder) -> String {
+    match decoder.decode(bytes) {
+        Ok(text) => text.into_owned(),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned(),
     }
 }
 
@@ -1280,4 +1788,63 @@ fn general_entities(raw: &str) -> impl Iterator<Item = String> + '_ {
             }
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many attributes the table of the innermost open element accounts for, and whether
+    /// it holds the first ones too, if it has a table.
+    fn table_of(builder: &DocumentBuilder) -> Option<(usize, bool, usize)> {
+        let names = builder.stack.last()?.names.as_ref()?;
+        Some((names.covered, names.whole, names.first.len()))
+    }
+
+    /// An element being built compares the names of its first attributes one by one, keeps
+    /// those after them in a table that starts with the first attribute past them, and puts
+    /// the first ones in it too once it has many; the table goes on growing after a child of
+    /// the element has been built, while the child, with few attributes, has none.
+    #[test]
+    fn many_attributes_are_looked_up_in_a_table_of_their_names() -> Result<(), BuildError> {
+        let mut builder = DocumentBuilder::new();
+        builder.push_element_start(None, "parent")?;
+        for i in 0..=SMALL_ATTRIBUTE_COUNT {
+            builder.push_attribute(None, &format!("a{i}"), "v")?;
+        }
+        assert_eq!(table_of(&builder), None);
+        builder.push_attribute(Some("urn:p"), "p:a0", "v")?;
+        // The table starts with the attributes past the first ones, and no other: the one before
+        // and the one just added.
+        assert_eq!(
+            table_of(&builder),
+            Some((SMALL_ATTRIBUTE_COUNT + 2, false, 2))
+        );
+        builder.push_element_start(None, "child")?;
+        builder.push_attribute(None, "a0", "v")?;
+        assert_eq!(table_of(&builder), None);
+        builder.push_element_end()?;
+        builder.push_attribute(None, "late", "v")?;
+        assert_eq!(
+            table_of(&builder),
+            Some((SMALL_ATTRIBUTE_COUNT + 3, false, 3))
+        );
+        let mut count = SMALL_ATTRIBUTE_COUNT + 3;
+        while count < INDEX_ALL_AT {
+            builder.push_attribute(None, &format!("b{count}"), "v")?;
+            count += 1;
+        }
+        builder.push_attribute(None, "last", "v")?;
+        assert_eq!(
+            table_of(&builder),
+            Some((INDEX_ALL_AT + 1, true, INDEX_ALL_AT + 1))
+        );
+        for (namespace, name) in [(None, "a0"), (Some("urn:p"), "p:a0"), (None, "late")] {
+            assert!(matches!(
+                builder.push_attribute(namespace, name, "w"),
+                Err(BuildError::DuplicateAttribute { .. })
+            ));
+        }
+        Ok(())
+    }
 }

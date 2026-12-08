@@ -214,7 +214,10 @@ pub enum WellFormedError {
     /// [No Recursion]: https://www.w3.org/TR/xml/#norecursion
     RecursiveEntity(String),
     /// Expanding general entities exceeded the limits this processor imposes on
-    /// the total number of expansions or on the total size of the expanded text.
+    /// the depth to which entities nest, on the total number of expansions or on
+    /// the total size of the expanded text: [`Config::max_entity_depth`],
+    /// [`Config::max_entity_expansions`] and
+    /// [`Config::max_expanded_entity_bytes`].
     ///
     /// Entity expansion is not recursive in the sense of the [No Recursion]
     /// constraint when every entity has a different name, yet a document such as
@@ -223,11 +226,27 @@ pub enum WellFormedError {
     /// bound, such a document is rejected instead of being expanded.
     ///
     /// [No Recursion]: https://www.w3.org/TR/xml/#norecursion
+    /// [`Config::max_entity_depth`]: crate::reader::Config::max_entity_depth
+    /// [`Config::max_entity_expansions`]: crate::reader::Config::max_entity_expansions
+    /// [`Config::max_expanded_entity_bytes`]: crate::reader::Config::max_expanded_entity_bytes
     EntityExpansionLimit {
         /// Name of the entity whose expansion exhausted the budget.
         entity: String,
         /// Description of the limit that was hit.
         limit: &'static str,
+    },
+    /// A content model in the internal subset nests its groups more deeply than
+    /// [`MAX_CONTENT_MODEL_DEPTH`](crate::reader::MAX_CONTENT_MODEL_DEPTH), the
+    /// limit this processor sets so that reading a hostile declaration cannot
+    /// exhaust the stack. XML itself sets no such limit.
+    ContentModelTooDeep {
+        /// Name of the element type whose content model it is.
+        element: String,
+        /// The limit, [`MAX_CONTENT_MODEL_DEPTH`](crate::reader::MAX_CONTENT_MODEL_DEPTH).
+        limit: usize,
+        /// Where the `<!ELEMENT` declaration is, in the document type declaration
+        /// (see [`Error::position_in_event`]).
+        declaration: PositionInEvent,
     },
     /// An unparsed (`NDATA`) entity was referenced from content or from an
     /// attribute value, violating the [Parsed Entity] constraint.
@@ -258,13 +277,32 @@ pub enum WellFormedError {
     ///
     /// [Unique Att Spec]: https://www.w3.org/TR/xml/#uniqattspec
     DuplicateAttribute(String),
-    /// A name does not match the [`QName`] production of Namespaces in XML, or a
-    /// name that must be an `NCName` contains a colon. Only reported while
-    /// namespace processing is active, that is for the
-    /// [`NsReader`](crate::reader::NsReader).
+    /// An element or attribute name does not match the [`QName`] production of
+    /// Namespaces in XML. Only reported while namespace processing is active,
+    /// that is for the [`NsReader`](crate::reader::NsReader).
     ///
     /// [`QName`]: https://www.w3.org/TR/xml-names/#NT-QName
     InvalidQName(String),
+    /// A name that must match the [`NCName`] production of Namespaces in XML
+    /// does not: it contains a colon, which [Namespaces in XML 1.0 §7] forbids
+    /// in entity names, processing instruction targets and notation names.
+    ///
+    /// Every such name the well-formedness check reads is checked: the target
+    /// of a processing instruction, in the internal DTD subset too; the name an
+    /// entity or notation declaration declares; the notation named by the
+    /// `NDATA` clause of an unparsed entity or by a `NOTATION` attribute type;
+    /// and the entity named by a reference — `&name;` in content, in an
+    /// attribute value, in an attribute default or in an entity value, and
+    /// `%name;` in the internal subset. Something that is not even a `Name` is
+    /// reported as it is without namespace processing. Only reported while
+    /// namespace processing is active, that is for the
+    /// [`NsReader`](crate::reader::NsReader), with
+    /// [`Config::check_well_formedness`](crate::reader::Config::check_well_formedness)
+    /// set.
+    ///
+    /// [`NCName`]: https://www.w3.org/TR/xml-names/#NT-NCName
+    /// [Namespaces in XML 1.0 §7]: https://www.w3.org/TR/xml-names/#Conformance
+    InvalidNcName(String),
     /// A namespace declaration binds a prefix to the empty namespace name, which
     /// [Namespaces in XML 1.0] does not allow.
     ///
@@ -341,6 +379,12 @@ impl fmt::Display for WellFormedError {
                 "expanding the entity `{}` exceeds the {} of this processor",
                 entity, limit
             ),
+            Self::ContentModelTooDeep { element, limit, .. } => write!(
+                f,
+                "the content model of the element type `{}` nests its groups more than {} \
+                 deep, the limit of this processor",
+                element, limit
+            ),
             Self::UnparsedEntityReference(name) => write!(
                 f,
                 "reference to the unparsed (NDATA) entity `{}` is not allowed here",
@@ -366,6 +410,9 @@ impl fmt::Display for WellFormedError {
             }
             Self::InvalidQName(name) => {
                 write!(f, "`{}` does not match the `QName` production", name)
+            }
+            Self::InvalidNcName(name) => {
+                write!(f, "`{}` does not match the `NCName` production", name)
             }
             Self::EmptyPrefixBinding(prefix) => write!(
                 f,
@@ -408,6 +455,74 @@ impl std::error::Error for WellFormedError {}
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+/// Where a problem lies inside the markup of the event in which it was found,
+/// relative to the start of the event: one that needs no event of its own to be
+/// told, such as a declaration of the internal subset, which the document type
+/// declaration holds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub struct PositionInEvent {
+    /// The line breaks between the start of the event and the problem; `CRLF`
+    /// counts as one.
+    pub lines: u64,
+    /// The column of the problem in characters: counted from the start of the
+    /// event when [`lines`](Self::lines) is `0`, from the start of its line
+    /// otherwise.
+    pub column: u64,
+    /// The bytes between the start of the event and the problem, as UTF-8 encodes
+    /// the text: the bytes of the input, unless the document is in another
+    /// encoding and has characters outside ASCII there.
+    pub bytes: u64,
+}
+
+impl PositionInEvent {
+    /// The position of `prefix`'s end, `prefix` being text the event starts with.
+    pub(crate) fn after(prefix: &str) -> Self {
+        let mut position = Self {
+            lines: 0,
+            column: 0,
+            bytes: u64::try_from(prefix.len()).unwrap_or(u64::MAX),
+        };
+        let mut after_cr = false;
+        for character in prefix.chars() {
+            match character {
+                // The second half of a `CRLF`, which the `CR` has counted.
+                '\n' if after_cr => {}
+                '\n' | '\r' => {
+                    position.lines = position.lines.saturating_add(1);
+                    position.column = 0;
+                }
+                _ => position.column = position.column.saturating_add(1),
+            }
+            after_cr = character == '\r';
+        }
+        position
+    }
+
+    /// `inner`, a position relative to this one, relative to where this one is.
+    pub(crate) const fn then(self, inner: Self) -> Self {
+        Self {
+            lines: self.lines.saturating_add(inner.lines),
+            column: if inner.lines == 0 {
+                self.column.saturating_add(inner.column)
+            } else {
+                inner.column
+            },
+            bytes: self.bytes.saturating_add(inner.bytes),
+        }
+    }
+
+    /// The 0-based line and column of the problem, given the 0-based line and
+    /// column at which the event starts.
+    #[must_use]
+    pub const fn from_event_start(self, line: u64, column: u64) -> (u64, u64) {
+        if self.lines == 0 {
+            (line, column.saturating_add(self.column))
+        } else {
+            (line.saturating_add(self.lines), self.column)
+        }
+    }
+}
+
 /// The error type used by this crate.
 ///
 /// Marked `#[non_exhaustive]`: unlike `quick-xml` 0.41, this crate also reports
@@ -441,6 +556,40 @@ pub enum Error {
 }
 
 impl Error {
+    /// Where, inside the markup of the event the reader was reading, the problem
+    /// lies, when it can tell more precisely than the start of the event: for a
+    /// content model of the internal subset nested too deeply, the declaration
+    /// that holds it.
+    ///
+    /// A front end that locates an error where the event starts can add this to
+    /// the position of that start with [`PositionInEvent::from_event_start`].
+    #[must_use]
+    pub const fn position_in_event(&self) -> Option<PositionInEvent> {
+        match self {
+            Self::NotWellFormed(WellFormedError::ContentModelTooDeep { declaration, .. }) => {
+                Some(*declaration)
+            }
+            _ => None,
+        }
+    }
+
+    /// This error, placed in the event as `text_start` places in the event the
+    /// text in which the error was placed.
+    pub(crate) fn within(self, text_start: PositionInEvent) -> Self {
+        match self {
+            Self::NotWellFormed(WellFormedError::ContentModelTooDeep {
+                element,
+                limit,
+                declaration,
+            }) => Self::NotWellFormed(WellFormedError::ContentModelTooDeep {
+                element,
+                limit,
+                declaration: text_start.then(declaration),
+            }),
+            other => other,
+        }
+    }
+
     /// Builds the error returned when a [`read_to_end`] family method reaches
     /// end of input before finding the closing tag for `name`.
     ///

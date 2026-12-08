@@ -39,17 +39,20 @@ pub(crate) mod decl;
 pub(crate) mod dtd;
 pub(crate) mod limits;
 
+use std::borrow::Cow;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::XmlVersion;
 use crate::encoding::Decoder;
 use crate::errors::{Error, Result, WellFormedError};
 use crate::events::Event;
+use crate::utils::SeenNames;
 use crate::wellformed::chars::{
     is_literal_char, is_name, is_name_char, is_name_start_char, is_ncname, is_qname, is_space,
 };
 use crate::wellformed::dtd::{Dtd, Entity};
-use crate::wellformed::limits::{Budget, MAX_ENTITY_DEPTH};
+use crate::wellformed::limits::{Budget, Limits};
 
 /// The five entities that XML predefines and that therefore never need to be
 /// declared: <https://www.w3.org/TR/xml/#sec-predefined-ent>.
@@ -69,6 +72,8 @@ pub(crate) struct WellFormed {
     /// Budget shared by every checker of this document, which bounds the total
     /// amount of entity expansion (see [`limits`]).
     budget: Arc<Budget>,
+    /// The limits the budget and the depth of [`Self::stack`] are held to.
+    limits: Limits,
     /// XML version of the document, taken from the XML declaration.
     version: XmlVersion,
     /// Number of open elements.
@@ -90,7 +95,32 @@ pub(crate) struct WellFormed {
     ///
     /// [Namespaces in XML]: https://www.w3.org/TR/xml-names/
     namespace_aware: bool,
+    /// The internal entities whose replacement text has been checked as content,
+    /// and what each took, kept by the checker of the document entity.
+    checked: Option<Box<CheckedEntities>>,
 }
+
+/// What checking the replacement text of an internal entity as content took, the
+/// entities it refers to included, when the check found nothing wrong.
+///
+/// The check comes out the same wherever the entity is referred to: the text, the
+/// declarations and the document's version are the same, and an entity that checked
+/// out once refers to none of the entities open around a later reference to it, as
+/// each of those refers to it in turn and the check would have found the recursion.
+/// Only the depth and the budget depend on where the reference is: the entities open
+/// around it add to the depth, and the budget is charged the same amounts again.
+#[derive(Clone, Copy, Debug)]
+struct CheckedEntity {
+    /// The most entities open at once while it was checked, itself included.
+    depth: usize,
+    /// The expansions it was charged, its own included.
+    expansions: usize,
+    /// The bytes of replacement text it was charged, its own included.
+    bytes: usize,
+}
+
+/// The internal entities whose replacement text has been checked, by name.
+type CheckedEntities = HashMap<String, CheckedEntity>;
 
 impl Default for WellFormed {
     fn default() -> Self {
@@ -98,6 +128,7 @@ impl Default for WellFormed {
             dtd: Arc::new(Dtd::default()),
             stack: Vec::new(),
             budget: Budget::new(),
+            limits: Limits::default(),
             version: XmlVersion::Implicit1_0,
             standalone: false,
             depth: 0,
@@ -106,6 +137,7 @@ impl Default for WellFormed {
             seen_event: false,
             fragment: false,
             namespace_aware: false,
+            checked: None,
         }
     }
 }
@@ -117,6 +149,13 @@ impl WellFormed {
         self.depth
     }
 
+    /// Sets the limits on entity expansion, which the reader takes from its
+    /// configuration before each check.
+    #[inline]
+    pub(crate) const fn set_limits(&mut self, limits: Limits) {
+        self.limits = limits;
+    }
+
     /// Creates a checker for the replacement text of an entity, sharing this
     /// checker's declarations and expansion stack.
     fn nested(&self) -> Self {
@@ -124,6 +163,7 @@ impl WellFormed {
             dtd: Arc::clone(&self.dtd),
             stack: self.stack.clone(),
             budget: Arc::clone(&self.budget),
+            limits: self.limits,
             version: self.version,
             standalone: self.standalone,
             depth: 0,
@@ -132,6 +172,7 @@ impl WellFormed {
             seen_event: true,
             fragment: true,
             namespace_aware: self.namespace_aware,
+            checked: None,
         }
     }
 
@@ -151,12 +192,15 @@ impl WellFormed {
         self.namespace_aware = true;
     }
 
-    /// Rejects a name that must be an `NCName` while namespace processing is on.
+    /// Rejects a name that must be an `NCName` while namespace processing is on:
+    /// an entity name or a processing instruction target, neither of which
+    /// [Namespaces in XML 1.0 §7](https://www.w3.org/TR/xml-names/#Conformance)
+    /// lets contain a colon.
     fn require_ncname(&self, name: &str) -> Result<()> {
         if !self.namespace_aware || is_ncname(name) {
             Ok(())
         } else {
-            Err(WellFormedError::InvalidQName(name.to_owned()).into())
+            Err(WellFormedError::InvalidNcName(name.to_owned()).into())
         }
     }
 
@@ -191,12 +235,14 @@ impl WellFormed {
                     return Err(WellFormedError::MisplacedDoctype.into());
                 }
                 self.seen_doctype = true;
+                self.checked = None;
                 let text = decoder.decode(doctype)?;
                 self.dtd = Arc::new(dtd::validate_doctype(
                     &text,
                     self.version,
                     self.namespace_aware,
                     self.standalone,
+                    self.limits,
                 )?);
                 Ok(())
             }
@@ -263,6 +309,9 @@ impl WellFormed {
                 }
                 let name = decoder.decode(reference)?;
                 if !name.starts_with('#') {
+                    // A reference that does not even name a `Name` is reported as
+                    // such, as it is without namespace processing.
+                    require_name(&name)?;
                     self.require_ncname(&name)?;
                 }
                 self.check_reference(&name)
@@ -307,13 +356,12 @@ impl WellFormed {
         };
         let element = cursor.name()?;
         self.require_qname(element)?;
-        let mut seen: Vec<&str> = Vec::new();
+        let mut seen = SeenNames::new();
         while cursor.skip_space() && !cursor.is_empty() {
             let key = cursor.name()?;
-            if seen.contains(&key) {
+            if !seen.insert(key) {
                 return Err(WellFormedError::DuplicateAttribute(key.to_owned()).into());
             }
-            seen.push(key);
             self.require_qname(key)?;
             cursor.eq(key)?;
             let value = cursor.att_value(key)?;
@@ -369,72 +417,189 @@ impl WellFormed {
     fn check_value_references(&mut self, value: &str) -> Result<()> {
         let dtd = Arc::clone(&self.dtd);
         let budget = Arc::clone(&self.budget);
-        dtd::check_attribute_value(value, &dtd, self.version, &mut self.stack, &budget)?;
+        dtd::check_attribute_value(
+            value,
+            &dtd,
+            self.version,
+            self.namespace_aware,
+            &mut self.stack,
+            &budget,
+            &self.limits,
+        )?;
         Ok(())
     }
 
     /// Validates a reference found in element content, given the text between
-    /// `&` and `;`.
+    /// `&` and `;`: the reference itself and, when it refers to an internal
+    /// entity, its replacement text and the entities that refers to in turn.
+    ///
+    /// The replacement text of each internal entity is checked once: a later
+    /// reference to it charges the budget what the check took, at once, unless
+    /// that would pass a limit, in which case the text is checked again, which
+    /// finds where (see [`CheckedEntity`]).
     fn check_reference(&mut self, name: &str) -> Result<()> {
+        let dtd = Arc::clone(&self.dtd);
+        let mut checked = self.checked.take().unwrap_or_default();
+        let outcome = match self.referred_text(&dtd, name, &checked) {
+            Ok(Some(replacement)) => {
+                self.check_replacement_content(&dtd, name, replacement, &mut checked)
+            }
+            Ok(None) => Ok(()),
+            Err(error) => Err(error),
+        };
+        self.checked = Some(checked);
+        outcome
+    }
+
+    /// Checks a reference to `name` made where this checker is, and returns the
+    /// replacement text of `name` when it is an internal entity, whose text must
+    /// be checked as content: its expansion is charged against the budget. An
+    /// entity of `checked` is not returned, but charged what its check took, when
+    /// the limits leave room for it.
+    fn referred_text<'d>(
+        &self,
+        dtd: &'d Dtd,
+        name: &str,
+        checked: &CheckedEntities,
+    ) -> Result<Option<&'d str>> {
         if name.starts_with('#') {
             dtd::check_character_reference(name, self.version)?;
-            return Ok(());
+            return Ok(None);
         }
         require_name(name)?;
         if PREDEFINED_ENTITIES.contains(&name) {
-            return Ok(());
+            return Ok(None);
         }
-        match self.dtd.entities.get(name) {
+        match dtd.entities.get(name) {
             Some(Entity::Unparsed) => {
                 Err(WellFormedError::UnparsedEntityReference(name.to_owned()).into())
             }
             // The replacement text of an external entity is never read, so no
             // further constraint can be checked.
-            Some(Entity::External) => Ok(()),
+            Some(Entity::External) => Ok(None),
             Some(Entity::Internal(replacement)) => {
-                if self.stack.iter().any(|open| open == name)
-                    || self.stack.len() >= MAX_ENTITY_DEPTH
-                {
+                if self.stack.iter().any(|open| open == name) {
                     return Err(WellFormedError::RecursiveEntity(name.to_owned()).into());
                 }
-                self.budget.charge(name, replacement.len())?;
-                let replacement = replacement.clone();
-                self.stack.push(name.to_owned());
-                let outcome = self.check_replacement_content(&replacement);
-                self.stack.pop();
-                outcome.map_err(|error| match error {
-                    // Exhausting the expansion budget is a property of the
-                    // document as a whole, so it is reported as such instead of
-                    // being wrapped once per nesting level.
-                    Error::NotWellFormed(limit @ WellFormedError::EntityExpansionLimit { .. }) => {
-                        Error::from(limit)
-                    }
-                    other => Error::from(WellFormedError::IllFormedEntity {
-                        entity: name.to_owned(),
-                        reason: other.to_string(),
-                    }),
-                })
+                let open = self.stack.len();
+                if let Some(known) = checked.get(name)
+                    && open.saturating_add(known.depth) <= self.limits.depth
+                    && self
+                        .budget
+                        .charge_all(known.expansions, known.bytes, &self.limits)
+                {
+                    self.budget.reach(open + known.depth);
+                    return Ok(None);
+                }
+                self.limits.check_depth(name, open)?;
+                self.budget.charge(name, replacement.len(), &self.limits)?;
+                Ok(Some(replacement))
             }
-            None if self.dtd.incomplete => Ok(()),
+            None if dtd.incomplete => Ok(None),
             None => Err(WellFormedError::UndeclaredEntity(name.to_owned()).into()),
         }
     }
 
-    /// Checks that the replacement text of an entity referenced from content
-    /// matches the [`content`] production.
+    /// Checks a reference that the replacement text of an entity holds, as
+    /// [`Self::check`] checks one found in a fragment, and returns the name and
+    /// the replacement text of the internal entity it refers to, if it does.
+    fn referred_entity<'r, 'd>(
+        &mut self,
+        dtd: &'d Dtd,
+        reference: &'r [u8],
+        checked: &CheckedEntities,
+    ) -> Result<Option<(Cow<'r, str>, &'d str)>> {
+        self.seen_event = true;
+        let name = Decoder::utf8().decode(reference)?;
+        if !name.starts_with('#') {
+            require_name(&name)?;
+            self.require_ncname(&name)?;
+        }
+        Ok(self
+            .referred_text(dtd, &name, checked)?
+            .map(|replacement| (name, replacement)))
+    }
+
+    /// The frame in which the replacement text of the entity `name`, referred to
+    /// where this checker is, is checked.
+    fn frame<'d>(&self, name: &str, replacement: &'d str) -> Frame<'d> {
+        let open = self.stack.len();
+        let outer_deepest = self.budget.swap_deepest(open + 1);
+        let charged = self.budget.totals();
+        #[cfg(test)]
+        self.budget
+            .texts_read
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut checker = self.nested();
+        checker.stack.push(name.to_owned());
+        Frame {
+            reader: crate::reader::Reader::from_str(replacement),
+            checker,
+            open,
+            outer_deepest,
+            charged,
+            len: replacement.len(),
+        }
+    }
+
+    /// Checks that `replacement`, the replacement text of the entity `name`
+    /// referred to where this checker is, matches the [`content`] production,
+    /// and so on for the entities it refers to.
+    ///
+    /// Each entity being checked has a [`Frame`] of its own, those around the
+    /// innermost on a list, rather than a call of its own on the stack: their
+    /// nesting, which
+    /// [`Config::max_entity_depth`](crate::reader::Config::max_entity_depth)
+    /// bounds, does not grow the stack.
     ///
     /// [`content`]: https://www.w3.org/TR/xml/#NT-content
-    fn check_replacement_content(&self, replacement: &str) -> Result<()> {
-        let mut nested = self.nested();
-        let mut reader = crate::reader::Reader::from_str(replacement);
+    fn check_replacement_content(
+        &self,
+        dtd: &Dtd,
+        name: &str,
+        replacement: &str,
+        checked: &mut CheckedEntities,
+    ) -> Result<()> {
+        let mut around: Vec<Frame<'_>> = Vec::new();
+        let mut frame = self.frame(name, replacement);
         loop {
-            let event = reader.read_event()?;
-            nested.check(&event, Decoder::utf8())?;
-            if matches!(event, Event::Eof) {
-                break;
+            let event = match frame.reader.read_event() {
+                Ok(event) => event,
+                Err(error) => return Err(in_entities(&around, &frame, error)),
+            };
+            let outcome = match &event {
+                Event::GeneralRef(reference) => {
+                    frame.checker.referred_entity(dtd, reference, checked)
+                }
+                Event::Eof => frame
+                    .checker
+                    .check(&event, Decoder::utf8())
+                    .and_then(|()| frame.checker.require_balanced())
+                    .map(|()| None),
+                _ => frame.checker.check(&event, Decoder::utf8()).map(|()| None),
+            };
+            match outcome {
+                Err(error) => return Err(in_entities(&around, &frame, error)),
+                Ok(Some((entity, text))) => {
+                    let inner = frame.checker.frame(&entity, text);
+                    around.push(std::mem::replace(&mut frame, inner));
+                }
+                Ok(None) if matches!(event, Event::Eof) => {
+                    frame.record(checked);
+                    match around.pop() {
+                        Some(outer) => frame = outer,
+                        None => return Ok(()),
+                    }
+                }
+                Ok(None) => {}
             }
         }
-        if nested.depth() == 0 {
+    }
+
+    /// Checks that every element the replacement text of an entity opens is
+    /// closed in it.
+    fn require_balanced(&self) -> Result<()> {
+        if self.depth() == 0 {
             Ok(())
         } else {
             Err(
@@ -443,6 +608,67 @@ impl WellFormed {
             )
         }
     }
+}
+
+/// The replacement text of an entity being checked as content, with the
+/// checker that follows it.
+struct Frame<'d> {
+    /// A reader over the replacement text.
+    reader: crate::reader::Reader<&'d [u8]>,
+    /// The checker of the replacement text, which knows the entities open
+    /// around it, the entity itself last.
+    checker: WellFormed,
+    /// How many entities are open around the entity.
+    open: usize,
+    /// The most entities open at once before the entity was opened, which its
+    /// completion restores (see [`Budget::swap_deepest`]).
+    outer_deepest: usize,
+    /// The expansions and bytes charged once the entity itself was.
+    charged: (usize, usize),
+    /// The length of the replacement text, in bytes.
+    len: usize,
+}
+
+impl Frame<'_> {
+    /// Records in `checked` what checking the entity took, now that its text has
+    /// checked out.
+    fn record(&self, checked: &mut CheckedEntities) {
+        let budget = &self.checker.budget;
+        let (expansions, bytes) = budget.totals();
+        let deepest = budget.deepest();
+        budget.swap_deepest(deepest.max(self.outer_deepest));
+        if let Some(name) = self.checker.stack.last() {
+            checked.entry(name.clone()).or_insert(CheckedEntity {
+                depth: deepest.saturating_sub(self.open),
+                expansions: 1 + expansions.saturating_sub(self.charged.0),
+                bytes: self.len + bytes.saturating_sub(self.charged.1),
+            });
+        }
+    }
+}
+
+/// `error`, met in the replacement text of the entity of `frame`, which those of
+/// `around` are open around, told as a problem of each of them, the innermost
+/// first; exhausting the expansion limits is a property of the document as a
+/// whole, so it is reported as such instead.
+fn in_entities(around: &[Frame<'_>], frame: &Frame<'_>, error: Error) -> Error {
+    if matches!(
+        error,
+        Error::NotWellFormed(WellFormedError::EntityExpansionLimit { .. })
+    ) {
+        return error;
+    }
+    around
+        .iter()
+        .chain(std::iter::once(frame))
+        .rev()
+        .filter_map(|open| open.checker.stack.last())
+        .fold(error, |error, entity| {
+            Error::from(WellFormedError::IllFormedEntity {
+                entity: entity.clone(),
+                reason: error.to_string(),
+            })
+        })
 }
 
 /// A cursor over the text of a start, end or empty-element tag.

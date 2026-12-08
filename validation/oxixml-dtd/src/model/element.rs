@@ -222,26 +222,30 @@ impl fmt::Display for ContentSpec {
 /// element types.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MixedContent {
-    names: Vec<String>,
+    names: super::ProbedList<String>,
 }
 
 impl MixedContent {
     /// The bare `(#PCDATA)` model, which permits no child elements at all.
     #[must_use]
     pub fn pcdata_only() -> Self {
-        Self { names: Vec::new() }
+        Self {
+            names: super::ProbedList::default(),
+        }
     }
 
     /// A `(#PCDATA | …)*` model over the given child element types.
     #[must_use]
     pub fn new(names: Vec<String>) -> Self {
-        Self { names }
+        Self {
+            names: names.into(),
+        }
     }
 
     /// The permitted child element types, in declaration order.
     #[must_use]
     pub fn names(&self) -> &[String] {
-        &self.names
+        self.names.as_slice()
     }
 
     /// Returns `true` when no child elements are permitted (`(#PCDATA)`).
@@ -260,7 +264,7 @@ impl MixedContent {
         let mut seen: HashSet<&str> = HashSet::with_capacity(self.names.len());
         self.names
             .iter()
-            .find(|name| !seen.insert(name.as_str()))
+            .find(|name| !super::first_occurrence(&mut seen, name.as_str()))
             .map(String::as_str)
     }
 }
@@ -271,7 +275,7 @@ impl fmt::Display for MixedContent {
             return f.write_str("(#PCDATA)");
         }
         f.write_str("(#PCDATA")?;
-        for name in &self.names {
+        for name in self.names.iter() {
             write!(f, "|{name}")?;
         }
         f.write_str(")*")
@@ -367,20 +371,24 @@ mod tests {
     fn a_huge_mixed_content_model_with_no_duplicates_checks_quickly_not_quadratically() {
         // `first_duplicate` used to scan every prior name for each name in the list — quadratic
         // in the number of alternatives, the same defect class as the attribute-declaration
-        // checks in `model::attribute`. A `HashSet` built in one pass keeps it linear; 200 000
-        // alternatives (`(#PCDATA|a0|a1|...|a199999)*`, far beyond anything a real DTD declares)
-        // would take on the order of half a minute the old way and a small fraction of a second
-        // this way, so a generous bound cleanly tells the two apart without being sensitive to
-        // machine speed.
-        let names: Vec<String> = (0..200_000).map(|i| format!("a{i}")).collect();
+        // checks in `model::attribute`. A `HashSet` built in one pass keeps it linear. The
+        // names are read only through counted access and every probe of the set is counted:
+        // exactly two probes per name for 5 000 alternatives, where any scan of earlier names
+        // per name would count one per pair.
+        let names: Vec<String> = (0..5_000).map(|i| format!("a{i}")).collect();
         let mixed = MixedContent::new(names);
-        let started = std::time::Instant::now();
+        super::super::probes::take();
         let duplicate = mixed.first_duplicate();
-        let elapsed = started.elapsed();
         assert_eq!(duplicate, None);
-        assert!(
-            elapsed < std::time::Duration::from_secs(15),
-            "first_duplicate took {elapsed:?} for 200 000 distinct names"
+        assert_eq!(super::super::probes::take(), 10_000);
+    }
+
+    #[test]
+    fn debug_output_shows_the_plain_list() {
+        let mixed = MixedContent::new(vec!["a".to_owned(), "b".to_owned()]);
+        assert_eq!(
+            format!("{mixed:?}"),
+            r#"MixedContent { names: ["a", "b"] }"#
         );
     }
 

@@ -5,6 +5,7 @@ mod bignum;
 mod binary;
 mod compare;
 mod lexical;
+mod numeric_key;
 mod parse;
 mod qname_value;
 mod types;

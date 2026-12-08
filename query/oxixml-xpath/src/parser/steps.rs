@@ -305,14 +305,32 @@ impl Parser<'_> {
                     self.advance();
                     KindTest::ProcessingInstruction(Some(target))
                 }
-                // XPath 3.1 §2.5.5.4: in the string-literal form the literal "must have the form
-                // of an NCName, after leading and trailing whitespace has been stripped, or a
-                // type error [err:XPTY0004] is raised". So `processing-instruction("b ")` names
-                // the target `b`, while `("123ncname")` and `("prefix:b")` are type errors —
-                // *errors*, not tests that select nothing.
+                // XPath 1.0 §2.3: the test "may have an argument that is Literal; in this case,
+                // it is true for any processing instruction that has a name equal to the value
+                // of the Literal". Any literal will do, and it is compared as written — nothing
+                // is stripped, and one that is not an `NCName` selects nothing in a document whose
+                // processing-instruction targets are all `NCName`s. This is XPath 1.0 itself, not
+                // the XPath 1.0 compatibility mode of XPath 3.1 that XSLT 3.0 §3.9.1 prescribes
+                // for XSLT 1.0 behavior: there a literal that is not an `NCName` is still
+                // `XPTY0004` (XPath 3.1 appendix H.3.1).
+                Some(Token::Str(target)) if self.version.is_xpath_10() => {
+                    self.advance();
+                    KindTest::ProcessingInstruction(Some(target))
+                }
+                // XPath 2.0 and later (XPath 3.1 §2.5.5.2): `processing-instruction(N)` matches
+                // a target equal to `fn:normalize-space(N)`, and "if `fn:normalize-space(N)` is
+                // not in the lexical space of NCName, a type error is raised [err:XPTY0004]". So
+                // `processing-instruction("b ")` names the target `b`, while `("123ncname")` and
+                // `("prefix:b")` are type errors — *errors*, not tests that select nothing.
+                //
+                // `fn:normalize-space` strips and collapses XML whitespace only (#x20, #x9, #xD,
+                // #xA), so a no-break space or an ideographic space stays part of the target and
+                // fails the NCName check. Trimming the ends is all the collapsing that matters
+                // here: an NCName has no whitespace inside it, so a literal with any left after
+                // trimming is a type error either way.
                 Some(Token::Str(target)) => {
                     self.advance();
-                    let trimmed = target.trim();
+                    let trimmed = target.trim_matches([' ', '\t', '\r', '\n']);
                     if !is_ncname(trimmed) {
                         return Err(XPathError::new(
                             XPathErrorCode::Xpty0004,
@@ -619,6 +637,68 @@ mod tests {
         ] {
             assert!(parse(source, XPathVersion::XPath10, &context).is_err());
         }
+    }
+
+    /// Regression test for cool-japan/oxixml#4. XPath 1.0 §2.3: the test "may have an argument
+    /// that is Literal; in this case, it is true for any processing instruction that has a name
+    /// equal to the value of the Literal". Any literal is accepted, and kept as written.
+    #[test]
+    fn issue_4_xpath_10_takes_any_literal_as_a_processing_instruction_target() -> XPathResult<()> {
+        let context = StaticContext::new();
+        for (source, target) in [
+            ("processing-instruction('se:choice')", "se:choice"),
+            ("processing-instruction(\"se:choice\")", "se:choice"),
+            ("processing-instruction(' foo ')", " foo "),
+            ("processing-instruction('foo bar')", "foo bar"),
+            ("processing-instruction('1abc')", "1abc"),
+            ("processing-instruction('')", ""),
+            ("processing-instruction('foo')", "foo"),
+        ] {
+            assert_eq!(
+                step_of(&parse(source, XPathVersion::XPath10, &context)?).node_test,
+                NodeTest::Kind(KindTest::ProcessingInstruction(Some(target.to_owned()))),
+                "{source}"
+            );
+        }
+        Ok(())
+    }
+
+    /// XPath 2.0 and later strip the whitespace around the literal and then require an `NCName`,
+    /// raising the type error `XPTY0004` for anything else — which #4 must not loosen.
+    #[test]
+    fn issue_4_later_versions_still_normalize_and_require_an_ncname() -> XPathResult<()> {
+        let context = StaticContext::new();
+        for version in [
+            XPathVersion::XPath20,
+            XPathVersion::XPath30,
+            XPathVersion::XPath31,
+        ] {
+            for source in [
+                "processing-instruction(' foo ')",
+                "processing-instruction('\tfoo\r\n')",
+            ] {
+                assert_eq!(
+                    step_of(&parse(source, version, &context)?).node_test,
+                    NodeTest::Kind(KindTest::ProcessingInstruction(Some("foo".to_owned()))),
+                    "{version:?} {source:?}"
+                );
+            }
+            for source in [
+                "processing-instruction('se:choice')",
+                "processing-instruction('foo bar')",
+                "processing-instruction('1abc')",
+                "processing-instruction('')",
+                // Only XML whitespace is stripped: a no-break or ideographic space stays.
+                "processing-instruction('\u{A0}foo')",
+                "processing-instruction('foo\u{3000}')",
+            ] {
+                let code = parse(source, version, &context)
+                    .err()
+                    .and_then(|error| error.code());
+                assert_eq!(code, Some(XPathErrorCode::Xpty0004), "{version:?} {source}");
+            }
+        }
+        Ok(())
     }
 
     /// XPath 3.1 §3.3.2.1: an `AbbrevForwardStep` whose `NodeTest` is an `AttributeTest` or a

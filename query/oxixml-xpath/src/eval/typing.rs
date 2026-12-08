@@ -261,7 +261,7 @@ pub(crate) fn convert(
 }
 
 /// *Function coercion*, [XPath 3.1
-/// §3.1.5.3](https://www.w3.org/TR/xpath-31/#dt-function-coercion): a function item supplied
+/// §3.1.5.3](https://www.w3.org/TR/xpath-31/#id-function-coercion): a function item supplied
 /// where a `function(…) as …` type is expected, and whose declared signature is not a subtype of
 /// it, is **not** rejected — it is wrapped in a new function item that has the expected
 /// signature and delegates, so the argument and result types are checked when it is *called*.

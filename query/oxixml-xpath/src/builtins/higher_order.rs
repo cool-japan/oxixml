@@ -341,7 +341,7 @@ fn compare_keys(
 ///
 /// `fn:filter` and `array:filter` declare `$f` as `function(item()) as xs:boolean`, so the
 /// function supplied to them is *coerced* to that type
-/// ([XPath 3.1 §3.1.5.2](https://www.w3.org/TR/xpath-31/#id-function-coercion)) and the
+/// ([XPath 3.1 §3.1.5.3](https://www.w3.org/TR/xpath-31/#id-function-coercion)) and the
 /// conversion rules apply to what it returns: the value is atomized, and an `xs:untypedAtomic` —
 /// which is what atomizing an untyped element node yields — is cast to `xs:boolean`. That is
 /// what makes `filter((1 to 20), function($i){<a>{1 - ($i mod 2)}</a>})` select the even

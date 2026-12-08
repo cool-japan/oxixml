@@ -12,6 +12,8 @@
 //! "the effect must be as if each rule was applied to all elements in the schema
 //! before the next rule is applied".
 
+use std::rc::Rc;
+
 use crate::datatype::Libraries;
 use crate::error::{SchemaError, grammar, resource, simplify};
 use crate::resolver::SchemaResolver;
@@ -94,7 +96,7 @@ impl Loader<'_> {
                 *root = self.external_ref(root)?;
                 Ok(())
             }
-            "include" => Err(grammar("an include element is not a pattern").at(root.position)),
+            "include" => Err(grammar("an include element is not a pattern").at_element(root)),
             _ => self.resolve_children(root),
         }
     }
@@ -126,27 +128,27 @@ impl Loader<'_> {
                 "the `{}` element requires an href attribute",
                 element.name
             ))
-            .at(element.position)
+            .at_element(element)
         })?;
         let escaped = xlink_escape(raw);
         match element.context.base.as_deref() {
             Some(base) => {
                 let base = oxixml_iri::Iri::parse(base).map_err(|error| {
                     resource("4.5", format!("the base URI is not a valid URI: {error}"))
-                        .at(element.position)
+                        .at_element(element)
                 })?;
                 let reference = oxixml_iri::IriRef::parse(escaped.as_str()).map_err(|error| {
                     resource(
                         "4.5",
                         format!("`{escaped}` is not a URI reference: {error}"),
                     )
-                    .at(element.position)
+                    .at_element(element)
                 })?;
                 base.resolve(&reference)
                     .map(oxixml_iri::Iri::into_inner)
                     .map_err(|error| {
                         resource("4.5", format!("cannot resolve `{escaped}`: {error}"))
-                            .at(element.position)
+                            .at_element(element)
                     })
             }
             None => {
@@ -159,34 +161,39 @@ impl Loader<'_> {
                             "`{escaped}` is a relative URI reference but the schema has no base URI"
                         ),
                     )
-                    .at(element.position))
+                    .at_element(element))
                 }
             }
         }
     }
 
-    /// Loads the document identified by `uri` and applies rules 4.1 to 4.7 to it.
-    fn load(
-        &mut self,
-        uri: &str,
-        position: crate::error::Position,
-    ) -> Result<Element, SchemaError> {
+    /// Loads the document identified by `uri`, which the `include` or
+    /// `externalRef` element `reference` names, and applies rules 4.1 to 4.7 to
+    /// it.
+    fn load(&mut self, uri: &str, reference: &Element) -> Result<Element, SchemaError> {
         if self.stack.iter().any(|seen| seen == uri) {
             return Err(
-                resource("4.6", format!("the schema references `{uri}` recursively")).at(position),
+                resource("4.6", format!("the schema references `{uri}` recursively"))
+                    .at_element(reference),
             );
         }
         if self.stack.len() > 64 {
-            return Err(resource("4.6", "external schema references nest too deeply").at(position));
+            return Err(
+                resource("4.6", "external schema references nest too deeply").at_element(reference),
+            );
         }
         let text = self.resolver.resolve(uri).map_err(|error| {
-            resource("4.5", format!("cannot retrieve `{uri}`: {error}")).at(position)
+            resource("4.5", format!("cannot retrieve `{uri}`: {error}")).at_element(reference)
         })?;
-        let mut element = if uri.ends_with(".rnc") {
-            crate::compact::parse(&text, Some(uri))?
+        let parsed = if uri.ends_with(".rnc") {
+            crate::compact::parse(&text, Some(uri))
         } else {
-            crate::xml_syntax::parse_str(&text, Some(uri))?
+            crate::xml_syntax::parse_str(&text, Some(uri))
         };
+        // A problem the parser finds is in the resource; so is one found later
+        // at any of its elements, which remember where they were read from.
+        let mut element = parsed.map_err(|error| error.in_resource(uri))?;
+        element.mark_resource(&Rc::from(uri));
         rule_datatype_library(&mut element, "");
         rule_value_type(&mut element);
         self.stack.push(uri.to_owned());
@@ -205,11 +212,11 @@ impl Loader<'_> {
                     "the externalRef element must not have a `{}` attribute",
                     attribute.local
                 ))
-                .at(element.position));
+                .at_element(element));
             }
         }
         let uri = self.href(element)?;
-        let mut referenced = self.load(&uri, element.position)?;
+        let mut referenced = self.load(&uri, element)?;
         crate::grammar_check::check_pattern(&referenced)?;
         if let Some(ns) = element.attribute("ns")
             && referenced.attribute("ns").is_none()
@@ -222,7 +229,7 @@ impl Loader<'_> {
     /// Rule 4.7.
     fn include(&mut self, element: &mut Element) -> Result<Element, SchemaError> {
         let uri = self.href(element)?;
-        let mut grammar_element = self.load(&uri, element.position)?;
+        let mut grammar_element = self.load(&uri, element)?;
         crate::grammar_check::check_grammar(&grammar_element)?;
         self.resolve_children(element)?;
 
@@ -232,7 +239,7 @@ impl Loader<'_> {
                     "4.7",
                     format!("the included grammar `{uri}` has no start component to override"),
                 )
-                .at(element.position));
+                .at_element(element));
             }
             remove_components(&mut grammar_element, |component| component.name == "start");
         }
@@ -250,7 +257,7 @@ impl Loader<'_> {
                         "the included grammar `{uri}` has no define component named `{name}` to override"
                     ),
                 )
-                .at(element.position));
+                .at_element(element));
             }
             remove_components(&mut grammar_element, |component| {
                 component.name == "define" && component.attribute("name") == Some(name.as_str())
@@ -350,7 +357,7 @@ fn rule_qnames(element: &mut Element) -> Result<(), SchemaError> {
                     "4.10",
                     format!("the namespace prefix `{prefix}` is not declared"),
                 )
-                .at(element.position));
+                .at_element(element));
             };
             let namespace = namespace.to_owned();
             element.set_attribute("ns", namespace);
@@ -521,7 +528,7 @@ fn rule_constraints(
                     "4.16",
                     "an except element inside anyName must not contain anyName",
                 )
-                .at(element.position));
+                .at_element(element));
             }
         }
         "nsName" => {
@@ -532,7 +539,7 @@ fn rule_constraints(
                     "4.16",
                     "an except element inside nsName must not contain nsName or anyName",
                 )
-                .at(element.position));
+                .at_element(element));
             }
         }
         _ => {}
@@ -545,14 +552,14 @@ fn rule_constraints(
                 "4.16",
                 format!("an attribute name class must not use the namespace `{INFOSET_XMLNS_NS}`"),
             )
-            .at(element.position));
+            .at_element(element));
         }
         if element.name == "name" && ns.is_empty() && element.text() == "xmlns" {
             return Err(simplify(
                 "4.16",
                 "an attribute must not be named `xmlns` in no namespace",
             )
-            .at(element.position));
+            .at_element(element));
         }
     }
 
@@ -664,7 +671,7 @@ fn combine_group(
                         "4.17",
                         format!("{label} is combined both with `{existing}` and with `{value}`"),
                     )
-                    .at(child.position));
+                    .at_element(child));
                 }
             },
         }
@@ -674,14 +681,14 @@ fn combine_group(
             "4.17",
             format!("{label} is defined more than once without a combine attribute"),
         )
-        .at(grammar_element.position));
+        .at_element(grammar_element));
     }
     let Some(method) = method else {
         return Err(simplify(
             "4.17",
             format!("{label} is defined more than once without a combine attribute"),
         )
-        .at(grammar_element.position));
+        .at_element(grammar_element));
     };
 
     // Collect the bodies in document order, then fold them with the method.

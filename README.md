@@ -14,20 +14,22 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.1.2** (0.1.1 released 2026-08-06) — every
+> **Status:** **0.1.3** (2026-12-08; 0.1.2 released 2026-08-10) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
-> separate effort. 396,895 lines of Rust across 1,114 files in 46 crates; 9,775 tests and 900
-> doc-tests passing with `--all-features` (7,121 and 818 with default features), 0 failures.
-> 0.1.2 breaks compatibility with 0.1.1 deliberately (`oxrdf`/`oxttl` API parity in
-> `oxixml-model`) — see [`CHANGELOG.md`](CHANGELOG.md). See [`TODO.md`](TODO.md) for
+> separate effort. 436,333 lines of Rust across 1,201 files in 46 crates; 10,465 tests and 916
+> doc-tests passing with `--all-features` (7,751 and 835 with default features), 0 failures.
+> 0.1.3 breaks compatibility with 0.1.2 deliberately: some calls now give the answer their
+> specification requires, some inputs, stylesheets and schemas that were accepted are now
+> rejected, and a few public APIs changed — see [`CHANGELOG.md`](CHANGELOG.md) (0.1.2's own
+> break, `oxrdf`/`oxttl` API parity in `oxixml-model`, is listed there too). See [`TODO.md`](TODO.md) for
 > phase-by-phase detail and the published gap list.
 
 ## Installation
 
 ```toml
 [dependencies]
-oxixml = "0.1.2"
+oxixml = "0.1.3"
 ```
 
 Every crate in the table below is also published independently; `oxixml` is a facade that
@@ -54,11 +56,11 @@ parsing, the data model, and validation primitives.
 
 ## Conformance
 
-Every engine is gated on its W3C test suite. The five largest, measured on the 0.1.1 tree from one
-binary built once and driven repeatedly:
+Every engine is gated on its W3C test suite. The five largest, measured from one binary built
+once and driven repeatedly — XSLT 3.0 on the 0.1.3 tree, the other four on the 0.1.1 tree:
 
 ```text
-XSLT 3.0    xslt30-test        7340 / 7420 adjudicated passed,  80 failed,  7181 skipped
+XSLT 3.0    xslt30-test        7349 / 7428 adjudicated passed,  79 failed,  7173 skipped
                                98.9% of adjudicated cases, over the whole 14601-case catalogue
 XPath 3.1   QT3/FOTS          21731 / 21731 passed,   0 failed, 10090 skipped   100.0%
 XQuery 3.1  QT3/FOTS          29744 / 29744 passed,   0 failed,  2077 skipped   100.0%
@@ -76,8 +78,8 @@ specification citation; `dependency`, a capability this processor declares it do
 `unicode-version`, an expectation pinned to a Unicode version this workspace has moved past;
 `performance`, a case that does not finish inside the per-case budget — **currently empty**; and
 `engine-gap`, a genuine gap here, each with the mechanism that closes it, tracked as roadmap work
-in [`TODO.md`](TODO.md). Of the 147 entries across the XSLT 3.0 and XML Schema suites, 111 are the
-suite's own defect or a declared dependency and **36 are this workspace's backlog**. The QT3
+in [`TODO.md`](TODO.md). Of the 146 entries across the XSLT 3.0 and XML Schema suites, 111 are the
+suite's own defect or a declared dependency and **35 are this workspace's backlog**. The QT3
 drivers hold no entries: they are gated on zero *wrong answers* rather than zero failures, because
 a per-case timeout measures the machine while a wrong answer measures the processor.
 

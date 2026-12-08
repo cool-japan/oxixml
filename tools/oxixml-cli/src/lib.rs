@@ -36,6 +36,18 @@
 //!   `--base <IRI>` (the base IRI for relative references), `--quiet`/`--verbose`, and
 //!   `--help`/`-h`.
 //!
+//! # Cargo features
+//!
+//! * `rdf-12` (off by default): RDF 1.2 triple terms and directional language-tagged strings in
+//!   `convert`, `canon` and `hdt`. It turns on the `rdf-12` features of [`oxixml_model`],
+//!   [`oxixml_io`] (and through it the Turtle family and JSON-LD), [`oxixml_canon`] and
+//!   [`oxixml_sparql_results`], so `convert` reads and writes both terms (RDF/XML and TriX have
+//!   no syntax for either, nor JSON-LD for a triple term, so converting one to them fails with
+//!   `cannot convert to <format>`), `canon` canonicalizes datasets holding them, `hdt build` and
+//!   `hdt dump` store and print them, and `convert --results` reads and writes `its:dir` and
+//!   triple terms. It does not change `sparql --parse`, which reads SPARQL 1.1. Without the
+//!   feature, the Turtle-family and SPARQL results parsers reject both terms as syntax errors.
+//!
 //! # Structure
 //!
 //! This crate has no logic of its own to speak of: [`run`] (and the numeric-status core it

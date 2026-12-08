@@ -46,7 +46,39 @@ pub(crate) fn canonicalize(
     quads: Vec<Quad>,
     options: CanonicalizationOptions,
 ) -> Result<CanonicalizationResult> {
+    #[cfg(not(feature = "rdf-12"))]
+    reject_triple_terms(&quads)?;
     Normalizer::new(quads, options).run()
+}
+
+/// Refuses a dataset holding an RDF 1.2 triple term with a blank node inside when this crate's
+/// `rdf-12` feature is off.
+///
+/// `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature, which
+/// any other crate of the build may switch on through Cargo feature unification. Without its own
+/// `rdf-12` feature this crate cannot take such a term apart, so the blank nodes it holds would be
+/// neither hashed nor relabeled; see [`CanonicalizationError::UnsupportedTripleTerm`]. Whether it
+/// holds any is answered by the term structure itself, through
+/// [`TermRef::holds_blank_node`](oxixml_model::TermRef::holds_blank_node), at any depth. A triple
+/// term without blank nodes needs neither: it is hashed and written as its N-Quads text, which is
+/// already canonical, so it is canonicalized as before.
+#[cfg(not(feature = "rdf-12"))]
+fn reject_triple_terms(quads: &[Quad]) -> Result<()> {
+    for quad in quads {
+        match &quad.object {
+            Term::NamedNode(_) | Term::BlankNode(_) | Term::Literal(_) => {}
+            #[allow(
+                unreachable_patterns,
+                reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+            )]
+            triple_term => {
+                if triple_term.as_ref().holds_blank_node() {
+                    return Err(CanonicalizationError::UnsupportedTripleTerm);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// The [canonicalization state](https://www.w3.org/TR/rdf-canon/#canonicalization-state) plus the
@@ -477,6 +509,7 @@ impl Normalizer {
             Term::NamedNode(_) | Term::Literal(_) => {}
             // Keeps the match exhaustive when `oxixml-model/rdf-12` is switched on elsewhere in
             // the build (Cargo feature unification) while this crate's `rdf-12` feature is off.
+            // `reject_triple_terms` has refused any such dataset before canonicalization starts.
             #[allow(
                 unreachable_patterns,
                 reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"

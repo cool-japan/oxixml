@@ -27,6 +27,7 @@
 //! [qualified names]: https://www.w3.org/TR/xml-names11/#dt-qualname
 //! [expanded names]: https://www.w3.org/TR/xml-names11/#dt-expname
 
+use std::borrow::Cow;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
@@ -38,7 +39,8 @@ use crate::name::{
     LocalName, Namespace, NamespaceBindingsIter, NamespaceError, NamespaceResolver, QName,
     ResolveResult,
 };
-use crate::reader::{Config, Reader, Span, XmlSource};
+use crate::reader::{Config, Reader, Span};
+use crate::utils::SeenNames;
 
 /// A low level encoding-agnostic XML event reader that performs namespace resolution.
 ///
@@ -96,16 +98,30 @@ pub struct NsReader<R> {
     ns_resolver: NamespaceResolver,
     /// We cannot pop data from the namespace stack until the returned `Empty` or
     /// `End` event has been processed by the user, so we only mark that we should
-    /// do that in the next [`Self::read_event_impl()`] call.
+    /// do that at the start of the next read (see [`Self::pop()`]).
     pending_pop: bool,
 }
 
 /// Builder methods
 impl<R> NsReader<R> {
-    /// Creates a `NsReader` that reads from a given reader.
+    /// Creates a `NsReader` that reads from a given reader, which holds the
+    /// document as written; for a source that has already been transcoded to
+    /// UTF-8, use [`from_utf8_reader`](Self::from_utf8_reader). See
+    /// [`Reader::from_reader`], which this wraps.
     #[inline]
     pub fn from_reader(reader: R) -> Self {
         Self::new(Reader::from_reader(reader))
+    }
+
+    /// Creates a `NsReader` that reads UTF-8 from a given reader, whatever
+    /// encoding the document declares: the constructor for a source that has
+    /// already been transcoded, such as the output of the `encoding` feature's
+    /// `DecodingReader`.
+    ///
+    /// See [`Reader::from_utf8_reader`], which this wraps.
+    #[inline]
+    pub fn from_utf8_reader(reader: R) -> Self {
+        Self::new(Reader::from_utf8_reader(reader))
     }
 
     /// Returns reference to the parser configuration.
@@ -131,15 +147,6 @@ impl<R> NsReader<R> {
             ns_resolver: NamespaceResolver::default(),
             pending_pop: false,
         }
-    }
-
-    fn read_event_impl<'i, B>(&mut self, buf: B) -> Result<Event<'i>>
-    where
-        R: XmlSource<'i, B>,
-    {
-        self.pop();
-        let event = self.reader.read_event_impl(buf);
-        self.process_event(event)
     }
 
     /// Pops the namespace scope of a previously-returned `Empty` or `End` event,
@@ -171,14 +178,14 @@ impl<R> NsReader<R> {
                 self.check_element_depth()?;
                 self.ns_resolver.push(&e)?;
                 self.check_namespace_constraints(&e)?;
-                // Notify the next `read_event_impl()` call that it needs to pop
-                // this namespace scope.
+                // Notify the next read that it needs to pop this namespace
+                // scope.
                 self.pending_pop = true;
                 Ok(Event::Empty(e))
             }
             Ok(Event::End(e)) => {
-                // Notify the next `read_event_impl()` call that it needs to pop
-                // this namespace scope.
+                // Notify the next read that it needs to pop this namespace
+                // scope.
                 self.pending_pop = true;
                 Ok(Event::End(e))
             }
@@ -205,13 +212,31 @@ impl<R> NsReader<R> {
     /// Normalizes a namespace name so that two spellings differing only by
     /// character references or by references to entities declared in the internal
     /// subset compare equal, as section 2.3 of Namespaces in XML requires.
-    fn normalize_namespace(&self, uri: &[u8]) -> Vec<u8> {
-        let Ok(text) = std::str::from_utf8(uri) else {
-            return uri.to_vec();
+    ///
+    /// The name is decoded by [`NamespaceResolver::decode_namespace`] — with the
+    /// reader's decoder, unless the document's encoding cannot spell the name
+    /// and it is bound as UTF-8 — and returned as UTF-8, so that the names of a
+    /// document in any encoding compare as the text of its UTF-8 form. Borrows
+    /// the name when it is UTF-8 and there is nothing to replace in it, which
+    /// is nearly always.
+    fn normalize_namespace<'u>(&self, namespace: Namespace<'u>) -> Cow<'u, [u8]> {
+        let uri = namespace.into_inner();
+        let Ok(text) = self
+            .ns_resolver
+            .decode_namespace(namespace, self.reader.decoder())
+        else {
+            return Cow::Borrowed(uri);
         };
-        match crate::escape::unescape_with(text, |name| self.reader.declared_entity(name)) {
-            Ok(unescaped) => unescaped.into_owned().into_bytes(),
-            Err(_) => uri.to_vec(),
+        let unescaped =
+            match crate::escape::unescape_with(&text, |name| self.reader.declared_entity(name)) {
+                Ok(Cow::Owned(unescaped)) => Some(unescaped),
+                Ok(Cow::Borrowed(_)) | Err(_) => None,
+            };
+        match (unescaped, text) {
+            (Some(unescaped), _) => Cow::Owned(unescaped.into_bytes()),
+            // The bytes are already the UTF-8 text.
+            (None, Cow::Borrowed(_)) => Cow::Borrowed(uri),
+            (None, Cow::Owned(decoded)) => Cow::Owned(decoded.into_bytes()),
         }
     }
 
@@ -223,6 +248,10 @@ impl<R> NsReader<R> {
     /// [`Config::check_well_formedness`](crate::reader::Config::check_well_formedness)
     /// is enabled; the default path stays `quick-xml`-compatible.
     ///
+    /// Of two attributes with the same expanded name, the later one is
+    /// reported. The check costs about the same for each attribute however
+    /// many the tag has.
+    ///
     /// [Namespace Constraint: Prefix Declared]: https://www.w3.org/TR/xml-names/#nsc-NSDeclared
     fn check_namespace_constraints(&self, start: &BytesStart<'_>) -> Result<()> {
         if !self.reader.config().check_well_formedness {
@@ -231,7 +260,7 @@ impl<R> NsReader<R> {
         if let ResolveResult::Unknown(prefix) = self.ns_resolver.resolve_element(start.name()).0 {
             return Err(NamespaceError::UnknownPrefix(prefix).into());
         }
-        let mut seen: Vec<(Option<Vec<u8>>, Vec<u8>)> = Vec::new();
+        let mut seen = SeenNames::new();
         for attribute in start.attributes() {
             let attribute = attribute?;
             let key = attribute.key;
@@ -243,15 +272,16 @@ impl<R> NsReader<R> {
                 ResolveResult::Unknown(prefix) => {
                     return Err(NamespaceError::UnknownPrefix(prefix).into());
                 }
-                ResolveResult::Bound(Namespace(uri)) => Some(self.normalize_namespace(uri)),
+                ResolveResult::Bound(namespace) => Some(self.normalize_namespace(namespace)),
                 ResolveResult::Unbound => None,
             };
-            let expanded = (namespace, local.as_ref().to_vec());
-            if seen.contains(&expanded) {
-                let name = String::from_utf8_lossy(key.as_ref()).into_owned();
+            if !seen.insert((namespace, local.into_inner())) {
+                let name = match self.reader.decoder().decode(key.as_ref()) {
+                    Ok(name) => name.into_owned(),
+                    Err(_) => String::from_utf8_lossy(key.as_ref()).into_owned(),
+                };
                 return Err(WellFormedError::DuplicateAttribute(name).into());
             }
-            seen.push(expanded);
         }
         Ok(())
     }
@@ -261,7 +291,8 @@ impl<R> NsReader<R> {
 impl<R> NsReader<R> {
     /// Consumes `NsReader` returning the underlying reader.
     ///
-    /// See [`Reader::into_inner`] for examples.
+    /// See [`Reader::into_inner`] for the bytes taken from it to recognize an
+    /// encoding signature that the reader returned may not have yet.
     #[inline]
     pub fn into_inner(self) -> R {
         self.reader.into_inner()
@@ -274,6 +305,8 @@ impl<R> NsReader<R> {
     }
 
     /// Gets a mutable reference to the underlying reader.
+    ///
+    /// See [`Reader::get_mut`] for why reading from it directly is best avoided.
     #[inline]
     pub fn get_mut(&mut self) -> &mut R {
         self.reader.get_mut()
@@ -311,6 +344,9 @@ impl<R> NsReader<R> {
     ///
     /// See also [`resolve_element`](Self::resolve_element) and
     /// [`resolve_attribute`](Self::resolve_attribute), which pick the flag for you.
+    /// The namespace name is decoded by the
+    /// [`resolver`](Self::resolver)'s
+    /// [`decode_namespace`](NamespaceResolver::decode_namespace).
     ///
     /// # Example
     ///
@@ -447,7 +483,9 @@ impl<R: BufRead> NsReader<R> {
     /// ```
     #[inline]
     pub fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>> {
-        self.read_event_impl(buf)
+        self.pop();
+        let event = self.reader.read_event_into(buf);
+        self.process_event(event)
     }
 
     /// Reads the next event into the given buffer and resolves its namespace (if
@@ -501,7 +539,7 @@ impl<R: BufRead> NsReader<R> {
         &mut self,
         buf: &'b mut Vec<u8>,
     ) -> Result<(ResolveResult<'_>, Event<'b>)> {
-        let event = self.read_event_impl(buf)?;
+        let event = self.read_event_into(buf)?;
         Ok(self.ns_resolver.resolve_event(event))
     }
 
@@ -612,7 +650,9 @@ impl<'i> NsReader<&'i [u8]> {
     /// ```
     #[inline]
     pub fn read_event(&mut self) -> Result<Event<'i>> {
-        self.read_event_impl(())
+        self.pop();
+        let event = self.reader.read_event();
+        self.process_event(event)
     }
 
     /// Reads the next event, borrowing its content from the input buffer, and
@@ -661,7 +701,7 @@ impl<'i> NsReader<&'i [u8]> {
     /// ```
     #[inline]
     pub fn read_resolved_event(&mut self) -> Result<(ResolveResult<'_>, Event<'i>)> {
-        let event = self.read_event_impl(())?;
+        let event = self.read_event()?;
         Ok(self.ns_resolver.resolve_event(event))
     }
 

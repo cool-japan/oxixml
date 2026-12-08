@@ -7,8 +7,11 @@ use oxixml_model::{IriParseError, LanguageTagParseError};
 
 /// An error in the syntax (or semantics) of a parsed TriX document.
 ///
-/// It carries a byte offset into the input, pointing at the XML markup that triggered the
-/// error, together with a human-readable message.
+/// It carries the byte offset at which the error was detected, together with a human-readable
+/// message: for XML that is not well-formed, the position the XML reader gives for the error,
+/// usually where the offending markup begins; for any other error, just past the markup whose
+/// reading revealed it, such as the end tag of a term whose content is not valid. Either way the
+/// offset is counted as the XML reader counts it, which leaves a leading byte order mark out.
 #[derive(Debug)]
 pub struct TriXSyntaxError {
     position: u64,
@@ -69,7 +72,9 @@ impl TriXSyntaxError {
         }
     }
 
-    /// The byte offset into the input at which the error was detected.
+    /// The byte offset into the input at which the error was detected, as the XML reader counts
+    /// it: a leading byte order mark is not counted, so in an input that begins with one the
+    /// offset falls short of the markup it points at by the length of the mark.
     #[inline]
     #[must_use]
     pub fn position(&self) -> u64 {

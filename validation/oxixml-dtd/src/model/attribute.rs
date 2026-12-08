@@ -78,14 +78,15 @@ impl AttributeType {
     /// VC: No Duplicate Tokens (XML 1.0 §3.3.1).
     #[must_use]
     pub fn first_duplicate_token(&self) -> Option<&str> {
-        let tokens = self.tokens()?;
+        // Read only through a counting view, so that every token examined is a probe.
+        let tokens = super::ProbedSlice::new(self.tokens()?);
         // A `HashSet` built in one pass keeps this linear in the token count; the nested scan
         // it replaces was quadratic, which mattered once enumeration/notation lists ran into
         // the thousands of tokens.
         let mut seen: HashSet<&str> = HashSet::with_capacity(tokens.len());
         tokens
             .iter()
-            .find(|token| !seen.insert(token.as_str()))
+            .find(|token| !super::first_occurrence(&mut seen, token.as_str()))
             .map(String::as_str)
     }
 }
@@ -261,7 +262,7 @@ impl fmt::Display for AttributeDecl {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AttributeList {
     element: String,
-    attributes: Vec<AttributeDecl>,
+    attributes: super::ProbedList<AttributeDecl>,
     /// The name of every attribute already declared for this element, kept in step with
     /// `attributes` by [`insert`](Self::insert) — the list's only mutator — so that a
     /// duplicate name is rejected in O(1) instead of scanning every prior declaration. An
@@ -276,7 +277,7 @@ impl AttributeList {
     pub fn new(element: impl Into<String>) -> Self {
         Self {
             element: element.into(),
-            attributes: Vec::new(),
+            attributes: super::ProbedList::default(),
             names: HashSet::new(),
         }
     }
@@ -292,7 +293,7 @@ impl AttributeList {
     ///
     /// Returns `true` when the declaration was kept.
     pub fn insert(&mut self, declaration: AttributeDecl) -> bool {
-        if !self.names.insert(declaration.name().to_owned()) {
+        if !super::first_occurrence(&mut self.names, declaration.name().to_owned()) {
             return false;
         }
         self.attributes.push(declaration);
@@ -317,12 +318,12 @@ impl AttributeList {
     /// Every definition, in declaration order.
     #[must_use]
     pub fn all(&self) -> &[AttributeDecl] {
-        &self.attributes
+        self.attributes.as_slice()
     }
 
     /// Iterates over the definitions.
     pub fn iter(&self) -> core::slice::Iter<'_, AttributeDecl> {
-        self.attributes.iter()
+        self.attributes.as_slice().iter()
     }
 
     /// The number of defined attributes.
@@ -358,14 +359,14 @@ impl<'a> IntoIterator for &'a AttributeList {
     type IntoIter = core::slice::Iter<'a, AttributeDecl>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.attributes.iter()
+        self.attributes.as_slice().iter()
     }
 }
 
 impl fmt::Display for AttributeList {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "<!ATTLIST {}", self.element)?;
-        for declaration in &self.attributes {
+        for declaration in self.attributes.iter() {
             write!(f, " {declaration}")?;
         }
         f.write_str(">")
@@ -379,41 +380,53 @@ mod tests {
     #[test]
     fn a_huge_enumeration_with_no_duplicate_checks_quickly_not_quadratically() {
         // The nested linear scan `first_duplicate_token` used to do was quadratic in the
-        // token count; a `HashSet` built in one pass keeps it linear. 200 000 tokens (an
-        // enumeration attribute type no real DTD comes close to) would take on the order of
-        // half a minute the old way and a small fraction of a second this way, so a generous
-        // bound cleanly tells the two apart without being sensitive to machine speed.
-        let tokens: Vec<String> = (0..200_000).map(|i| format!("v{i}")).collect();
+        // token count; a `HashSet` built in one pass keeps it linear. The tokens are read only
+        // through a counting view and every probe of the set is counted: exactly two probes per
+        // token, where any scan of earlier tokens per token would count one per pair.
+        let tokens: Vec<String> = (0..5_000).map(|i| format!("v{i}")).collect();
         let att_type = AttributeType::Enumeration(tokens);
-        let started = std::time::Instant::now();
+        super::super::probes::take();
         let duplicate = att_type.first_duplicate_token();
-        let elapsed = started.elapsed();
         assert_eq!(duplicate, None);
-        assert!(
-            elapsed < std::time::Duration::from_secs(15),
-            "first_duplicate_token took {elapsed:?} for 200 000 distinct tokens"
-        );
+        assert_eq!(super::super::probes::take(), 10_000);
     }
 
     #[test]
     fn many_attribute_declarations_on_one_element_are_inserted_quickly_not_quadratically() {
         // `AttributeList::insert`'s duplicate check had the same quadratic shape as
-        // `first_duplicate_token`, scanning every already-inserted attribute on each call.
+        // `first_duplicate_token`, scanning every already-inserted attribute on each call. The
+        // list's declarations are read only through counted access, so each insertion must
+        // cost exactly one probe — the set's — however many attributes came before; a scan
+        // of the earlier ones fails this at the second insertion.
         let mut list = AttributeList::new("a");
-        let started = std::time::Instant::now();
-        for i in 0..200_000 {
+        super::super::probes::take();
+        for i in 0..20_000 {
             list.insert(AttributeDecl::new(
                 format!("a{i}"),
                 AttributeType::Cdata,
                 DefaultDecl::Implied,
                 false,
             ));
+            assert_eq!(super::super::probes::take(), 1, "insertion {i}");
         }
-        let elapsed = started.elapsed();
-        assert_eq!(list.len(), 200_000);
-        assert!(
-            elapsed < std::time::Duration::from_secs(15),
-            "inserting 200 000 distinct attributes took {elapsed:?}"
+        assert_eq!(list.len(), 20_000);
+    }
+
+    #[test]
+    fn debug_output_shows_the_plain_list() {
+        let mut list = AttributeList::new("a");
+        list.insert(AttributeDecl::new(
+            "x",
+            AttributeType::Cdata,
+            DefaultDecl::Implied,
+            false,
+        ));
+        let declaration = format!("{:?}", list.all()[0]);
+        assert_eq!(
+            format!("{list:?}"),
+            format!(
+                "AttributeList {{ element: \"a\", attributes: [{declaration}], names: {{\"x\"}} }}"
+            )
         );
     }
 

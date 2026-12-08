@@ -10,15 +10,16 @@ Turtle, TriG, N3 (via `oxixml-turtle`), RDF/XML (via `oxixml-rdfxml`), JSON-LD (
 `RdfParser::from_format`/`RdfSerializer::from_format` build iterator-based parsers and writers over
 `Quad`s; `RdfFormat::from_extension`/`from_media_type` recognize file extensions and IANA media
 types the same way `oxrdfio` does. The off-by-default `rdf-12` feature forwards RDF 1.2 (RDF-star)
-support to the Turtle-family backends; RDF/XML, TriX and JSON-LD report an error for a triple term
-since those syntaxes cannot express one.
+support to the Turtle-family backends and lets the JSON-LD serializer write directional
+language-tagged strings with `@direction`; RDF/XML and TriX report an error for a triple term or a
+directional string, and JSON-LD for a triple term, since those syntaxes cannot express them.
 
 ## Install
 
 ```sh
-cargo add oxixml-io@0.1.2
+cargo add oxixml-io@0.1.3
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-io@0.1.2 --features rdf-12
+cargo add oxixml-io@0.1.3 --features rdf-12
 ```
 
 ## Example

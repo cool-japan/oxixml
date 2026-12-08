@@ -27,6 +27,7 @@
 
 use crate::context::StaticContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
+use crate::lexer::is_ncname;
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{
     AtomicType, AtomicValue, ExpandedName, Item, NodeKind, NodeRef, XSD_NAMESPACE, XdmArray,
@@ -89,7 +90,8 @@ pub enum KindTest {
     /// `node()`
     AnyKind,
     /// `document-node()`, optionally constrained by the test its single element child must
-    /// satisfy.
+    /// satisfy — a document node with such a constraint has no children but that element and
+    /// any comments and processing instructions.
     Document(Option<Box<KindTest>>),
     /// `element()`, `element(N)`, `element(N, T)` and `element(N, T?)`.
     Element {
@@ -112,6 +114,11 @@ pub enum KindTest {
     /// `schema-attribute(N)`.
     SchemaAttribute(ExpandedName),
     /// `processing-instruction()` and `processing-instruction(target)`.
+    ///
+    /// The target is compared with the instruction's name exactly. For a string literal, XPath
+    /// 2.0 and later store the `fn:normalize-space`d `NCName` the parser has checked, while XPath
+    /// 1.0 stores any literal as written — so the text may not be an `NCName`, and the test then
+    /// selects only an instruction whose target is exactly that text.
     ProcessingInstruction(Option<String>),
     /// `comment()`
     Comment,
@@ -162,14 +169,25 @@ impl KindTest {
                 let Some(inner) = inner else {
                     return true;
                 };
-                let mut elements = node
-                    .children()
-                    .into_iter()
-                    .filter(|child| child.node_kind() == NodeKind::Element);
-                match (elements.next(), elements.next()) {
-                    (Some(only), None) => inner.matches(&only),
-                    _ => false,
+                // [XPath 3.1 §2.5.5.2](https://www.w3.org/TR/xpath-31/#id-matching-item):
+                // "document-node(E) matches any document node that contains exactly one element
+                // node, optionally accompanied by one or more comment and processing instruction
+                // nodes". A document node built as a temporary tree, or by
+                // `fn:parse-xml-fragment`, may hold text beside its element, and then it matches
+                // no `document-node(E)` at all — white space only included.
+                let mut element = None;
+                for child in node.children() {
+                    match child.node_kind() {
+                        NodeKind::Element => {
+                            if element.replace(child).is_some() {
+                                return false;
+                            }
+                        }
+                        NodeKind::Comment | NodeKind::ProcessingInstruction => {}
+                        _ => return false,
+                    }
                 }
+                element.is_some_and(|only| inner.matches(&only))
             }
             Self::Element {
                 name,
@@ -284,8 +302,14 @@ impl fmt::Display for KindTest {
             Self::Text => f.write_str("text()"),
             Self::NamespaceNode => f.write_str("namespace-node()"),
             Self::ProcessingInstruction(None) => f.write_str("processing-instruction()"),
-            Self::ProcessingInstruction(Some(target)) => {
+            Self::ProcessingInstruction(Some(target)) if is_ncname(target) => {
                 write!(f, "processing-instruction({target})")
+            }
+            // XPath 1.0 takes any `Literal`, and only a literal can spell a target that is not an
+            // `NCName`: write it the way the grammar requires.
+            Self::ProcessingInstruction(Some(target)) => {
+                let quote = if target.contains('"') { '\'' } else { '"' };
+                write!(f, "processing-instruction({quote}{target}{quote})")
             }
             Self::Document(None) => f.write_str("document-node()"),
             Self::Document(Some(inner)) => write!(f, "document-node({inner})"),
@@ -517,7 +541,7 @@ impl ItemType {
 impl KindTest {
     /// Whether every node this test selects is also selected by `required` — the kind-test half
     /// of the `subtype-itemtype` judgement of [XPath 3.1
-    /// §2.5.6.2](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
+    /// §2.5.6.2](https://www.w3.org/TR/xpath-31/#id-itemtype-subtype).
     ///
     /// The specification's list is followed literally, including its two asymmetries. A test that
     /// names no type is *not* a subtype of one that does, however general that type is — so
@@ -796,7 +820,7 @@ impl SequenceType {
     }
 
     /// Whether every value of this type is also a value of `other` — the *subtype* relation of
-    /// [XPath 3.1 §2.5.6.1](https://www.w3.org/TR/xpath-31/#id-sequencetype-subtype).
+    /// [XPath 3.1 §2.5.6.1](https://www.w3.org/TR/xpath-31/#id-seqtype-subtype).
     ///
     /// The answer is conservative: `true` means the containment is certain, and `false` means
     /// only that this implementation cannot establish it. That is exactly what a `function(…)`
@@ -1111,6 +1135,38 @@ mod tests {
         Ok(())
     }
 
+    /// XPath 3.1 §2.5.5.2: `document-node(E)` admits comments and processing instructions beside
+    /// the one element `E` matches, and nothing else — a text node, even one of white space only,
+    /// means no match. `fn:parse-xml-fragment` builds such documents.
+    #[test]
+    fn a_document_test_with_an_element_test_admits_no_text_child() -> XPathResult<()> {
+        let constrained = KindTest::Document(Some(Box::new(KindTest::Element {
+            name: Some(ExpandedName::new(None::<String>, "r")),
+            type_name: None,
+            nillable: false,
+        })));
+        for (fragment, expected) in [
+            ("<r/>", true),
+            ("<!--c--><r/><?p x?>", true),
+            ("<?p x?><!--c--><r>t</r><!--d-->", true),
+            ("t<r/>", false),
+            ("<r/>t", false),
+            (" <r/>", false),
+            ("<r/>\n", false),
+            ("<!--c-->t<r/>", false),
+            ("<r/><r/>", false),
+            ("<e/>", false),
+            ("<!--c-->", false),
+            ("", false),
+            ("t", false),
+        ] {
+            let document = oxixml_fn::xmlio::parse_xml_fragment(fragment, None)?;
+            assert_eq!(constrained.matches(&document), expected, "{fragment:?}");
+            assert!(KindTest::Document(None).matches(&document), "{fragment:?}");
+        }
+        Ok(())
+    }
+
     /// xslt30 `higher-order-functions-034`, whole. A stylesheet function declared
     /// `as element(e)?` is tested against eight result types with `instance of`, and the case
     /// records the answer to each; the parameter types are held fixed so that only the result
@@ -1298,6 +1354,54 @@ mod tests {
             SingleType::new(AtomicType::String, true).to_string(),
             "xs:string?"
         );
+    }
+
+    /// Regression test for cool-japan/oxixml#4: XPath 1.0 lets a processing-instruction test name
+    /// any literal, so a target that is not an `NCName` must still render as syntax that parses
+    /// — the bare form is only valid for an `NCName`.
+    #[test]
+    fn issue_4_a_processing_instruction_target_renders_as_a_bare_name_or_a_literal() {
+        let test = |target: &str| KindTest::ProcessingInstruction(Some(target.to_owned()));
+        assert_eq!(
+            KindTest::ProcessingInstruction(None).to_string(),
+            "processing-instruction()"
+        );
+        assert_eq!(test("foo").to_string(), "processing-instruction(foo)");
+        assert_eq!(
+            test("se:choice").to_string(),
+            "processing-instruction(\"se:choice\")"
+        );
+        assert_eq!(
+            test(" foo ").to_string(),
+            "processing-instruction(\" foo \")"
+        );
+        assert_eq!(test("").to_string(), "processing-instruction(\"\")");
+        assert_eq!(
+            test("a\"b c").to_string(),
+            "processing-instruction('a\"b c')"
+        );
+    }
+
+    /// The target of a processing-instruction test is compared with the node's target exactly,
+    /// whatever the test's string looks like.
+    #[test]
+    fn issue_4_a_processing_instruction_target_is_compared_exactly() -> XPathResult<()> {
+        let tree = oxixml_infoset::Tree::parse_str("<a><?foo bar?></a>")?;
+        let root = tree.document_element().ok_or_else(|| {
+            XPathError::new(XPathErrorCode::Xpty0004, "the document has no element")
+        })?;
+        let children = root.children();
+        let pi = children
+            .first()
+            .ok_or_else(|| XPathError::new(XPathErrorCode::Xpty0004, "the element has no child"))?;
+        assert!(KindTest::ProcessingInstruction(Some("foo".to_owned())).matches(pi));
+        for target in [" foo ", "foo bar", "se:choice", "FOO", ""] {
+            assert!(
+                !KindTest::ProcessingInstruction(Some(target.to_owned())).matches(pi),
+                "{target:?}"
+            );
+        }
+        Ok(())
     }
 
     /// `Q{}*` is the wildcard for names in *no* namespace, and an element test's type argument

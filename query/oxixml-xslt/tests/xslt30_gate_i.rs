@@ -150,7 +150,7 @@ fn three_zero_length_text_results_are_three_items() {
     );
 }
 
-// === Stylesheet whitespace stripping (XSLT 3.0 §4.2, §4.3) ====================================
+// === Stylesheet whitespace stripping (XSLT 3.0 §4.3) ==========================================
 
 /// whitespace-012: a comment is removed from the stylesheet *before* whitespace is stripped, so
 /// the two text nodes it separated are one not-whitespace-only text node by then.

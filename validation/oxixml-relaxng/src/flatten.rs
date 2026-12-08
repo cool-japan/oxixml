@@ -11,7 +11,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::error::{Position, SchemaError, SchemaErrorKind, simplify};
+use crate::error::{SchemaError, SchemaErrorKind, simplify};
 use crate::tree::{Child, Element};
 
 /// A schema in the simple syntax of §5.
@@ -106,7 +106,7 @@ fn rename(
             if !has_start {
                 return Err(
                     simplify("4.18", "a grammar element must have a start child element")
-                        .at(element.position),
+                        .at_element(element),
                 );
             }
             scopes.push(scope);
@@ -120,13 +120,14 @@ fn rename(
             let Some(scope) = scopes.last() else {
                 return Err(
                     simplify("4.18", "a define element must be inside a grammar")
-                        .at(element.position),
+                        .at_element(element),
                 );
             };
             let current = element.attribute("name").unwrap_or_default();
             let Some(renamed) = scope.get(current).cloned() else {
-                return Err(simplify("4.18", format!("unknown definition `{current}`"))
-                    .at(element.position));
+                return Err(
+                    simplify("4.18", format!("unknown definition `{current}`")).at_element(element)
+                );
             };
             element.set_attribute("name", renamed);
             element
@@ -153,7 +154,7 @@ fn rename(
                         element.name
                     ),
                 )
-                .at(element.position));
+                .at_element(element));
             };
             element.name = "ref".to_owned();
             element.set_attribute("name", renamed);
@@ -186,7 +187,7 @@ fn extract(
         return Ok(element);
     }
 
-    let position = element.position;
+    let (position, resource) = (element.position, element.resource.clone());
     let mut start_body = None;
     for child in element.take_child_elements() {
         match child.name.as_str() {
@@ -209,7 +210,8 @@ fn extract(
     }
     let Some(start_body) = start_body else {
         return Err(
-            simplify("4.18", "a grammar element must have a start child element").at(position),
+            simplify("4.18", "a grammar element must have a start child element")
+                .located_at(position, resource.as_deref()),
         );
     };
     extract(start_body, defines)
@@ -334,7 +336,7 @@ fn expand_pattern(
                     "4.19",
                     "expanding a ref element requires expanding itself, which is a loop",
                 )
-                .at(pattern.position));
+                .at_element(pattern));
             }
             visiting.push(name);
             let mut replacement = body.clone();
@@ -475,9 +477,5 @@ pub(crate) fn malformed(element: &Element, expectation: &str) -> SchemaError {
             element.name
         ),
     )
-    .at(if element.position.is_unknown() {
-        Position::UNKNOWN
-    } else {
-        element.position
-    })
+    .at_element(element)
 }

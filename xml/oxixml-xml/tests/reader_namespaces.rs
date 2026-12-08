@@ -814,3 +814,123 @@ fn resolve_event_preserves_the_event() -> TestResult {
     );
     Ok(())
 }
+
+/// The events `NsReader` resolves from `input` read through a `BufReader` of
+/// the given capacity, each with the namespace it resolved and the byte
+/// position after it, up to the end or the error that ends the read.
+fn resolved_with_capacity(input: &[u8], capacity: usize) -> Vec<String> {
+    let mut reader = NsReader::from_reader(std::io::BufReader::with_capacity(capacity, input));
+    let mut buf = Vec::new();
+    let mut steps = Vec::new();
+    loop {
+        let step = match reader.read_resolved_event_into(&mut buf) {
+            Ok((_, Eof)) => return steps,
+            Ok((ns, event)) => format!("{ns:?} {event:?}"),
+            Err(error) => format!("error: {error}"),
+        };
+        let failed = step.starts_with("error: ");
+        steps.push(format!("{step} at {}", reader.buffer_position()));
+        if failed {
+            return steps;
+        }
+        buf.clear();
+    }
+}
+
+/// A byte order mark split across reads is stripped by the namespace-aware
+/// reader as well, and the positions are those of the document after it; the
+/// other encoding signatures read the same whatever the capacity.
+#[test]
+fn short_reads_recognize_the_encoding_signature() {
+    let xml = "<a xmlns='urn:a'>\n<p:b xmlns:p='urn:p' p:c='1'/></a>";
+    let mut utf16le = vec![0xFF, 0xFE];
+    let mut utf16be = vec![0xFE, 0xFF];
+    for unit in xml.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+        utf16be.extend_from_slice(&unit.to_be_bytes());
+    }
+    let with_bom = [&b"\xEF\xBB\xBF"[..], xml.as_bytes()].concat();
+    let without_bom = resolved_with_capacity(xml.as_bytes(), 8 * 1024);
+    assert_eq!(
+        without_bom.first().map(String::as_str),
+        Some(
+            "Bound(Namespace(\"urn:a\")) Start(BytesStart { buf: Borrowed(\"a xmlns='urn:a'\"), name_len: 1 }) at 17"
+        )
+    );
+    for capacity in [1, 2, 3, 4, 8 * 1024] {
+        assert_eq!(
+            resolved_with_capacity(&with_bom, capacity),
+            without_bom,
+            "read {capacity} byte(s) at a time"
+        );
+        assert_eq!(
+            resolved_with_capacity(xml.as_bytes(), capacity),
+            without_bom,
+            "read {capacity} byte(s) at a time"
+        );
+        for utf16 in [&utf16le, &utf16be] {
+            assert_eq!(
+                resolved_with_capacity(utf16, capacity),
+                resolved_with_capacity(utf16, 8 * 1024),
+                "{utf16:?}, read {capacity} byte(s) at a time"
+            );
+        }
+    }
+}
+
+/// Reads `xml` with the namespace-aware reader and the well-formedness check, returning the
+/// first error.
+fn first_error_with_checks(xml: &str) -> Option<Error> {
+    let mut reader = NsReader::from_str(xml);
+    reader.config_mut().check_well_formedness = true;
+    loop {
+        match reader.read_event() {
+            Ok(Eof) => return None,
+            Ok(_) => {}
+            Err(error) => return Some(error),
+        }
+    }
+}
+
+/// Two attributes whose names differ but whose expanded names are the same, `a:x` and `b:x`
+/// with `a` and `b` bound to one namespace name (Namespaces in XML 1.0 §6.3), are reported by
+/// the namespace-aware reader with the well-formedness check, naming the later of the two,
+/// whether the tag has a few attributes or many: with the pair at the start of the tag, at its
+/// two ends, in the middle and at the end, and with the second binding spelled with a character
+/// reference. Bound to different namespace names, the two are accepted at any width.
+#[test]
+fn attributes_with_one_expanded_name_are_reported_in_tags_of_any_width() {
+    use oxixml_xml::errors::WellFormedError;
+    for count in [2_usize, 31, 32, 33, 34, 200] {
+        for (first, second) in [
+            (0, 1),
+            (0, count),
+            (count / 2, count / 2 + 1),
+            (count - 1, count),
+        ] {
+            for (a, b, duplicate) in [
+                ("urn:x", "urn:x", true),
+                ("urn:x", "urn:&#120;", true),
+                ("urn:x", "urn:y", false),
+            ] {
+                let mut attributes: Vec<String> = (0..count).map(|i| format!("n{i}='v'")).collect();
+                attributes.insert(second, "b:x='2'".to_owned());
+                attributes.insert(first, "a:x='1'".to_owned());
+                let xml = format!("<e xmlns:a='{a}' xmlns:b='{b}' {}/>", attributes.join(" "));
+                let error = first_error_with_checks(&xml);
+                if duplicate {
+                    assert!(
+                        matches!(
+                            &error,
+                            Some(Error::NotWellFormed(WellFormedError::DuplicateAttribute(name)))
+                                if name == "b:x"
+                        ),
+                        "{count} attributes, the pair at {first} and {second}, {b}: {error:?}"
+                    );
+                } else {
+                    assert!(error.is_none(), "{count} attributes, {b}: {error:?}");
+                }
+            }
+        }
+    }
+}

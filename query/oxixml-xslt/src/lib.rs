@@ -70,8 +70,9 @@
 //! `xsl:try`/`xsl:catch` with the `err:` variables in scope, `xsl:assert`, the
 //! `xsl:initial-template` entry point, and the `xhtml` output method. Match patterns cover the
 //! full 3.0 grammar: `except`, `intersect`, parenthesized sub-patterns, variable-rooted
-//! patterns and patterns written with any axis are matched by the specification's own
-//! definition when the step-chain form does not reach them.
+//! patterns and patterns on every axis the grammar admits — the forward ones; a reverse step
+//! outside a predicate is `XTSE0340` — are matched by the specification's own definition when
+//! the step-chain form does not reach them.
 //!
 //! **Documented gaps.** Streaming (`xsl:stream`, `streamable` modes, `xsl:merge`, `xsl:fork`,
 //! `xsl:source-document`, accumulators) is not implemented this cycle; nor is schema-awareness
@@ -163,3 +164,7 @@ pub use resolve::{FileResolver, MemoryResolver, Resolver, resolve_uri};
 pub use run::DEFAULT_STACK_SIZE;
 pub use serialize::serialize;
 pub use tree::ResultTree;
+
+/// Re-export of [`oxixml_fn::FunctionRegistry`], the table of host functions
+/// [`StaticOptions::with_functions`] makes available to a stylesheet.
+pub use oxixml_fn::FunctionRegistry;

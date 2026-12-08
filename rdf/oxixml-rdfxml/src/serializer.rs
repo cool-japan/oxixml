@@ -21,6 +21,16 @@ use tokio::io::AsyncWrite;
 /// single `rdf:Description` (or into a typed node element when the first of them is an
 /// `rdf:type`), so it is worth sorting the input by subject before serializing it.
 ///
+/// # RDF 1.2
+///
+/// The serializer writes the RDF/XML 1.1 grammar. When `oxixml-model` is built with its `rdf-12`
+/// feature (which any crate of the build may switch on), a triple whose object is an RDF 1.2 triple
+/// term or a directional language-tagged string (`"text"@en--ltr`) is refused with an
+/// [`io::ErrorKind::InvalidInput`] error: RDF/XML 1.1 has no syntax for either, and writing only
+/// the `xml:lang` of a directional string would silently produce a different literal. The refusal
+/// happens before anything of the triple is written, so the serializer stays usable and the
+/// document it finishes is exactly the one the accepted triples describe.
+///
 /// ```
 /// use oxixml_model::vocab::rdf;
 /// use oxixml_model::{Literal, NamedNode, Triple};
@@ -232,8 +242,12 @@ impl<W: Write> WriterRdfXmlSerializer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] if the underlying writer fails, or if the triple uses an RDF/XML
-    /// reserved syntax term as its predicate.
+    /// Returns an [`io::Error`] if the underlying writer fails. Returns an
+    /// [`io::ErrorKind::InvalidInput`] error, before anything of the triple is written, if the
+    /// triple uses an RDF/XML reserved syntax term as its predicate, or a predicate whose IRI does
+    /// not end in an XML name, if its object is an RDF 1.2 triple term or directional
+    /// language-tagged string (see [`RdfXmlSerializer`]), or if any of its terms holds a code
+    /// point that XML cannot represent; the serializer can then go on with the next triple.
     pub fn serialize_triple<'a>(&mut self, t: impl Into<TripleRef<'a>>) -> io::Result<()> {
         let mut buffer = Vec::new();
         self.inner.serialize_triple(t, &mut buffer)?;
@@ -274,7 +288,109 @@ const RESERVED_SYNTAX_TERMS: [&str; 9] = [
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#datatype",
 ];
 
-/// The reader-agnostic serialization state: which subject is open and which prefixes are bound.
+/// The datatype IRI of an RDF 1.2 directional language-tagged string.
+///
+/// Spelled out rather than taken from `oxixml_model::vocab::rdf`, where it only exists when
+/// `oxixml-model` is built with its `rdf-12` feature.
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+
+/// Refuses an RDF/XML syntax term used as a predicate.
+fn reject_reserved_predicate(predicate: NamedNodeRef<'_>) -> io::Result<()> {
+    if RESERVED_SYNTAX_TERMS.contains(&predicate.as_str()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RDF/XML reserved syntax term is not allowed as a predicate",
+        ));
+    }
+    Ok(())
+}
+
+/// Refuses a predicate whose IRI does not end in an XML name.
+///
+/// RDF/XML writes a predicate as an element whose name is a namespace prefix and a local name
+/// split off the end of the IRI. An IRI such as `http://example.com/`, `http://example.com/1` or
+/// `urn:x:` leaves no local name, and the element would be named `prefix:`, which is not XML.
+///
+/// Answers the predicate's IRI split into its namespace and its local name, which the property
+/// element is then named from.
+fn reject_unnamable_predicate(predicate: NamedNodeRef<'_>) -> io::Result<(&str, &str)> {
+    let (namespace, local_name) = split_iri(predicate.as_str());
+    if local_name.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "RDF/XML cannot write the predicate <{}>: its IRI does not end in an XML name",
+                predicate.as_str()
+            ),
+        ));
+    }
+    Ok((namespace, local_name))
+}
+
+/// Refuses the RDF 1.2 terms the RDF/XML 1.1 grammar has no production for.
+///
+/// Both only exist when `oxixml-model` is built with its `rdf-12` feature, which another crate of
+/// the build may switch on through Cargo feature unification:
+///
+/// * a triple term (RDF/XML 1.2 writes it as `rdf:parseType="Triple"`);
+/// * a directional language-tagged string (RDF/XML 1.2 adds `its:dir`). Writing only its
+///   `xml:lang` would silently turn it into a different literal, so it is refused instead.
+fn reject_rdf_12_object(object: TermRef<'_>) -> io::Result<()> {
+    match object {
+        TermRef::NamedNode(_) | TermRef::BlankNode(_) => Ok(()),
+        TermRef::Literal(literal) => {
+            if literal.language().is_some() && literal.datatype().as_str() == RDF_DIR_LANG_STRING {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "RDF/XML 1.1 has no syntax for an RDF 1.2 directional language-tagged string",
+                ))
+            } else {
+                Ok(())
+            }
+        }
+        #[allow(
+            unreachable_patterns,
+            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+        )]
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "RDF/XML 1.1 has no syntax for an RDF 1.2 triple term",
+        )),
+    }
+}
+
+/// Refuses a triple any of whose strings holds a code point the XML `Char` production forbids
+/// (see [`reject_illegal_xml_char`]).
+///
+/// Every string the serializer writes — attribute values, element text and the namespace part of
+/// an element name — is taken from the subject, the predicate or the object, so checking these
+/// whole before anything is written means that the writers below, which repeat the check, never
+/// refuse a triple half-way, after its subject has been opened.
+fn reject_unwritable_chars(triple: TripleRef<'_>) -> io::Result<()> {
+    reject_illegal_xml_char(match triple.subject {
+        NamedOrBlankNodeRef::NamedNode(node) => node.as_str(),
+        NamedOrBlankNodeRef::BlankNode(node) => node.as_str(),
+    })?;
+    reject_illegal_xml_char(triple.predicate.as_str())?;
+    match triple.object {
+        TermRef::NamedNode(node) => reject_illegal_xml_char(node.as_str()),
+        TermRef::BlankNode(node) => reject_illegal_xml_char(node.as_str()),
+        TermRef::Literal(literal) => {
+            reject_illegal_xml_char(literal.value())?;
+            if let Some(language) = literal.language() {
+                reject_illegal_xml_char(language)?;
+            }
+            reject_illegal_xml_char(literal.datatype().as_str())
+        }
+        // A triple term has already been refused by [`reject_rdf_12_object`].
+        #[allow(
+            unreachable_patterns,
+            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+        )]
+        _ => Ok(()),
+    }
+}
+
 /// Writes an RDF/XML file to a [`AsyncWrite`] implementation.
 ///
 /// Can be built using [`RdfXmlSerializer::for_tokio_async_writer`].
@@ -291,8 +407,12 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterRdfXmlSerializer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an [`io::Error`] if the underlying writer fails, or if the triple uses an RDF/XML
-    /// reserved syntax term as its predicate.
+    /// Returns an [`io::Error`] if the underlying writer fails. Returns an
+    /// [`io::ErrorKind::InvalidInput`] error, before anything of the triple is written, if the
+    /// triple uses an RDF/XML reserved syntax term as its predicate, or a predicate whose IRI does
+    /// not end in an XML name, if its object is an RDF 1.2 triple term or directional
+    /// language-tagged string (see [`RdfXmlSerializer`]), or if any of its terms holds a code
+    /// point that XML cannot represent; the serializer can then go on with the next triple.
     pub async fn serialize_triple<'a>(&mut self, t: impl Into<TripleRef<'a>>) -> io::Result<()> {
         let mut buffer = Vec::new();
         self.inner.serialize_triple(t, &mut buffer)?;
@@ -338,6 +458,7 @@ fn map_xml_err(error: oxixml_xml::Error) -> io::Error {
     }
 }
 
+/// The writer-agnostic serialization state: which subject is open and which prefixes are bound.
 struct InnerRdfXmlWriter {
     current_subject: Option<NamedOrBlankNode>,
     current_resource_tag: Option<String>,
@@ -353,11 +474,19 @@ impl InnerRdfXmlWriter {
         triple: impl Into<TripleRef<'a>>,
         output: &mut Vec<Event<'a>>,
     ) -> io::Result<()> {
+        let triple = triple.into();
+        // Everything that can refuse the triple is checked before any state changes, so a refused
+        // triple leaves no trace: nothing of it reaches the output and the next triple is written
+        // exactly as if the refused one had never been given.
+        reject_reserved_predicate(triple.predicate)?;
+        let predicate_name = reject_unnamable_predicate(triple.predicate)?;
+        reject_rdf_12_object(triple.object)?;
+        reject_unwritable_chars(triple)?;
+
         if self.current_subject.is_none() {
             self.write_start(output);
         }
 
-        let triple = triple.into();
         // We open a new rdf:Description if useful
         if self.current_subject.as_ref().map(NamedOrBlankNode::as_ref) != Some(triple.subject) {
             if self.current_subject.is_some() {
@@ -400,24 +529,21 @@ impl InnerRdfXmlWriter {
                 return Ok(()); // No need for a value
             }
         }
-        self.write_predicate_object(triple.predicate, triple.object, output)
+        self.write_predicate_object(predicate_name, triple.object, output)
     }
 
-    /// Writes one property element.
+    /// Writes one property element, named from the predicate's namespace and local name.
+    ///
+    /// The predicate and the object have already been accepted by [`reject_reserved_predicate`],
+    /// [`reject_unnamable_predicate`] and [`reject_rdf_12_object`].
     fn write_predicate_object<'a>(
         &mut self,
-        predicate: NamedNodeRef<'a>,
+        (predicate_namespace, predicate_local_name): (&'a str, &'a str),
         object: TermRef<'a>,
         output: &mut Vec<Event<'a>>,
     ) -> io::Result<()> {
-        if RESERVED_SYNTAX_TERMS.contains(&predicate.as_str()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "RDF/XML reserved syntax term is not allowed as a predicate",
-            ));
-        }
-
-        let (prop_qname, prop_xmlns) = self.uri_to_qname_and_xmlns(predicate);
+        let (prop_qname, prop_xmlns) =
+            self.qname_and_xmlns(predicate_namespace, predicate_local_name);
         let mut property_open = BytesStart::new(prop_qname.clone());
         push_optional_xmlns(&mut property_open, prop_xmlns)?;
         match object {
@@ -442,19 +568,14 @@ impl InnerRdfXmlWriter {
                 output.push(Event::End(BytesEnd::new(prop_qname)));
             }
             // `Term::Triple` only exists when `oxixml-model` is built with its `rdf-12` feature,
-            // which another crate of the build may switch on. This serializer implements the
-            // RDF/XML 1.1 grammar, which has no production for a triple term (RDF/XML 1.2 writes
-            // them as `rdf:parseType="Triple"`), so the triple is rejected rather than dropped.
+            // which another crate of the build may switch on. [`reject_rdf_12_object`] has already
+            // refused it before anything was written; the arm keeps the match exhaustive in that
+            // build and refuses the same way should it ever be reached.
             #[allow(
                 unreachable_patterns,
                 reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
             )]
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "RDF/XML 1.1 has no syntax for an RDF 1.2 triple term",
-                ));
-            }
+            other => return reject_rdf_12_object(other),
         }
         Ok(())
     }
@@ -500,6 +621,16 @@ impl InnerRdfXmlWriter {
         uri: NamedNodeRef<'a>,
     ) -> (Cow<'a, str>, Option<(&'a str, &'a str)>) {
         let (prop_prefix, prop_value) = split_iri(uri.as_str());
+        self.qname_and_xmlns(prop_prefix, prop_value)
+    }
+
+    /// Turns an IRI already split into its namespace and its local name into a QName, adding an
+    /// inline `xmlns` declaration when needed.
+    fn qname_and_xmlns<'a>(
+        &self,
+        prop_prefix: &'a str,
+        prop_value: &'a str,
+    ) -> (Cow<'a, str>, Option<(&'a str, &'a str)>) {
         if let Some(prop_prefix) = self.prefixes_by_iri.get(prop_prefix) {
             (
                 if prop_prefix.is_empty() {
@@ -563,7 +694,7 @@ fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) -> io::Res
 ///
 /// [XML 1.0 §2.2]: https://www.w3.org/TR/xml/#charsets
 fn reject_illegal_xml_char(value: &str) -> io::Result<()> {
-    if let Some(c) = value.chars().find(|c| !is_xml_char(*c)) {
+    if let Some(c) = first_illegal_char(value) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
@@ -573,6 +704,26 @@ fn reject_illegal_xml_char(value: &str) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The first code point in `value` that the XML 1.0 `Char` production forbids, if any.
+fn first_illegal_char(value: &str) -> Option<char> {
+    if !may_hold_illegal_xml_char(value) {
+        return None;
+    }
+    value.chars().find(|c| !is_xml_char(*c))
+}
+
+/// Whether `value` may hold a code point the XML 1.0 `Char` production forbids: in UTF-8, every
+/// such code point is a byte below 0x20 other than tab, LF and CR, or U+FFFE or U+FFFF, which
+/// start with the byte 0xEF. A string with no byte below 0x20 and no 0xEF, which is nearly every
+/// string, needs no decoding at all.
+fn may_hold_illegal_xml_char(value: &str) -> bool {
+    // Tab, LF and CR are let through to the exact check too: they are rare, and leaving them in
+    // keeps this a branch-free pass over the bytes.
+    value
+        .bytes()
+        .fold(false, |found, byte| found | (byte < 0x20) | (byte == 0xEF))
 }
 
 /// Returns whether `c` is allowed by the XML 1.0 `Char` production; see
@@ -727,6 +878,41 @@ mod tests {
             ))
             .expect_err("reserved term");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+        Ok(())
+    }
+
+    /// A refused triple leaves no trace, whether it is the first of the document or opens a new
+    /// subject: the output is exactly that of the accepted triples alone.
+    #[test]
+    fn a_refused_reserved_predicate_leaves_no_trace() -> Result<(), Box<dyn Error>> {
+        let s = NamedNode::new("http://example.com/s")?;
+        let other = NamedNode::new("http://example.com/other")?;
+        let li = NamedNode::new("http://www.w3.org/1999/02/22-rdf-syntax-ns#li")?;
+        let p = NamedNode::new("http://example.com/p")?;
+        let accepted = [
+            Triple::new(s.clone(), p.clone(), Literal::new_simple_literal("a")),
+            Triple::new(s.clone(), p.clone(), Literal::new_simple_literal("b")),
+        ];
+        let serialize = |triples: &[Triple]| -> Result<String, Box<dyn Error>> {
+            let mut serializer = RdfXmlSerializer::new().for_writer(Vec::new());
+            for triple in triples {
+                if let Err(error) = serializer.serialize_triple(triple) {
+                    assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
+                }
+            }
+            Ok(String::from_utf8(serializer.finish()?)?)
+        };
+        let expected = serialize(&accepted)?;
+        assert!(expected.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF"));
+        for (position, subject) in [(0, s.clone()), (1, other.clone()), (1, s), (2, other)] {
+            let mut triples = accepted.to_vec();
+            triples.insert(position, Triple::new(subject, li.clone(), p.clone()));
+            assert_eq!(
+                serialize(&triples)?,
+                expected,
+                "refused triple at {position}"
+            );
+        }
         Ok(())
     }
 
@@ -931,5 +1117,29 @@ mod tests {
             .expect_err("illegal XML character in the predicate's xmlns declaration");
         assert_eq!(error.kind(), io::ErrorKind::InvalidInput);
         Ok(())
+    }
+
+    /// The byte test never lets a forbidden code point through: every code point, alone and
+    /// after an allowed one, is judged exactly as the `Char` production judges it.
+    #[test]
+    fn the_byte_test_agrees_with_the_char_production_on_every_code_point() {
+        let mut buffer = [0_u8; 8];
+        for code_point in 0..=0x10_FFFF_u32 {
+            let Some(c) = char::from_u32(code_point) else {
+                continue;
+            };
+            let alone: &str = c.encode_utf8(&mut buffer);
+            assert_eq!(
+                first_illegal_char(alone),
+                (!is_xml_char(c)).then_some(c),
+                "U+{code_point:04X}"
+            );
+            let after = format!("a{c}");
+            assert_eq!(
+                first_illegal_char(&after),
+                (!is_xml_char(c)).then_some(c),
+                "U+{code_point:04X}"
+            );
+        }
     }
 }

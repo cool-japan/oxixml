@@ -12,6 +12,7 @@
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
+use oxixml_xml::encoding::Decoder;
 use oxixml_xml::errors::Error;
 use oxixml_xml::events::{BytesEnd, BytesStart, Event};
 use oxixml_xml::reader::Reader;
@@ -152,4 +153,57 @@ async fn read_to_end_into_async_skips_nested_content() -> Result<(), Error> {
         Event::Empty(BytesStart::new("tail"))
     );
     Ok(())
+}
+
+/// One step of a read: the event, or the error that ended the read, and the
+/// reader's byte position and decoder after it.
+type Step = (Result<Event<'static>, String>, u64, Decoder);
+
+/// Reads `input` to the end through a `tokio` `BufReader` of the given
+/// capacity.
+async fn read_async_with_capacity(input: &[u8], capacity: usize) -> Vec<Step> {
+    let mut reader = Reader::from_reader(io::BufReader::with_capacity(capacity, input));
+    let mut buf = Vec::new();
+    let mut steps = Vec::new();
+    loop {
+        let result = reader
+            .read_event_into_async(&mut buf)
+            .await
+            .map(Event::into_owned)
+            .map_err(|error| error.to_string());
+        let done = !matches!(result, Ok(ref event) if *event != Event::Eof);
+        steps.push((result, reader.buffer_position(), reader.decoder()));
+        if done {
+            return steps;
+        }
+        buf.clear();
+    }
+}
+
+/// An asynchronous source that splits a byte order mark, or the beginning of
+/// a document that might start with an encoding signature, across reads is
+/// read exactly as when it offers it whole; a UTF-8 byte order mark is
+/// stripped and not counted.
+#[tokio::test]
+async fn short_reads_recognize_the_encoding_signature() {
+    let xml = "<?xml version='1.0'?>\n<r a='1'>text\n<e/></r>\n";
+    let mut utf16le = vec![0xFF, 0xFE];
+    let mut utf16be = vec![0xFE, 0xFF];
+    for unit in xml.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+        utf16be.extend_from_slice(&unit.to_be_bytes());
+    }
+    let with_bom = [&b"\xEF\xBB\xBF"[..], xml.as_bytes()].concat();
+    let without_bom = read_async_with_capacity(xml.as_bytes(), 8 * 1024).await;
+    for input in [&with_bom, &xml.as_bytes().to_vec(), &utf16le, &utf16be] {
+        let expected = read_async_with_capacity(input, 8 * 1024).await;
+        for capacity in [1, 2, 3, 4] {
+            assert_eq!(
+                read_async_with_capacity(input, capacity).await,
+                expected,
+                "{input:?}, read {capacity} byte(s) at a time"
+            );
+        }
+    }
+    assert_eq!(read_async_with_capacity(&with_bom, 1).await, without_bom);
 }

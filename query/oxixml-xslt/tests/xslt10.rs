@@ -20,7 +20,12 @@ fn stylesheet(body: &str) -> String {
 
 /// Transforms `source` with a stylesheet built from `body`.
 fn run(body: &str, source: &str) -> Result<String, XsltError> {
-    let compiled = Stylesheet::compile_str(&stylesheet(body))?;
+    run_stylesheet(&stylesheet(body), source)
+}
+
+/// Transforms `source` with the whole stylesheet `text`.
+fn run_stylesheet(text: &str, source: &str) -> Result<String, XsltError> {
+    let compiled = Stylesheet::compile_str(text)?;
     let tree = Tree::parse_str(source)
         .map_err(|error| XsltError::dynamic("XTDE0000", error.message().to_owned()))?;
     compiled.transform_to_string(&tree.root())
@@ -595,4 +600,364 @@ fn an_unknown_instruction_falls_back() {
         "<in/>",
         "fell back",
     );
+}
+
+/// The stylesheet of cool-japan/oxixml#3 with its `version` attribute replaced: a named template
+/// called with a parameter it does not declare.
+fn issue_3_stylesheet(version: &str) -> String {
+    format!(
+        r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+             <xsl:template match="/">
+               <o><xsl:call-template name="t"><xsl:with-param name="undeclared" select="1"/></xsl:call-template></o>
+             </xsl:template>
+             <xsl:template name="t"><x/></xsl:template>
+           </xsl:stylesheet>"#
+    )
+}
+
+/// The serialized result of a stylesheet that keeps the default XML declaration.
+fn with_declaration(body: &str) -> String {
+    format!(r#"<?xml version="1.0" encoding="UTF-8"?>{body}"#)
+}
+
+/// Asserts that compiling `text` fails with the static error `code`.
+fn assert_static_error(text: &str, code: &str) {
+    match Stylesheet::compile_str(text) {
+        Ok(_) => panic!("expected the static error {code}, but the stylesheet compiled: {text}"),
+        Err(error) => {
+            assert_eq!(error.code(), Some(code), "{error} (stylesheet: {text})");
+            assert_eq!(
+                error.phase(),
+                oxixml_xslt::ErrorPhase::Static,
+                "{error} (stylesheet: {text})"
+            );
+        }
+    }
+}
+
+// Regression test for cool-japan/oxixml#3: XSLT 3.0 §10.1.2 exempts an `xsl:call-template`
+// processed with XSLT 1.0 behavior from XTSE0680, and the parameter is simply not bound.
+#[test]
+fn issue_3_xslt10_call_template_undeclared_param_ignored() -> Result<(), XsltError> {
+    let output = run_stylesheet(&issue_3_stylesheet("1.0"), "<in/>")?;
+    assert_eq!(output, with_declaration("<o><x/></o>"));
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#3: the exemption is for XSLT 1.0 behavior only, so an
+// effective version of 2.0 or 3.0 keeps the static error.
+#[test]
+fn issue_3_xslt20_and_xslt30_call_template_undeclared_param_is_xtse0680() {
+    for version in ["2.0", "3.0"] {
+        assert_static_error(&issue_3_stylesheet(version), "XTSE0680");
+    }
+}
+
+// Regression test for cool-japan/oxixml#3: what counts is the effective version of the
+// `xsl:call-template` instruction itself, wherever the nearest `[xsl:]version` is written.
+#[test]
+fn issue_3_effective_version_of_the_call_decides() -> Result<(), XsltError> {
+    let call = r#"<xsl:call-template name="t"><xsl:with-param name="undeclared" select="1"/></xsl:call-template>"#;
+    let call_at = |version: &str| {
+        format!(
+            r#"<xsl:call-template name="t" version="{version}"><xsl:with-param name="undeclared" select="1"/></xsl:call-template>"#
+        )
+    };
+    let whole = |version: &str, rule: &str| {
+        format!(
+            r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                 <xsl:output omit-xml-declaration="yes"/>
+                 {rule}
+                 <xsl:template name="t"><x/></xsl:template>
+               </xsl:stylesheet>"#
+        )
+    };
+    // `version="1.0"` on the calling template, on the instruction itself, or `xsl:version` on a
+    // literal result element around it, inside a 3.0 stylesheet: XSLT 1.0 behavior, accepted.
+    for rule in [
+        format!(r#"<xsl:template match="/" version="1.0"><o>{call}</o></xsl:template>"#),
+        format!(
+            r#"<xsl:template match="/"><o>{}</o></xsl:template>"#,
+            call_at("1.0")
+        ),
+        format!(r#"<xsl:template match="/"><o xsl:version="1.0">{call}</o></xsl:template>"#),
+    ] {
+        assert_eq!(
+            run_stylesheet(&whole("3.0", &rule), "<in/>")?,
+            "<o><x/></o>",
+            "{rule}"
+        );
+    }
+    // The other way round: a 2.0 or 3.0 effective version inside a 1.0 stylesheet is not
+    // XSLT 1.0 behavior, so the parameter is an error again.
+    for rule in [
+        format!(r#"<xsl:template match="/" version="3.0"><o>{call}</o></xsl:template>"#),
+        format!(
+            r#"<xsl:template match="/"><o>{}</o></xsl:template>"#,
+            call_at("2.0")
+        ),
+        format!(r#"<xsl:template match="/"><o xsl:version="3.0">{call}</o></xsl:template>"#),
+    ] {
+        assert_static_error(&whole("1.0", &rule), "XTSE0680");
+    }
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#3: the version of the *called* template is irrelevant;
+// a 3.0 call to a template written with `version="1.0"` is still XTSE0680.
+#[test]
+fn issue_3_version_of_the_called_template_does_not_matter() {
+    assert_static_error(
+        r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+             <xsl:template match="/">
+               <o><xsl:call-template name="t"><xsl:with-param name="undeclared" select="1"/></xsl:call-template></o>
+             </xsl:template>
+             <xsl:template name="t" version="1.0"><x/></xsl:template>
+           </xsl:stylesheet>"#,
+        "XTSE0680",
+    );
+}
+
+// Regression test for cool-japan/oxixml#3: XTSE0690 has no XSLT 1.0 exemption, a supplied tunnel
+// parameter still does not satisfy a non-tunnel one, and an ignored parameter raises nothing at
+// run time.
+#[test]
+fn issue_3_xslt10_keeps_xtse0690_and_the_tunnel_rules() {
+    assert_static_error(
+        &stylesheet(concat!(
+            r#"<xsl:template match="/"><o><xsl:call-template name="t"/></o></xsl:template>"#,
+            r#"<xsl:template name="t"><xsl:param name="p" required="yes"/><x/></xsl:template>"#,
+        )),
+        "XTSE0690",
+    );
+    assert_static_error(
+        &stylesheet(concat!(
+            r#"<xsl:template match="/"><o><xsl:call-template name="t">"#,
+            r#"<xsl:with-param name="p" select="1" tunnel="yes"/></xsl:call-template></o></xsl:template>"#,
+            r#"<xsl:template name="t"><xsl:param name="p" required="yes"/><x/></xsl:template>"#,
+        )),
+        "XTSE0690",
+    );
+    // An undeclared parameter beside a declared one: the declared one is bound, the other is
+    // dropped without a dynamic error.
+    check(
+        concat!(
+            r#"<xsl:template match="/"><o><xsl:call-template name="t">"#,
+            r#"<xsl:with-param name="p" select="'kept'"/>"#,
+            r#"<xsl:with-param name="undeclared" select="1"/>"#,
+            r#"<xsl:with-param name="q" select="2" tunnel="yes"/>"#,
+            r#"</xsl:call-template></o></xsl:template>"#,
+            r#"<xsl:template name="t"><xsl:param name="p"/><x><xsl:value-of select="$p"/></x></xsl:template>"#,
+        ),
+        "<in/>",
+        "<o><x>kept</x></o>",
+    );
+}
+
+/// The stylesheet of cool-japan/oxixml#5 with its `version` attribute replaced and `content` in
+/// place of the guarded call.
+fn issue_5_stylesheet(version: &str, content: &str) -> String {
+    format!(
+        r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" xmlns:ext="urn:ext">
+             <xsl:template match="/">
+               <o>{content}</o>
+             </xsl:template>
+           </xsl:stylesheet>"#
+    )
+}
+
+/// The `<o>` element of [`issue_5_stylesheet`], serialized: XSLT 1.0 §7.1.1 copies the
+/// stylesheet's `ext` namespace node onto the literal result element.
+fn issue_5_output(content: &str) -> String {
+    if content.is_empty() {
+        return with_declaration(r#"<o xmlns:ext="urn:ext"/>"#);
+    }
+    with_declaration(&format!(r#"<o xmlns:ext="urn:ext">{content}</o>"#))
+}
+
+// Regression test for cool-japan/oxixml#5: a call to an unavailable extension function guarded
+// by `function-available()` compiles and is never evaluated.
+#[test]
+fn issue_5_xslt10_unknown_extension_function_guarded_by_function_available() -> Result<(), XsltError>
+{
+    let guarded =
+        r#"<xsl:if test="function-available('ext:f')"><xsl:value-of select="ext:f()"/></xsl:if>"#;
+    let text = issue_5_stylesheet("1.0", guarded);
+    assert_eq!(run_stylesheet(&text, "<in/>")?, issue_5_output(""));
+    // With the namespace excluded from the result, exactly `<o/>`.
+    let excluded = text.replacen(
+        r#"xmlns:ext="urn:ext">"#,
+        r#"xmlns:ext="urn:ext" exclude-result-prefixes="ext">"#,
+        1,
+    );
+    assert_eq!(
+        run_stylesheet(&excluded, "<in/>")?,
+        with_declaration("<o/>")
+    );
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#5: an unguarded call that is never evaluated is not an
+// error either — in an instruction, an attribute value template or a pattern predicate.
+#[test]
+fn issue_5_xslt10_unevaluated_unknown_extension_function_is_no_error() -> Result<(), XsltError> {
+    let text = issue_5_stylesheet(
+        "1.0",
+        r#"<xsl:if test="false()"><xsl:value-of select="ext:f()"/><p a="{ext:g(1, 2)}"/></xsl:if>"#,
+    );
+    assert_eq!(run_stylesheet(&text, "<in/>")?, issue_5_output(""));
+    // In a match pattern, behind a `function-available()` guard.
+    check(
+        concat!(
+            r#"<xsl:template match="/"><o><xsl:apply-templates select="//b"/></o></xsl:template>"#,
+            r#"<xsl:template match="b[function-available('ext:f') and ext:f(.)]" xmlns:ext="urn:ext">ext</xsl:template>"#,
+            r#"<xsl:template match="b">plain</xsl:template>"#,
+        ),
+        "<a><b/></a>",
+        "<o>plain</o>",
+    );
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#5: evaluating the call is the dynamic error XTDE1425,
+// raised by the transformation rather than by the compilation; in a match pattern, where XSLT 3.0
+// §5.5.4 makes a dynamic error a non-match, the node does not match.
+#[test]
+fn issue_5_xslt10_evaluated_unknown_extension_function_is_xtde1425() -> Result<(), XsltError> {
+    let compiled = Stylesheet::compile_str(&issue_5_stylesheet(
+        "1.0",
+        r#"<xsl:value-of select="ext:f()"/>"#,
+    ))?;
+    let source = Tree::parse_str("<in/>")
+        .map_err(|error| XsltError::dynamic("XTDE0000", error.message().to_owned()))?;
+    match compiled.transform_to_string(&source.root()) {
+        Ok(output) => panic!("expected XTDE1425, but the transformation wrote {output}"),
+        Err(failure) => {
+            assert_eq!(failure.code(), Some("XTDE1425"), "{failure}");
+            assert_eq!(
+                failure.phase(),
+                oxixml_xslt::ErrorPhase::Dynamic,
+                "{failure}"
+            );
+            assert!(failure.message().contains("{urn:ext}f"), "{failure}");
+        }
+    }
+    // Raised in a match pattern's predicate, when a node is tested against it, the same error
+    // makes the node a non-match (XSLT 3.0 §5.5.4): the rule does not fire, and the
+    // transformation carries on.
+    check(
+        concat!(
+            r#"<xsl:template match="/"><o><xsl:apply-templates select="//b"/></o></xsl:template>"#,
+            r#"<xsl:template match="b[ext:f(.)]" xmlns:ext="urn:ext">ext</xsl:template>"#,
+            r#"<xsl:template match="b">plain</xsl:template>"#,
+        ),
+        "<a><b/></a>",
+        "<o>plain</o>",
+    );
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#5: the shape of the suite's error-1425a, where
+// `version="1.0"` on one instruction of a 3.0 stylesheet puts XSLT 1.0 behavior in force.
+#[test]
+fn issue_5_version_10_on_one_instruction_defers_the_error() -> Result<(), XsltError> {
+    let compiled = Stylesheet::compile_str(
+        r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+             <xsl:template name="main">
+               <out><xsl:value-of select="ext:f(3)" xmlns:ext="http://example.com/functions" version="1.0"/></out>
+             </xsl:template>
+           </xsl:stylesheet>"#,
+    )?;
+    let parameters = oxixml_xslt::Parameters::new().with_initial_template("main");
+    match compiled.transform_optional(None, &parameters) {
+        Ok(output) => panic!("expected XTDE1425, but the transformation wrote {output:?}"),
+        Err(failure) => {
+            assert_eq!(failure.code(), Some("XTDE1425"), "{failure}");
+            assert_eq!(
+                failure.phase(),
+                oxixml_xslt::ErrorPhase::Dynamic,
+                "{failure}"
+            );
+        }
+    }
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#5: without XSLT 1.0 behavior the unknown function stays
+// the static error XPST0017.
+#[test]
+fn issue_5_xslt20_and_xslt30_unknown_extension_function_is_xpst0017() {
+    for version in ["2.0", "3.0"] {
+        assert_static_error(
+            &issue_5_stylesheet(version, r#"<xsl:value-of select="ext:f()"/>"#),
+            "XPST0017",
+        );
+    }
+    // Even behind a `function-available()` guard.
+    assert_static_error(
+        &issue_5_stylesheet(
+            "3.0",
+            r#"<xsl:if test="function-available('ext:f')"><xsl:value-of select="ext:f()"/></xsl:if>"#,
+        ),
+        "XPST0017",
+    );
+}
+
+// Regression test for cool-japan/oxixml#5: the deferred function is still not available, in
+// either form of `function-available()`.
+#[test]
+fn issue_5_function_available_is_false_for_unknown_extension_function() -> Result<(), XsltError> {
+    let text = issue_5_stylesheet(
+        "1.0",
+        concat!(
+            r#"<xsl:value-of select="function-available('ext:f')"/>"#,
+            r#"<xsl:value-of select="function-available('ext:f', 0)"/>"#,
+            r#"<xsl:if test="false()"><xsl:value-of select="ext:f()"/></xsl:if>"#,
+        ),
+    );
+    assert_eq!(
+        run_stylesheet(&text, "<in/>")?,
+        issue_5_output("falsefalse")
+    );
+    Ok(())
+}
+
+// Regression test for cool-japan/oxixml#5: only extension namespaces are deferred. A name in no
+// namespace, in the standard function namespace or in another reserved namespace is still a
+// static error with XSLT 1.0 behavior.
+#[test]
+fn issue_5_xslt10_unknown_function_outside_an_extension_namespace_is_static() {
+    for (declaration, call) in [
+        ("", "nonesuch()"),
+        (
+            r#"xmlns:fn="http://www.w3.org/2005/xpath-functions""#,
+            "fn:nonesuch()",
+        ),
+        (
+            r#"xmlns:math="http://www.w3.org/2005/xpath-functions/math""#,
+            "math:nonesuch()",
+        ),
+        (
+            r#"xmlns:xs="http://www.w3.org/2001/XMLSchema""#,
+            "xs:nonesuch(1)",
+        ),
+        (
+            r#"xmlns:x="http://www.w3.org/1999/XSL/Transform""#,
+            "x:nonesuch()",
+        ),
+    ] {
+        let text = format!(
+            r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform" {declaration}>
+                 <xsl:template match="/"><o><xsl:if test="false()"><xsl:value-of select="{call}"/></xsl:if></o></xsl:template>
+               </xsl:stylesheet>"#
+        );
+        match Stylesheet::compile_str(&text) {
+            Ok(_) => panic!("`{call}` should not compile"),
+            Err(error) => assert_eq!(
+                error.phase(),
+                oxixml_xslt::ErrorPhase::Static,
+                "`{call}`: {error}"
+            ),
+        }
+    }
 }

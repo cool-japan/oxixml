@@ -8,6 +8,7 @@
 use std::fmt::Debug;
 
 use crate::encoding::Decoder;
+use crate::errors::PositionInEvent;
 use crate::errors::{Error, IllFormedError, Result, WellFormedError};
 use crate::events::{BytesCData, BytesDecl, BytesEnd, BytesPI, BytesStart, BytesText, Event};
 use crate::parser::{DtdParser, Parser, PiParser};
@@ -16,6 +17,7 @@ use crate::reader::EncodingRef;
 use crate::reader::{BangType, Config, ParseState};
 use crate::utils::{Bytes, is_whitespace, name_len};
 use crate::wellformed::WellFormed;
+use crate::wellformed::limits::Limits;
 #[cfg(feature = "encoding")]
 use oxixml_encoding::Encoding;
 
@@ -57,10 +59,14 @@ pub(super) struct ReaderState {
     /// for that field for details
     opened_starts: Vec<usize>,
 
-    /// Incremental state of the optional well-formedness checks, driven only when
+    /// Incremental state of the optional well-formedness checks, made the first time
+    /// they run, when
     /// [`Config::check_well_formedness`](crate::reader::Config::check_well_formedness)
-    /// is enabled.
-    well_formed: WellFormed,
+    /// is enabled: on the heap, so that a reader that does not check stays small, as a
+    /// caller may keep many open, one inside another.
+    checks: Option<Box<Checks>>,
+    /// Whether the checks apply the extra name constraints of Namespaces in XML.
+    namespace_aware: bool,
     /// Whether the end-of-input well-formedness constraints have already been
     /// applied once. See [`Self::check_well_formedness`] for why they must not be
     /// applied twice.
@@ -71,7 +77,39 @@ pub(super) struct ReaderState {
     pub encoding: EncodingRef,
 }
 
+/// The state of the optional well-formedness checks of a reader.
+#[derive(Clone, Default)]
+struct Checks {
+    /// The checker.
+    well_formed: WellFormed,
+    /// Where the text of the last document type declaration read starts in it:
+    /// past `<!DOCTYPE` and the white space after it, which the event leaves out.
+    doctype_text_start: PositionInEvent,
+}
+
+impl Checks {
+    /// The state of checks about to run for the first time; out of line, so that the events
+    /// after the first, which find it made, do not carry the code that makes it.
+    #[cold]
+    #[inline(never)]
+    fn new(namespace_aware: bool) -> Box<Self> {
+        let mut checks = Box::<Self>::default();
+        if namespace_aware {
+            checks.well_formed.set_namespace_aware();
+        }
+        checks
+    }
+}
+
 impl ReaderState {
+    /// The state of the well-formedness checks, made now if they have not run yet.
+    #[inline]
+    fn checks(&mut self) -> &mut Checks {
+        let namespace_aware = self.namespace_aware;
+        self.checks
+            .get_or_insert_with(|| Checks::new(namespace_aware))
+    }
+
     /// Trims end whitespaces from `bytes`, if required, and returns a text event.
     ///
     /// # Parameters
@@ -186,11 +224,20 @@ impl ReaderState {
                     )));
                 }
                 match buf[9..len - 1].iter().position(|&b| !is_whitespace(b)) {
-                    Some(start) => Ok(Event::DocType(BytesText::wrap(
-                        // Cut of `<!DOCTYPE` and any number of spaces from start and `>` from the end
-                        &buf[9 + start..len - 1],
-                        self.decoder(),
-                    ))),
+                    Some(start) => {
+                        // Where the event's text starts in it, for a problem the checks find in
+                        // the text.
+                        if self.config.check_well_formedness {
+                            self.checks().doctype_text_start = PositionInEvent::after(
+                                std::str::from_utf8(&buf[..9 + start]).unwrap_or_default(),
+                            );
+                        }
+                        Ok(Event::DocType(BytesText::wrap(
+                            // Cut of `<!DOCTYPE` and any number of spaces from start and `>` from the end
+                            &buf[9 + start..len - 1],
+                            self.decoder(),
+                        )))
+                    }
                     None => {
                         // Because we here, we at least read `<!DOCTYPE>` and offset after `>`.
                         // We want report error at place where name is expected - this is just
@@ -351,6 +398,14 @@ impl ReaderState {
     /// [`oxixml_encoding::SniffResult::best_effort_encoding`] resolves the
     /// same ambiguity for the standalone sniffer.
     ///
+    /// Without such a signal a UTF-16 declaration is not taken up at all: the
+    /// reader has just read it one byte per character, which UTF-16 never is,
+    /// so the bytes it describes cannot be UTF-16 ones. They are UTF-8 that a
+    /// [`DecodingReader`](crate::encoding::DecodingReader) transcoded from
+    /// UTF-16 — which is how this byte-oriented reader is given a UTF-16
+    /// document — and decoding them as UTF-16 would only produce mojibake, so
+    /// the encoding the reader already uses stays.
+    ///
     /// ["get an encoding"]: https://encoding.spec.whatwg.org/#concept-encoding-get
     /// [`oxixml_encoding::SniffResult::best_effort_encoding`]: oxixml_encoding::SniffResult::best_effort_encoding
     #[cfg(feature = "encoding")]
@@ -360,6 +415,7 @@ impl ReaderState {
                 EncodingRef::BomDetected(from_bytes @ (Encoding::Utf16Le | Encoding::Utf16Be)),
                 Encoding::Utf16Le | Encoding::Utf16Be,
             ) => from_bytes,
+            (current, Encoding::Utf16Le | Encoding::Utf16Be) => current.encoding(),
             (_, declared) => declared,
         }
     }
@@ -423,13 +479,18 @@ impl ReaderState {
     /// the document type declaration of the document being read.
     #[inline]
     pub fn declared_entity(&self, name: &str) -> Option<&str> {
-        self.well_formed.declared_entity(name)
+        self.checks
+            .as_ref()
+            .and_then(|checks| checks.well_formed.declared_entity(name))
     }
 
     /// Switches the well-formedness checker to namespace-aware mode.
     #[inline]
     pub fn enable_namespace_constraints(&mut self) {
-        self.well_formed.set_namespace_aware();
+        self.namespace_aware = true;
+        if let Some(checks) = &mut self.checks {
+            checks.well_formed.set_namespace_aware();
+        }
     }
 
     /// Applies the optional, conformance-grade well-formedness checks to `event`.
@@ -470,11 +531,20 @@ impl ReaderState {
                 return Err(Error::IllFormed(IllFormedError::MissingEndTag(name)));
             }
         }
-        match self.well_formed.check(event, decoder) {
+        let limits = Limits::of(&self.config);
+        let checks = self.checks();
+        checks.well_formed.set_limits(limits);
+        match checks.well_formed.check(event, decoder) {
             Ok(()) => Ok(()),
             Err(error) => {
+                let doctype_text_start = checks.doctype_text_start;
                 self.last_error_offset = self.offset;
-                Err(error)
+                // What the checker places in the text of a document type declaration is placed
+                // in the declaration.
+                Err(match event {
+                    Event::DocType(_) => error.within(doctype_text_start),
+                    _ => error,
+                })
             }
         }
     }
@@ -505,7 +575,8 @@ impl Default for ReaderState {
             config: Config::default(),
             opened_buffer: Vec::new(),
             opened_starts: Vec::new(),
-            well_formed: WellFormed::default(),
+            checks: None,
+            namespace_aware: false,
             eof_checked: false,
 
             #[cfg(feature = "encoding")]

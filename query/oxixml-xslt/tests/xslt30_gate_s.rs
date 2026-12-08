@@ -129,9 +129,9 @@ fn a_parentless_text_or_attribute_node_has_no_base_uri() {
     );
 }
 
-// --- shadow attributes (XSLT 3.0 §3.14.2) --------------------------------------------------
+// --- shadow attributes (XSLT 3.0 §3.13.2) --------------------------------------------------
 
-/// `initial-function-101a`..`-102k`: §3.14.2 makes the shadow spelling available for *every*
+/// `initial-function-101a`..`-102k`: §3.13.2 makes the shadow spelling available for *every*
 /// no-namespace attribute of an element in the XSLT namespace. `xsl:function` read its `name`
 /// off the element directly, so a whole stylesheet failed to compile — `XTSE0010: xsl:function
 /// requires the name attribute` — the moment one function in it was declared this way, taking
@@ -322,7 +322,7 @@ fn function_available_in_a_use_when_reports_the_restricted_library() {
     );
 }
 
-/// `use-when-0116`: §3.14.1 — "if the `xsl:stylesheet` or `xsl:transform` element itself is
+/// `use-when-0116`: §3.13.1 — "if the `xsl:stylesheet` or `xsl:transform` element itself is
 /// effectively excluded, the effect is to exclude all the children … but not the element or its
 /// attributes". The module still contributes the defaults its attributes state, and declares
 /// nothing.
@@ -348,7 +348,7 @@ fn a_module_element_excluded_by_use_when_declares_nothing() {
     );
 }
 
-/// `use-when-0220`: §3.14.1 excludes the element "together with all the nodes having that element
+/// `use-when-0220`: §3.13.1 excludes the element "together with all the nodes having that element
 /// as an ancestor", and for `xsl:include` that is the whole module it names — whatever the
 /// included module's own `use-when` says. The module here is not even retrieved, so the resolver
 /// that cannot supply it proves the point.

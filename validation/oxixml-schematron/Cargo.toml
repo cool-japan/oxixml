@@ -21,6 +21,7 @@ oxixml-support = { workspace = true }
 oxixml-xml = { workspace = true }
 oxixml-qname = { workspace = true }
 oxixml-infoset = { workspace = true }
+oxixml-fn = { workspace = true }
 oxixml-xpath = { workspace = true }
 
 [lints]

@@ -34,6 +34,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// What is being resolved.
@@ -249,28 +250,65 @@ impl EntityResolver for MemoryResolver {
 /// Relative system identifiers are resolved against the requesting entity's
 /// [base](ResolveRequest::base); the result is then normalised and checked to
 /// still be inside the root, so a system identifier of `../../etc/passwd`
-/// is refused rather than followed. Absolute paths, `file:` URLs pointing
-/// outside the root, and any other scheme are refused as well.
+/// is refused rather than followed. An absolute path, or a `file:` URL, names
+/// a file below the root too: `/a/b.ent` and `file:///a/b.ent` both name
+/// `a/b.ent` in it. Any other scheme (`http:` and the like) is refused, and so
+/// is a file that symbolic links lead outside the root.
 ///
-/// The file is decoded as UTF-8; a byte-order mark is stripped.
+/// Only a regular file is read: a FIFO, a device, a socket or a directory is
+/// refused. The type is checked on the path before the file is opened, as
+/// opening a FIFO waits for a writer, and on the file once it is open; a FIFO
+/// put in the file's place between the two checks would still be opened, and
+/// the open would wait. At most [`max_file_size`](Self::max_file_size) bytes
+/// are read; a larger file is refused once one byte more than that has been
+/// read.
+///
+/// The file is decoded as UTF-8, or as UTF-16 when it starts with a UTF-16
+/// byte order mark; a byte order mark is stripped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesystemResolver {
     root: PathBuf,
+    max_file_size: u64,
 }
 
 impl FilesystemResolver {
-    /// Creates a resolver rooted at `root`.
+    /// The most bytes of one file a resolver reads unless
+    /// [`with_max_file_size`](Self::with_max_file_size) sets another limit: 40 MiB, four
+    /// bytes for each character the [default](crate::ExpansionLimits::DEFAULT) expansion
+    /// limits let expansions produce in all. It applies to every file the resolver reads,
+    /// an external subset included, which those limits do not bound: a DTD larger than
+    /// that is refused too.
+    pub const DEFAULT_MAX_FILE_SIZE: u64 = 40 * 1024 * 1024;
+
+    /// Creates a resolver rooted at `root`, which reads at most
+    /// [`DEFAULT_MAX_FILE_SIZE`](Self::DEFAULT_MAX_FILE_SIZE) bytes of a file.
     ///
     /// Nothing outside `root` will ever be read.
     #[must_use]
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        Self { root: root.into() }
+        Self {
+            root: root.into(),
+            max_file_size: Self::DEFAULT_MAX_FILE_SIZE,
+        }
+    }
+
+    /// Sets the most bytes of one file this resolver reads; a larger file is refused.
+    #[must_use]
+    pub const fn with_max_file_size(mut self, bytes: u64) -> Self {
+        self.max_file_size = bytes;
+        self
     }
 
     /// The directory this resolver is confined to.
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// The most bytes of one file this resolver reads.
+    #[must_use]
+    pub const fn max_file_size(&self) -> u64 {
+        self.max_file_size
     }
 
     /// Resolves `system_id` against `base`, returning a path relative to the
@@ -354,9 +392,10 @@ impl EntityResolver for FilesystemResolver {
                 request.system_id
             )));
         }
-        let bytes = std::fs::read(&canonical_target)
-            .map_err(|error| ResolverError::Unavailable(error.to_string()))?;
-        let text = decode_utf8(&bytes).map_err(ResolverError::Unavailable)?;
+        let bytes = read_regular_file(&canonical_target, self.max_file_size).map_err(|reason| {
+            ResolverError::Unavailable(format!("`{}` {reason}", request.system_id))
+        })?;
+        let text = decode(bytes).map_err(ResolverError::Unavailable)?;
         let base = relative.to_string_lossy().replace('\\', "/");
         Ok(ResolvedEntity {
             text,
@@ -365,10 +404,49 @@ impl EntityResolver for FilesystemResolver {
     }
 }
 
-/// Decodes UTF-8 (or UTF-16, when a byte-order mark says so), stripping any BOM.
-fn decode_utf8(bytes: &[u8]) -> Result<String, String> {
-    if let Some(rest) = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF]) {
-        return String::from_utf8(rest.to_vec()).map_err(|error| error.to_string());
+/// The bytes of the regular file at `path`, which may hold at most `limit` of them; why not,
+/// told after the path.
+fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    // Looking at the path cannot wait, as opening a FIFO waits for a writer. The file opened is
+    // looked at again, in case another file took the path in between; a FIFO that did has made
+    // the open wait already.
+    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot be read: {error}"))?;
+    if !metadata.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    let file = std::fs::File::open(path).map_err(|error| format!("cannot be read: {error}"))?;
+    let opened = file
+        .metadata()
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    if !opened.is_file() {
+        return Err("is not a regular file".to_owned());
+    }
+    read_at_most(file, limit, opened.len())
+}
+
+/// The bytes `reader` holds, which may be at most `limit`: no more than one byte past it is
+/// read. `expected` sizes the buffer, so that it is not copied as it grows.
+fn read_at_most(reader: impl Read, limit: u64, expected: u64) -> Result<Vec<u8>, String> {
+    let capacity = usize::try_from(expected.min(limit.saturating_add(1))).unwrap_or(0);
+    let mut bytes = Vec::with_capacity(capacity);
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("cannot be read: {error}"))?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
+        return Err(format!(
+            "is larger than {limit} bytes, the most this resolver reads of a file"
+        ));
+    }
+    Ok(bytes)
+}
+
+/// Decodes UTF-8 (or UTF-16, when a byte-order mark says so), stripping any BOM, without
+/// copying UTF-8.
+fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
+    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        bytes.drain(..3);
+        return String::from_utf8(bytes).map_err(|error| error.to_string());
     }
     if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
         return decode_utf16(rest, true);
@@ -376,7 +454,7 @@ fn decode_utf8(bytes: &[u8]) -> Result<String, String> {
     if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
         return decode_utf16(rest, false);
     }
-    String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
+    String::from_utf8(bytes).map_err(|error| error.to_string())
 }
 
 /// Decodes UTF-16 code units of the given endianness.
@@ -384,17 +462,17 @@ fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, String> {
     if bytes.len() % 2 != 0 {
         return Err("truncated UTF-16 input".to_owned());
     }
-    let units: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|pair| {
-            if big_endian {
-                u16::from_be_bytes([pair[0], pair[1]])
-            } else {
-                u16::from_le_bytes([pair[0], pair[1]])
-            }
-        })
-        .collect();
-    String::from_utf16(&units).map_err(|error| error.to_string())
+    let units = bytes.chunks_exact(2).map(|pair| {
+        let pair = [pair[0], pair[1]];
+        if big_endian {
+            u16::from_be_bytes(pair)
+        } else {
+            u16::from_le_bytes(pair)
+        }
+    });
+    char::decode_utf16(units)
+        .collect::<Result<String, _>>()
+        .map_err(|error| error.to_string())
 }
 
 #[cfg(test)]
@@ -530,6 +608,32 @@ mod tests {
     fn utf16_input_is_decoded() {
         let mut bytes = vec![0xFF, 0xFE];
         bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
-        assert_eq!(decode_utf8(&bytes), Ok("ab".to_owned()));
+        assert_eq!(decode(bytes), Ok("ab".to_owned()));
+        assert_eq!(decode(b"\xEF\xBB\xBFab".to_vec()), Ok("ab".to_owned()));
+    }
+
+    /// An endless source that counts the bytes it hands out.
+    struct Counting<'a>(&'a mut u64);
+
+    impl Read for Counting<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            buffer.fill(b'a');
+            *self.0 += u64::try_from(buffer.len()).unwrap_or(u64::MAX);
+            Ok(buffer.len())
+        }
+    }
+
+    #[test]
+    fn no_more_than_one_byte_past_the_limit_is_read() {
+        let mut handed_out = 0;
+        let refused = read_at_most(Counting(&mut handed_out), 1_000, u64::MAX);
+        assert!(
+            matches!(refused, Err(ref reason) if reason.contains("larger than 1000 bytes")),
+            "{refused:?}"
+        );
+        assert_eq!(handed_out, 1_001);
+        let mut handed_out = 0;
+        let read = read_at_most(Counting(&mut handed_out).take(1_000), 1_000, 1_000);
+        assert_eq!(read.map(|bytes| bytes.len()), Ok(1_000));
     }
 }

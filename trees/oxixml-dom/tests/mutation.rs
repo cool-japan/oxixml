@@ -945,3 +945,162 @@ fn a_fragment_in_prolog_order_is_accepted_at_the_document_node() -> Result<(), D
     );
     Ok(())
 }
+
+#[test]
+fn append_data_extends_character_data_with_the_checks_of_set_node_value() -> Result<(), DomError> {
+    let (mut doc, root) = document_with_root()?;
+    let text = doc.create_text_node("ab")?;
+    let comment = doc.create_comment("c")?;
+    let cdata = doc.create_cdata_section("x]")?;
+    let pi = doc.create_processing_instruction("t", "a?")?;
+    for node in [text, comment, cdata, pi] {
+        doc.append_child(root, node)?;
+    }
+
+    doc.append_data(text, "cd")?;
+    doc.append_data(text, "")?;
+    assert_eq!(doc.node_value(text), Some("abcd"));
+    doc.append_data(comment, "-d")?;
+    assert_eq!(doc.node_value(comment), Some("c-d"));
+    doc.append_data(cdata, "]")?;
+    assert_eq!(doc.node_value(cdata), Some("x]]"));
+    doc.append_data(pi, "b>")?;
+    assert_eq!(doc.node_value(pi), Some("a?b>"));
+
+    // Each rejected piece fails as setting the whole value would, and changes nothing: a
+    // character XML cannot hold, a forbidden sequence inside the piece, and one that begins
+    // before the join.
+    let rejected: [(oxixml_dom::NodeId, &str); 8] = [
+        (text, "\u{1}"),
+        (text, "e\u{fffe}"),
+        (comment, "-"),
+        (comment, "e--f"),
+        (comment, "\u{0}"),
+        (cdata, ">"),
+        (cdata, "y]]>"),
+        (pi, "?>"),
+    ];
+    for (node, piece) in rejected {
+        let before = doc.node_value(node).unwrap_or_default().to_owned();
+        let whole = format!("{before}{piece}");
+        let expected = doc.set_node_value(node, whole.clone());
+        assert!(expected.is_err(), "{whole:?} must be rejected");
+        assert_eq!(
+            doc.append_data(node, piece),
+            expected,
+            "{before:?} + {piece:?}"
+        );
+        assert_eq!(doc.node_value(node), Some(before.as_str()));
+    }
+    // `?>` reaching back across the join, from a value that ends in `?`.
+    let pi_end = doc.create_processing_instruction("t", "z?")?;
+    assert_eq!(
+        doc.append_data(pi_end, ">"),
+        doc.set_node_value(pi_end, "z?>")
+    );
+    assert_eq!(doc.node_value(pi_end), Some("z?"));
+
+    let element = doc.create_element("e")?;
+    assert!(matches!(
+        doc.append_data(element, "x"),
+        Err(DomError::NotSupported { .. })
+    ));
+    let attribute = doc.create_attribute("a")?;
+    assert!(matches!(
+        doc.append_data(attribute, "x"),
+        Err(DomError::NotSupported { .. })
+    ));
+    assert!(matches!(
+        doc.append_data(oxixml_dom::NodeId::from_index(9_999), "x"),
+        Err(DomError::NotFound(NotFound::Node(_)))
+    ));
+    Ok(())
+}
+
+#[test]
+fn append_data_builds_a_long_value_from_many_pieces() -> Result<(), DomError> {
+    let (mut doc, root) = document_with_root()?;
+    let text = doc.create_text_node("")?;
+    let comment = doc.create_comment("")?;
+    doc.append_child(root, text)?;
+    doc.append_child(root, comment)?;
+    let mut expected = String::new();
+    for i in 0..10_000 {
+        let piece = format!("{i}-x ");
+        doc.append_data(text, &piece)?;
+        doc.append_data(comment, &piece)?;
+        expected.push_str(&piece);
+    }
+    assert_eq!(doc.node_value(text), Some(expected.as_str()));
+    assert_eq!(doc.node_value(comment), Some(expected.as_str()));
+    Ok(())
+}
+
+#[test]
+fn append_attribute_adds_an_attribute_without_looking_for_its_name() -> Result<(), DomError> {
+    let (mut doc, root) = document_with_root()?;
+    doc.set_attribute(root, "a", "1")?;
+    let added = doc.append_attribute(root, "b", "2")?;
+    assert_eq!(doc.get_attribute(root, "b"), Some("2"));
+    assert_eq!(doc.get_attribute_node(root, "b"), Some(added));
+    assert_eq!(doc.owner_element(added), Some(root));
+    let names: Vec<String> = doc
+        .attributes(root)
+        .filter_map(|attribute| doc.node_name(attribute))
+        .collect();
+    assert_eq!(names, ["a", "b"]);
+
+    // The name is not looked for: given twice, it is held twice, and found first.
+    doc.append_attribute(root, "a", "3")?;
+    assert_eq!(doc.attributes(root).count(), 3);
+    assert_eq!(doc.get_attribute(root, "a"), Some("1"));
+
+    // The checks are those of `set_attribute`.
+    let text = doc.create_text_node("t")?;
+    for (element, name, value) in [
+        (root, "1a", "v"),
+        (root, "c", "\u{1}"),
+        (text, "c", "v"),
+        (oxixml_dom::NodeId::from_index(9_999), "c", "v"),
+    ] {
+        let expected = doc.set_attribute(element, name, value);
+        assert!(expected.is_err(), "{name:?}={value:?}");
+        assert_eq!(doc.append_attribute(element, name, value), expected);
+    }
+    assert_eq!(doc.attributes(root).count(), 3);
+    Ok(())
+}
+
+#[test]
+fn the_document_node_holds_many_comments_and_still_one_element_after_one_doctype()
+-> Result<(), DomError> {
+    let mut doc = Document::new();
+    let document = doc.root();
+    for i in 0..5_000 {
+        let comment = doc.create_comment(format!("c{i}"))?;
+        doc.append_child(document, comment)?;
+        let pi = doc.create_processing_instruction("t", format!("p{i}"))?;
+        doc.append_child(document, pi)?;
+    }
+    let element = doc.create_element("e")?;
+    doc.append_child(document, element)?;
+    let second = doc.create_element("f")?;
+    assert!(matches!(
+        doc.append_child(document, second),
+        Err(DomError::HierarchyRequest(
+            HierarchyRequest::MultipleDocumentElements
+        ))
+    ));
+    let doctype = doc.create_document_type("e", None, None)?;
+    assert!(matches!(
+        doc.append_child(document, doctype),
+        Err(DomError::HierarchyRequest(
+            HierarchyRequest::DoctypeAfterDocumentElement
+        ))
+    ));
+    doc.insert_before(document, doctype, Some(element))?;
+    let trailing = doc.create_comment("after")?;
+    doc.append_child(document, trailing)?;
+    assert_eq!(doc.children(document).count(), 10_003);
+    Ok(())
+}

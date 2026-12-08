@@ -10,11 +10,15 @@
 //! | node-set | node-set | some pair of string values compares | some pair of *numbers* compares |
 //! | node-set | number | some node's number compares | same |
 //! | node-set | string | some node's string compares | some node's *number* compares |
-//! | node-set | boolean | `boolean(node-set)` compares | both converted to numbers |
+//! | node-set | boolean | `boolean(node-set)` compares | `boolean(node-set)` and the boolean compare as numbers |
 //! | other | other | boolean if either is boolean, else number if either is a number, else string | both converted to numbers |
 //!
 //! That is why `@x = 3` is a numeric test in XPath 1.0 even though `@x` is untyped text, and why
 //! `not(a = b)` is not the same as `a != b`.
+//!
+//! The empty node-set is a node-set like any other: it offers no node, so the existential rules
+//! find no pair to satisfy — `@x != 'y'` is false for an element with no `@x` — while the boolean
+//! rule reads it as `false()`, so `@x = false()` is true.
 //!
 //! # XPath 2.0 and later ([§3.7](https://www.w3.org/TR/xpath-31/#id-comparisons))
 //!
@@ -538,38 +542,65 @@ pub(crate) fn string_10(value: &XpathValue) -> XPathResult<String> {
     }
 }
 
+/// Whether `value` is a node-set in the XPath 1.0 sense: a sequence of nodes, *the empty one
+/// included*.
+///
+/// XPath 1.0 has four types, and the empty node-set is the only value of any of them that is
+/// empty — a string, a number and a boolean are always exactly one item, and a result tree
+/// fragment is a tree with a root node. An empty value can therefore only be a node-set, and
+/// [§3.4](https://www.w3.org/TR/xpath-10/#booleans) compares it as one: existentially, over zero
+/// nodes, which no string or number can satisfy. Taking "has a node in it" as the test sends the
+/// empty node-set down the scalar rules instead, where it reads as `""` or `NaN` and `!=` holds.
+///
+/// The same reading applies to a value a host binds to a variable: the empty sequence bound to
+/// `$v` is the empty node-set, so a host that means the empty *string* must bind `""`.
+fn is_node_set(value: &XpathValue) -> bool {
+    value.is_empty() || value.iter().any(XpathItem::is_node)
+}
+
 fn general_10(
     op: GeneralOp,
     left: &XpathValue,
     right: &XpathValue,
     context: &DynamicContext,
 ) -> XPathResult<bool> {
-    let left_nodes = left.iter().any(XpathItem::is_node);
-    let right_nodes = right.iter().any(XpathItem::is_node);
+    let left_set = is_node_set(left);
+    let right_set = is_node_set(right);
     let equality = matches!(op, GeneralOp::Equal | GeneralOp::NotEqual);
 
-    if left_nodes && right_nodes {
-        let lefts = strings_or_numbers(left, equality)?;
-        let rights = strings_or_numbers(right, equality)?;
+    if left_set && right_set {
+        let lefts = node_operands(left, equality);
+        let rights = node_operands(right, equality);
         return Ok(exists_pair(op, &lefts, &rights));
     }
-    if left_nodes || right_nodes {
-        let (nodes, other, flipped) = if left_nodes {
+    if left_set || right_set {
+        let (nodes, other, flipped) = if left_set {
             (left, right, false)
         } else {
             (right, left, true)
         };
-        // A boolean on the other side turns the whole node-set into one boolean.
-        if equality && is_boolean(other) {
+        // A boolean on the other side turns the whole node-set into one boolean — and the two
+        // booleans are then compared by the operator at hand, as numbers when it is an ordering
+        // (§3.4: "the comparison will be true if and only if the result of performing the
+        // comparison on the boolean and on the result of converting the node-set to a boolean
+        // using the boolean function is true"). This is the one place the comparison is not
+        // existential, for `<`, `<=`, `>` and `>=` as much as for `=` and `!=`.
+        if is_boolean(other) {
             let node_truth = !nodes.is_empty();
             let other_truth = other.effective_boolean_value()?;
-            return Ok(match op {
-                GeneralOp::Equal => node_truth == other_truth,
-                _ => node_truth != other_truth,
-            });
+            let (a, b) = if flipped {
+                (other_truth, node_truth)
+            } else {
+                (node_truth, other_truth)
+            };
+            return Ok(compare_numbers(
+                op,
+                f64::from(u8::from(a)),
+                f64::from(u8::from(b)),
+            ));
         }
         let numeric = !equality || is_numeric(other) || !is_text(other);
-        let lefts = strings_or_numbers(nodes, !numeric)?;
+        let lefts = node_operands(nodes, !numeric);
         let rights = if numeric {
             Operands::Numbers(vec![number_10(other)])
         } else {
@@ -611,25 +642,25 @@ enum Operands {
     Numbers(Vec<f64>),
 }
 
-fn strings_or_numbers(value: &XpathValue, as_strings: bool) -> XPathResult<Operands> {
-    if value.iter().any(XpathItem::is_node) {
-        let nodes = value.nodes();
-        return Ok(if as_strings {
-            Operands::Strings(nodes.iter().map(XdmNode::string_value).collect())
-        } else {
-            Operands::Numbers(
-                nodes
-                    .iter()
-                    .map(|node| parse_number(&node.string_value()))
-                    .collect(),
-            )
-        });
-    }
-    Ok(if as_strings {
-        Operands::Strings(vec![string_10(value)?])
+/// What a node-set offers a comparison: the string-value of each of its nodes, or the number each
+/// string-value converts to — one operand *per node*, so that an empty node-set offers none and
+/// no pair can be formed from it.
+///
+/// Only a node-set (see [`is_node_set`]) may be passed. Reading an empty value as the one string
+/// `""` or the one number `NaN`, as the scalar conversions do, would hand `!=` a pair to
+/// satisfy.
+fn node_operands(value: &XpathValue, as_strings: bool) -> Operands {
+    let nodes = value.nodes();
+    if as_strings {
+        Operands::Strings(nodes.iter().map(XdmNode::string_value).collect())
     } else {
-        Operands::Numbers(vec![number_10(value)])
-    })
+        Operands::Numbers(
+            nodes
+                .iter()
+                .map(|node| parse_number(&node.string_value()))
+                .collect(),
+        )
+    }
 }
 
 fn exists_pair(op: GeneralOp, left: &Operands, right: &Operands) -> bool {
@@ -762,6 +793,214 @@ mod tests {
             general(GeneralOp::Equal, &empty, &one, &context)?.to_string(),
             "false"
         );
+        Ok(())
+    }
+
+    // --- XPath 1.0 general comparisons, operand kind by operand kind --------------------------
+    //
+    // Regression tests for cool-japan/oxixml#2. The operands are built directly, so each row
+    // names exactly the §3.4 rule it exercises.
+
+    const OPERATORS: [GeneralOp; 6] = [
+        GeneralOp::Equal,
+        GeneralOp::NotEqual,
+        GeneralOp::Less,
+        GeneralOp::LessEqual,
+        GeneralOp::Greater,
+        GeneralOp::GreaterEqual,
+    ];
+
+    fn text(value: &str) -> XpathValue {
+        XpathValue::from(AtomicValue::string(value))
+    }
+
+    fn number(value: f64) -> XpathValue {
+        XpathValue::from(AtomicValue::double(value))
+    }
+
+    fn flag(value: bool) -> XpathValue {
+        XpathValue::from(AtomicValue::boolean(value))
+    }
+
+    /// The children of the document element of `xml`, as a node-set.
+    fn child_nodes(xml: &str) -> XPathResult<XpathValue> {
+        let tree = oxixml_infoset::Tree::parse_str(xml)?;
+        let root = tree
+            .document_element()
+            .ok_or_else(|| XPathError::type_error("the document has no element"))?;
+        Ok(XpathValue::from_iter(root.children()))
+    }
+
+    fn holds_10(op: GeneralOp, left: &XpathValue, right: &XpathValue) -> XPathResult<bool> {
+        general_10(op, left, right, &context(XPathVersion::XPath10))
+    }
+
+    #[test]
+    fn issue_2_an_empty_node_set_is_a_node_set() -> XPathResult<()> {
+        assert!(is_node_set(&XpathValue::empty()));
+        assert!(is_node_set(&child_nodes("<r><b/></r>")?));
+        assert!(!is_node_set(&text("")));
+        assert!(!is_node_set(&number(f64::NAN)));
+        assert!(!is_node_set(&flag(false)));
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2_an_empty_node_set_satisfies_no_comparison_with_a_string_number_or_node_set()
+    -> XPathResult<()> {
+        let empty = XpathValue::empty();
+        let others = [
+            text("y"),
+            text(""),
+            text("0"),
+            number(0.0),
+            number(1.0),
+            number(f64::NAN),
+            XpathValue::empty(),
+            child_nodes("<r><b>1</b></r>")?,
+        ];
+        for other in &others {
+            for op in OPERATORS {
+                assert!(
+                    !holds_10(op, &empty, other)?,
+                    "an empty node-set {} {other:?}",
+                    op.as_str()
+                );
+                assert!(
+                    !holds_10(op, other, &empty)?,
+                    "{other:?} {} an empty node-set",
+                    op.as_str()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2_an_empty_node_set_against_a_boolean_compares_the_two_booleans() -> XPathResult<()> {
+        // (operator, the boolean, `empty-node-set op boolean`, `boolean op empty-node-set`).
+        // The node-set is `false()`, and the orderings compare the booleans as 0 and 1.
+        let rows = [
+            (GeneralOp::Equal, true, false, false),
+            (GeneralOp::Equal, false, true, true),
+            (GeneralOp::NotEqual, true, true, true),
+            (GeneralOp::NotEqual, false, false, false),
+            (GeneralOp::Less, true, true, false),
+            (GeneralOp::Less, false, false, false),
+            (GeneralOp::LessEqual, true, true, false),
+            (GeneralOp::LessEqual, false, true, true),
+            (GeneralOp::Greater, true, false, true),
+            (GeneralOp::Greater, false, false, false),
+            (GeneralOp::GreaterEqual, true, false, true),
+            (GeneralOp::GreaterEqual, false, true, true),
+        ];
+        let empty = XpathValue::empty();
+        for (op, boolean, node_set_first, boolean_first) in rows {
+            let other = flag(boolean);
+            assert_eq!(
+                holds_10(op, &empty, &other)?,
+                node_set_first,
+                "an empty node-set {} {boolean}",
+                op.as_str()
+            );
+            assert_eq!(
+                holds_10(op, &other, &empty)?,
+                boolean_first,
+                "{boolean} {} an empty node-set",
+                op.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2_a_non_empty_node_set_against_a_boolean_compares_the_two_booleans() -> XPathResult<()>
+    {
+        // The node-set is `true()` whatever its nodes say: the string-value `5` and the string-
+        // value `0` give the same rows.
+        let rows = [
+            (GeneralOp::Equal, true, true, true),
+            (GeneralOp::Equal, false, false, false),
+            (GeneralOp::NotEqual, true, false, false),
+            (GeneralOp::NotEqual, false, true, true),
+            (GeneralOp::Less, true, false, false),
+            (GeneralOp::Less, false, false, true),
+            (GeneralOp::LessEqual, true, true, true),
+            (GeneralOp::LessEqual, false, false, true),
+            (GeneralOp::Greater, true, false, false),
+            (GeneralOp::Greater, false, true, false),
+            (GeneralOp::GreaterEqual, true, true, true),
+            (GeneralOp::GreaterEqual, false, true, false),
+        ];
+        for xml in ["<r><b>5</b></r>", "<r><b>0</b></r>", "<r><b/></r>"] {
+            let nodes = child_nodes(xml)?;
+            for (op, boolean, node_set_first, boolean_first) in rows {
+                let other = flag(boolean);
+                assert_eq!(
+                    holds_10(op, &nodes, &other)?,
+                    node_set_first,
+                    "{xml}: the node-set {} {boolean}",
+                    op.as_str()
+                );
+                assert_eq!(
+                    holds_10(op, &other, &nodes)?,
+                    boolean_first,
+                    "{xml}: {boolean} {} the node-set",
+                    op.as_str()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2_a_non_empty_node_set_is_still_compared_existentially() -> XPathResult<()> {
+        let nodes = child_nodes("<r><b>1</b><b>2</b></r>")?;
+        let none = XpathValue::empty();
+        // One satisfying node is enough — so `=` and `!=` can both hold of the same set.
+        for (op, other, expected) in [
+            (GeneralOp::Equal, number(1.0), true),
+            (GeneralOp::NotEqual, number(1.0), true),
+            (GeneralOp::Equal, number(3.0), false),
+            (GeneralOp::NotEqual, number(3.0), true),
+            (GeneralOp::Greater, number(1.0), true),
+            (GeneralOp::Less, number(1.0), false),
+            (GeneralOp::GreaterEqual, number(2.0), true),
+            (GeneralOp::Equal, text("2"), true),
+            (GeneralOp::NotEqual, text("2"), true),
+            (GeneralOp::Equal, text("3"), false),
+            (GeneralOp::NotEqual, text("3"), true),
+            (GeneralOp::Equal, nodes.clone(), true),
+            (GeneralOp::NotEqual, nodes.clone(), true),
+            (GeneralOp::Equal, none.clone(), false),
+            (GeneralOp::NotEqual, none, false),
+        ] {
+            assert_eq!(
+                holds_10(op, &nodes, &other)?,
+                expected,
+                "the nodes {} {other:?}",
+                op.as_str()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn issue_2_the_scalar_rules_are_unchanged() -> XPathResult<()> {
+        // Neither operand is a node-set: boolean if either is a boolean, else number if either is
+        // a number, else string; the orderings always compare numbers.
+        assert!(holds_10(GeneralOp::Equal, &text(""), &text(""))?);
+        assert!(holds_10(GeneralOp::NotEqual, &text(""), &text("y"))?);
+        assert!(holds_10(GeneralOp::Equal, &text("1"), &number(1.0))?);
+        assert!(holds_10(GeneralOp::Equal, &text("x"), &flag(true))?);
+        assert!(!holds_10(GeneralOp::Equal, &text("1"), &number(f64::NAN))?);
+        assert!(holds_10(
+            GeneralOp::NotEqual,
+            &number(f64::NAN),
+            &number(f64::NAN)
+        )?);
+        assert!(holds_10(GeneralOp::Less, &text("1"), &text("2"))?);
+        assert!(holds_10(GeneralOp::Greater, &flag(true), &flag(false))?);
         Ok(())
     }
 }

@@ -61,6 +61,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 
 use super::builder::{Annotation, TreeBuilder, resolve_system_id};
+use super::declared::{DeclaredAttributes, declared_type_of, defaulted_attributes};
 use super::dtd::{
     AttributeDeclaration, ContentModel, DeclaredType, ExternalEntityDeclaration, InternalSubset,
     external_subset_id, is_space, scan_declarations, scan_internal_subset,
@@ -421,44 +422,6 @@ fn declared_prefix(name: &[u8]) -> Option<Option<&[u8]>> {
     name.strip_prefix(b"xmlns:".as_slice()).map(Some)
 }
 
-/// The attributes the declarations of an element supply for a start tag that left them out:
-/// the ones with a default value whose name the tag did not write.
-fn defaulted_attributes(
-    declared: &[AttributeDeclaration],
-    start: &BytesStart<'_>,
-) -> Result<Vec<AttributeDeclaration>, XdmError> {
-    if declared.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut written: Vec<&[u8]> = Vec::new();
-    for attribute in start.attributes() {
-        let attribute = attribute.map_err(|error| malformed(error.to_string()))?;
-        written.push(attribute.key.into_inner());
-    }
-    Ok(declared
-        .iter()
-        .filter(|declaration| {
-            declaration.default.is_some() && !written.contains(&declaration.name.as_bytes())
-        })
-        .cloned()
-        .collect())
-}
-
-/// The type `<!ATTLIST …>` declared for the attribute written as `key`, or `CDATA` when nothing
-/// declared it.
-///
-/// The match is lexical, as [XML 1.0 §3.3](https://www.w3.org/TR/xml/#attdecls) writes it: a
-/// declaration of `id` says nothing about an attribute written `p:id`, even where the prefix is
-/// bound to no namespace.
-fn declared_type_of(declared: &[AttributeDeclaration], key: &[u8]) -> DeclaredType {
-    declared
-        .iter()
-        .find(|declaration| declaration.name.as_bytes() == key)
-        .map_or(DeclaredType::String, |declaration| {
-            declaration.declared_type
-        })
-}
-
 /// The type an attribute is treated as having: the one its declaration gave it, except that
 /// `xml:id` is an ID however — and whether or not — it was declared.
 ///
@@ -525,7 +488,7 @@ struct Parser<'a> {
     /// The lists are shared rather than owned outright so that every start tag of a declared
     /// element can take one out of the map — which is borrowed for as long as the tree is being
     /// built — without copying the names and default values it holds.
-    attribute_declarations: BTreeMap<String, Rc<[AttributeDeclaration]>>,
+    attribute_declarations: BTreeMap<String, Rc<DeclaredAttributes>>,
     /// The content model each `<!ELEMENT …>` declaration of the same document type declaration
     /// gives an element type, keyed on the element name as written — the same lexical match the
     /// attribute-list declarations use. Empty when the document declares no element type, which
@@ -593,6 +556,9 @@ impl<'a> Parser<'a> {
         let mut reader = Reader::from_str(self.xml);
         reader.config_mut().check_well_formedness = true;
         reader.config_mut().expand_empty_elements = false;
+        // The reader skips a byte order mark without counting it, so its offsets index the text
+        // after the mark, which is also where the first line begins.
+        let text = self.xml.strip_prefix('\u{feff}').unwrap_or(self.xml);
         loop {
             // The reader's events cover the document without gaps, so where the previous one
             // ended is where this one begins.
@@ -601,7 +567,7 @@ impl<'a> Parser<'a> {
                 .read_event()
                 .map_err(|error| malformed(error.to_string()))?;
             self.event_position = self.cursor.as_mut().map(|cursor| {
-                cursor.position_at(self.xml, usize::try_from(start).unwrap_or(usize::MAX))
+                cursor.position_at(text, usize::try_from(start).unwrap_or(usize::MAX))
             });
             if !self.handle_event(event)? {
                 break;
@@ -694,7 +660,9 @@ impl<'a> Parser<'a> {
                 self.attribute_declarations = subset
                     .attribute_declarations
                     .into_iter()
-                    .map(|(element, declared)| (element, Rc::from(declared)))
+                    .map(|(element, declared)| {
+                        (element, Rc::new(DeclaredAttributes::new(declared)))
+                    })
                     .collect();
                 self.content_models = subset.content_models;
                 for (name, declaration) in subset.unparsed_entities {
@@ -796,7 +764,8 @@ impl<'a> Parser<'a> {
         self.namespaces.push_scope();
         let position = self.current_position();
         let declared = self.declarations_for(start)?;
-        let defaults = defaulted_attributes(&declared, start)?;
+        let defaults = defaulted_attributes(declared.as_deref(), start)
+            .map_err(|error| malformed(error.to_string()))?;
 
         // Namespace declarations must be processed before any name is resolved, because they
         // are in scope on the element that carries them. A declaration the start tag wrote comes
@@ -853,7 +822,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
             let name = self.resolve(key, NameContext::Attribute)?;
-            let declared_type = effective_type(&name, declared_type_of(&declared, key));
+            let declared_type = effective_type(&name, declared_type_of(declared.as_deref(), key));
             let value = self.normalized_value(&attribute)?.into_owned();
             self.builder.annotated_attribute(
                 name,
@@ -908,17 +877,14 @@ impl<'a> Parser<'a> {
     fn declarations_for(
         &self,
         start: &BytesStart<'_>,
-    ) -> Result<Rc<[AttributeDeclaration]>, XdmError> {
+    ) -> Result<Option<Rc<DeclaredAttributes>>, XdmError> {
         if self.attribute_declarations.is_empty() {
-            return Ok(Rc::from([]));
+            return Ok(None);
         }
         let name = start.name();
         let element =
             std::str::from_utf8(name.as_ref()).map_err(|error| malformed(error.to_string()))?;
-        Ok(match self.attribute_declarations.get(element) {
-            Some(declared) => Rc::clone(declared),
-            None => Rc::from([]),
-        })
+        Ok(self.attribute_declarations.get(element).map(Rc::clone))
     }
 
     /// Normalizes the value an attribute-list declaration supplies, exactly as the same value

@@ -10,6 +10,7 @@ use oxixml_model::{NamedOrBlankNode, Triple};
 use oxixml_xml::errors::Error;
 use oxixml_xml::escape::{EscapeError, resolve_xml_entity};
 use oxixml_xml::events::{BytesDecl, BytesEnd, BytesRef, BytesStart, BytesText, Event};
+use oxixml_xml::name::{PrefixDeclaration, QName};
 use oxixml_xml::reader::Reader;
 use oxixml_xml::writer::Writer;
 use oxixml_xml::{Decoder, XmlVersion};
@@ -17,6 +18,7 @@ use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::take;
+use std::sync::Arc;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, AsyncWrite, BufReader as AsyncBufReader};
 
@@ -99,7 +101,7 @@ impl<W: Write> WriterXmlSolutionsSerializer<W> {
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
         let mut buffer = Vec::with_capacity(48);
-        self.inner.write(&mut buffer, solution);
+        self.inner.write(&mut buffer, solution)?;
         Self::do_write(&mut self.writer, buffer)
     }
 
@@ -142,24 +144,17 @@ impl InnerXmlSolutionsSerializer {
         &self,
         output: &mut Vec<Event<'a>>,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
-    ) {
+    ) -> io::Result<()> {
         output.push(Event::Start(BytesStart::new("result")));
         for (variable, value) in solution {
-            // The `<binding>` wrapper is pushed speculatively and rolled back if `write_xml_term`
-            // reports that `value` has no representation in this build configuration: per the
-            // SPARQL Query Results XML Format, a `<binding>` element must contain exactly one of
-            // uri/literal/bnode/triple, so an empty wrapper would be invalid XML.
-            let binding_start = output.len();
             output.push(Event::Start(
                 BytesStart::new("binding").with_attributes([("name", variable.as_str())]),
             ));
-            if write_xml_term(output, value) {
-                output.push(Event::End(BytesEnd::new("binding")));
-            } else {
-                output.truncate(binding_start);
-            }
+            write_xml_term(output, value)?;
+            output.push(Event::End(BytesEnd::new("binding")));
         }
         output.push(Event::End(BytesEnd::new("result")));
+        Ok(())
     }
 
     fn finish(self, output: &mut Vec<Event<'_>>) {
@@ -170,20 +165,29 @@ impl InnerXmlSolutionsSerializer {
 
 /// Writes `term` as a SPARQL Results XML term element.
 ///
-/// Returns `true` if a value was written, or `false` if `term` has no representation in this
-/// build configuration (see the fallback arm below), in which case the caller must not emit an
-/// empty `<binding>` wrapper.
-fn write_xml_term<'a>(output: &mut Vec<Event<'a>>, term: &'a Term) -> bool {
+/// Fails, having pushed only events the caller discards, if `term` cannot be written faithfully
+/// in this build configuration (see the directional literal check and the fallback arm below).
+fn write_xml_term<'a>(output: &mut Vec<Event<'a>>, term: &'a Term) -> io::Result<()> {
     match term {
         Term::NamedNode(uri) => {
             write_xml_named_node(output, uri);
-            true
+            Ok(())
         }
         Term::BlankNode(bnode) => {
             write_xml_blank_node(output, bnode);
-            true
+            Ok(())
         }
         Term::Literal(literal) => {
+            // `oxixml-model` may have been built with its own `rdf-12` feature by another crate of
+            // the build (Cargo feature unification), so a literal can be a directional
+            // language-tagged string even though this crate cannot read its direction. Writing
+            // it as a plain language-tagged string would state a different literal.
+            #[cfg(not(feature = "rdf-12"))]
+            if crate::serializer::is_directional(literal) {
+                return Err(crate::serializer::rdf_12_required(
+                    "a directional language-tagged string",
+                ));
+            }
             let mut start = BytesStart::new("literal");
             if let Some(language) = literal.language() {
                 start.push_attribute(("xml:lang", language));
@@ -207,7 +211,7 @@ fn write_xml_term<'a>(output: &mut Vec<Event<'a>>, term: &'a Term) -> bool {
                 escape_including_bound_whitespaces(literal.value()),
             )));
             output.push(Event::End(BytesEnd::new("literal")));
-            true
+            Ok(())
         }
         #[cfg(feature = "rdf-12")]
         Term::Triple(triple) => {
@@ -222,22 +226,22 @@ fn write_xml_term<'a>(output: &mut Vec<Event<'a>>, term: &'a Term) -> bool {
             write_xml_named_node(output, &triple.predicate);
             output.push(Event::End(BytesEnd::new("predicate")));
             output.push(Event::Start(BytesStart::new("object")));
-            write_xml_term(output, &triple.object);
+            write_xml_term(output, &triple.object)?;
             output.push(Event::End(BytesEnd::new("object")));
             output.push(Event::End(BytesEnd::new("triple")));
-            true
+            Ok(())
         }
         // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature,
         // which any other crate of the build may switch on through Cargo feature unification even
         // when this crate's `rdf-12` feature is off. Without this arm the match would then stop
-        // being exhaustive and the crate would fail to compile. Per the SPARQL Query Results XML
-        // Format a `<binding>` element must contain exactly one of uri/literal/bnode/triple, so
-        // report "wrote nothing" to the caller instead of emitting an empty term element.
+        // being exhaustive and the crate would fail to compile. This crate cannot read the parts
+        // of the triple term then, and leaving the binding out would claim the variable is
+        // unbound, so the solution is refused instead.
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build without this crate's own rdf-12"
         )]
-        _ => false,
+        _ => Err(crate::serializer::rdf_12_required("a triple term")),
     }
 }
 
@@ -276,7 +280,7 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterXmlSolutionsSerializer<W> {
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
         let mut buffer = Vec::with_capacity(48);
-        self.inner.write(&mut buffer, solution);
+        self.inner.write(&mut buffer, solution)?;
         Self::do_write(&mut self.writer, buffer).await
     }
 
@@ -323,6 +327,7 @@ impl<R: Read> ReaderXmlQueryResultsParserOutput<R> {
             decoder: reader.decoder(),
             text_buffer: String::new(),
             xml_version: XmlVersion::Implicit1_0,
+            namespaces: PrefixScopes::default(),
         };
         loop {
             reader_buffer.clear();
@@ -398,6 +403,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderXmlQueryResultsParserOutput<R> {
             decoder: reader.decoder(),
             text_buffer: String::new(),
             xml_version: XmlVersion::Implicit1_0,
+            namespaces: PrefixScopes::default(),
         };
         loop {
             reader_buffer.clear();
@@ -485,6 +491,7 @@ impl<'a> SliceXmlQueryResultsParserOutput<'a> {
             decoder: reader.decoder(),
             text_buffer: String::new(),
             xml_version: XmlVersion::Implicit1_0,
+            namespaces: PrefixScopes::default(),
         };
         loop {
             reader_buffer.clear();
@@ -566,6 +573,8 @@ struct XmlInnerQueryResultsParser {
     decoder: Decoder,
     text_buffer: String,
     xml_version: XmlVersion,
+    /// The namespace prefixes in scope, handed on to the solutions parser.
+    namespaces: PrefixScopes,
 }
 
 impl XmlInnerQueryResultsParser {
@@ -573,6 +582,8 @@ impl XmlInnerQueryResultsParser {
         &mut self,
         event: Event<'_>,
     ) -> Result<Option<XmlInnerQueryResults>, QueryResultsParseError> {
+        self.namespaces
+            .track(&event, self.decoder, self.xml_version);
         match event {
             Event::Start(event) => match self.state {
                 ResultsState::Start => {
@@ -660,6 +671,7 @@ impl XmlInnerQueryResultsParser {
                                 text_buffer: String::new(),
                                 xml_version: self.xml_version,
                                 result_had_error: false,
+                                namespaces: take(&mut self.namespaces),
                             },
                         }))
                     } else if event.local_name().as_ref() != b"link"
@@ -751,6 +763,13 @@ enum State {
     Uri,
     BNode,
     Literal,
+    #[cfg_attr(
+        not(feature = "rdf-12"),
+        allow(
+            dead_code,
+            reason = "without the `rdf-12` feature `<triple>` is refused at its start tag"
+        )
+    )]
     Triple,
     Subject,
     Predicate,
@@ -789,9 +808,166 @@ struct XmlInnerSolutionsParser {
     /// ever getting a chance to see this `<result>` as the failure it was. Checked and cleared by
     /// `</result>`'s own handling, so it never leaks into the next, unrelated `<result>`.
     result_had_error: bool,
+    /// The namespace prefixes in scope, so that `its:dir` is recognized by its namespace rather
+    /// than by whatever prefix a document happens to give it.
+    namespaces: PrefixScopes,
+}
+
+/// The namespace of the ITS 2.0 `dir` attribute, which carries a literal's base direction.
+const ITS_NAMESPACE: &[u8] = b"http://www.w3.org/2005/11/its";
+
+/// What a prefix is bound to, as far as telling the ITS `dir` attribute apart.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrefixBinding {
+    Its,
+    Other,
+    /// Undeclared by an empty `xmlns:p=""` (XML 1.1).
+    Unbound,
+}
+
+/// The namespace prefixes in scope, kept only to tell the ITS `dir` attribute apart: which
+/// prefixes are bound, and whether to the ITS namespace.
+///
+/// Declarations are recorded as written, without checking the constraints of Namespaces in XML,
+/// so that a document breaking them is read as it always was; only a prefixed `dir` attribute on
+/// `<literal>` is ever resolved. A start tag that declares no prefix only moves the depth. Empty
+/// elements are expanded by the readers, so every start tag has its end tag.
+#[derive(Default)]
+struct PrefixScopes {
+    /// The number of elements open.
+    depth: usize,
+    /// The binding in scope of each prefix an open element declares: a lookup reads one entry,
+    /// however many prefixes are in scope.
+    bindings: HashMap<Arc<[u8]>, PrefixBinding>,
+    /// The declarations of the open elements, innermost last, each with the depth of the element
+    /// that made it and the binding it shadowed, so that leaving an element undoes exactly its
+    /// own declarations.
+    declared: Vec<(usize, Arc<[u8]>, Option<PrefixBinding>)>,
+}
+
+/// A count of the bindings prefix lookups read, kept only in test builds, so that a test can
+/// check without a clock that a lookup does not grow with the number of prefixes in scope.
+mod lookups {
+    #[cfg(test)]
+    thread_local! {
+        static READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Records `count` bindings read.
+    #[cfg(test)]
+    pub(super) fn tally(count: usize) {
+        READ.with(|read| read.set(read.get().saturating_add(count)));
+    }
+
+    /// Records nothing outside test builds.
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(super) fn tally(_count: usize) {}
+
+    /// The bindings read on this thread since the last call, resetting the count.
+    #[cfg(test)]
+    pub(super) fn take() -> usize {
+        READ.with(|read| read.replace(0))
+    }
+}
+
+/// Whether a start tag's attributes may hold an `xmlns:` declaration: a cheap test that spares
+/// every other start tag the parsing of its attributes.
+fn declares_a_prefix(attributes: &[u8]) -> bool {
+    attributes
+        .iter()
+        .enumerate()
+        .any(|(index, byte)| *byte == b'x' && attributes[index..].starts_with(b"xmlns:"))
+}
+
+impl PrefixScopes {
+    /// Opens a scope at a start tag and closes one at an end tag.
+    fn track(&mut self, event: &Event<'_>, decoder: Decoder, version: XmlVersion) {
+        match event {
+            Event::Start(start) => {
+                self.depth += 1;
+                if declares_a_prefix(start.attributes_raw()) {
+                    for attribute in start.attributes().with_checks(false).flatten() {
+                        if let Some(PrefixDeclaration::Named(prefix)) =
+                            attribute.key.as_namespace_binding()
+                        {
+                            let binding =
+                                match attribute.decoded_and_normalized_value(version, decoder) {
+                                    Ok(value) if value.is_empty() => PrefixBinding::Unbound,
+                                    Ok(value) if value.as_bytes() == ITS_NAMESPACE => {
+                                        PrefixBinding::Its
+                                    }
+                                    _ => PrefixBinding::Other,
+                                };
+                            let prefix: Arc<[u8]> = prefix.into();
+                            let shadowed = self.bindings.insert(Arc::clone(&prefix), binding);
+                            self.declared.push((self.depth, prefix, shadowed));
+                        }
+                    }
+                }
+            }
+            Event::End(_) => {
+                while self
+                    .declared
+                    .last()
+                    .is_some_and(|(depth, _, _)| *depth >= self.depth)
+                {
+                    if let Some((_, prefix, shadowed)) = self.declared.pop() {
+                        match shadowed {
+                            Some(binding) => {
+                                self.bindings.insert(prefix, binding);
+                            }
+                            None => {
+                                self.bindings.remove(&prefix);
+                            }
+                        }
+                    }
+                }
+                self.depth = self.depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// What `prefix` is bound to in the innermost open element.
+    fn resolve(&self, prefix: &[u8]) -> PrefixBinding {
+        if prefix == b"xml" {
+            return PrefixBinding::Other;
+        }
+        match self.bindings.get(prefix) {
+            Some(binding) => {
+                lookups::tally(1);
+                *binding
+            }
+            None => PrefixBinding::Unbound,
+        }
+    }
 }
 
 impl XmlInnerSolutionsParser {
+    /// Whether `key` names the ITS `dir` attribute: local name `dir` in the ITS namespace,
+    /// whatever its prefix.
+    ///
+    /// A prefixed `dir` whose prefix is not bound is an error: the document is not
+    /// namespace-well-formed, and whether the attribute carries a base direction cannot be told.
+    fn is_its_dir(&self, key: QName<'_>) -> Result<bool, QueryResultsParseError> {
+        if key.local_name().as_ref() != b"dir" || key.as_namespace_binding().is_some() {
+            return Ok(false);
+        }
+        let Some(prefix) = key.prefix() else {
+            return Ok(false);
+        };
+        match self.namespaces.resolve(prefix.as_ref()) {
+            PrefixBinding::Its => Ok(true),
+            PrefixBinding::Other => Ok(false),
+            PrefixBinding::Unbound => Err(QueryResultsSyntaxError::msg(format!(
+                "The prefix of the attribute '{}' is not bound to a namespace",
+                self.decoder.decode(key.as_ref())?
+            ))
+            .into()),
+        }
+    }
+
     /// Reports `self.result_had_error` and pushes [`State::Skip`] in place of whatever frame the
     /// element being rejected would otherwise have gotten.
     ///
@@ -807,7 +983,12 @@ impl XmlInnerSolutionsParser {
     }
 
     /// Parses a `<literal>` start tag's `xml:lang`, `datatype` and (`rdf-12` only) `its:dir`
-    /// attributes into `self.lang`/`self.datatype`/`self.direction`.
+    /// attributes into `self.lang`/`self.datatype`/`self.direction`. Without the `rdf-12`
+    /// feature an `its:dir` attribute is an error. `its:dir` means the attribute `dir` in the
+    /// ITS namespace `http://www.w3.org/2005/11/its`, under whatever prefix the document binds
+    /// to it; a `dir` attribute in any other namespace is ignored, like any other attribute. A
+    /// prefixed `dir` whose prefix is bound to nothing, and the ITS `dir` given twice, are
+    /// errors in every build.
     ///
     /// Pulled out of [`Self::read_event`] so that every attribute-level failure (malformed
     /// attribute syntax, an invalid `datatype` IRI, an `its:dir` value that is neither `ltr` nor
@@ -819,6 +1000,7 @@ impl XmlInnerSolutionsParser {
         &mut self,
         event: &BytesStart<'_>,
     ) -> Result<(), QueryResultsParseError> {
+        let mut seen_its_dir = false;
         for attr in event.attributes() {
             let attr = attr.map_err(Error::from)?;
             if attr.key.as_ref() == b"xml:lang" {
@@ -831,8 +1013,18 @@ impl XmlInnerSolutionsParser {
                     QueryResultsSyntaxError::msg(format!("Invalid datatype IRI '{iri}': {e}"))
                 })?);
             }
+            let is_its_dir = self.is_its_dir(attr.key)?;
+            if is_its_dir {
+                if seen_its_dir {
+                    return Err(QueryResultsSyntaxError::msg(
+                        "The its:dir attribute is given twice on the same <literal>",
+                    )
+                    .into());
+                }
+                seen_its_dir = true;
+            }
             #[cfg(feature = "rdf-12")]
-            if attr.key.as_ref() == b"its:dir" {
+            if is_its_dir {
                 let value = attr.decoded_and_normalized_value(self.xml_version, self.decoder)?;
                 self.direction = Some(match value.as_ref() {
                     "ltr" => BaseDirection::Ltr,
@@ -845,6 +1037,16 @@ impl XmlInnerSolutionsParser {
                     }
                 });
             }
+            // Without this crate's `rdf-12` feature a directional language-tagged string cannot be
+            // built, and reading the literal without its base direction would state a different
+            // literal, so the document is rejected as `<triple>` is.
+            #[cfg(not(feature = "rdf-12"))]
+            if is_its_dir {
+                return Err(QueryResultsSyntaxError::msg(
+                    "The its:dir attribute is only supported when the `rdf-12` feature is enabled",
+                )
+                .into());
+            }
         }
         Ok(())
     }
@@ -853,6 +1055,8 @@ impl XmlInnerSolutionsParser {
         &mut self,
         event: Event<'_>,
     ) -> Result<Option<Vec<Option<Term>>>, QueryResultsParseError> {
+        self.namespaces
+            .track(&event, self.decoder, self.xml_version);
         match event {
             Event::Start(event) => match self.state_stack.last().ok_or_else(|| {
                 QueryResultsSyntaxError::msg("Extra XML is not allowed at the end of the document")
@@ -924,8 +1128,22 @@ impl XmlInnerSolutionsParser {
                         }
                         Ok(None)
                     } else if event.local_name().as_ref() == b"triple" {
-                        self.state_stack.push(State::Triple);
-                        Ok(None)
+                        // Without the `rdf-12` feature a triple term cannot be built, so the
+                        // element is refused at its start tag and its content skipped, which
+                        // reports one error however much it holds.
+                        #[cfg(not(feature = "rdf-12"))]
+                        {
+                            self.skip_rejected_element();
+                            Err(QueryResultsSyntaxError::msg(
+                                "The <triple> tag is only supported when the `rdf-12` feature is enabled",
+                            )
+                            .into())
+                        }
+                        #[cfg(feature = "rdf-12")]
+                        {
+                            self.state_stack.push(State::Triple);
+                            Ok(None)
+                        }
                     } else {
                         self.skip_rejected_element();
                         Err(QueryResultsSyntaxError::msg(format!(
@@ -1322,6 +1540,42 @@ fn decode_xml_entity(
 #[cfg(test)]
 mod tests {
     use crate::format::QueryResultsFormat;
+
+    /// Reads a document whose root binds `i` to the ITS namespace and then declares
+    /// `declarations` other prefixes, and whose 50 literals each carry `i:dir`, answering how many
+    /// bindings the prefix lookups read.
+    fn bindings_read_for_50_lookups(declarations: usize) -> usize {
+        let mut document = String::from(
+            r#"<?xml version="1.0"?><sparql xmlns="http://www.w3.org/2005/sparql-results#" xmlns:i="http://www.w3.org/2005/11/its""#,
+        );
+        for index in 0..declarations {
+            document.push_str(&format!(r#" xmlns:n{index}="urn:n{index}""#));
+        }
+        document.push_str(r#"><head><variable name="x"/></head><results>"#);
+        for _ in 0..50 {
+            document.push_str(
+                r#"<result><binding name="x"><literal xml:lang="ar" i:dir="rtl">v</literal></binding></result>"#,
+            );
+        }
+        document.push_str("</results></sparql>");
+        super::lookups::take();
+        if let Ok(SliceQueryResultsParserOutput::Solutions(solutions)) =
+            QueryResultsParser::from_format(QueryResultsFormat::Xml).for_slice(document.as_bytes())
+        {
+            for solution in solutions {
+                let _ = solution;
+            }
+        }
+        super::lookups::take()
+    }
+
+    /// Resolving a prefix reads one binding, however many prefixes are in scope: a scan of the
+    /// bindings in scope would read more with every declaration.
+    #[test]
+    fn a_prefix_lookup_does_not_grow_with_the_declarations_in_scope() {
+        assert_eq!(bindings_read_for_50_lookups(1_000), 50);
+        assert_eq!(bindings_read_for_50_lookups(50_000), 50);
+    }
     use crate::parser::{
         QueryResultsParser, ReaderQueryResultsParserOutput, SliceQueryResultsParserOutput,
     };

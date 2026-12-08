@@ -8,18 +8,14 @@ use std::io;
 
 use oxixml_support::bytes::{memchr2, memchr3};
 
-#[cfg(feature = "encoding")]
 use crate::encoding::DetectedEncoding;
-use crate::errors::{Error, Result};
-use crate::events::{BytesText, Event};
+use crate::errors::{Error, IllFormedError, Result, SyntaxError};
+use crate::events::{BytesRef, BytesText, Event};
 use crate::name::QName;
-use crate::parser::Parser;
-#[cfg(feature = "encoding")]
-use crate::reader::EncodingRef;
-use crate::reader::{BangType, ReadRefResult, ReadTextResult, Reader, Span, XmlSource};
+use crate::parser::{ElementParser, Parser, PiParser};
+use crate::reader::lookahead::signature;
+use crate::reader::{BangType, ParseState, ReadRefResult, ReadTextResult, Reader, Span, XmlSource};
 use crate::utils::is_whitespace;
-#[cfg(feature = "encoding")]
-use oxixml_encoding::Encoding;
 
 /// This is an implementation for reading from a `&[u8]` as underlying byte stream.
 /// This implementation supports not using an intermediate buffer as the byte slice
@@ -29,15 +25,7 @@ impl<'a> Reader<&'a [u8]> {
     #[allow(clippy::should_implement_trait)]
     pub fn from_str(s: &'a str) -> Self {
         // Rust strings are guaranteed to be UTF-8, so lock the encoding
-        #[cfg(feature = "encoding")]
-        {
-            let mut reader = Self::from_reader(s.as_bytes());
-            reader.state.encoding = EncodingRef::Explicit(Encoding::Utf8);
-            reader
-        }
-
-        #[cfg(not(feature = "encoding"))]
-        Self::from_reader(s.as_bytes())
+        Self::from_utf8_reader(s.as_bytes())
     }
 
     /// Read an event that borrows from the input rather than a buffer.
@@ -154,6 +142,41 @@ impl<'a> Reader<&'a [u8]> {
         // was created from offsets from a single &[u8] slice
         Ok(BytesText::wrap(&buffer[0..len as usize], self.decoder()))
     }
+
+    /// Reads the next event, borrowing it from the input.
+    fn read_event_impl(&mut self, mut buf: ()) -> Result<Event<'a>> {
+        read_event_impl!(
+            self,
+            buf,
+            zero_copy(&mut self.reader),
+            read_until_close,
+            sniff_slice
+        )
+    }
+
+    /// Reads until `>` is found. This function expects that it was called just
+    /// after encounter a `<` symbol.
+    fn read_until_close(&mut self, buf: ()) -> Result<Event<'a>> {
+        read_until_close!(self, buf, zero_copy(&mut self.reader))
+    }
+
+    /// Recognizes the encoding signature at the start of the input and strips a
+    /// byte order mark. The whole input is at hand, so a single look at its
+    /// first bytes settles it.
+    fn sniff_slice(&mut self) -> io::Result<Option<DetectedEncoding>> {
+        let detected = signature(self.reader);
+        if let Some(detected) = detected {
+            self.reader = self.reader.get(detected.bom_len()..).unwrap_or_default();
+        }
+        Ok(detected)
+    }
+}
+
+/// `input` as the zero-copy [`XmlSource`] it is read through, so that the
+/// reading methods resolve to that implementation rather than to the buffered
+/// one that a byte slice, like every [`BufRead`](std::io::BufRead), also has.
+fn zero_copy<'s, 'a>(input: &'s mut &'a [u8]) -> &'s mut impl XmlSource<'a, ()> {
+    input
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
@@ -162,25 +185,6 @@ impl<'a> Reader<&'a [u8]> {
 /// that will be borrowed by events. This implementation provides a zero-copy
 /// deserialization.
 impl<'a> XmlSource<'a, ()> for &'a [u8] {
-    #[cfg(not(feature = "encoding"))]
-    #[inline]
-    fn remove_utf8_bom(&mut self) -> io::Result<()> {
-        if self.starts_with(crate::encoding::UTF8_BOM) {
-            *self = &self[crate::encoding::UTF8_BOM.len()..];
-        }
-        Ok(())
-    }
-
-    #[cfg(feature = "encoding")]
-    #[inline]
-    fn detect_encoding(&mut self) -> io::Result<Option<DetectedEncoding>> {
-        if let Some(detected) = crate::encoding::detect_encoding(self) {
-            *self = &self[detected.bom_len()..];
-            return Ok(Some(detected));
-        }
-        Ok(None)
-    }
-
     #[inline]
     fn read_text(
         &mut self,

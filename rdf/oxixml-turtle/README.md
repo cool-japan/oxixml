@@ -10,15 +10,17 @@ Covers [N-Triples](https://www.w3.org/TR/n-triples/), [N-Quads](https://www.w3.o
 `for_slice`/`for_reader` iterators yielding `Triple`/`Quad` results, a low-level incremental push
 API for streaming/`async` use, and syntax errors carrying precise line/column/offset positions.
 The off-by-default `rdf-12` feature adds RDF 1.2 (RDF-star) quoted/triple terms and directional
-language-tagged strings.
+language-tagged strings. If another crate of the build enables `oxixml-model/rdf-12` while this
+crate's `rdf-12` is off, the parsers stay RDF 1.1, the serializers write such terms in RDF 1.2
+syntax, and `N3Term::from(Term)` replaces a triple term by a fresh blank node.
 
 ## Install
 
 ```toml
 [dependencies]
-oxixml-turtle = "0.1.2"
+oxixml-turtle = "0.1.3"
 # with RDF 1.2 (RDF-star) support:
-# oxixml-turtle = { version = "0.1.2", features = ["rdf-12"] }
+# oxixml-turtle = { version = "0.1.3", features = ["rdf-12"] }
 ```
 
 ## Example

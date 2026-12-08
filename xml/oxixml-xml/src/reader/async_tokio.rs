@@ -14,12 +14,13 @@ use std::task::{Context, Poll};
 
 use tokio::io::{self, AsyncBufRead, AsyncBufReadExt, AsyncRead, ReadBuf};
 
-use crate::encoding;
+use crate::encoding::DetectedEncoding;
 use crate::errors::{Error, IllFormedError, Result, SyntaxError};
 use crate::events::{BytesRef, BytesText, Event};
 use crate::name::{QName, ResolveResult};
 use crate::parser::{ElementParser, Parser, PiParser};
 use crate::reader::buffered_reader::impl_buffered_source;
+use crate::reader::lookahead::{LookaheadReader, Sniff};
 use crate::reader::{
     BangType, BinaryStream, NsReader, ParseState, ReadRefResult, ReadTextResult, Reader, Span,
 };
@@ -50,7 +51,7 @@ where
     ) -> Poll<io::Result<()>> {
         let start = buf.remaining();
         let this = self.get_mut();
-        let poll = Pin::new(&mut *this.inner).poll_read(cx, buf);
+        let poll = Pin::new(&mut this.inner).poll_read(cx, buf);
 
         // If something was read, update offset
         if let Poll::Ready(Ok(())) = poll {
@@ -67,13 +68,13 @@ where
 {
     #[inline]
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        Pin::new(&mut *self.get_mut().inner).poll_fill_buf(cx)
+        Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
     }
 
     #[inline]
     fn consume(self: Pin<&mut Self>, amt: usize) {
         let this = self.get_mut();
-        this.inner.consume(amt);
+        Pin::new(&mut this.inner).consume(amt);
         *this.offset += amt as u64;
     }
 }
@@ -137,8 +138,12 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
         read_event_impl!(
             self,
             buf,
-            TokioAdapter(&mut self.reader),
+            TokioAdapter(&mut LookaheadReader::new(
+                &mut self.reader,
+                &mut self.lookahead
+            )),
             read_until_close_async,
+            sniff_async,
             await
         )
     }
@@ -255,7 +260,36 @@ impl<R: AsyncBufRead + Unpin> Reader<R> {
     /// Private function to read until `>` is found. This function expects that
     /// it was called just after encounter a `<` symbol.
     async fn read_until_close_async<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>> {
-        read_until_close!(self, buf, TokioAdapter(&mut self.reader), await)
+        read_until_close!(
+            self,
+            buf,
+            TokioAdapter(&mut LookaheadReader::new(
+                &mut self.reader,
+                &mut self.lookahead
+            )),
+            await
+        )
+    }
+
+    /// An asynchronous version of the step that recognizes the encoding
+    /// signature at the start of the input and strips a byte order mark, taking
+    /// the bytes it inspects from the reader as long as the reader offers too
+    /// few of them at once to tell.
+    async fn sniff_async(&mut self) -> io::Result<Option<DetectedEncoding>> {
+        loop {
+            let available = match self.reader.fill_buf().await {
+                Ok(available) => available,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            match self.lookahead.sniff(available) {
+                Sniff::Settled { detected, consume } => {
+                    self.reader.consume(consume);
+                    return Ok(detected);
+                }
+                Sniff::Unsettled { consume } => self.reader.consume(consume),
+            }
+        }
     }
 }
 

@@ -2,7 +2,7 @@
 //!
 //! The central type is [`Reader`], a low-level, encoding-agnostic, pull-based
 //! XML event reader that mirrors the quick-xml 0.41 `Reader`. It consumes bytes
-//! and streams XML [`Event`]s, borrowing their payload
+//! and streams XML [`Event`](crate::events::Event)s, borrowing their payload
 //! either from the input itself (for the `&[u8]`/`&str` sources, giving a
 //! zero-copy path) or from a caller-provided `Vec<u8>` buffer (for arbitrary
 //! [`BufRead`](std::io::BufRead) sources).
@@ -33,11 +33,9 @@ use std::io;
 use std::ops::Range;
 
 use crate::encoding::Decoder;
-#[cfg(feature = "encoding")]
-use crate::encoding::DetectedEncoding;
-use crate::errors::{Error, IllFormedError, SyntaxError};
-use crate::events::{BytesRef, Event};
-use crate::parser::{DtdParser, ElementParser, Parser, PiParser};
+use crate::errors::{Error, SyntaxError};
+use crate::parser::{DtdParser, Parser};
+use crate::reader::lookahead::{Lookahead, LookaheadReader};
 use crate::reader::state::ReaderState;
 #[cfg(feature = "encoding")]
 use oxixml_encoding::Encoding;
@@ -160,10 +158,79 @@ pub struct Config {
     /// resource-usage one), or set it to `usize::MAX` to disable the check
     /// entirely.
     pub max_element_depth: usize,
+
+    /// Greatest depth to which [`check_well_formedness`](Self::check_well_formedness)
+    /// follows references to internal general entities: a reference inside the
+    /// replacement text of an entity that is itself this many entities deep is
+    /// reported as [`WellFormedError::EntityExpansionLimit`] rather than followed.
+    ///
+    /// The check follows each reference to an entity the internal subset declares
+    /// into its replacement text, to enforce the [No Recursion] constraint and to
+    /// check that the text is well-formed where it is used. These three limits
+    /// bound that work; a caller that expands entities itself under limits of its
+    /// own, as a validating processor does, sets them from those, so that one set
+    /// of limits governs both.
+    ///
+    /// Default: [`DEFAULT_MAX_ENTITY_DEPTH`].
+    ///
+    /// [`WellFormedError::EntityExpansionLimit`]: crate::errors::WellFormedError::EntityExpansionLimit
+    /// [No Recursion]: https://www.w3.org/TR/xml/#norecursion
+    pub max_entity_depth: usize,
+
+    /// Greatest number of entity expansions
+    /// [`check_well_formedness`](Self::check_well_formedness) performs in one
+    /// document, counting every reference it follows in content and in attribute
+    /// values; and, separately, in the attribute defaults of the internal subset.
+    /// One more is reported as [`WellFormedError::EntityExpansionLimit`].
+    ///
+    /// Default: [`DEFAULT_MAX_ENTITY_EXPANSIONS`].
+    ///
+    /// [`WellFormedError::EntityExpansionLimit`]: crate::errors::WellFormedError::EntityExpansionLimit
+    pub max_entity_expansions: usize,
+
+    /// Greatest total size, in bytes, of the replacement text
+    /// [`check_well_formedness`](Self::check_well_formedness) expands in one
+    /// document (and, separately, in the attribute defaults of the internal
+    /// subset). Going past it is reported as
+    /// [`WellFormedError::EntityExpansionLimit`].
+    ///
+    /// Default: [`DEFAULT_MAX_EXPANDED_ENTITY_BYTES`].
+    ///
+    /// [`WellFormedError::EntityExpansionLimit`]: crate::errors::WellFormedError::EntityExpansionLimit
+    pub max_expanded_entity_bytes: usize,
 }
 
 /// Default value of [`Config::max_element_depth`].
 pub const DEFAULT_MAX_ELEMENT_DEPTH: usize = 1024;
+
+/// Default value of [`Config::max_entity_depth`].
+pub const DEFAULT_MAX_ENTITY_DEPTH: usize = 40;
+
+/// Default value of [`Config::max_entity_expansions`].
+pub const DEFAULT_MAX_ENTITY_EXPANSIONS: usize = 10_000;
+
+/// Default value of [`Config::max_expanded_entity_bytes`]: 10 MiB.
+pub const DEFAULT_MAX_EXPANDED_ENTITY_BYTES: usize = 10 * 1024 * 1024;
+
+/// Greatest number of groups a group of a content model in the internal subset
+/// may be nested in when [`Config::check_well_formedness`] is enabled: a model
+/// with a group nested deeper, such as `<!ELEMENT e ((((…))))>` with more
+/// parentheses, is reported as [`WellFormedError::ContentModelTooDeep`], which
+/// tells where in the document type declaration its `<!ELEMENT` declaration is
+/// (see [`Error::position_in_event`]).
+///
+/// XML sets no limit, and real content models nest a handful of groups; the
+/// check descends into each group in turn, so the limit keeps a hostile
+/// declaration from exhausting the stack. It is the limit of a validating
+/// parser of this workspace (`oxixml-dtd`), so that a declaration one of them
+/// accepts the other accepts too. Element nesting
+/// ([`Config::max_element_depth`]) is tracked by a counter and needs no such
+/// bound for the check; entity nesting is bounded by
+/// [`Config::max_entity_depth`].
+///
+/// [`WellFormedError::ContentModelTooDeep`]: crate::errors::WellFormedError::ContentModelTooDeep
+/// [`Error::position_in_event`]: crate::errors::Error::position_in_event
+pub const MAX_CONTENT_MODEL_DEPTH: usize = 256;
 
 impl Config {
     /// Sets both [`trim_text_start`](Self::trim_text_start) and
@@ -199,17 +266,30 @@ impl Default for Config {
             trim_text_start: false,
             trim_text_end: false,
             max_element_depth: DEFAULT_MAX_ELEMENT_DEPTH,
+            max_entity_depth: DEFAULT_MAX_ENTITY_DEPTH,
+            max_entity_expansions: DEFAULT_MAX_ENTITY_EXPANSIONS,
+            max_expanded_entity_bytes: DEFAULT_MAX_EXPANDED_ENTITY_BYTES,
         }
     }
 }
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////
 
+/// Reads the next event.
+///
+/// # Parameters
+/// - `$reader`: the [`XmlSource`] to read from, evaluated anew for each read
+/// - `$read_until_close`: the method of `$self` that reads a markup event
+/// - `$sniff`: the method of `$self` that recognizes the encoding signature at
+///   the very start of the input and strips a byte order mark — the one step
+///   that a buffered source cannot take through `$reader`, because the bytes it
+///   inspects may have to be taken from the source and kept for later
 macro_rules! read_event_impl {
     (
         $self:ident, $buf:ident,
         $reader:expr,
-        $read_until_close:ident
+        $read_until_close:ident,
+        $sniff:ident
         $(, $await:ident)?
     ) => {{
         let event = loop {
@@ -220,7 +300,7 @@ macro_rules! read_event_impl {
                     // But we still need to remove BOM for consistency with no encoding
                     // feature enabled path
                     #[cfg(feature = "encoding")]
-                    if let Some(encoding) = $reader.detect_encoding() $(.$await)? ? {
+                    if let Some(encoding) = $self.$sniff() $(.$await)? ? {
                         if $self.state.encoding.can_be_refined() {
                             $self.state.encoding =
                                 crate::reader::EncodingRef::BomDetected(encoding.encoding());
@@ -229,7 +309,7 @@ macro_rules! read_event_impl {
 
                     // Removes UTF-8 BOM if it is present
                     #[cfg(not(feature = "encoding"))]
-                    $reader.remove_utf8_bom() $(.$await)? ?;
+                    $self.$sniff() $(.$await)? ?;
 
                     $self.state.state = ParseState::InsideText;
                     continue;
@@ -514,6 +594,7 @@ mod async_tokio;
 mod buffered_reader;
 #[cfg(test)]
 mod check_tests;
+mod lookahead;
 mod ns_reader;
 mod slice_reader;
 mod state;
@@ -627,10 +708,13 @@ impl EncodingRef {
 
 /// A direct stream to the underlying [`Reader`]s reader which updates
 /// [`Reader::buffer_position()`] when read from it.
+///
+/// It starts with any bytes the [`Reader`] took from its reader to recognize
+/// an encoding signature and has not parsed yet (see [`Reader::into_inner`]).
 #[derive(Debug)]
 #[must_use = "streams do nothing unless read or polled"]
 pub struct BinaryStream<'r, R> {
-    inner: &'r mut R,
+    inner: LookaheadReader<'r, R>,
     offset: &'r mut u64,
 }
 
@@ -644,7 +728,7 @@ impl<'r, R> BinaryStream<'r, R> {
     /// Gets a reference to the underlying reader.
     #[inline]
     pub const fn get_ref(&self) -> &R {
-        self.inner
+        self.inner.get_ref()
     }
 
     /// Gets a mutable reference to the underlying reader.
@@ -653,7 +737,7 @@ impl<'r, R> BinaryStream<'r, R> {
     /// and will lead to incorrect positions of errors. Read from this stream instead.
     #[inline]
     pub fn get_mut(&mut self) -> &mut R {
-        self.inner
+        self.inner.get_mut()
     }
 }
 
@@ -689,7 +773,7 @@ where
 
 /// A low level encoding-agnostic XML event reader.
 ///
-/// Consumes bytes and streams XML [`Event`]s.
+/// Consumes bytes and streams XML [`Event`](crate::events::Event)s.
 ///
 /// This reader does not manage namespace declarations and is not able to resolve
 /// prefixes. For namespace-aware reading, use [`NsReader`].
@@ -741,6 +825,9 @@ where
 pub struct Reader<R> {
     /// Source of data for parse
     reader: R,
+    /// Bytes taken from a buffered `reader` while recognizing the encoding
+    /// signature at the start of the input, and not parsed yet
+    lookahead: Lookahead,
     /// Configuration and current parse state
     state: ReaderState,
 }
@@ -748,11 +835,71 @@ pub struct Reader<R> {
 /// Builder methods
 impl<R> Reader<R> {
     /// Creates a `Reader` that reads from a given reader.
+    ///
+    /// The source holds the document as written: with the `encoding` feature,
+    /// its byte order mark or its XML declaration decides how its text is
+    /// decoded. For a source that has already been transcoded to UTF-8 — the
+    /// output of the `encoding` feature's `DecodingReader`, or any text decoded
+    /// from another encoding whose declaration still names that encoding — use
+    /// [`from_utf8_reader`](Self::from_utf8_reader), which reads it as the UTF-8
+    /// it is, rather than decode it a second time.
     pub fn from_reader(reader: R) -> Self {
         Self {
             reader,
+            lookahead: Lookahead::default(),
             state: ReaderState::default(),
         }
+    }
+
+    /// Creates a `Reader` that reads UTF-8 from a given reader, whatever
+    /// encoding the document declares.
+    ///
+    /// This is the constructor for a source that has already been transcoded:
+    /// it does for any source of bytes that are known to be UTF-8 what
+    /// [`Reader::from_str`] does for a string slice. Such a source is text
+    /// decoded from another encoding, such as the output of the `encoding`
+    /// feature's `DecodingReader` for a document in a legacy encoding, whose XML
+    /// declaration still names the encoding the text was decoded from. Read
+    /// with [`from_reader`](Self::from_reader), which is for a document as
+    /// written, that name would switch the [`decoder`](Self::decoder) and every
+    /// event would be decoded a second time. A byte order mark is skipped as
+    /// usual.
+    ///
+    /// Without the `encoding` feature every reader decodes UTF-8, and this is
+    /// the same as [`from_reader`](Self::from_reader).
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use oxixml_xml::events::Event;
+    /// use oxixml_xml::reader::Reader;
+    /// use oxixml_xml::XmlVersion;
+    ///
+    /// // Decoded from ISO-8859-1, but still declaring it.
+    /// let text = "<?xml version='1.0' encoding='ISO-8859-1'?><a b='\u{e9}'>\u{e9}</a>";
+    /// let mut reader = Reader::from_utf8_reader(text.as_bytes());
+    /// assert!(matches!(reader.read_event().expect("declaration"), Event::Decl(_)));
+    /// match reader.read_event().expect("start tag") {
+    ///     Event::Start(start) => {
+    ///         let attribute = start.attributes().next().expect("one").expect("well-formed");
+    ///         let value = attribute
+    ///             .decoded_and_normalized_value(XmlVersion::Implicit1_0, reader.decoder())
+    ///             .expect("decodes");
+    ///         assert_eq!(value, "\u{e9}");
+    ///     }
+    ///     other => panic!("expected a start tag, got {other:?}"),
+    /// }
+    /// ```
+    pub fn from_utf8_reader(reader: R) -> Self {
+        #[cfg(feature = "encoding")]
+        {
+            let mut utf8 = Self::from_reader(reader);
+            utf8.state.encoding = EncodingRef::Explicit(Encoding::Utf8);
+            utf8
+        }
+
+        #[cfg(not(feature = "encoding"))]
+        Self::from_reader(reader)
     }
 
     /// Returns reference to the parser configuration
@@ -787,6 +934,22 @@ impl<R> Reader<R> {
     /// Consumes `Reader` returning the underlying reader.
     ///
     /// Can be used to compute line and column of a parsing error position.
+    ///
+    /// A buffered reader that offered fewer bytes at first than it takes to
+    /// tell whether the input starts with an encoding signature — a byte order
+    /// mark, or with the `encoding` feature the first characters of `<?xml`
+    /// that [XML 1.0 Appendix F](https://www.w3.org/TR/xml/#sec-guessing)
+    /// looks at — has had up to four bytes taken from it to tell. They are
+    /// parsed before anything else, and the reader returned here does not have
+    /// the ones not parsed yet: [`stream()`](Self::stream) reads them back.
+    ///
+    /// Once two events have been read, none is left. Once one has, some can be
+    /// left only when reading it failed, or when it is character data made of
+    /// bytes taken this way alone: bytes that are not UTF-8, such as a lone
+    /// `0xEF`, or the NUL that UTF-16 without a byte order mark starts with.
+    /// Such character data is never well-formed, and
+    /// [`Config::check_well_formedness`] makes it an error, so with that check
+    /// a first event read without an error leaves nothing behind.
     pub fn into_inner(self) -> R {
         self.reader
     }
@@ -800,9 +963,14 @@ impl<R> Reader<R> {
     ///
     /// Avoid read from this reader because this will not update reader's position
     /// and will lead to incorrect positions of errors. If you want to read, use
-    /// [`stream()`] instead.
+    /// [`stream()`] instead, which also returns any bytes taken from the
+    /// reader to recognize an encoding signature and not parsed yet. As
+    /// [`into_inner()`] details, none is left once two events have been read,
+    /// and once one has, some can be left only when reading it failed or when
+    /// it is character data that is never well-formed.
     ///
     /// [`stream()`]: Self::stream
+    /// [`into_inner()`]: Self::into_inner
     pub fn get_mut(&mut self) -> &mut R {
         &mut self.reader
     }
@@ -813,7 +981,7 @@ impl<R> Reader<R> {
     /// Note, that for text events which is originally ended with whitespace characters
     /// (` `, `\t`, `\r`, and `\n`) if [`Config::trim_text_end`] is set this is position
     /// before trim, not the position of the last byte of the
-    /// [`Event::Text`] content.
+    /// [`Event::Text`](crate::events::Event::Text) content.
     pub const fn buffer_position(&self) -> u64 {
         self.state.offset
     }
@@ -892,31 +1060,9 @@ impl<R> Reader<R> {
     #[inline]
     pub fn stream(&mut self) -> BinaryStream<'_, R> {
         BinaryStream {
-            inner: &mut self.reader,
+            inner: LookaheadReader::new(&mut self.reader, &mut self.lookahead),
             offset: &mut self.state.offset,
         }
-    }
-}
-
-/// Private sync reading methods
-impl<R> Reader<R> {
-    /// Read text into the given buffer, and return an event that borrows from
-    /// either that buffer or from the input itself, based on the type of the
-    /// reader.
-    fn read_event_impl<'i, B>(&mut self, mut buf: B) -> Result<Event<'i>, Error>
-    where
-        R: XmlSource<'i, B>,
-    {
-        read_event_impl!(self, buf, self.reader, read_until_close)
-    }
-
-    /// Private function to read until `>` is found. This function expects that
-    /// it was called just after encounter a `<` symbol.
-    fn read_until_close<'i, B>(&mut self, buf: B) -> Result<Event<'i>, Error>
-    where
-        R: XmlSource<'i, B>,
-    {
-        read_until_close!(self, buf, self.reader)
     }
 }
 
@@ -980,15 +1126,13 @@ pub(crate) enum ReadRefResult<'r> {
 /// - `'r`: lifetime of a buffer from which events will borrow
 /// - `B`: a type of a buffer that can be used to store data read from `Self` and
 ///   from which events can borrow
+///
+/// Recognizing the encoding signature at the start of the input is not part of
+/// this trait: the reader does it itself, before the first read, because a
+/// buffered source may offer fewer bytes at once than the signature takes, so
+/// that the bytes inspected have to be taken from it and kept for later (see
+/// [`lookahead`]).
 pub(crate) trait XmlSource<'r, B> {
-    /// Removes UTF-8 BOM if it is present
-    #[cfg(not(feature = "encoding"))]
-    fn remove_utf8_bom(&mut self) -> io::Result<()>;
-
-    /// Determines encoding from the start of input and removes BOM if it is present
-    #[cfg(feature = "encoding")]
-    fn detect_encoding(&mut self) -> io::Result<Option<DetectedEncoding>>;
-
     /// Read input until start of markup (the `<`) is found, start of general entity
     /// reference (the `&`) is found or end of input is reached.
     ///
@@ -1176,6 +1320,12 @@ mod tests {
         assert!(!config.trim_text_start);
         assert!(!config.trim_text_end);
         assert_eq!(config.max_element_depth, DEFAULT_MAX_ELEMENT_DEPTH);
+        assert_eq!(config.max_entity_depth, DEFAULT_MAX_ENTITY_DEPTH);
+        assert_eq!(config.max_entity_expansions, DEFAULT_MAX_ENTITY_EXPANSIONS);
+        assert_eq!(
+            config.max_expanded_entity_bytes,
+            DEFAULT_MAX_EXPANDED_ENTITY_BYTES
+        );
     }
 
     #[test]

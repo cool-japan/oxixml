@@ -37,5 +37,22 @@ default = []
 ## stays third-party-free in its default configuration.
 async-tokio = ["dep:tokio"]
 
+## RDF 1.2: writes a directional language-tagged string (`"text"@en--ltr`) as a value object
+## with `@direction`. Reading is unchanged: JSON-LD 1.1 only turns `@direction` into RDF through
+## the `rdfDirection` option. Without this feature, a build in which another crate switches
+## `oxixml-model/rdf-12` on gets an error for such a literal instead of output that loses its
+## direction. RDF 1.2 triple terms have no JSON-LD syntax and are refused either way.
+rdf-12 = ["oxixml-model/rdf-12"]
+
+# Opt-in regression guard for the Cargo feature-unification hazard: enabling `oxixml-model/rdf-12`
+# through this feature, without also enabling this crate's own `rdf-12`, reproduces the build
+# configuration in which `Term::Triple` and directional language-tagged literals exist while the
+# local `#[cfg(feature = "rdf-12")]` code is compiled out (any other crate of a build may switch
+# `oxixml-model/rdf-12` on). `cargo test -p oxixml-jsonld --features rdf-12-unification-guard`
+# runs the `without_rdf_12` module of tests/rdf_12.rs, which feeds real RDF 1.2 terms to the
+# serializer. Not meant to be enabled by dependents; `--all-features` enables `rdf-12` as well, so
+# that module is compiled out there and the `with_rdf_12` one runs instead.
+rdf-12-unification-guard = ["oxixml-model/rdf-12"]
+
 [lints]
 workspace = true

@@ -6,6 +6,7 @@
 //! implementation that ships here, and the one the crate's own tests and examples navigate.
 
 mod builder;
+mod declared;
 mod dtd;
 mod entity;
 pub mod external;

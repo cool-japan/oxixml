@@ -1,6 +1,6 @@
 //! `xsl:sort`: multi-key sorting of a sequence, and of the groups `xsl:for-each-group` forms.
 //!
-//! [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#sorting) makes each `xsl:sort` a *sort key
+//! [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#xsl-sort) makes each `xsl:sort` a *sort key
 //! component*: an expression evaluated once per item with that item in focus, an order, a data
 //! type and a collation. The sort is stable unless `stable="no"` is written, which is what
 //! Rust's `sort_by` gives for free.
@@ -42,9 +42,10 @@ enum KeyValue {
 impl KeyValue {
     /// The comparison class a value belongs to.
     ///
-    /// [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#sorting) compares sort key values with
-    /// the XPath `lt` operator, and makes it `XTDE1030` if that operator raises an error for
-    /// any pair — which is exactly what happens when one key is a number and another a string.
+    /// [XSLT 3.0 §13.1.2](https://www.w3.org/TR/xslt-30/#comparing-sort-keys) compares sort key
+    /// values with the XPath `lt` operator, and makes it `XTDE1030` if that operator raises an
+    /// error for any pair — which is exactly what happens when one key is a number and another a
+    /// string.
     fn class(&self) -> Option<&str> {
         match self {
             Self::Empty => None,
@@ -350,8 +351,8 @@ impl Transformer {
 ///
 /// # Errors
 ///
-/// `XTDE1030`, which [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#sorting) raises when the
-/// `lt` operator would fail on a pair of the component's values.
+/// `XTDE1030`, which [XSLT 3.0 §13.1.2](https://www.w3.org/TR/xslt-30/#comparing-sort-keys) raises
+/// when the `lt` operator would fail on a pair of the component's values.
 fn check_comparable_refs(values: &[&KeyValue]) -> XsltResult<()> {
     let mut seen: Option<&str> = None;
     for value in values {

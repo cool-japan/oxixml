@@ -63,7 +63,7 @@ fn error_code(outcome: Result<String, XsltError>) -> String {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Static parameters and shadow attributes (XSLT 3.0 §3.14.2, §9.6, §9.7)
+// Static parameters and shadow attributes (XSLT 3.0 §3.13.2, §9.6, §9.7)
 // ---------------------------------------------------------------------------------------------
 
 /// date-094g and its family: a `required="yes"` static parameter supplies the *expression* an
@@ -191,7 +191,7 @@ fn consistent_static_variables_across_import_precedence_are_accepted() {
     );
 }
 
-/// §3.14.2: the mechanism "does not apply to attributes of literal result elements". An
+/// §3.13.2: the mechanism "does not apply to attributes of literal result elements". An
 /// underscore-prefixed attribute there is an ordinary attribute of that name.
 #[test]
 fn a_shadow_attribute_on_a_literal_result_element_is_an_ordinary_attribute() {

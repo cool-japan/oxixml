@@ -270,7 +270,7 @@ fn range_big(from: BigInteger, to: BigInteger) -> XPathResult<XpathValue> {
 
 /// A range expression recognized *without* building every integer it contains.
 ///
-/// [XPath 3.1 §3.4](https://www.w3.org/TR/xpath-31/#construct_seq) puts no ceiling on `to`, so a
+/// [XPath 3.1 §3.4.1](https://www.w3.org/TR/xpath-31/#construct_seq) puts no ceiling on `to`, so a
 /// query that only needs the count of `1 to 1000000000`, or its first item, must not pay to
 /// materialize a billion `xs:integer`s (and trip [`MAX_RANGE`]). Recognizing the shape lets
 /// `fn:count`, `fn:exists`, `fn:empty` and a constant positional filter answer in constant time,

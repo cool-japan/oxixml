@@ -10,7 +10,7 @@
 //! This is *not* a DTD parser: parameter entities are not expanded, conditional
 //! sections are not evaluated, and the external subset is never retrieved — an
 //! XML processor is explicitly allowed not to read it
-//! ([XML 1.0 §5.1](https://www.w3.org/TR/xml/#sec-conditional-sec)). Everything
+//! ([XML 1.0 §5.1](https://www.w3.org/TR/xml/#proc-types)). Everything
 //! the scanner does not understand is skipped, and the internal subset is kept
 //! verbatim so that serializing the document reproduces it exactly.
 

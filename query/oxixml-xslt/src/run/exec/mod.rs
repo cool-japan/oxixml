@@ -18,7 +18,7 @@ mod templates;
 
 /// The most results one `cache="yes"` `xsl:function` memoizes within a transformation.
 ///
-/// [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching) makes `cache`
+/// [XSLT 3.0 §10.3.8](https://www.w3.org/TR/xslt-30/#memoization) makes `cache`
 /// a hint, so a ceiling keeps a function called with a great many distinct argument lists from
 /// turning the cache into an unbounded memory sink: beyond it, further calls recompute rather
 /// than store, which is always a correct answer. The figure is generous enough that ordinary
@@ -225,10 +225,16 @@ impl Transformer {
     /// The value a `select` attribute or a sequence constructor produces.
     ///
     /// Without an `as` attribute the constructor builds a *tree*, which is what XSLT 1.0 calls
-    /// a result tree fragment; with one it builds a sequence.
+    /// a result tree fragment; with one it builds a sequence. With neither a `select` attribute
+    /// nor content there is nothing to build a tree from:
+    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#variable-values) makes the value a
+    /// zero-length string — as XSLT 1.0 §11.2 already did — or, when there is an `as`
+    /// attribute, the empty sequence. That is what an empty `xsl:variable` binds, and what an
+    /// unsupplied `xsl:param` takes as its implicit default
+    /// ([§9.2.2](https://www.w3.org/TR/xslt-30/#default-values-of-parameters)).
     ///
     /// `base` is the static base URI of the binding element, which the tree the constructor
-    /// builds takes as its own — [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees).
+    /// builds takes as its own — [XSLT 3.0 §9.4](https://www.w3.org/TR/xslt-30/#temporary-trees).
     ///
     /// # Errors
     ///
@@ -244,6 +250,9 @@ impl Transformer {
         match select {
             Some(select) => self.evaluate(select, context),
             None if content.is_empty() && typed => Ok(XpathValue::from(Sequence::empty())),
+            None if content.is_empty() => {
+                Ok(XpathValue::from(oxixml_infoset::AtomicValue::string("")))
+            }
             None if typed => {
                 let (_, sequence) = self.run_to_sequence(content, base, context)?;
                 Ok(XpathValue::from(sequence))
@@ -348,7 +357,7 @@ impl Transformer {
         // Only a successful result is memoized — an error is never cached, so a call that failed
         // is retried and fails again identically. A result that *builds nodes* is memoized too,
         // and that is the whole point of the declaration rather than an oversight:
-        // [XSLT 3.0 §10.3](https://www.w3.org/TR/xslt-30/#stylesheet-functions-caching) makes
+        // [XSLT 3.0 §10.3.7](https://www.w3.org/TR/xslt-30/#function-determinism) makes
         // `new-each-time="no"` the promise that two calls with the same arguments return the
         // same nodes, so serving the second from the table is what the stylesheet asked for.
         // `new-each-time="maybe"` — the default, and the only state in which node identity is

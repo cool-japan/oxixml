@@ -1,6 +1,6 @@
 //! `xsl:key` and the `key()` function.
 //!
-//! [XSLT 3.0 §17](https://www.w3.org/TR/xslt-30/#keys) makes a key a three-part declaration:
+//! [XSLT 3.0 §20.2.1](https://www.w3.org/TR/xslt-30/#xsl-key) makes a key a three-part declaration:
 //! a name, a pattern saying which nodes the key applies to, and a `use` expression giving the
 //! values under which each of those nodes is filed. The index is built lazily, once per
 //! `(key name, document)` pair, by walking the whole document; a stylesheet that never calls
@@ -19,7 +19,7 @@ use std::sync::Arc;
 
 /// A key index: the nodes each key value selects, in document order.
 ///
-/// [XSLT 3.0 §17.3](https://www.w3.org/TR/xslt-30/#key-matching) compares a supplied key value
+/// [XSLT 3.0 §20.2.2](https://www.w3.org/TR/xslt-30/#func-key) compares a supplied key value
 /// with an indexed one "using the `eq` operator, with the collation of the key in force" — a
 /// *value* comparison, so an `xs:dateTime` written in two time zones is one key while the
 /// integer `4` and the string `"4"` are two, and `NaN` is equal to nothing at all. Key values
@@ -282,7 +282,7 @@ impl Transformer {
             let Some(definition) = ir.keys.get(definition_index) else {
                 continue;
             };
-            let dynamic = self.pattern_context_for(&Context::new(None));
+            let dynamic = self.pattern_context_for(&definition.pattern, &Context::new(None));
             for node in &nodes {
                 // XSLT 3.0 §18.4: a pattern sees no captured substrings.
                 if !self.without_regex_groups(|_| definition.pattern.matches(node, &dynamic))? {
@@ -355,7 +355,7 @@ fn has_ancestor_or_self(node: &NodeRef, top: &NodeRef) -> bool {
 
 /// Every node of a tree that a key may apply to, in document order.
 ///
-/// Namespace nodes are among them: [XSLT 3.0 §6.5](https://www.w3.org/TR/xslt-30/#patterns) lets
+/// Namespace nodes are among them: [XSLT 3.0 §5.5](https://www.w3.org/TR/xslt-30/#patterns) lets
 /// a pattern match one, and `xsl:key/@match` is a pattern like any other — `key-087` indexes
 /// `match="namespace-node()"` and expects the three elements a single `xmlns:ext` declaration is
 /// in scope on. They precede the attributes, which is where document order puts them.

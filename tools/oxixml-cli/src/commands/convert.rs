@@ -38,7 +38,10 @@ OPTIONS:
 EXIT STATUS:
     0    the conversion completed and was written successfully.
     1    the command line was invalid.
-    2    the input could not be read or did not parse.
+    2    the input could not be read or did not parse; the data has no form in the output
+         format (`cannot convert to <FORMAT>`), such as an RDF 1.2 triple term in RDF/XML,
+         TriX or JSON-LD; or the output could not be written. Nothing is written to stdout
+         then.
 ";
 
 const SUBCOMMAND: &str = "convert";
@@ -184,9 +187,11 @@ fn execute_rdf(
             .serialize_quad(&quad)
             .map_err(|error| format!("cannot convert to {to}: {error}"))?;
     }
+    // The serializer writes into memory, so `finish` only fails when the data has no form in the
+    // target format: JSON-LD, for one, lays the whole document out at this point.
     serializer
         .finish()
-        .map_err(|error| format!("cannot write output: {error}"))
+        .map_err(|error| format!("cannot convert to {to}: {error}"))
 }
 
 fn execute_results(
@@ -201,24 +206,26 @@ fn execute_results(
         .for_reader(bytes.as_slice())
         .map_err(|error| format!("{}: {error}", io_util::display_path(input)))?;
     match parsed {
+        // The serializer writes into memory, so it only fails when a solution has no form in the
+        // target format, which is reported as in RDF mode.
         ReaderQueryResultsParserOutput::Boolean(value) => QueryResultsSerializer::from_format(to)
             .serialize_boolean_to_writer(Vec::new(), value)
-            .map_err(|error| format!("cannot write output: {error}")),
+            .map_err(|error| format!("cannot convert to {to}: {error}")),
         ReaderQueryResultsParserOutput::Solutions(solutions) => {
             let variables = solutions.variables().to_vec();
             let mut writer = QueryResultsSerializer::from_format(to)
                 .serialize_solutions_to_writer(Vec::new(), variables)
-                .map_err(|error| format!("cannot write output: {error}"))?;
+                .map_err(|error| format!("cannot convert to {to}: {error}"))?;
             for solution in solutions {
                 let solution = solution
                     .map_err(|error| format!("{}: {error}", io_util::display_path(input)))?;
                 writer
                     .serialize(solution.iter())
-                    .map_err(|error| format!("cannot write output: {error}"))?;
+                    .map_err(|error| format!("cannot convert to {to}: {error}"))?;
             }
             writer
                 .finish()
-                .map_err(|error| format!("cannot write output: {error}"))
+                .map_err(|error| format!("cannot convert to {to}: {error}"))
         }
     }
 }

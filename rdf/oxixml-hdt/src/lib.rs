@@ -55,6 +55,16 @@
 //! tools persist to disk; instead, [`triples::BitmapTriples`] builds its own PSO and OSP
 //! secondary indexes purely in memory, lazily, the first time a query needs one (see
 //! [`triples`] for the complexity characteristics and memory cost this implies).
+//!
+//! # RDF 1.2
+//!
+//! Dictionary entries are the terms' N-Triples forms, written with [`Display`](std::fmt::Display)
+//! and read back with [`FromStr`](std::str::FromStr). When `oxixml-model` is built with its
+//! `rdf-12` feature (which any crate of the build may switch on), a triple term and a directional
+//! language-tagged string therefore round-trip unchanged, as `<<( s p o )>>` and `"text"@en--ltr`
+//! entries; the HDT format itself defines no RDF 1.2 encoding, so other HDT tools may not read
+//! them. A build without that feature reports such an entry as an error rather than reading it as
+//! something else.
 
 #![deny(missing_docs)]
 

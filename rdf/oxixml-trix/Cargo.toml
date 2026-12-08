@@ -36,5 +36,13 @@ default = []
 ## third-party-free in its default configuration.
 async-tokio = ["dep:tokio"]
 
+# Opt-in regression guard for the Cargo feature-unification hazard: this crate has no `rdf-12`
+# feature of its own, yet any other crate of a build may switch `oxixml-model/rdf-12` on, which
+# adds triple terms and directional language-tagged literals to the data model. Enabling the model
+# feature through this one reproduces that build: `cargo test -p oxixml-trix --features
+# rdf-12-unification-guard` runs tests/rdf_12_unification_guard.rs, which feeds real RDF 1.2 terms
+# to the serializer. Not meant to be enabled by dependents.
+rdf-12-unification-guard = ["oxixml-model/rdf-12"]
+
 [lints]
 workspace = true

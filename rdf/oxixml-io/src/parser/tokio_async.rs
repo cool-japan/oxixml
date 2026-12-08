@@ -114,11 +114,11 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderQuadParser<R> {
                 Err(error) => Err(error.into()),
             },
             TokioAsyncReaderQuadParserKind::NTriples(parser) => match parser.next().await? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             TokioAsyncReaderQuadParserKind::RdfXml(parser) => match parser.next().await? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
             TokioAsyncReaderQuadParserKind::TriG(parser) => match parser.next().await? {
@@ -130,7 +130,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderQuadParser<R> {
                 Err(error) => Err(error.into()),
             },
             TokioAsyncReaderQuadParserKind::Turtle(parser) => match parser.next().await? {
-                Ok(triple) => Ok(self.mapper.map_triple_to_quad(triple)),
+                Ok(triple) => self.mapper.map_triple_to_quad(triple).map_err(Into::into),
                 Err(error) => Err(error.into()),
             },
         })

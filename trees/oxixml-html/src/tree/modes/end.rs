@@ -61,16 +61,22 @@ impl TreeBuilder<'_> {
             Token::Characters(text) => {
                 // Each character is a token of its own here: the white space
                 // ones are inserted and the rest are dropped, so " te st"
-                // contributes two spaces and nothing else.
+                // contributes two spaces and nothing else. Inserting a
+                // character leaves the insertion position where it was, so
+                // all the white space is inserted at once, after the errors;
+                // a form feed, which an XML DOM cannot hold, raises its error
+                // where it stands among them.
+                let mut whitespace = String::new();
                 for ch in text.chars() {
-                    if matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
-                        let mut buffer = [0_u8; 4];
-                        let encoded = ch.encode_utf8(&mut buffer).to_owned();
-                        self.insert_characters(&encoded);
+                    if matches!(ch, '\t' | '\n' | '\r' | ' ') {
+                        whitespace.push(ch);
+                    } else if ch == '\u{c}' {
+                        self.drop_form_feed();
                     } else {
                         self.error(codes::UNEXPECTED_CHARACTER);
                     }
                 }
+                self.insert_characters(&whitespace);
                 Action::Done
             }
             Token::Comment(_) | Token::ProcessingInstruction(_) => {
@@ -125,16 +131,22 @@ impl TreeBuilder<'_> {
             Token::Characters(text) => {
                 // Each character is a token of its own here: the white space
                 // ones are inserted and the rest are dropped, so " te st"
-                // contributes two spaces and nothing else.
+                // contributes two spaces and nothing else. Inserting a
+                // character leaves the insertion position where it was, so
+                // all the white space is inserted at once, after the errors;
+                // a form feed, which an XML DOM cannot hold, raises its error
+                // where it stands among them.
+                let mut whitespace = String::new();
                 for ch in text.chars() {
-                    if matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
-                        let mut buffer = [0_u8; 4];
-                        let encoded = ch.encode_utf8(&mut buffer).to_owned();
-                        self.insert_characters(&encoded);
+                    if matches!(ch, '\t' | '\n' | '\r' | ' ') {
+                        whitespace.push(ch);
+                    } else if ch == '\u{c}' {
+                        self.drop_form_feed();
                     } else {
                         self.error(codes::UNEXPECTED_CHARACTER);
                     }
                 }
+                self.insert_characters(&whitespace);
                 Action::Done
             }
             Token::Comment(_) | Token::ProcessingInstruction(_) => {
@@ -215,14 +227,23 @@ impl TreeBuilder<'_> {
                 // else. Unlike "after after body", this mode does not switch
                 // and reprocess, so a run cannot be handled by splitting it in
                 // two at the first non-white-space character.
-                for ch in text.chars() {
-                    if matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
-                        let mut buffer = [0_u8; 4];
-                        let encoded = ch.encode_utf8(&mut buffer).to_owned();
-                        let _ = self.dispatch(Mode::InBody, Token::Characters(encoded));
-                    } else {
+                //
+                // A run of white space goes through the "in body" rules as one
+                // token, which handles it as it would handle the characters one
+                // at a time; the runs and the errors for what lies between them
+                // keep their order.
+                let mut rest = text.as_str();
+                while !rest.is_empty() {
+                    let (whitespace, after) = split_whitespace_prefix(rest);
+                    if !whitespace.is_empty() {
+                        let _ =
+                            self.dispatch(Mode::InBody, Token::Characters(whitespace.to_owned()));
+                    }
+                    let mut chars = after.chars();
+                    if chars.next().is_some() {
                         self.error(codes::UNEXPECTED_CHARACTER);
                     }
+                    rest = chars.as_str();
                 }
                 Action::Done
             }
@@ -237,6 +258,16 @@ impl TreeBuilder<'_> {
                 self.error(codes::UNEXPECTED_START_TAG);
                 Action::Done
             }
+        }
+    }
+
+    /// What inserting U+000C FORM FEED on its own does in the frameset
+    /// modes. It is white space to HTML but not a character an XML DOM can
+    /// hold, so it is dropped, which is a parse error unless it would have
+    /// gone into the document node itself, where no text is ever inserted.
+    fn drop_form_feed(&mut self) {
+        if self.appropriate_place(None).parent != self.document.root() {
+            self.error(codes::UNREPRESENTABLE_CHARACTER_DATA);
         }
     }
 }

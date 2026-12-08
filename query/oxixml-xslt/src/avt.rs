@@ -1,6 +1,6 @@
 //! Attribute value templates — the `{...}` expressions that may appear inside an attribute.
 //!
-//! [XSLT 3.0 §5.5](https://www.w3.org/TR/xslt-30/#attribute-value-templates) specifies the
+//! [XSLT 3.0 §5.6.1](https://www.w3.org/TR/xslt-30/#attribute-value-templates) specifies the
 //! syntax exactly: `{{` and `}}` are literal braces, an unescaped `{` opens an expression, and
 //! the expression runs to the matching `}`, with braces inside a string literal ignored. A
 //! stray `}` outside an expression is a static error.

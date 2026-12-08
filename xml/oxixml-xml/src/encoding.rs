@@ -117,6 +117,7 @@ impl Decoder {
     /// otherwise.
     ///
     /// Returns an error in case of malformed sequences in `bytes`.
+    #[inline]
     pub fn decode<'b>(&self, bytes: &'b [u8]) -> Result<Cow<'b, str>, EncodingError> {
         #[cfg(not(feature = "encoding"))]
         {
@@ -142,6 +143,28 @@ impl Decoder {
         }
 
         Ok(())
+    }
+
+    /// Encodes `text` into the encoding this decoder decodes, so that
+    /// [`decode`](Self::decode) gives `text` back, or gives `text` back itself
+    /// when that encoding cannot spell it: when a character of `text` has no
+    /// representation in it, or when its encoder writes a character as bytes
+    /// that decode to another one, as the Shift_JIS and EUC-JP encoders write
+    /// `U+00A5` as the byte of `\`.
+    ///
+    /// Text derived from the document — a normalized namespace name — is put
+    /// back into the encoding of the bytes it sits next to with this. UTF-8
+    /// text is returned as is, without copying it.
+    pub(crate) fn encode(&self, text: String) -> Result<Vec<u8>, String> {
+        #[cfg(feature = "encoding")]
+        if self.encoding != Encoding::Utf8 {
+            let mut bytes = Vec::with_capacity(text.len());
+            let spelled = oxixml_encoding::encode_from_utf8(&text, self.encoding, &mut bytes)
+                .is_ok()
+                && decode(&bytes, self.encoding).is_ok_and(|decoded| decoded == text);
+            return if spelled { Ok(bytes) } else { Err(text) };
+        }
+        Ok(text.into_bytes())
     }
 
     /// Decodes the `Cow` buffer, preserving the lifetime where possible.
@@ -187,6 +210,7 @@ impl Decoder {
 /// Returns an error for malformed or non-representable sequences in `bytes`.
 #[cfg(feature = "encoding")]
 #[cfg_attr(docsrs, doc(cfg(feature = "encoding")))]
+#[inline]
 pub fn decode(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, EncodingError> {
     if matches!(encoding, Encoding::Utf8) {
         // Like quick-xml 0.41, which routes UTF-8 through the same fallible
@@ -198,6 +222,14 @@ pub fn decode(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, Encoding
             .map(Cow::Borrowed)
             .map_err(|_| EncodingError::Other(Encoding::Utf8));
     }
+    decode_other(bytes, encoding)
+}
+
+/// [`decode`] for every encoding but UTF-8. Kept out of line, so that the
+/// UTF-8 check above is all a caller inlines.
+#[cfg(feature = "encoding")]
+#[inline(never)]
+fn decode_other(bytes: &[u8], encoding: Encoding) -> Result<Cow<'_, str>, EncodingError> {
     let mut out = String::new();
     let mut decoder = encoding.new_decoder();
     decoder
@@ -233,20 +265,24 @@ pub fn decode_into(
 ///
 /// The algorithm examines up to the first four bytes to determine the encoding.
 pub fn detect_encoding(bytes: &[u8]) -> Option<DetectedEncoding> {
-    match bytes {
-        // with BOM
-        _ if bytes.starts_with(UTF16_BE_BOM) => Some(DetectedEncoding::Utf16BeBom),
-        _ if bytes.starts_with(UTF16_LE_BOM) => Some(DetectedEncoding::Utf16LeBom),
-        _ if bytes.starts_with(UTF8_BOM) => Some(DetectedEncoding::Utf8Bom),
-
-        // without BOM
-        _ if bytes.starts_with(&[0x00, b'<', 0x00, b'?']) => Some(DetectedEncoding::Utf16BeLike),
-        _ if bytes.starts_with(&[b'<', 0x00, b'?', 0x00]) => Some(DetectedEncoding::Utf16LeLike),
-        _ if bytes.starts_with(b"<?xm") => Some(DetectedEncoding::AsciiCompatible),
-
-        _ => None,
-    }
+    SIGNATURES
+        .iter()
+        .find(|(signature, _)| bytes.starts_with(signature))
+        .map(|&(_, detected)| detected)
 }
+
+/// The byte sequences [`detect_encoding`] recognizes at the start of a
+/// document, in the order it tries them: the byte order marks, then the
+/// first characters of `<?xml` without one (XML 1.0 Appendix F.1). None is
+/// longer than four bytes.
+pub(crate) const SIGNATURES: [(&[u8], DetectedEncoding); 6] = [
+    (UTF16_BE_BOM, DetectedEncoding::Utf16BeBom),
+    (UTF16_LE_BOM, DetectedEncoding::Utf16LeBom),
+    (UTF8_BOM, DetectedEncoding::Utf8Bom),
+    (&[0x00, b'<', 0x00, b'?'], DetectedEncoding::Utf16BeLike),
+    (&[b'<', 0x00, b'?', 0x00], DetectedEncoding::Utf16LeLike),
+    (b"<?xm", DetectedEncoding::AsciiCompatible),
+];
 
 /// Possible outcomes of start-of-document encoding detection.
 ///
@@ -319,15 +355,19 @@ const PREFIX_CAP: usize = 64;
 ///
 /// What this reader hands to the parser is already UTF-8, but the `encoding`
 /// pseudo-attribute of the transcoded XML declaration still says what the
-/// *original* bytes were. With the `encoding` feature enabled the
-/// [`Reader`](crate::reader::Reader) picks that name up for its own
-/// [`Decoder`], exactly as quick-xml 0.41 does, and would then decode the
-/// event payloads a second time. Documents encoded in UTF-16 normally rely on
-/// the byte-order mark and carry no `encoding` pseudo-attribute, in which case
-/// nothing special is needed; if the declaration does name the original
-/// encoding, either build the reader without the `encoding` feature — the
-/// payloads are UTF-8 by then anyway — or take the payload bytes of the events
-/// as-is instead of running them through the reader's [`Decoder`] again.
+/// *original* bytes were. A declaration that names UTF-16 — the encoding this
+/// reader is mostly used for, with or without a byte order mark — needs no
+/// care: the [`Reader`](crate::reader::Reader) reads the declaration one byte
+/// per character, which UTF-16 never is, so it keeps decoding UTF-8 and every
+/// parser built on it (namespace resolution, the DOM, SAX and serde layers)
+/// reads the transcoded document like its UTF-8 form. Any other name in the
+/// declaration — after [`set_encoding`](Self::set_encoding) installed a legacy
+/// encoding, say — is picked up for the reader's own [`Decoder`], exactly as
+/// quick-xml 0.41 does, and would make it decode the event payloads a second
+/// time: read such a stream with
+/// [`Reader::from_utf8_reader`](crate::reader::Reader::from_utf8_reader) or
+/// [`NsReader::from_utf8_reader`](crate::reader::NsReader::from_utf8_reader),
+/// which decode UTF-8 whatever the declaration says.
 ///
 /// # Examples
 ///
@@ -873,22 +913,42 @@ mod decoding_reader {
         use crate::events::Event;
         use crate::reader::Reader;
 
-        // The document carries no `encoding` pseudo-attribute: the reader would
-        // otherwise apply it to the *transcoded* (UTF-8) stream, see the note on
-        // `DecodingReader`.
-        let bytes = utf16("<?xml version='1.0'?><doc>hi</doc>", true, true);
-        let mut reader = Reader::from_reader(DecodingReader::new(bytes.as_slice()));
-        let mut buf = Vec::new();
-        let mut texts = Vec::new();
-        loop {
-            buf.clear();
-            match reader.read_event_into(&mut buf)? {
-                Event::Eof => break,
-                Event::Text(text) => texts.push(text.decode()?.into_owned()),
-                _ => continue,
+        // With or without an `encoding` pseudo-attribute naming UTF-16, which
+        // cannot describe the transcoded stream the reader is given (see the
+        // note on `DecodingReader`), and in either byte order.
+        for declaration in [
+            "<?xml version='1.0'?>",
+            "<?xml version='1.0' encoding='UTF-16'?>",
+        ] {
+            for little_endian in [true, false] {
+                for bom in [true, false] {
+                    let document = format!("{declaration}<doc a='\u{e9}'>hi \u{e9}</doc>");
+                    let bytes = utf16(&document, little_endian, bom);
+                    let mut reader = Reader::from_reader(DecodingReader::new(bytes.as_slice()));
+                    let mut buf = Vec::new();
+                    let mut decoded = Vec::new();
+                    loop {
+                        buf.clear();
+                        match reader.read_event_into(&mut buf)? {
+                            Event::Eof => break,
+                            Event::Text(text) => decoded.push(text.decode()?.into_owned()),
+                            Event::Start(start) => {
+                                for attribute in start.attributes() {
+                                    let value = attribute?.decoded_and_normalized_value(
+                                        crate::XmlVersion::Implicit1_0,
+                                        reader.decoder(),
+                                    )?;
+                                    decoded.push(value.into_owned());
+                                }
+                            }
+                            _ => continue,
+                        }
+                    }
+                    assert_eq!(reader.decoder().encoding(), Encoding::Utf8, "{document}");
+                    assert_eq!(decoded, ["\u{e9}", "hi \u{e9}"], "{document}");
+                }
             }
         }
-        assert_eq!(texts, vec!["hi".to_owned()]);
         Ok(())
     }
 }

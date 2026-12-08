@@ -17,7 +17,7 @@ borrow checker than the Java setter-based `XMLReader`.
 
 ```toml
 [dependencies]
-oxixml-sax = "0.1.2"
+oxixml-sax = "0.1.3"
 ```
 
 ## Usage

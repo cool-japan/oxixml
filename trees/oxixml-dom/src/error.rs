@@ -10,6 +10,7 @@
 use std::fmt;
 use std::io;
 
+use crate::TextPosition;
 use crate::node::{NodeId, NodeKind};
 
 /// Result alias for the DOM Core mutation and lookup operations.
@@ -383,11 +384,80 @@ pub enum BuildError {
         /// The offending character.
         character: char,
     },
+    /// Another error, together with where in the source text it was found.
+    ///
+    /// The [`build`](crate::build) parsing functions report their error in this
+    /// form when
+    /// [`BuilderOptions::with_source_positions`](crate::BuilderOptions::with_source_positions)
+    /// is on; see that method for where each kind of error is located. Rather
+    /// than matching on this variant, ask any `BuildError` for its
+    /// [`position`](Self::position) and look at what went wrong through
+    /// [`without_position`](Self::without_position).
+    Located {
+        /// Where the error was found. Like every [`TextPosition`], its line,
+        /// column and byte offset are 0-based, and its `Display` 1-based.
+        position: TextPosition,
+        /// What went wrong. It is never itself `Located`.
+        error: Box<BuildError>,
+    },
+}
+
+impl BuildError {
+    /// Where in the source text the error was found, when the parsing function
+    /// that reported it was recording source positions; `None` otherwise.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuildError, BuilderOptions, build};
+    ///
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let error = build::parse_str_with("<a>\n  <b>\n</a>", &options)
+    ///     .expect_err("`b` is not closed");
+    /// let position = error.position().expect("located");
+    /// assert_eq!((position.line, position.column), (2, 0));
+    /// assert!(matches!(error.without_position(), BuildError::Xml(_)));
+    /// assert!(error.to_string().ends_with(" (at line 3, column 1)"));
+    ///
+    /// // Without source positions, errors are not located.
+    /// let error = build::parse_str("<a>\n  <b>\n</a>").expect_err("`b` is not closed");
+    /// assert_eq!(error.position(), None);
+    /// # Ok::<(), BuildError>(())
+    /// ```
+    #[must_use]
+    pub const fn position(&self) -> Option<TextPosition> {
+        match self {
+            Self::Located { position, .. } => Some(*position),
+            _ => None,
+        }
+    }
+
+    /// The error itself, without the position a [`Located`](Self::Located)
+    /// error adds to it: the error for any other.
+    #[must_use]
+    pub fn without_position(&self) -> &Self {
+        match self {
+            Self::Located { error, .. } => error,
+            other => other,
+        }
+    }
+
+    /// Locates the error at `position`, unless it is already located.
+    pub(crate) fn located_at(self, position: TextPosition) -> Self {
+        match self {
+            located @ Self::Located { .. } => located,
+            error => Self::Located {
+                position,
+                error: Box::new(error),
+            },
+        }
+    }
 }
 
 impl fmt::Display for BuildError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Located { position, error } => write!(f, "{error} (at {position})"),
             Self::Xml(err) => write!(f, "XML parse error: {err}"),
             Self::Dom(err) => write!(f, "DOM error: {err}"),
             Self::UnboundPrefix { prefix } if prefix.is_empty() => {
@@ -421,6 +491,9 @@ impl std::error::Error for BuildError {
         match self {
             Self::Xml(err) => Some(err),
             Self::Dom(err) => Some(err),
+            // The position only adds to the error's message, so the chain of
+            // sources is the same as for the error without it.
+            Self::Located { error, .. } => error.source(),
             _ => None,
         }
     }

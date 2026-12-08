@@ -12,12 +12,14 @@ API](https://www.w3.org/TR/json-ld11-api/) — `expand`, `compact`, `flatten`, `
 `DocumentLoader` hook) is implemented in full. The default loader performs **no** network or file
 access; a document is only fetched if the caller supplies a loader. [JSON-LD
 Framing](https://www.w3.org/TR/json-ld11-framing/) is not implemented — see the crate
-documentation for the precise gap.
+documentation for the precise gap. The off-by-default `rdf-12` feature writes RDF 1.2 directional
+language-tagged strings with `@direction`; RDF 1.2 triple terms have no JSON-LD syntax and are
+refused.
 
 ## Install
 
 ```sh
-cargo add oxixml-jsonld@0.1.2
+cargo add oxixml-jsonld@0.1.3
 ```
 
 ## Example

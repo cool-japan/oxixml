@@ -19,9 +19,10 @@ rustdoc-args = ["--cfg", "docsrs"]
 [features]
 default = []
 # RDF 1.2 (RDF-star): triple terms and directional language-tagged strings, in the formats whose
-# grammar defines them (Turtle/TriG/N-Triples/N-Quads/N3). The RDF/XML, TriX and JSON-LD backends
-# report an error for a triple term, since those syntaxes cannot express one.
-rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12"]
+# grammar defines them (Turtle/TriG/N-Triples/N-Quads/N3); JSON-LD writes directional strings with
+# `@direction`. The RDF/XML and TriX backends report an error for both terms, and JSON-LD for a
+# triple term, since those syntaxes cannot express them.
+rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12", "oxixml-jsonld/rdf-12"]
 
 ## Enables asynchronous parsing and serialization on top of `tokio`'s
 ## `AsyncRead` / `AsyncWrite`, mirroring `oxrdfio`'s `async-tokio` feature:
@@ -37,6 +38,23 @@ async-tokio = [
     "oxixml-trix/async-tokio",
 ]
 
+# Opt-in regression guard for the Cargo feature-unification hazard: enabling `oxixml-turtle/rdf-12`
+# (and with it `oxixml-model/rdf-12`) through this feature, without also enabling this crate's own
+# `rdf-12`, reproduces the build configuration in which `Term::Triple` and `N3Term::Triple` exist
+# while the local `#[cfg(feature = "rdf-12")]` match arms are compiled out (any other crate of a
+# build may switch those features on). `cargo test -p oxixml-io --features
+# rdf-12-unification-guard` fails to compile if the fallback arms in mapper.rs are removed, and
+# runs the tests gated on this feature, which feed real triple terms to each of them (mapper.rs
+# unit tests and tests/rdf_12_unification_guard.rs).
+#
+# This is deliberately its own feature rather than a dev-dependency edge on `oxixml-model` or
+# `oxixml-turtle` with `rdf-12`: Cargo unifies features across everything built for the package
+# under test, dev-dependencies included, so such an edge would turn `rdf-12` on in every
+# `cargo test -p oxixml-io` and every workspace-wide test run, and the default configuration,
+# with no `rdf-12` anywhere, would never be tested. Not meant to be enabled by dependents;
+# `--all-features` enables `rdf-12` as well, so the guard tests are compiled out there.
+rdf-12-unification-guard = ["oxixml-turtle/rdf-12"]
+
 [dependencies]
 oxixml-support = { workspace = true }
 oxixml-model = { workspace = true }
@@ -47,12 +65,6 @@ oxixml-trix = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 
 [dev-dependencies]
-# Regression guard for the Cargo feature-unification hazard: enabling `oxixml-model/rdf-12` here
-# (without enabling this crate's own `rdf-12`) reproduces the exact build configuration in which
-# `Term::Triple`/`N3Term::Triple` exist while the local `#[cfg(feature = "rdf-12")]` match arms are
-# compiled out. `cargo test -p oxixml-io` therefore fails to compile if the fallbacks are removed.
-oxixml-model = { path = "../oxixml-model", features = ["rdf-12"] }
-oxixml-turtle = { path = "../oxixml-turtle", features = ["rdf-12"] }
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
 [lints]

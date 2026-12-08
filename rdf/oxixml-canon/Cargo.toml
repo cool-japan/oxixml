@@ -24,22 +24,22 @@ rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12"]
 # Opt-in regression guard for the Cargo feature-unification hazard: enabling `oxixml-model/rdf-12`
 # through this crate feature, without also enabling this crate's own `rdf-12`, reproduces the
 # build configuration in which `Term::Triple` exists while the local `#[cfg(feature = "rdf-12")]`
-# match arms in this crate are compiled out. `cargo check -p oxixml-canon --lib --features
+# match arms in this crate are compiled out. `cargo test -p oxixml-canon --features
 # rdf-12-unification-guard` fails to compile if this crate's own fallback arms (see the
-# `unreachable_patterns` arms in engine.rs and terms.rs) are ever removed. The invocation must
-# stay scoped to `--lib`: `cargo test` with this feature also builds the integration tests below,
-# which pull in the `oxixml-turtle` dev-dependency unconditionally, and that crate has its own,
-# separate exhaustive `Term` matches that do not yet tolerate this combination (out of this
-# crate's scope; see `oxixml-turtle`'s `n3.rs`/`trig.rs`) — so `cargo test` with this feature
-# fails today regardless of whether this crate's own fallback arms are present.
+# `unreachable_patterns` arms in engine.rs and terms.rs) are ever removed, and then runs the whole
+# test suite, the W3C conformance suite included, in that configuration, where a dataset holding a
+# triple term with a blank node inside must be refused and one with only ground triple terms
+# canonicalized (tests/canonicalization.rs). The `oxixml-turtle`
+# dev-dependency below sees the same unified `oxixml-model` and tolerates the combination too
+# (it has its own guard feature of the same name).
 #
 # This is deliberately its own feature rather than a second `oxixml-model` dev-dependency edge:
 # Cargo unifies a package's features across the whole graph reachable from the package under
-# test, dev-dependencies included, so forcing `oxixml-model/rdf-12` on unconditionally would also
-# turn it on for the `oxixml-turtle` dev-dependency below (needed only to parse this crate's test
-# fixtures) — and that combination does not compile today (see above). Keeping the guard behind
-# its own feature lets a plain `cargo test -p oxixml-canon` build and run this crate's W3C
-# conformance suite, while the lib-scoped guard itself remains available on demand.
+# test, dev-dependencies included, so forcing `oxixml-model/rdf-12` on unconditionally would make
+# a plain `cargo test -p oxixml-canon` run only the hazard configuration and never the default
+# one. Keeping the guard behind its own feature lets the default `cargo test -p oxixml-canon`
+# build and run this crate's W3C conformance suite against the RDF 1.1 model, while the guard
+# remains available on demand.
 rdf-12-unification-guard = ["oxixml-model/rdf-12"]
 
 [dependencies]

@@ -6,8 +6,8 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use oxixml_sax::{
-    Attributes, ContentHandler, ErrorHandler, Feature, Handlers, LexicalHandler, SaxParseException,
-    XMLReader,
+    Attributes, ContentHandler, ErrorHandler, Feature, Handlers, LexicalHandler, Locator, SaxError,
+    SaxParseException, XMLReader,
 };
 
 /// A shared transcript of formatted event lines. [`ContentHandler`] and
@@ -838,6 +838,150 @@ fn a_billion_laughs_attribute_value_is_refused_like_one_in_content() {
         assert!(
             matches!(error, oxixml_sax::SaxError::NotWellFormed(_)),
             "{error}"
+        );
+    }
+}
+
+////////////////////////////////////////////////////////////////////////////////////////////////////
+// Encoding signatures offered in short reads
+////////////////////////////////////////////////////////////////////////////////////////////////////
+
+/// What parsing `input` read through a `BufReader` of the given capacity
+/// reports: the events, the fatal errors with their 1-based line and column,
+/// and whether the parse failed.
+fn record_with_capacity(
+    input: &[u8],
+    capacity: usize,
+) -> (Vec<String>, Vec<(String, u64, u64)>, bool) {
+    let log = EventLog::default();
+    let mut content = ContentRecorder(log.clone());
+    let mut error_recorder = ErrorRecorder::default();
+    let failed = {
+        let mut handlers = Handlers::new()
+            .with_content(&mut content)
+            .with_error(&mut error_recorder);
+        XMLReader::new()
+            .parse(
+                std::io::BufReader::with_capacity(capacity, input),
+                &mut handlers,
+            )
+            .is_err()
+    };
+    (log.snapshot(), error_recorder.fatal_errors, failed)
+}
+
+#[test]
+fn short_reads_recognize_the_encoding_signature() {
+    let xml = "<?xml version='1.0'?>\n<r a='1'>text<e/></r>\n";
+    let marked = [&b"\xEF\xBB\xBF"[..], xml.as_bytes()].concat();
+    let mut utf16le = vec![0xFF, 0xFE];
+    let mut utf16be = vec![0xFE, 0xFF];
+    for unit in xml.encode_utf16() {
+        utf16le.extend_from_slice(&unit.to_le_bytes());
+        utf16be.extend_from_slice(&unit.to_be_bytes());
+    }
+    let expected = record_with_capacity(xml.as_bytes(), 8 * 1024);
+    assert!(!expected.2, "{expected:?}");
+    // Sources that offer fewer bytes at once than a byte order mark takes, and
+    // one that offers the whole document.
+    for capacity in [1, 2, 3, 4, 8 * 1024] {
+        for input in [xml.as_bytes(), marked.as_slice()] {
+            assert_eq!(
+                record_with_capacity(input, capacity),
+                expected,
+                "{input:?}, read {capacity} byte(s) at a time"
+            );
+        }
+        // UTF-16 meets the same fate however the source splits the mark.
+        for utf16 in [&utf16le, &utf16be] {
+            assert_eq!(
+                record_with_capacity(utf16, capacity),
+                record_with_capacity(utf16, 8 * 1024),
+                "{utf16:?}, read {capacity} byte(s) at a time"
+            );
+        }
+    }
+}
+
+/// Keeps the [`Locator`] of every fatal error.
+#[derive(Default)]
+struct LocatorRecorder(Vec<Locator>);
+
+impl ErrorHandler for LocatorRecorder {
+    fn fatal_error(&mut self, exception: &SaxParseException) -> Result<(), SaxError> {
+        self.0.push(exception.locator().clone());
+        Ok(())
+    }
+}
+
+/// The 1-based line and column and the byte offset of each fatal error that
+/// `parse` reports, which must fail.
+fn locate_fatal_errors(
+    parse: impl FnOnce(&XMLReader, &mut Handlers<'_>) -> Result<(), SaxError>,
+) -> Vec<(u64, u64, u64)> {
+    let mut recorder = LocatorRecorder::default();
+    let outcome = {
+        let mut handlers = Handlers::new().with_error(&mut recorder);
+        parse(&XMLReader::new(), &mut handlers)
+    };
+    assert!(outcome.is_err(), "the parse succeeded");
+    recorder
+        .0
+        .iter()
+        .map(|locator| {
+            (
+                locator.line_number(),
+                locator.column_number(),
+                locator.byte_offset(),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn an_error_after_a_split_byte_order_mark_is_on_the_same_line_and_column() {
+    // A byte order mark is an encoding signature, not part of the document
+    // (XML 1.0 §4.3.3): an error after one has the line and column it has
+    // without the mark, on the first line as on any other, however the source
+    // splits the mark across reads. The byte offset indexes the input as given,
+    // so it is three bytes further on.
+    for (unmarked, expected) in [
+        // A mismatched end tag, after an XML declaration too.
+        ("<root></wrong>", (1, 7, 6)),
+        ("<?xml version='1.0'?><root><a></root>", (1, 31, 30)),
+        // An element left open, located at the end of the input.
+        ("<root><a>", (1, 10, 9)),
+        // An unclosed tag on the second line.
+        ("<root>\n     <unclosed", (2, 6, 12)),
+        // An error in the first event, which the mark is read with.
+        ("</root>", (1, 1, 0)),
+        ("junk<root/>", (1, 1, 0)),
+    ] {
+        assert_eq!(
+            locate_fatal_errors(|reader, handlers| reader.parse_str(unmarked, handlers)),
+            [expected],
+            "{unmarked:?}"
+        );
+        let (line, column, offset) = expected;
+        let after_mark = (line, column, offset + 3);
+        let marked = format!("\u{feff}{unmarked}");
+        for capacity in [1, 2, 3, 4, 8 * 1024] {
+            let source = std::io::BufReader::with_capacity(capacity, marked.as_bytes());
+            assert_eq!(
+                locate_fatal_errors(|reader, handlers| reader.parse(source, handlers)),
+                [after_mark],
+                "{marked:?}, read {capacity} byte(s) at a time"
+            );
+        }
+        assert_eq!(
+            locate_fatal_errors(|reader, handlers| reader.parse_str(&marked, handlers)),
+            [after_mark],
+            "{marked:?} as a string"
+        );
+        assert_eq!(
+            locate_fatal_errors(|reader, handlers| reader.parse_reader(marked.as_bytes(), handlers)),
+            [after_mark],
+            "{marked:?} through `parse_reader`"
         );
     }
 }

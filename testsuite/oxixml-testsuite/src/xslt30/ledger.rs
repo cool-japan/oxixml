@@ -55,7 +55,7 @@ use crate::report::SuiteReport;
 #[cfg(test)]
 const DEPENDENCY_GROUNDS: &[&str] = &["streaming", "network"];
 
-/// Every case the full catalogue reports as failing — 80 of them, exactly once each.
+/// Every case the full catalogue reports as failing — 79 of them, exactly once each.
 ///
 /// Grouped by class in reporting order and sorted by id inside each group, so that a reader can
 /// take in one class at a time and still find an id by eye; a run's failing list comes out sorted,
@@ -617,13 +617,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    when the module has none, so the module URI shadows the entity's and \
                    static-base-uri() inside the entity's content answers the wrong one, excluding \
                    the template the case names.",
-    },
-    ExpectedFailure {
-        id: "use-when/use-when-0501",
-        class: FailureClass::EngineGap,
-        evidence: "A sort/output-shape difference rather than a use-when question: the items are \
-                   all present and the order they come out in is not the one the expectation \
-                   carries.",
     },
     ExpectedFailure {
         id: "xml-version/xml-version-021",

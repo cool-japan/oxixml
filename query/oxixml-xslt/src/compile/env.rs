@@ -2,8 +2,9 @@
 //!
 //! Every XPath expression in a stylesheet is compiled against the namespaces in scope *at the
 //! element it is written on*, the `xpath-default-namespace` in force there, the stylesheet's
-//! version, and the default collation. [XSLT 3.0 §5.4](https://www.w3.org/TR/xslt-30/#static-context)
-//! calls that the *static context of the XPath expression*, and this type is it.
+//! version, and the default collation. [XSLT 3.0
+//! §5.3.1](https://www.w3.org/TR/xslt-30/#static-context) calls that the *static context of the
+//! XPath expression*, and this type is it.
 
 use crate::avt;
 use crate::error::{XsltError, XsltResult};
@@ -45,7 +46,7 @@ impl XsltVersion {
 
     /// The XPath language level this XSLT version implies.
     ///
-    /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#forwards) reserves grammar-restricting
+    /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#backwards) reserves grammar-restricting
     /// *backwards-compatible behavior* for `version="1.0"` alone — XPath 2.0, 3.0 and 3.1 "share
     /// the XDM semantics and differ only in which grammar productions are accepted"
     /// ([`XPathVersion`] top-level docs), so a module that declares `version="2.0"` or
@@ -135,6 +136,9 @@ pub struct StaticEnv {
     /// The `xsl:function` declarations the stylesheet makes, discovered before anything is
     /// compiled so that a call can be resolved wherever it is written.
     user_functions: Arc<Vec<crate::compile::FunctionSignature>>,
+    /// The host's extension functions, from
+    /// [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
+    host_functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
     /// The static variables and parameters of the whole stylesheet, shared by every environment
     /// derived from the one the compilation started with.
     ///
@@ -145,6 +149,11 @@ pub struct StaticEnv {
     /// what lets a shadow attribute deep inside a template see a static parameter declared at
     /// the top of an imported module.
     statics: Rc<RefCell<super::statics::StaticBindings>>,
+    /// The expanded name of every `xsl:key` the stylesheet declares, once the compilation has
+    /// collected them — `None` before then, and in an environment built outside a compilation —
+    /// so that a pattern rooted at a `key()` call can name a key nothing declares while it is
+    /// compiled.
+    declared_keys: Option<Arc<Vec<ExpandedName>>>,
     context: RefCell<Option<Arc<StaticContext>>>,
 }
 
@@ -160,7 +169,9 @@ impl Clone for StaticEnv {
             expand_text: self.expand_text,
             forwards_compatible: self.forwards_compatible,
             user_functions: Arc::clone(&self.user_functions),
+            host_functions: self.host_functions.clone(),
             statics: Rc::clone(&self.statics),
+            declared_keys: self.declared_keys.clone(),
             context: RefCell::new(self.context.borrow().clone()),
         }
     }
@@ -180,7 +191,9 @@ impl StaticEnv {
             expand_text: false,
             forwards_compatible: false,
             user_functions: Arc::new(Vec::new()),
+            host_functions: None,
             statics: Rc::new(RefCell::new(super::statics::StaticBindings::default())),
+            declared_keys: None,
             context: RefCell::new(None),
         }
     }
@@ -193,10 +206,12 @@ impl StaticEnv {
     /// property of the *package* rather than of one module — a static parameter declared in the
     /// principal module is in scope in everything it imports afterwards, and a declaration in an
     /// imported module has to be visible to the importing one for `XTSE3450` to be detectable at
-    /// all.
+    /// all. The host's extension functions carry over too: they belong to the compilation, not
+    /// to one module.
     pub(crate) fn for_module(&self, version: XsltVersion) -> Self {
         let mut env = Self::new(version);
         env.statics = Rc::clone(&self.statics);
+        env.host_functions = self.host_functions.clone();
         env
     }
 
@@ -237,6 +252,16 @@ impl StaticEnv {
         super::statics::shadowed_attribute(element, name, self)
     }
 
+    /// Whether a call to `name` with `arity` arguments goes to one of the stylesheet's
+    /// `xsl:function`s, and not to a host function that displaces it.
+    pub(crate) fn calls_stylesheet_function(&self, name: &ExpandedName, arity: usize) -> bool {
+        self.user_functions.iter().any(|signature| {
+            signature.name == *name
+                && signature.arity == arity
+                && !signature.displaced_by(self.host_functions.as_deref())
+        })
+    }
+
     /// Publishes the stylesheet's `xsl:function` declarations, so that calls to them compile.
     pub(crate) fn set_user_functions(
         &mut self,
@@ -246,10 +271,39 @@ impl StaticEnv {
         self.invalidate();
     }
 
+    /// Publishes the expanded names of the stylesheet's `xsl:key` declarations.
+    pub(crate) fn set_declared_keys(&mut self, keys: Arc<Vec<ExpandedName>>) {
+        self.declared_keys = Some(keys);
+    }
+
+    /// The expanded names of the stylesheet's `xsl:key` declarations, or `None` when this
+    /// environment has not been told them.
+    pub(crate) fn declared_keys(&self) -> Option<&[ExpandedName]> {
+        self.declared_keys.as_deref().map(Vec::as_slice)
+    }
+
+    /// Publishes the host's extension functions, so that calls to them compile.
+    pub(crate) fn set_host_functions(
+        &mut self,
+        functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
+    ) {
+        self.host_functions = functions;
+        self.invalidate();
+    }
+
     /// The XSLT version in force.
     #[must_use]
     pub const fn version(&self) -> XsltVersion {
         self.version
+    }
+
+    /// Whether an element compiled in this environment is processed with *XSLT 1.0 behavior*:
+    /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#backwards) makes that the case when its
+    /// effective version — the nearest `[xsl:]version` attribute — is 1.0, which this processor
+    /// reads, as XSLT 2.0 required, as any value below 2.0.
+    #[must_use]
+    pub(crate) const fn xslt10_behavior(&self) -> bool {
+        matches!(self.version, XsltVersion::V10)
     }
 
     /// The static base URI in force.
@@ -266,7 +320,7 @@ impl StaticEnv {
 
     /// The mode `default-mode` puts in force — `None` for the unnamed mode.
     ///
-    /// [XSLT 3.0 §6.6.1](https://www.w3.org/TR/xslt-30/#default-mode) makes the attribute
+    /// [XSLT 3.0 §3.7.2](https://www.w3.org/TR/xslt-30/#default-mode) makes the attribute
     /// apply to every `xsl:template` and `xsl:apply-templates` in its scope, including the
     /// element that carries it.
     #[must_use]
@@ -280,7 +334,7 @@ impl StaticEnv {
     }
 
     /// Whether `expand-text` is in force, making every text node a *text value template* —
-    /// [XSLT 3.0 §5.7](https://www.w3.org/TR/xslt-30/#text-value-templates).
+    /// [XSLT 3.0 §5.6.2](https://www.w3.org/TR/xslt-30/#text-value-templates).
     #[must_use]
     pub(crate) fn expands_text(&self) -> bool {
         self.expand_text
@@ -309,7 +363,7 @@ impl StaticEnv {
     }
 
     /// Records the version exactly as it was written, so that
-    /// [XSLT 3.0 §3.9](https://www.w3.org/TR/xslt-30/#forwards) *forwards-compatible
+    /// [XSLT 3.0 §3.10](https://www.w3.org/TR/xslt-30/#forwards) *forwards-compatible
     /// processing* can be told apart from plain 3.0. `XsltVersion` deliberately folds every
     /// version at or above 3.0 into one value, which is right for language level and wrong for
     /// this question.
@@ -401,6 +455,13 @@ impl StaticEnv {
         *self.context.borrow_mut() = None;
     }
 
+    /// Whether the XPath static context has been built and cached — for the tests that check
+    /// which compilations build one.
+    #[cfg(test)]
+    pub(crate) fn has_cached_context(&self) -> bool {
+        self.context.borrow().is_some()
+    }
+
     fn build(&self) -> Arc<StaticContext> {
         self.build_context(None)
     }
@@ -423,24 +484,36 @@ impl StaticEnv {
         // module compiles its expressions as XPath 1.0, which predates both functions in F&O.
         // A static expression sees neither library: §9.7 gives it F&O plus the four availability
         // functions and nothing else, `format-number` and `generate-id` included only in as far
-        // as F&O itself defines them.
+        // as F&O itself defines them — plus "the set of extension functions that are present in
+        // the static context of every XPath expression", which are the host's.
+        let host = self.host_functions.as_deref();
         let mut context = if restricted {
-            StaticContext::new().with_functions(functions::static_registry().clone())
+            StaticContext::new().with_functions(functions::static_registry_with(host))
         } else {
             // An `xsl:function` is registered as an opaque closure, so a *reference* to one —
             // `local:f#2` — would be judged by its arity alone unless the declared types travel
             // with it. XPath 3.1 §3.6.1 compares parameter and result types too, and
-            // `higher-order-functions-032` … `-034` measure exactly that.
+            // `higher-order-functions-032` … `-034` measure exactly that. A stylesheet function
+            // a host function displaces is not the function a reference denotes.
             let signatures = Arc::clone(&self.user_functions);
-            StaticContext::new()
-                .with_functions(functions::registry_with(&self.user_functions))
+            let displacing = self.host_functions.clone();
+            let context = StaticContext::new()
+                .with_functions(functions::registry_with(&self.user_functions, host))
                 .with_xslt_functions()
                 .with_host_signatures(Arc::new(move |name, arity| {
                     signatures
                         .iter()
                         .find(|signature| signature.name == *name && signature.arity == arity)
+                        .filter(|signature| !signature.displaced_by(displacing.as_deref()))
                         .and_then(|signature| signature.declared.clone())
-                }))
+                }));
+            // XSLT 3.0 §3.9.1: with XSLT 1.0 behavior, a call to an extension function this
+            // processor has no implementation of compiles, and is `XTDE1425` only if evaluated.
+            if self.xslt10_behavior() {
+                context.with_unknown_function_fallback(functions::unavailable_extension_function())
+            } else {
+                context
+            }
         };
         context = match declared {
             None => context.with_undeclared_variables(),
@@ -452,7 +525,7 @@ impl StaticEnv {
             // Binding the empty prefix would set the XPath *default element namespace*, which in
             // a stylesheet is `[xsl:]xpath-default-namespace` and not this at all. The default
             // namespace declaration still has to reach the runtime, because
-            // [XSLT 3.0 §5.1](https://www.w3.org/TR/xslt-30/#unprefixed-qnames) expands the
+            // [XSLT 3.0 §5.1.1](https://www.w3.org/TR/xslt-30/#qname) expands the
             // argument of `element-available` with it, so it travels under its own key.
             if prefix.is_empty() {
                 context = context.with_namespace(crate::names::DEFAULT_NAMESPACE_KEY, uri.clone());
@@ -511,7 +584,7 @@ impl StaticEnv {
 
     /// Compiles a *static expression* — the value of a `[xsl:]use-when` attribute, or the
     /// `select` of a `static="yes"` variable — against the restricted context
-    /// [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expressions) gives it.
+    /// [XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expression) gives it.
     ///
     /// Three of that section's constraints are visible here, and each of them is what a whole
     /// group of the suite's cases asks about. The in-scope variables are the *static* variables
@@ -600,7 +673,7 @@ impl StaticEnv {
     ///
     /// # Errors
     ///
-    /// `XTSE0280` when the prefix is not bound.
+    /// `XTSE0020` when the value is not an `EQName`, `XTSE0280` when the prefix is not bound.
     pub(crate) fn resolve_element_name(&self, lexical: &str) -> XsltResult<ExpandedName> {
         self.resolve(lexical, self.default_element_namespace.as_deref())
     }
@@ -610,7 +683,7 @@ impl StaticEnv {
     ///
     /// # Errors
     ///
-    /// `XTSE0280` when the prefix is not bound.
+    /// `XTSE0020` when the value is not an `EQName`, `XTSE0280` when the prefix is not bound.
     pub(crate) fn resolve_output_name(&self, lexical: &str) -> XsltResult<ExpandedName> {
         let default = self
             .namespaces
@@ -625,34 +698,37 @@ impl StaticEnv {
     ///
     /// # Errors
     ///
-    /// `XTSE0280` when the prefix is not bound.
+    /// `XTSE0020` when the value is not an `EQName`, `XTSE0280` when the prefix is not bound.
     pub(crate) fn resolve_attribute_name(&self, lexical: &str) -> XsltResult<ExpandedName> {
-        // Where a name is declared — of a template, a variable, a key, a mode — a value that
-        // is not even a lexical `QName` is outside the value space the attribute declares,
-        // which XSLT 3.0 §3.5 makes `XTSE0020` rather than a namespace failure. The braced
-        // `EQName` form is a name too, and passes through to be resolved as written.
-        let trimmed = lexical.trim();
-        if !trimmed.starts_with("Q{") && !oxixml_qname::is_qname(trimmed) {
-            return Err(XsltError::stat1c(
-                "XTSE0020",
-                format!("`{trimmed}` is not a lexical QName"),
-            ));
-        }
         self.resolve(lexical, None)
     }
 
+    /// Expands the `EQName` an attribute holds, an unprefixed name taking `default`.
+    ///
+    /// An attribute typed `xs:QName` or `EQName` has the `collapse` white-space facet, which
+    /// removes XML white space at either end and nothing else: a name padded with a no-break
+    /// space or an ideographic space is not a name at all. A value that is not an `EQName` is
+    /// not one of the values the attribute permits, which
+    /// [XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation) makes `XTSE0020`; only a
+    /// well-formed name gets as far as having its prefix looked up.
     fn resolve(&self, lexical: &str, default: Option<&str>) -> XsltResult<ExpandedName> {
-        let lexical = lexical.trim();
+        let lexical = super::trim_xml_whitespace(lexical);
+        if !super::is_eqname(lexical) {
+            return Err(XsltError::stat1c(
+                "XTSE0020",
+                format!("`{lexical}` is not an EQName"),
+            ));
+        }
         // The `EQName` production of XPath 3.0 admits `Q{uri}local`, which XSLT 3.0 §5.1.1
         // allows wherever a name is written. Its URI may contain colons, so it has to be split
         // on the brace before anything looks for a prefix.
         if let Some(rest) = lexical.strip_prefix("Q{")
             && let Some((namespace, local)) = rest.split_once('}')
         {
-            let namespace = namespace.trim();
+            let namespace = super::collapse_xml_whitespace(namespace);
             return Ok(ExpandedName::new(
                 (!namespace.is_empty()).then_some(namespace),
-                local.trim(),
+                local,
             ));
         }
         match lexical.split_once(':') {
@@ -669,9 +745,9 @@ impl StaticEnv {
 ///
 /// # Errors
 ///
-/// `XTSE0110`, which [XSLT 3.0 §3.6](https://www.w3.org/TR/xslt-30/#version) makes a static
-/// error for a value outside the lexical space of `xs:decimal`: the exponent in `error-0110a`'s
-/// `2.0e3` makes it a number to `f64` but not to `xs:decimal`.
+/// `XTSE0110`, which [XSLT 3.0 §3.7](https://www.w3.org/TR/xslt-30/#stylesheet-element) makes a
+/// static error for a value outside the lexical space of `xs:decimal`: the exponent in
+/// `error-0110a`'s `2.0e3` makes it a number to `f64` but not to `xs:decimal`.
 pub(crate) fn check_version_text(text: &str) -> XsltResult<()> {
     if is_decimal_literal(text.trim()) {
         return Ok(());

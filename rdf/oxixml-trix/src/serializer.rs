@@ -32,6 +32,15 @@ use crate::parser::TRIX_NAMESPACE;
 /// assert!(std::str::from_utf8(&bytes)?.contains("<graph>"));
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
 /// ```
+///
+/// # RDF 1.2
+///
+/// TriX has no RDF 1.2 form. When `oxixml-model` is built with its `rdf-12` feature (which any
+/// crate of the build may switch on), a quad whose object is a triple term or a directional
+/// language-tagged string (`"text"@en--ltr`) is refused with an [`io::ErrorKind::InvalidInput`]
+/// error rather than written as something that reads back differently. The refusal happens before
+/// anything of the quad is written, so the serializer stays usable and the document it finishes is
+/// exactly the one the accepted quads describe.
 #[derive(Default, Clone, Copy)]
 #[must_use]
 pub struct TriXSerializer {
@@ -92,7 +101,8 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTriXSerializer<W> {
     ///
     /// # Errors
     ///
-    /// Returns an error if the underlying writer fails.
+    /// Returns an error if the underlying writer fails, and refuses the quads
+    /// [`WriterTriXSerializer::serialize_quad`] refuses, in the same way.
     pub async fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
         self.inner.serialize_quad(quad)?;
         self.flush_buffer().await
@@ -137,8 +147,20 @@ pub struct WriterTriXSerializer<W: Write> {
 
 impl<W: Write> WriterTriXSerializer<W> {
     /// Serializes an extra quad.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if the underlying writer fails. Returns an
+    /// [`io::ErrorKind::InvalidInput`] error, before anything of the quad (nor the document start
+    /// or a `<graph>` element it would open) is written, if its object is an RDF 1.2 triple term
+    /// or directional language-tagged string (see [`TriXSerializer`]), or if any of its terms
+    /// holds a code point that XML cannot represent; the serializer can then go on with the next
+    /// quad.
     pub fn serialize_quad<'a>(&mut self, quad: impl Into<QuadRef<'a>>) -> io::Result<()> {
         let quad = quad.into();
+        // Everything that can refuse the quad is checked before anything is written, so a refused
+        // quad leaves no trace in the output.
+        reject_unwritable(quad)?;
         self.ensure_started()?;
         if self.current_graph.as_ref().map(GraphName::as_ref) != Some(quad.graph_name) {
             self.close_graph()?;
@@ -223,8 +245,45 @@ fn write_term<W: Write>(writer: &mut Writer<W>, term: TermRef<'_>) -> io::Result
         TermRef::BlankNode(b) => write_id(writer, b.as_str()),
         TermRef::Literal(lit) => write_literal(writer, lit),
         // `Term::Triple` only exists when `oxixml-model` is built with its `rdf-12` feature, which
-        // another crate of the build may switch on. TriX has no element for an RDF 1.2 triple
-        // term, so the quad is rejected rather than silently written out as something else.
+        // another crate of the build may switch on. [`reject_rdf_12_object`] has already refused
+        // it before anything of the quad was written; the arm keeps the match exhaustive in that
+        // build and refuses the same way should it ever be reached.
+        #[allow(
+            unreachable_patterns,
+            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+        )]
+        other => reject_rdf_12_object(other),
+    }
+}
+
+/// The datatype IRI of an RDF 1.2 directional language-tagged string.
+///
+/// Spelled out rather than taken from `oxixml_model::vocab::rdf`, where it only exists when
+/// `oxixml-model` is built with its `rdf-12` feature.
+const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#dirLangString";
+
+/// Refuses the RDF 1.2 terms TriX has no element for.
+///
+/// Both only exist when `oxixml-model` is built with its `rdf-12` feature, which another crate of
+/// the build may switch on through Cargo feature unification. Only a quad's object can hold one:
+/// subjects, predicates and graph names have no RDF 1.2 variant.
+///
+/// * A triple term has no TriX element at all.
+/// * A directional language-tagged string would lose its base direction in a `<plainLiteral>`,
+///   which only carries `xml:lang`, and read back as a different literal.
+fn reject_rdf_12_object(object: TermRef<'_>) -> io::Result<()> {
+    match object {
+        TermRef::NamedNode(_) | TermRef::BlankNode(_) => Ok(()),
+        TermRef::Literal(literal) => {
+            if literal.language().is_some() && literal.datatype().as_str() == RDF_DIR_LANG_STRING {
+                Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "TriX has no syntax for an RDF 1.2 directional language-tagged string",
+                ))
+            } else {
+                Ok(())
+            }
+        }
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
@@ -233,6 +292,44 @@ fn write_term<W: Write>(writer: &mut Writer<W>, term: TermRef<'_>) -> io::Result
             io::ErrorKind::InvalidInput,
             "TriX has no syntax for an RDF 1.2 triple term",
         )),
+    }
+}
+
+/// Refuses, before anything is written, every quad that [`WriterTriXSerializer::serialize_quad`]
+/// would otherwise have to abandon half-written: an RDF 1.2 object (see [`reject_rdf_12_object`])
+/// and any text or attribute value holding a code point the XML `Char` production forbids. The
+/// writers below repeat the character check, so they never write such a value either way.
+fn reject_unwritable(quad: QuadRef<'_>) -> io::Result<()> {
+    reject_rdf_12_object(quad.object)?;
+    match quad.subject {
+        NamedOrBlankNodeRef::NamedNode(n) => reject_illegal_xml_char("uri", n.as_str())?,
+        NamedOrBlankNodeRef::BlankNode(b) => reject_illegal_xml_char("id", b.as_str())?,
+    }
+    reject_illegal_xml_char("uri", quad.predicate.as_str())?;
+    match quad.object {
+        TermRef::NamedNode(n) => reject_illegal_xml_char("uri", n.as_str())?,
+        TermRef::BlankNode(b) => reject_illegal_xml_char("id", b.as_str())?,
+        TermRef::Literal(literal) => {
+            if let Some(lang) = literal.language() {
+                reject_illegal_attribute_char("xml:lang", lang)?;
+                reject_illegal_xml_char("plainLiteral", literal.value())?;
+            } else if literal.datatype().as_str() == xsd::STRING.as_str() {
+                reject_illegal_xml_char("plainLiteral", literal.value())?;
+            } else {
+                reject_illegal_attribute_char("datatype", literal.datatype().as_str())?;
+                reject_illegal_xml_char("typedLiteral", literal.value())?;
+            }
+        }
+        #[allow(
+            unreachable_patterns,
+            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+        )]
+        _ => (),
+    }
+    match quad.graph_name {
+        GraphNameRef::NamedNode(n) => reject_illegal_xml_char("uri", n.as_str()),
+        GraphNameRef::BlankNode(b) => reject_illegal_xml_char("id", b.as_str()),
+        GraphNameRef::DefaultGraph => Ok(()),
     }
 }
 
@@ -334,7 +431,22 @@ fn write_text_content<W: Write>(writer: &mut Writer<W>, name: &str, value: &str)
 ///
 /// [XML 1.0 §2.2]: https://www.w3.org/TR/xml/#charsets
 fn first_illegal_char(value: &str) -> Option<char> {
+    if !may_hold_illegal_xml_char(value) {
+        return None;
+    }
     value.chars().find(|c| !is_xml_char(*c))
+}
+
+/// Whether `value` may hold a code point the XML 1.0 `Char` production forbids: in UTF-8, every
+/// such code point is a byte below 0x20 other than tab, LF and CR, or U+FFFE or U+FFFF, which
+/// start with the byte 0xEF. A string with no byte below 0x20 and no 0xEF, which is nearly every
+/// string, needs no decoding at all.
+fn may_hold_illegal_xml_char(value: &str) -> bool {
+    // Tab, LF and CR are let through to the exact check too: they are rare, and leaving them in
+    // keeps this a branch-free pass over the bytes.
+    value
+        .bytes()
+        .fold(false, |found, byte| found | (byte < 0x20) | (byte == 0xEF))
 }
 
 /// Returns an error naming the first code point in `value` that the XML `Char` production
@@ -345,6 +457,21 @@ fn reject_illegal_xml_char(element: &str, value: &str) -> io::Result<()> {
             io::ErrorKind::InvalidInput,
             format!(
                 "a TriX <{element}> value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized",
+                c as u32
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Returns an error naming the first code point in the value of attribute `name` that the XML
+/// `Char` production forbids, if any; see [`first_illegal_char`].
+fn reject_illegal_attribute_char(name: &str, value: &str) -> io::Result<()> {
+    if let Some(c) = first_illegal_char(value) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "a TriX {name} attribute value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized",
                 c as u32
             ),
         ));
@@ -376,15 +503,7 @@ fn is_xml_char(c: char) -> bool {
 /// `String` and pushed through `oxixml_xml`'s raw-bytes attribute constructor (bypassing its own
 /// escaping, which would otherwise re-escape the `&` these character references start with).
 fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -> io::Result<()> {
-    if let Some(c) = first_illegal_char(value) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!(
-                "a TriX {name} attribute value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized",
-                c as u32
-            ),
-        ));
-    }
+    reject_illegal_attribute_char(name, value)?;
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -401,4 +520,33 @@ fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -
     }
     start.push_attribute((name.as_bytes(), escaped.as_bytes()));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The byte test never lets a forbidden code point through: every code point, alone and
+    /// after an allowed one, is judged exactly as the `Char` production judges it.
+    #[test]
+    fn the_byte_test_agrees_with_the_char_production_on_every_code_point() {
+        let mut buffer = [0_u8; 8];
+        for code_point in 0..=0x10_FFFF_u32 {
+            let Some(c) = char::from_u32(code_point) else {
+                continue;
+            };
+            let alone: &str = c.encode_utf8(&mut buffer);
+            assert_eq!(
+                first_illegal_char(alone),
+                (!is_xml_char(c)).then_some(c),
+                "U+{code_point:04X}"
+            );
+            let after = format!("a{c}");
+            assert_eq!(
+                first_illegal_char(&after),
+                (!is_xml_char(c)).then_some(c),
+                "U+{code_point:04X}"
+            );
+        }
+    }
 }

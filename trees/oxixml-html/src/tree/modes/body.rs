@@ -9,7 +9,7 @@ use oxixml_dom::NodeId;
 use crate::error::codes;
 use crate::ns::Namespace;
 use crate::token::{Attribute, Tag, Token};
-use crate::tokenizer::ContentModel;
+use crate::tokenizer::{ContentModel, SMALL_ATTRIBUTE_COUNT};
 use crate::tree::foreign::{adjust_attributes, adjust_svg_tag_name};
 use crate::tree::{Action, FormatEntry, Mode, Scope, TreeBuilder};
 
@@ -91,16 +91,27 @@ impl TreeBuilder<'_> {
     pub(crate) fn mode_in_body(&mut self, token: Token) -> Action {
         match token {
             Token::Characters(text) => {
-                for ch in text.chars() {
-                    if ch == '\0' {
+                // The standard handles each character on its own: U+0000 is a
+                // parse error and is dropped, and any other character first
+                // reconstructs the active formatting elements and is then
+                // inserted. Reconstructing again with only characters inserted
+                // since does nothing, and inserting a character does not move
+                // the insertion position, so each run between two U+0000 is
+                // handled at once, with the same tree and the same errors in
+                // the same order, in time proportional to its length.
+                for (index, run) in text.split('\0').enumerate() {
+                    if index > 0 {
                         self.error(codes::UNEXPECTED_NULL_CHARACTER);
+                    }
+                    if run.is_empty() {
                         continue;
                     }
                     self.reconstruct_formatting_elements();
-                    let mut buffer = [0_u8; 4];
-                    let encoded = ch.encode_utf8(&mut buffer).to_owned();
-                    self.insert_characters(&encoded);
-                    if !matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
+                    self.insert_each_character(run);
+                    if !run
+                        .chars()
+                        .all(|ch| matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' '))
+                    {
                         self.frameset_ok = false;
                     }
                 }
@@ -177,6 +188,7 @@ impl TreeBuilder<'_> {
                     return Action::Done;
                 }
                 if let Some(parent) = self.document.parent(body) {
+                    self.note_removal();
                     let result = self.document.remove_child(parent, body);
                     debug_assert!(
                         result.is_ok(),
@@ -730,22 +742,62 @@ impl TreeBuilder<'_> {
     /// Copies the attributes a token carries onto an element, skipping the ones
     /// the element already has — the rule the repeated `<html>` and `<body>`
     /// start tags follow.
+    ///
+    /// Once the element has more than a few attributes, the qualified names
+    /// of its attributes, as the DOM spells them, are kept in a set that lasts
+    /// as long as the parse, so that neither one tag with many attributes nor
+    /// many tags with a few each cost time in the square of the element's
+    /// attributes. Only the tree builder changes the attributes of an element
+    /// while the document is being parsed, and only here after the element
+    /// has been created, so the set stays exact.
     fn add_missing_attributes(&mut self, element: NodeId, attributes: &[Attribute]) {
+        if attributes.is_empty() {
+            return;
+        }
+        let mut names = self.attribute_names.remove(&element);
+        if names.is_none()
+            && self.document.attributes(element).len() + attributes.len() > SMALL_ATTRIBUTE_COUNT
+        {
+            names = Some(
+                self.document
+                    .attributes(element)
+                    .filter_map(|attribute| self.document.node_name(attribute))
+                    .collect(),
+            );
+        }
         for attribute in attributes {
             let name = crate::tree::dom::attribute_name(&attribute.name);
             let rewritten = matches!(name, std::borrow::Cow::Owned(_));
-            if self.document.has_attribute(element, name.as_ref()) {
+            let taken = match &names {
+                Some(names) => names.contains(name.as_ref()),
+                None => self.document.has_attribute(element, name.as_ref()),
+            };
+            if taken {
                 continue;
             }
             let value = crate::tree::dom::character_data(&attribute.value);
-            if let Ok(node) =
-                self.document
-                    .set_attribute(element, name.as_ref(), value.into_owned())
-            {
+            let added = match &names {
+                // The set says the name is not taken, which is what
+                // `append_attribute` needs to be told.
+                Some(_) => {
+                    self.document
+                        .append_attribute(element, name.as_ref(), value.into_owned())
+                }
+                None => self
+                    .document
+                    .set_attribute(element, name.as_ref(), value.into_owned()),
+            };
+            if let Ok(node) = added {
                 if rewritten {
                     self.record_original(node, &attribute.name);
                 }
+                if let Some(names) = names.as_mut() {
+                    self.note_attribute_name(names, name, node);
+                }
             }
+        }
+        if let Some(names) = names {
+            self.attribute_names.insert(element, names);
         }
     }
 }

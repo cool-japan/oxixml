@@ -1,5 +1,7 @@
 //! The public entry points: parsing a whole document and parsing a fragment.
 
+use std::collections::HashMap;
+
 use oxixml_dom::{Document, NodeId};
 
 use crate::error::ParseError;
@@ -148,7 +150,6 @@ impl ParseOptions {
 
 /// The result of a parse: the document, plus everything about it that an XML
 /// DOM has nowhere to put.
-#[derive(Debug)]
 pub struct ParseOutput {
     document: Document,
     root: NodeId,
@@ -157,6 +158,27 @@ pub struct ParseOutput {
     errors: Vec<ParseError>,
     template_contents: Vec<(NodeId, NodeId)>,
     originals: Vec<(NodeId, String)>,
+    /// Where in `template_contents` the entry for each `template` element is.
+    template_index: HashMap<NodeId, usize>,
+    /// Where in `originals` the entry for each node is.
+    original_index: HashMap<NodeId, usize>,
+}
+
+/// Leaves out the indexes over `template_contents` and `originals`, which say
+/// nothing those lists do not, and would print in an order that depends on a
+/// key chosen at random: the output is what it was before they were added.
+impl std::fmt::Debug for ParseOutput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ParseOutput")
+            .field("document", &self.document)
+            .field("root", &self.root)
+            .field("fragment", &self.fragment)
+            .field("quirks_mode", &self.quirks_mode)
+            .field("errors", &self.errors)
+            .field("template_contents", &self.template_contents)
+            .field("originals", &self.originals)
+            .finish()
+    }
 }
 
 impl ParseOutput {
@@ -226,9 +248,9 @@ impl ParseOutput {
     /// ```
     #[must_use]
     pub fn template_contents(&self, template: NodeId) -> Option<NodeId> {
+        let index = *self.template_index.get(&template)?;
         self.template_contents
-            .iter()
-            .find(|(element, _)| *element == template)
+            .get(index)
             .map(|(_, content)| *content)
     }
 
@@ -259,11 +281,46 @@ impl ParseOutput {
     /// ```
     #[must_use]
     pub fn original_html(&self, node: NodeId) -> Option<&str> {
+        let index = *self.original_index.get(&node)?;
         self.originals
-            .iter()
-            .find(|(candidate, _)| *candidate == node)
+            .get(index)
             .map(|(_, original)| original.as_str())
     }
+
+    /// Assembles a result, indexing the pairs that are looked up by node, so
+    /// that serializing a document does not cost a look through all of them
+    /// for each element.
+    fn new(
+        document: Document,
+        root: NodeId,
+        fragment: bool,
+        quirks_mode: QuirksMode,
+        errors: Vec<ParseError>,
+        template_contents: Vec<(NodeId, NodeId)>,
+        originals: Vec<(NodeId, String)>,
+    ) -> Self {
+        Self {
+            template_index: first_positions(&template_contents),
+            original_index: first_positions(&originals),
+            document,
+            root,
+            fragment,
+            quirks_mode,
+            errors,
+            template_contents,
+            originals,
+        }
+    }
+}
+
+/// For each node of `pairs`, where the first pair for it is: the one a search
+/// from the start would find.
+fn first_positions<T>(pairs: &[(NodeId, T)]) -> HashMap<NodeId, usize> {
+    let mut positions = HashMap::with_capacity(pairs.len());
+    for (index, (node, _)) in pairs.iter().enumerate() {
+        positions.entry(*node).or_insert(index);
+    }
+    positions
 }
 
 /// Parses a whole HTML document with the default options.
@@ -303,15 +360,15 @@ pub(crate) fn configure(builder: &mut TreeBuilder<'_>, options: &ParseOptions) {
 /// the end-of-file token.
 pub(crate) fn finish_document(builder: TreeBuilder<'_>) -> ParseOutput {
     let root = builder.document.root();
-    ParseOutput {
+    ParseOutput::new(
+        builder.document,
         root,
-        fragment: false,
-        quirks_mode: builder.quirks,
-        errors: builder.errors,
-        template_contents: builder.template_contents,
-        originals: builder.originals,
-        document: builder.document,
-    }
+        false,
+        builder.quirks,
+        builder.errors,
+        builder.template_contents,
+        builder.originals,
+    )
 }
 
 /// Parses an HTML fragment in the context of an HTML element, as `innerHTML`
@@ -449,13 +506,13 @@ pub(crate) fn finish_fragment(mut builder: TreeBuilder<'_>, root: NodeId) -> Par
          between moves or removes the fragment root: {result:?}"
     );
 
-    ParseOutput {
-        root: content,
-        fragment: true,
-        quirks_mode: builder.quirks,
-        errors: builder.errors,
-        template_contents: builder.template_contents,
-        originals: builder.originals,
-        document: builder.document,
-    }
+    ParseOutput::new(
+        builder.document,
+        content,
+        true,
+        builder.quirks,
+        builder.errors,
+        builder.template_contents,
+        builder.originals,
+    )
 }

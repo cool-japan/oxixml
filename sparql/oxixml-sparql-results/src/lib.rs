@@ -41,6 +41,21 @@
 //! language-tagged strings across all four formats, mirroring `sparesults`' `sparql-12` feature
 //! and enabling [`oxixml-model`](oxixml_model)'s own `rdf-12` feature.
 //!
+//! Without it, the parsers reject the RDF 1.2 constructs of every format (`<triple>` and
+//! `its:dir` in XML, the `triple` type and `its:dir` key in JSON, `<<( … )>>` and `--ltr`/`--rtl`
+//! in TSV) instead of reading them as something else. In XML, `its:dir` is the attribute `dir` in
+//! the ITS namespace `http://www.w3.org/2005/11/its`, under whatever prefix the document binds to
+//! it, in every build; a `dir` attribute in another namespace is ignored. On `<literal>`, a
+//! prefixed `dir` attribute whose prefix is bound to no namespace, and the ITS `dir` given twice,
+//! are syntax errors in every build. Namespace declarations are otherwise read as written,
+//! without checking the constraints of Namespaces in XML. Cargo unifies features across a build, so
+//! another crate may still enable `oxixml-model/rdf-12`; the data model then holds triple terms
+//! and directional language-tagged strings that this crate was not compiled for. TSV parses and
+//! writes them in their RDF 1.2 syntax through the data model, while the XML, JSON and CSV
+//! serializers refuse a solution holding a term they cannot write faithfully, as documented on
+//! [`WriterSolutionsSerializer::serialize`]. The `rdf-12-unification-guard` feature, meant for
+//! this crate's own tests, reproduces that configuration.
+//!
 //! # Asynchronous I/O
 //!
 //! The `async-tokio` feature (off by default) adds a `tokio`-based mirror of the whole API,

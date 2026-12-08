@@ -15,7 +15,7 @@ and property elements, `rdf:about`/`rdf:ID`/`rdf:nodeID`/`rdf:resource`, propert
 
 ```toml
 [dependencies]
-oxixml-rdfxml = "0.1.2"
+oxixml-rdfxml = "0.1.3"
 ```
 
 ## Example

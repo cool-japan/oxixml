@@ -31,10 +31,6 @@ confidence-threshold = 0.9
 [bans]
 multiple-versions = "warn"
 wildcards = "allow"
-# `syn` appears twice only in the DEV-dependency graph: tokio-macros (pulled in by the
-# off-by-default `async-tokio` feature's dev-deps) still uses syn 2.x while serde's derive
-# uses syn 3.x. Neither reaches a default-feature build, so this duplicate is benign.
-skip = [{ crate = "syn", reason = "dev-only duplicate: tokio-macros (syn 2.x) vs serde_derive (syn 3.x); absent from default-feature builds" }]
 # The upstream crates OxiXML supersedes. Use the COOLJAPAN oxixml-* crates instead.
 deny = [
     { crate = "quick-xml", use-instead = "oxixml-xml" },

@@ -95,6 +95,7 @@ pub mod external;
 pub mod iter;
 mod names;
 mod node;
+mod position;
 mod serialize;
 
 pub use build::{BuilderOptions, DocumentBuilder, EntityPolicy};
@@ -109,3 +110,12 @@ pub use node::{
     AttrData, DocumentTypeData, ElementData, NodeId, NodeKind, ProcessingInstructionData,
 };
 pub use serialize::{SerializeOptions, XmlDeclaration};
+
+/// A position within the text a document was parsed from: re-exported from
+/// [`oxixml_support::pos`] so callers of [`Document::source_position`] never need
+/// to depend on `oxixml-support` directly.
+///
+/// Its `line` and `column` (counted in Unicode scalar values) are **0-based**,
+/// and so is its byte `offset`; only its [`Display`](std::fmt::Display) impl
+/// switches to the human-facing 1-based convention.
+pub use oxixml_support::pos::TextPosition;

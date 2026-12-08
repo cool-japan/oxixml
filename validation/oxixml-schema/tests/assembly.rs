@@ -1283,3 +1283,73 @@ fn the_depth_bound_stops_the_component_builders_too() {
         .join()
         .expect("the probe thread finishes without aborting");
 }
+
+#[test]
+fn a_schema_document_that_is_not_well_formed_is_located() {
+    let error = compile(
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n\
+         \x20 <xs:element name=\"a\"/>\n\
+         </xs:schem>\n",
+    )
+    .expect_err("the end tag does not match");
+    assert_eq!(error.code(), "src-schema");
+    // At the `<` of the end tag, 1-based like every location.
+    assert_eq!(error.location(), Some("line 3, column 1"), "{error}");
+    assert!(
+        error
+            .message()
+            .starts_with("`#inline1` is not well-formed: XML parse error: "),
+        "{error}"
+    );
+    // The message leaves the position to the location, so it is said once.
+    let message = error.to_string();
+    assert!(message.ends_with(" (at line 3, column 1)"), "{message}");
+    assert_eq!(message.matches("line 3").count(), 1, "{message}");
+
+    // A document brought in by `xs:include` is located within itself.
+    let resolver = MemoryResolver::default().with(
+        "part.xsd",
+        "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n\
+         \x20 <xs:simpleType name=\"Code\">\n\
+         \x20   <xs:restriction base=\"xs:string\"/>\n\
+         \x20 </xs:simpleType\n",
+    );
+    let error = compile_with(
+        resolver,
+        r#"<xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
+             <xs:include schemaLocation="part.xsd"/>
+           </xs:schema>"#,
+    )
+    .expect_err("the included document is cut short");
+    assert_eq!(error.code(), "src-schema");
+    assert!(
+        error
+            .message()
+            .starts_with("`part.xsd` is not well-formed: "),
+        "{error}"
+    );
+    assert_eq!(error.location(), Some("line 4, column 3"), "{error}");
+}
+
+#[test]
+fn a_character_a_schema_document_may_not_hold_is_located_where_its_text_begins() {
+    // Written as itself or as a character reference, in documentation that runs
+    // over several lines: the text begins on line 2, column 36, and the end tag
+    // that closes it is on line 5.
+    for character in ["\u{1}", "&#1;", "&#xFFFE;"] {
+        let error = compile(&format!(
+            "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n\
+             \x20 <xs:annotation><xs:documentation>bad {character} here\n\n\n\
+             \x20 </xs:documentation></xs:annotation>\n\
+             \x20 <xs:element name=\"a\"/>\n\
+             </xs:schema>\n"
+        ))
+        .expect_err("the documentation holds a character no text may hold");
+        assert_eq!(error.code(), "src-schema", "{character:?}: {error}");
+        assert_eq!(
+            error.location(),
+            Some("line 2, column 36"),
+            "{character:?}: {error}"
+        );
+    }
+}

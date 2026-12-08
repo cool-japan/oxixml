@@ -14,7 +14,8 @@
 //! * a runaway recursive function outran the thread's stack well below the nesting limit.
 
 use oxixml_xquery::{
-    DynamicQueryContext, InMemoryModules, StaticQueryContext, XQuery, XQueryErrorCode, XQueryResult,
+    DynamicQueryContext, InMemoryModules, ModuleResolver, StaticQueryContext, XQuery,
+    XQueryErrorCode, XQueryResult,
 };
 use oxixml_xsd::TimezoneOffset;
 use std::sync::Arc;
@@ -267,13 +268,33 @@ fn on_an_ordinary_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 's
         .expect("the helper thread finishes")
 }
 
+/// A [`ModuleResolver`] that counts how often each namespace is asked for.
+#[derive(Debug)]
+struct CountingResolver {
+    inner: InMemoryModules,
+    requests: std::sync::Mutex<std::collections::BTreeMap<String, usize>>,
+}
+
+impl ModuleResolver for CountingResolver {
+    fn resolve(&self, target_namespace: &str, locations: &[String]) -> Option<Vec<String>> {
+        if let Ok(mut requests) = self.requests.lock() {
+            *requests.entry(target_namespace.to_owned()).or_default() += 1;
+        }
+        self.inner.resolve(target_namespace, locations)
+    }
+}
+
 /// A library built out of modules that each import the next is an ordinary shape, and nothing
 /// bounds how long the chain may be — so loading one must cost neither a native stack frame per
 /// module nor a rescan of everything loaded so far. Two thousand of them load on an ordinary
-/// thread's stack, and quickly enough that the cost is plainly not quadratic.
+/// thread's stack, and each module is fetched from the resolver exactly once. The crate's own
+/// unit test `a_chain_of_imports_compiles_with_bookkeeping_proportional_to_its_length` bounds the
+/// compiling work by count: every duplicate check, comparison of declared names and element read
+/// from the lists of declarations, which must grow in proportion to the chain, and the entries of
+/// the function catalogue copied, which must not grow with it at all.
 #[test]
 fn a_long_import_chain_loads_without_recursing() {
-    let (result, elapsed) = on_an_ordinary_thread(|| {
+    let (result, requests) = on_an_ordinary_thread(|| {
         const LENGTH: usize = 2_000;
         let mut library = InMemoryModules::new();
         for index in 0..LENGTH {
@@ -289,22 +310,35 @@ fn a_long_import_chain_loads_without_recursing() {
             );
             library = library.with_module(namespace, source);
         }
-        let context = StaticQueryContext::new().with_module_resolver(Arc::new(library));
-        let started = std::time::Instant::now();
+        let resolver = Arc::new(CountingResolver {
+            inner: library,
+            requests: std::sync::Mutex::default(),
+        });
+        let context = StaticQueryContext::new().with_module_resolver(resolver.clone());
         let compiled = XQuery::compile(
             "import module namespace m = 'urn:chain:0'; m:value()",
             context,
         )
         .map(|compiled| compiled.execute_to_string(&DynamicQueryContext::new()));
-        (compiled, started.elapsed())
+        let requests = resolver
+            .requests
+            .lock()
+            .map(|requests| requests.clone())
+            .unwrap_or_default();
+        (compiled, requests)
     });
     let text = result
         .expect("a two-thousand-module chain compiles")
         .expect("and runs");
     assert_eq!(text, "0");
+    assert_eq!(
+        requests.len(),
+        2_000,
+        "every module of the chain is fetched"
+    );
     assert!(
-        elapsed < std::time::Duration::from_secs(30),
-        "loading the chain took {elapsed:?}"
+        requests.values().all(|count| *count == 1),
+        "no module is fetched twice"
     );
 }
 

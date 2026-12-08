@@ -635,7 +635,8 @@ fn a_deadline_stops_a_runaway_transformation() {
     );
 }
 
-/// A transformation that finishes inside the deadline is untouched by it.
+/// A transformation that finishes inside the deadline is untouched by it. The deadline is an hour
+/// ahead, so that a machine slowed down by other work never reaches it.
 #[test]
 fn a_deadline_does_not_disturb_a_transformation_that_finishes() {
     let xsl = r#"<xsl:stylesheet xmlns:xsl="http://www.w3.org/1999/XSL/Transform" version="3.0">
@@ -648,7 +649,7 @@ fn a_deadline_does_not_disturb_a_transformation_that_finishes() {
             &tree.root(),
             &Parameters::new()
                 .with_initial_template("main")
-                .with_deadline(std::time::Instant::now() + std::time::Duration::from_secs(60)),
+                .with_deadline(std::time::Instant::now() + std::time::Duration::from_secs(3600)),
         )
         .map(oxixml_xslt::Transformation::into_string)
         .expect("transform");

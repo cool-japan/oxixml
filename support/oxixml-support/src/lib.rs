@@ -13,7 +13,8 @@
 //!   secret or forgeable value without leaking where it differs.
 //! * [`pos`] — line/column/offset bookkeeping ([`TextPosition`](pos::TextPosition) and
 //!   [`LineColTracker`](pos::LineColTracker)) that understands `LF`, `CRLF` and lone `CR`
-//!   line breaks.
+//!   line breaks, and can leave a leading byte order mark out of line and column while the
+//!   byte offset still counts it.
 //! * [`rng`] — deterministic, non-cryptographic pseudo-random generators
 //!   ([`SplitMix64`](rng::SplitMix64) and [`Pcg32`](rng::Pcg32)) used for property testing
 //!   and reproducible fuzzing seeds.

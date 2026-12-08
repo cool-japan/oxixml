@@ -488,6 +488,10 @@ impl LowLevelNQuadsParser {
 
 /// A [N-Quads](https://www.w3.org/TR/n-quads/) serializer.
 ///
+/// Without this crate's `rdf-12` feature, triple terms and directional language-tagged literals
+/// can still reach this serializer when another crate of the build enables `oxixml-model/rdf-12`;
+/// they are written in RDF 1.2 syntax (see the [crate documentation](crate#features)).
+///
 /// ```
 /// use oxixml_model::{NamedNode, Quad};
 /// use oxixml_model::vocab::rdf;

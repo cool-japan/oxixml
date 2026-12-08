@@ -178,7 +178,7 @@ impl Libraries {
             namespaces: Rc::clone(&element.context.namespaces),
         };
         let datatype = Datatype::compile(library, name, &params, &context)
-            .map_err(|error| datatype_error("4.16", error.to_string()).at(element.position))?;
+            .map_err(|error| datatype_error("4.16", error.to_string()).at_element(element))?;
         if element.name == "value" {
             // `datatypeEqual` is required to be reflexive, which presupposes
             // `datatypeAllows`: a literal the datatype does not accept could
@@ -192,7 +192,7 @@ impl Libraries {
                     "4.16",
                     format!("`{literal}` is not a legal value of the datatype `{name}`"),
                 )
-                .at(element.position));
+                .at_element(element));
             }
         }
         Ok(())

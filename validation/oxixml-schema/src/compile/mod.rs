@@ -23,7 +23,8 @@ use crate::components::{
 use crate::error::SchemaError;
 use crate::names::XsdVersion;
 use crate::parse::{
-    attr, attr_token, child_elements, derivation_set, node_path, resolve_qname, xsd_name,
+    attr, attr_token, child_elements, derivation_set, node_path, parse_document, resolve_qname,
+    xsd_name,
 };
 use crate::resolver::{FileSystemResolver, SchemaResolver};
 use crate::schema::Schema;
@@ -219,8 +220,9 @@ impl SchemaSet {
     ///
     /// # Errors
     ///
-    /// Returns a `src-…` error when the text is not well-formed XML or its
-    /// document element is not `xs:schema`.
+    /// Returns a `src-…` error when the text is not well-formed XML — located,
+    /// through [`SchemaError::location`], at the line and column where the
+    /// parser found the problem — or its document element is not `xs:schema`.
     pub fn add_document(&mut self, uri: Option<&str>, text: &str) -> Result<(), SchemaError> {
         let uri = match uri {
             Some(uri) => uri.to_owned(),
@@ -358,9 +360,7 @@ impl SchemaSet {
         if deduplicate && known {
             return Ok(None);
         }
-        let mut doc = oxixml_dom::build::parse_str(text).map_err(|error| {
-            SchemaError::new("src-schema", format!("`{uri}` is not well-formed: {error}"))
-        })?;
+        let mut doc = parse_document(&uri, text)?;
         // The depth is checked before anything walks the tree, so that every
         // recursion below this point is bounded by construction.
         if let Some(root) = doc.document_element()

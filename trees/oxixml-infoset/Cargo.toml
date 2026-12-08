@@ -23,5 +23,19 @@ oxixml-qname = { workspace = true }
 oxixml-xsd = { workspace = true }
 oxixml-iri = { workspace = true }
 
+[features]
+default = []
+
+## Enables the `encoding` feature of `oxixml-xml`, whose decoders turn a
+## document in a legacy encoding or in UTF-16 into the text the parsers of this
+## crate read. The parsers themselves take text, which is UTF-8 whatever the
+## document declares.
+encoding = ["oxixml-xml/encoding"]
+
+[[test]]
+name = "encoded_documents"
+required-features = ["encoding"]
+path = "tests/encoded_documents.rs"
+
 [lints]
 workspace = true

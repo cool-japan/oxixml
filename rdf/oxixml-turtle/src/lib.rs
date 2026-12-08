@@ -29,6 +29,17 @@
 //!   wrappers feed the very same incremental cores as the blocking ones, so parsing behaviour
 //!   is identical. Off by default, keeping the default build third-party-free.
 //!
+//! Cargo unifies features across a build, so another crate may enable `oxixml-model/rdf-12`
+//! while this crate's `rdf-12` stays off. The data model then contains triple terms and
+//! directional language-tagged literals that this crate was not compiled for. The parsers keep
+//! accepting RDF 1.1 syntax only and never produce such terms. The N-Triples, N-Quads, Turtle and
+//! TriG serializers write them in RDF 1.2 syntax through the data model's own `Display` (a triple
+//! term as `<<( s p o )>>` with full IRIs, a literal as `"text"@lang--ltr`), output that this
+//! crate cannot parse back in that configuration. [`n3::N3Term`] has no variant for a triple
+//! term there, so its infallible `From<Term>` conversion replaces a triple term by a fresh blank
+//! node, a statement that the original entails. The `rdf-12-unification-guard` feature, meant
+//! for this crate's own tests, reproduces that configuration.
+//!
 //! # Example: parsing Turtle
 //!
 //! ```

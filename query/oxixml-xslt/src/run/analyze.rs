@@ -1,6 +1,6 @@
 //! `xsl:analyze-string`: splitting an input string into matching and non-matching substrings.
 //!
-//! [XSLT 3.0 §15](https://www.w3.org/TR/xslt-30/#analyze-string) runs
+//! [XSLT 3.0 §17.1](https://www.w3.org/TR/xslt-30/#analyze-string) runs
 //! `xsl:matching-substring` once per match with `regex-group(n)` bound to the captured groups,
 //! and `xsl:non-matching-substring` once per gap. [`oxixml_regex::Regex::find_iter`] supplies
 //! the matches directly — byte ranges into `input`, with each capturing group's own range —
@@ -25,7 +25,7 @@ pub(crate) struct Piece {
 
 /// The string the `select` attribute of `xsl:analyze-string` supplies.
 ///
-/// [XSLT 3.0 §15](https://www.w3.org/TR/xslt-30/#analyze-string) gives the attribute the
+/// [XSLT 3.0 §17.1](https://www.w3.org/TR/xslt-30/#analyze-string) gives the attribute the
 /// required type `xs:string`, so the function conversion rules govern it rather than the
 /// string-value-of-a-sequence rule that governs `xsl:value-of`. A node is atomized to an untyped
 /// atomic and cast, which is the ordinary case; but a sequence of more than one item is a type
@@ -91,12 +91,13 @@ fn castable_to_string(value: &oxixml_infoset::AtomicValue) -> bool {
 ///
 /// A pattern that can match a zero-length string — `a*`, or even the empty pattern itself — is
 /// *not* an error here, unlike `fn:replace` and `fn:tokenize`: XSLT 2.0's `xsl:analyze-string`
-/// rejected one with `XTDE1150`, but [XSLT 3.0 §15](https://www.w3.org/TR/xslt-30/#analyze-string)
-/// deliberately relaxed that restriction (the suite's analyze-string-090a/091a, pinned to
-/// `XSLT20` alone, are the withdrawn behaviour; -090b/-091b/-092, `XSLT30+`, are this one).
-/// [`Regex::find_iter`] already implements the resulting rule directly: a zero-length match
-/// resumes the scan one `char` further on rather than repeating forever, exactly the algorithm
-/// [XSLT 3.0 §15.1](https://www.w3.org/TR/xslt-30/#func-analyze-string) itself describes.
+/// rejected one with `XTDE1150`, but [XSLT 3.0
+/// §17.1](https://www.w3.org/TR/xslt-30/#analyze-string) deliberately relaxed that restriction (the
+/// suite's analyze-string-090a/091a, pinned to `XSLT20` alone, are the withdrawn behaviour;
+/// -090b/-091b/-092, `XSLT30+`, are this one). [`Regex::find_iter`] already implements the
+/// resulting rule directly: a zero-length match resumes the scan one `char` further on rather than
+/// repeating forever, exactly the algorithm [XSLT 3.0
+/// §17.1](https://www.w3.org/TR/xslt-30/#analyze-string) itself describes.
 ///
 /// # Errors
 ///
@@ -167,7 +168,7 @@ impl Transformer {
         let input = coerce_to_string(&self.evaluate(select, context)?)?;
         let pattern = self.evaluate_avt(regex, context)?;
         let flags = self.evaluate_avt(flags, context)?;
-        // XSLT 3.0 §15 gives `xsl:analyze-string` its own codes for a malformed `regex` and an
+        // XSLT 3.0 §17.1 gives `xsl:analyze-string` its own codes for a malformed `regex` and an
         // unrecognized `flags`, in place of the `FORX` codes `fn:analyze-string` raises.
         if flags.chars().any(|flag| !"smixq".contains(flag)) {
             return Err(XsltError::dynamic(
@@ -182,7 +183,7 @@ impl Transformer {
                 error
             }
         })?;
-        // XSLT 3.0 §15: "In processing each substring, the contents of the substring will be
+        // XSLT 3.0 §17.1: "In processing each substring, the contents of the substring will be
         // the context item (as a value of type xs:string); *the position of the substring
         // within the sequence of matching and non-matching substrings will be the context
         // position*; and *the number of matching and non-matching substrings will be the
@@ -252,7 +253,7 @@ mod tests {
 
     #[test]
     fn a_pattern_matching_the_empty_string_is_not_an_error() -> XsltResult<()> {
-        // XSLT 3.0 §15 relaxed XSLT 2.0's `XTDE1150`: `a*` matches "a" outright, then a
+        // XSLT 3.0 §17.1 relaxed XSLT 2.0's `XTDE1150`: `a*` matches "a" outright, then a
         // zero-length match at every position that is not itself an `a`, advancing one `char`
         // at a time rather than looping forever.
         let pieces = analyze("abc", "a*", "")?;

@@ -19,13 +19,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::XmlVersion;
+use crate::errors::PositionInEvent;
 use crate::errors::WellFormedError;
+use crate::reader::MAX_CONTENT_MODEL_DEPTH;
 use crate::wellformed::PREDEFINED_ENTITIES;
 use crate::wellformed::chars::{
     is_char, is_literal_char, is_name, is_name_char, is_name_start_char, is_ncname, is_nmtoken,
     is_pubid_char, is_space,
 };
-use crate::wellformed::limits::{Budget, MAX_ENTITY_DEPTH};
+use crate::wellformed::limits::{Budget, Limits};
 
 /// A general entity declared by the internal subset of a document.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,8 +82,9 @@ pub(crate) fn validate_doctype(
     version: XmlVersion,
     namespace_aware: bool,
     standalone: bool,
+    limits: Limits,
 ) -> Checked<Dtd> {
-    let mut scanner = Scanner::new(body, version, namespace_aware, standalone);
+    let mut scanner = Scanner::new(body, version, namespace_aware, standalone, limits);
     let mut dtd = Dtd::default();
     scanner.doctype(&mut dtd)?;
     Ok(dtd)
@@ -105,11 +108,24 @@ struct Scanner<'a> {
     /// Budget bounding the expansion of entities referenced from attribute
     /// defaults declared in this DTD.
     budget: Arc<Budget>,
+    /// The limits [`Self::budget`] and the nesting of entities are held to.
+    limits: Limits,
+    /// The element type whose content model is being read, for the error that a
+    /// model nesting its groups too deeply is reported with.
+    element: &'a str,
+    /// Where in [`Self::input`] the markup declaration being read starts.
+    declaration: usize,
 }
 
 impl<'a> Scanner<'a> {
     /// Creates a scanner positioned at the beginning of `input`.
-    fn new(input: &'a str, version: XmlVersion, namespace_aware: bool, standalone: bool) -> Self {
+    fn new(
+        input: &'a str,
+        version: XmlVersion,
+        namespace_aware: bool,
+        standalone: bool,
+        limits: Limits,
+    ) -> Self {
         Self {
             input,
             pos: 0,
@@ -117,6 +133,9 @@ impl<'a> Scanner<'a> {
             namespace_aware,
             standalone,
             budget: Budget::new(),
+            limits,
+            element: "",
+            declaration: 0,
         }
     }
 
@@ -133,11 +152,15 @@ impl<'a> Scanner<'a> {
     }
 
     /// Consumes a `Name` that must additionally be an `NCName` when namespace
-    /// processing is active.
+    /// processing is active: the name of an entity or of a notation, where it is
+    /// declared and wherever it is referred to, or a processing instruction
+    /// target, none of which
+    /// [Namespaces in XML 1.0 §7](https://www.w3.org/TR/xml-names/#Conformance)
+    /// lets contain a colon.
     fn ncname(&mut self, what: &str) -> Checked<&'a str> {
         let name = self.name(what)?;
         if self.namespace_aware && !is_ncname(name) {
-            return Err(WellFormedError::InvalidQName(name.to_owned()));
+            return Err(WellFormedError::InvalidNcName(name.to_owned()));
         }
         Ok(name)
     }
@@ -393,7 +416,7 @@ impl<'a> Scanner<'a> {
     fn pe_reference(&mut self) -> Checked<()> {
         debug_assert_eq!(self.peek(), Some('%'));
         self.pos += 1;
-        self.name("in a parameter entity reference")?;
+        self.ncname("in a parameter entity reference")?;
         if self.eat(';') {
             Ok(())
         } else {
@@ -405,6 +428,7 @@ impl<'a> Scanner<'a> {
 
     /// `markupdecl ::= elementdecl | AttlistDecl | EntityDecl | NotationDecl | PI | Comment`
     fn markup_decl(&mut self, dtd: &mut Dtd) -> Checked<()> {
+        self.declaration = self.pos;
         if self.eat_str("<!--") {
             return self.comment();
         }
@@ -455,7 +479,7 @@ impl<'a> Scanner<'a> {
 
     /// `PI ::= '<?' PITarget (S (Char* - (Char* '?>' Char*)))? '?>'`
     fn processing_instruction(&mut self) -> Checked<()> {
-        let target = self.name("as a processing instruction target")?;
+        let target = self.ncname("as a processing instruction target")?;
         if target.eq_ignore_ascii_case("xml") {
             return Err(WellFormedError::ReservedPiTarget(target.to_owned()));
         }
@@ -474,7 +498,7 @@ impl<'a> Scanner<'a> {
     /// `elementdecl ::= '<!ELEMENT' S Name S contentspec S? '>'`
     fn element_decl(&mut self) -> Checked<()> {
         self.require_space("after `<!ELEMENT`")?;
-        self.name("as an element type name")?;
+        self.element = self.name("as an element type name")?;
         self.require_space("after an element type name")?;
         self.content_spec()?;
         self.skip_space();
@@ -548,18 +572,32 @@ impl<'a> Scanner<'a> {
 
     /// `children ::= (choice | seq) ('?' | '*' | '+')?`
     fn children(&mut self) -> Checked<()> {
-        self.group()?;
+        self.group(0)?;
         self.occurrence();
         Ok(())
     }
 
-    /// Parses a `choice` or a `seq`, which differ only by their separator.
+    /// Parses a `choice` or a `seq`, which differ only by their separator, nested
+    /// in `depth` other groups.
     ///
     /// ```text
     /// choice ::= '(' S? cp ( S? '|' S? cp )+ S? ')'
     /// seq    ::= '(' S? cp ( S? ',' S? cp )* S? ')'
     /// ```
-    fn group(&mut self) -> Checked<()> {
+    ///
+    /// A group nested deeper than [`MAX_CONTENT_MODEL_DEPTH`] is refused before
+    /// it is read, which bounds the recursion through [`Self::content_particle`].
+    fn group(&mut self, depth: usize) -> Checked<()> {
+        if depth > MAX_CONTENT_MODEL_DEPTH {
+            // Placed in the text of the document type declaration, which the reader
+            // places in the declaration.
+            let before = self.input.get(..self.declaration).unwrap_or_default();
+            return Err(WellFormedError::ContentModelTooDeep {
+                element: self.element.to_owned(),
+                limit: MAX_CONTENT_MODEL_DEPTH,
+                declaration: PositionInEvent::after(before),
+            });
+        }
         if !self.eat('(') {
             return Err(err(format!(
                 "`(` is expected to start a content model, found `{}`",
@@ -567,7 +605,7 @@ impl<'a> Scanner<'a> {
             )));
         }
         self.skip_space();
-        self.content_particle()?;
+        self.content_particle(depth)?;
         let mut separator: Option<char> = None;
         loop {
             self.skip_space();
@@ -585,7 +623,7 @@ impl<'a> Scanner<'a> {
                     }
                     self.pos += 1;
                     self.skip_space();
-                    self.content_particle()?;
+                    self.content_particle(depth)?;
                 }
                 Some(')') => {
                     self.pos += 1;
@@ -601,10 +639,11 @@ impl<'a> Scanner<'a> {
         }
     }
 
-    /// `cp ::= (Name | choice | seq) ('?' | '*' | '+')?`
-    fn content_particle(&mut self) -> Checked<()> {
+    /// `cp ::= (Name | choice | seq) ('?' | '*' | '+')?`, inside a group nested
+    /// `depth` deep.
+    fn content_particle(&mut self, depth: usize) -> Checked<()> {
         if self.peek() == Some('(') {
-            self.group()?;
+            self.group(depth + 1)?;
         } else {
             self.name("in a content model")?;
         }
@@ -690,7 +729,7 @@ impl<'a> Scanner<'a> {
         loop {
             self.skip_space();
             if names_only {
-                self.name("in a notation attribute type")?;
+                self.ncname("in a notation attribute type")?;
             } else {
                 let token = self.nmtoken("in an enumerated attribute type")?;
                 if !is_nmtoken(token) {
@@ -723,7 +762,15 @@ impl<'a> Scanner<'a> {
         // The `Entity Declared` constraint requires every entity referenced from
         // an attribute default to have been declared *before* the reference.
         let mut stack = Vec::new();
-        check_attribute_value(value, dtd, self.version, &mut stack, &self.budget)
+        check_attribute_value(
+            value,
+            dtd,
+            self.version,
+            self.namespace_aware,
+            &mut stack,
+            &self.budget,
+            &self.limits,
+        )
     }
 
     /// `AttValue ::= '"' ([^<&"] | Reference)* '"' | "'" ([^<&'] | Reference)* "'"`
@@ -787,7 +834,7 @@ impl<'a> Scanner<'a> {
                             ));
                         }
                         self.require_space("after `NDATA`")?;
-                        self.name("as a notation name")?;
+                        self.ncname("as a notation name")?;
                         unparsed = true;
                     } else {
                         self.pos = checkpoint;
@@ -878,7 +925,7 @@ impl<'a> Scanner<'a> {
                 )),
             };
         }
-        self.name("in an entity reference")?;
+        self.ncname("in an entity reference")?;
         if self.eat(';') {
             Ok(None)
         } else {
@@ -916,49 +963,102 @@ impl<'a> Scanner<'a> {
 /// general entities so that the constraints apply to their replacement text too.
 ///
 /// `stack` carries the names of the entities currently being expanded and is used
-/// to detect the recursion that the [No Recursion] constraint forbids.
+/// to detect the recursion that the [No Recursion] constraint forbids. When
+/// `namespace_aware` is set, an entity name referred to must be an `NCName`.
+///
+/// The replacement text of each entity being expanded is followed on a list, the
+/// innermost last, rather than by a call of its own: the nesting of entities,
+/// which `limits` bounds, does not grow the stack.
 ///
 /// [No Recursion]: https://www.w3.org/TR/xml/#norecursion
 pub(crate) fn check_attribute_value(
     value: &str,
     dtd: &Dtd,
     version: XmlVersion,
+    namespace_aware: bool,
     stack: &mut Vec<String>,
     budget: &Budget,
+    limits: &Limits,
 ) -> Checked<()> {
-    let mut rest = value;
-    while let Some(at) = rest.find('&') {
-        rest = &rest[at + 1..];
-        let Some(end) = rest.find(';') else {
-            return Err(WellFormedError::InvalidReference(format!(
+    // Most values refer to nothing, and need no list.
+    if !value.contains('&') {
+        return Ok(());
+    }
+    let open = stack.len();
+    // What remains to be checked of the value and of the replacement text of each
+    // entity `stack` holds past `open`, in the same order.
+    let mut texts: Vec<&str> = vec![value];
+    let outcome = loop {
+        let Some(rest) = texts.last_mut() else {
+            break Ok(());
+        };
+        let Some(at) = rest.find('&') else {
+            texts.pop();
+            if !texts.is_empty() {
+                stack.pop();
+            }
+            continue;
+        };
+        let after = &rest[at + 1..];
+        let Some(end) = after.find(';') else {
+            break Err(WellFormedError::InvalidReference(format!(
                 "&{}",
-                rest.chars().take(12).collect::<String>()
+                after.chars().take(12).collect::<String>()
             )));
         };
-        let (name, tail) = rest.split_at(end);
-        check_attribute_reference(name, dtd, version, stack, budget)?;
-        rest = &tail[1..];
-    }
-    Ok(())
+        let (name, tail) = after.split_at(end);
+        *rest = &tail[1..];
+        match attribute_reference_text(name, dtd, version, namespace_aware, stack, budget, limits) {
+            // A replacement text that refers to nothing has nothing left to check.
+            Ok(Some(replacement)) if replacement.contains('&') => {
+                stack.push(name.to_owned());
+                texts.push(replacement);
+            }
+            Ok(_) => {}
+            Err(error) => break Err(error),
+        }
+    };
+    outcome.map_err(|error| {
+        let error = match error {
+            // Exhausting the expansion budget is a property of the document as a
+            // whole, so it is reported as such instead of as a problem of each
+            // entity being expanded.
+            limit @ WellFormedError::EntityExpansionLimit { .. } => limit,
+            other => stack.iter().skip(open).rev().fold(other, |error, entity| {
+                WellFormedError::IllFormedEntity {
+                    entity: entity.clone(),
+                    reason: error.to_string(),
+                }
+            }),
+        };
+        stack.truncate(open);
+        error
+    })
 }
 
 /// Validates one reference of an attribute value, given the text between `&`
-/// and `;`.
-fn check_attribute_reference(
+/// and `;`, and returns the replacement text of the internal entity it refers to,
+/// if it does, whose expansion it charges against `budget`.
+fn attribute_reference_text<'d>(
     name: &str,
-    dtd: &Dtd,
+    dtd: &'d Dtd,
     version: XmlVersion,
-    stack: &mut Vec<String>,
+    namespace_aware: bool,
+    stack: &[String],
     budget: &Budget,
-) -> Checked<()> {
+    limits: &Limits,
+) -> Checked<Option<&'d str>> {
     if name.starts_with('#') {
-        return check_character_reference(name, version);
+        return check_character_reference(name, version).map(|()| None);
     }
     if !is_name(name) {
         return Err(WellFormedError::InvalidName(name.to_owned()));
     }
+    if namespace_aware && !is_ncname(name) {
+        return Err(WellFormedError::InvalidNcName(name.to_owned()));
+    }
     if PREDEFINED_ENTITIES.contains(&name) {
-        return Ok(());
+        return Ok(None);
     }
     match dtd.entities.get(name) {
         Some(Entity::Unparsed) => Err(WellFormedError::UnparsedEntityReference(name.to_owned())),
@@ -966,29 +1066,18 @@ fn check_attribute_reference(
             name.to_owned(),
         )),
         Some(Entity::Internal(replacement)) => {
-            if stack.iter().any(|open| open == name) || stack.len() >= MAX_ENTITY_DEPTH {
+            if stack.iter().any(|open| open == name) {
                 return Err(WellFormedError::RecursiveEntity(name.to_owned()));
             }
+            limits.check_depth(name, stack.len())?;
+            budget.reach(stack.len() + 1);
             if replacement.contains('<') {
                 return Err(WellFormedError::LessThanInAttributeValue(name.to_owned()));
             }
-            budget.charge(name, replacement.len())?;
-            let replacement = replacement.clone();
-            stack.push(name.to_owned());
-            let outcome = check_attribute_value(&replacement, dtd, version, stack, budget);
-            stack.pop();
-            outcome.map_err(|error| match error {
-                // Exhausting the expansion budget is a property of the document
-                // as a whole, so it is reported as such instead of being wrapped
-                // once per nesting level.
-                limit @ WellFormedError::EntityExpansionLimit { .. } => limit,
-                other => WellFormedError::IllFormedEntity {
-                    entity: name.to_owned(),
-                    reason: other.to_string(),
-                },
-            })
+            budget.charge(name, replacement.len(), limits)?;
+            Ok(Some(replacement))
         }
-        None if dtd.incomplete => Ok(()),
+        None if dtd.incomplete => Ok(None),
         None => Err(WellFormedError::UndeclaredEntity(name.to_owned())),
     }
 }
@@ -1019,12 +1108,24 @@ mod tests {
 
     /// Shorthand that validates a doctype body for XML 1.0.
     fn check(body: &str) -> Result<Dtd, WellFormedError> {
-        validate_doctype(body, XmlVersion::Implicit1_0, false, false)
+        validate_doctype(
+            body,
+            XmlVersion::Implicit1_0,
+            false,
+            false,
+            Limits::default(),
+        )
     }
 
     /// Shorthand that validates a doctype body of a `standalone="yes"` document.
     fn check_standalone(body: &str) -> Result<Dtd, WellFormedError> {
-        validate_doctype(body, XmlVersion::Implicit1_0, false, true)
+        validate_doctype(
+            body,
+            XmlVersion::Implicit1_0,
+            false,
+            true,
+            Limits::default(),
+        )
     }
 
     #[test]

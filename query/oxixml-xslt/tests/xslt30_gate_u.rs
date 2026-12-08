@@ -1,8 +1,9 @@
 //! Regression tests for the clusters the full W3C `xslt30-test` catalogue reported once the base
 //! output URI was being supplied and the base URI of copied nodes was being asked for: the
-//! constructs that clear the *current output URI*, the base URI a copy keeps, the result a
-//! destination that builds no final result tree leaves behind, and the cost of evaluating an
-//! expression while a large global variable is in scope.
+//! constructs that clear the *current output URI*, the base URI a copy keeps, and the result
+//! a destination that builds no final result tree leaves behind. The cost of evaluating an
+//! expression while a large global variable is in scope is guarded inside the crate, where the
+//! bindings can be counted instead of timed.
 //!
 //! Every test reproduces one catalogue case with a minimal inline stylesheet, so each fix is
 //! provable red-then-green without the separate `oxixml-testsuite` harness. The case identifiers
@@ -13,7 +14,6 @@ use oxixml_xslt::{
     MemoryResolver, Parameters, StaticOptions, Stylesheet, Transformation, XsltError,
 };
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 /// Parses `source` as the principal source document.
 fn source(xml: &str) -> Tree {
@@ -185,7 +185,7 @@ fn a_copied_xml_base_resolves_against_the_copying_instruction() {
 /// and passes it on to the nodes built inside the copy.
 ///
 /// The built-in `shallow-copy` rule is `<xsl:copy>` over *every* item
-/// ([§6.7.3](https://www.w3.org/TR/xslt-30/#built-in-rule-shallow-copy)), a document node
+/// ([§6.7.3](https://www.w3.org/TR/xslt-30/#built-in-templates-shallow-copy)), a document node
 /// included, so it has to build a document node of its own rather than write out the children it
 /// walks.
 #[test]
@@ -285,63 +285,5 @@ fn a_destination_that_builds_no_tree_still_publishes_its_nodes() {
     assert_eq!(
         produced.as_str(),
         r#""<out>{\"Hello world\":\"greeting\"}<\/out>""#
-    );
-}
-
-// --- the cost of an expression evaluated while a global variable is in scope ------------------
-
-/// A stylesheet whose function is called `calls` times with a global variable of `items` entries
-/// in scope. The body evaluates three expressions per call, so the per-call cost is what the
-/// measurement below compares.
-fn function_call_stylesheet(items: usize, calls: usize) -> String {
-    format!(
-        r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
-             xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:f="urn:f">
-          <xsl:variable name="big" select="for $i in 1 to {items} return string($i)"/>
-          <xsl:function name="f:step" as="xs:integer">
-            <xsl:param name="n" as="xs:integer"/>
-            <xsl:variable name="a" select="$n + 1"/>
-            <xsl:variable name="b" select="$a * 2"/>
-            <xsl:sequence select="$b - $a"/>
-          </xsl:function>
-          <xsl:template name="xsl:initial-template">
-            <out><xsl:value-of select="sum(for $i in 1 to {calls} return f:step($i))"/></out>
-          </xsl:template>
-        </xsl:stylesheet>"#
-    )
-}
-
-/// How long one such transformation takes.
-fn time_of(items: usize, calls: usize) -> Duration {
-    let xsl = function_call_stylesheet(items, calls);
-    let compiled = Stylesheet::compile_str(&xsl).expect("compile");
-    let root = source("<doc/>").root();
-    let started = Instant::now();
-    compiled
-        .transform_with(&root, &Parameters::new())
-        .expect("transform");
-    started.elapsed()
-}
-
-/// The size of a global variable must not be a cost paid per expression.
-///
-/// Every expression used to be evaluated in a dynamic context built by binding each global
-/// afresh, and a binding takes the value by value — so a stylesheet that reads a file into a
-/// global copied every item of it once per expression, and a stylesheet function called a hundred
-/// thousand times paid for it a hundred thousand times over. `normalize-unicode-008` is that
-/// stylesheet: it tokenizes a 2.1 MB file into a global and calls a function per line.
-///
-/// The claim is a *ratio* rather than a duration because the ratio is what the defect governs and
-/// what survives a loaded machine: with the bindings shared the two runs below do the same work,
-/// and without it the large one did a hundred times more.
-#[test]
-fn a_large_global_costs_nothing_per_expression() {
-    const CALLS: usize = 300;
-    let small = time_of(1, CALLS).max(Duration::from_millis(1));
-    let large = time_of(20_000, CALLS);
-    assert!(
-        large < small * 10 + Duration::from_millis(500),
-        "a 20 000-item global made {CALLS} function calls take {large:?} against {small:?} with a \
-         one-item global, so the bindings are being rebuilt per expression"
     );
 }

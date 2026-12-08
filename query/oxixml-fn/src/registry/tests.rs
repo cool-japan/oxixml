@@ -507,3 +507,51 @@ fn parse_xml_leaves_the_document_uri_of_its_result_absent() -> Result<(), Box<dy
     }
     Ok(())
 }
+
+/// Every call to [`builtins`] hands out the same entries rather than registering the catalogue
+/// again, and a clone shares them too: a host builds one static context per module it compiles,
+/// so a catalogue copied per context makes compiling `n` modules cost `n` times its size.
+#[test]
+fn the_catalogue_is_built_once_and_shared_by_its_clones() {
+    let first = builtins();
+    let second = builtins();
+    assert!(first.len() > 100, "the catalogue holds the built-ins");
+    assert!(Arc::ptr_eq(&first.entries, &second.entries));
+    let clone = first.clone();
+    assert!(Arc::ptr_eq(&first.entries, &clone.entries));
+}
+
+/// Changing a clone copies the entries for that clone alone.
+#[test]
+fn adding_to_a_clone_leaves_the_catalogue_alone() {
+    let catalogue = builtins();
+    let mut extended = catalogue.clone();
+    extended.add("urn:host", "extra", 0, |_, _| Ok(Sequence::empty()));
+    let name = ExpandedName::new(Some("urn:host"), "extra");
+    assert!(extended.contains(&name, 0));
+    assert!(!catalogue.contains(&name, 0));
+    assert!(!builtins().contains(&name, 0));
+    assert_eq!(extended.len(), catalogue.len() + 1);
+}
+
+/// Changing a registry that shares its entries copies them once, and the copy is counted;
+/// changing it again, or changing a registry that shares nothing, copies nothing.
+#[test]
+fn copies_made_by_changing_a_shared_registry_are_counted() {
+    let catalogue = builtins();
+    let before = FunctionRegistry::entries_copied_on_this_thread();
+    let mut extended = catalogue.clone();
+    extended.add("urn:host", "first", 0, |_, _| Ok(Sequence::empty()));
+    let after_first = FunctionRegistry::entries_copied_on_this_thread();
+    assert_eq!(
+        after_first - before,
+        u64::try_from(catalogue.len()).unwrap_or(u64::MAX)
+    );
+    extended.add("urn:host", "second", 0, |_, _| Ok(Sequence::empty()));
+    let mut fresh = FunctionRegistry::new();
+    fresh.add("urn:host", "third", 0, |_, _| Ok(Sequence::empty()));
+    assert_eq!(
+        FunctionRegistry::entries_copied_on_this_thread(),
+        after_first
+    );
+}

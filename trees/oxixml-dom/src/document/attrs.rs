@@ -7,6 +7,19 @@
 //! local name `p`, and `xmlns="…"` is an unprefixed attribute with the local name
 //! `xmlns`. Keeping them in the attribute list means nothing has to be kept in
 //! sync, and a document round-trips its declarations verbatim.
+//!
+//! An element keeps its attributes in a list, in the order they were added, and
+//! nothing else: every method here that finds an attribute by name compares the
+//! name with the attributes of the element one by one, so it takes time in
+//! proportion to the number of attributes the element has. Giving an element
+//! many attributes one call at a time therefore takes time that grows with the
+//! square of their number; [`DocumentBuilder::push_attribute`] adds the
+//! attributes of an element it is building in time proportional to their
+//! number instead, and [`Document::append_attribute`] adds an attribute
+//! without looking for one of the same name, for a caller that already knows
+//! the name is not taken.
+//!
+//! [`DocumentBuilder::push_attribute`]: crate::DocumentBuilder::push_attribute
 
 use crate::document::Document;
 use crate::error::{DomError, DomResult, NotFound};
@@ -87,6 +100,9 @@ impl Document {
     ///
     /// Returns the attribute node.
     ///
+    /// The existing attribute is looked for among all the attributes of
+    /// `element` in turn, so the call takes time in proportion to their number.
+    ///
     /// # Errors
     ///
     /// * [`DomError::NotFound`] — `element` is unknown.
@@ -109,6 +125,49 @@ impl Document {
             }
             return Ok(existing);
         }
+        self.attach_new_attribute(element, name, value)
+    }
+
+    /// Adds an attribute named `name` to `element` without looking for an
+    /// attribute of that name first.
+    ///
+    /// [`Self::set_attribute`] looks through the attributes `element` already
+    /// has for one to replace, so giving an element many attributes with it
+    /// takes time in the square of their number. This method takes about the
+    /// same time however many attributes `element` has, for a caller that
+    /// keeps track of the names it has given the element, such as a parser
+    /// that has already dropped the repeated ones.
+    ///
+    /// The caller must make sure that `element` has no attribute whose
+    /// qualified name is `name`. That is not checked: an element given the
+    /// same name twice keeps both attributes, and the methods that find an
+    /// attribute by name only ever find the first. The name and the value are
+    /// checked as [`Self::set_attribute`] checks them, and the attribute is
+    /// added as it would add a new one.
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Self::set_attribute`].
+    pub fn append_attribute(
+        &mut self,
+        element: NodeId,
+        name: &str,
+        value: impl Into<String>,
+    ) -> DomResult<NodeId> {
+        let value = value.into();
+        check_chars(&value, self.char_version())?;
+        self.require_element(element)?;
+        self.attach_new_attribute(element, name, value)
+    }
+
+    /// Creates the attribute node named `name` and appends it to the
+    /// attributes of `element`.
+    fn attach_new_attribute(
+        &mut self,
+        element: NodeId,
+        name: &str,
+        value: String,
+    ) -> DomResult<NodeId> {
         let attribute = self.create_attribute(name)?;
         if let NodeContent::Attr(data) = &mut self.node_mut(attribute)?.content {
             data.value = value;
@@ -123,6 +182,9 @@ impl Document {
     /// When the attribute already exists its prefix is updated to the one in
     /// `qualified_name`, as DOM `Element.setAttributeNS` requires.
     ///
+    /// The existing attribute is looked for among all the attributes of
+    /// `element` in turn, so the call takes time in proportion to their number.
+    ///
     /// # Errors
     ///
     /// The union of the errors of [`Self::set_attribute`] and
@@ -135,15 +197,12 @@ impl Document {
         value: impl Into<String>,
     ) -> DomResult<NodeId> {
         let value = value.into();
-        check_chars(&value, self.char_version())?;
-        self.require_element(element)?;
-
         // Validate the qualified name and resolve the expanded name *before*
         // allocating anything: creating the attribute node first would leak one
         // arena slot per call on the (very common) update-in-place path, because
         // nodes are never reclaimed.
-        let (prefix, local) = split_qualified_name(qualified_name)?;
-        check_attribute_ns(namespace, prefix, local)?;
+        let (prefix, local) =
+            self.check_new_attribute_ns(element, namespace, qualified_name, &value)?;
         let lookup_namespace = namespace.filter(|ns| !ns.is_empty());
 
         if let Some(existing) = self.get_attribute_node_ns(element, lookup_namespace, local) {
@@ -155,7 +214,50 @@ impl Document {
             }
             return Ok(existing);
         }
+        self.attach_new_attribute_ns(element, namespace, qualified_name, value)
+    }
 
+    /// [`Self::set_attribute_ns`] for an attribute the caller knows `element`
+    /// does not have yet: the same checks, in the same order, and the same
+    /// errors, but no search of the attributes `element` already has.
+    pub(crate) fn append_attribute_ns(
+        &mut self,
+        element: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: impl Into<String>,
+    ) -> DomResult<NodeId> {
+        let value = value.into();
+        self.check_new_attribute_ns(element, namespace, qualified_name, &value)?;
+        self.attach_new_attribute_ns(element, namespace, qualified_name, value)
+    }
+
+    /// The checks [`Self::set_attribute_ns`] makes before it looks for an
+    /// existing attribute, returning the prefix and the local name of
+    /// `qualified_name`.
+    fn check_new_attribute_ns<'q>(
+        &self,
+        element: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &'q str,
+        value: &str,
+    ) -> DomResult<(Option<&'q str>, &'q str)> {
+        check_chars(value, self.char_version())?;
+        self.require_element(element)?;
+        let (prefix, local) = split_qualified_name(qualified_name)?;
+        check_attribute_ns(namespace, prefix, local)?;
+        Ok((prefix, local))
+    }
+
+    /// Creates the attribute node and appends it to the attributes of
+    /// `element`.
+    fn attach_new_attribute_ns(
+        &mut self,
+        element: NodeId,
+        namespace: Option<&str>,
+        qualified_name: &str,
+        value: String,
+    ) -> DomResult<NodeId> {
         let attribute = self.create_attribute_ns(namespace, qualified_name)?;
         if let NodeContent::Attr(data) = &mut self.node_mut(attribute)?.content {
             data.value = value;
@@ -168,6 +270,9 @@ impl Document {
     ///
     /// Returns the detached attribute node, or `None` when the element had no
     /// such attribute.
+    ///
+    /// The attribute is looked for among all the attributes of `element` in
+    /// turn, so the call takes time in proportion to their number.
     ///
     /// # Errors
     ///
@@ -188,6 +293,9 @@ impl Document {
     ///
     /// Returns the detached attribute node, or `None` when the element had no
     /// such attribute.
+    ///
+    /// The attribute is looked for among all the attributes of `element` in
+    /// turn, so the call takes time in proportion to their number.
     ///
     /// # Errors
     ///
@@ -213,6 +321,9 @@ impl Document {
     /// that already has the same expanded name.
     ///
     /// Returns the replaced attribute node, if there was one.
+    ///
+    /// The attribute it replaces is looked for among all the attributes of
+    /// `element` in turn, so the call takes time in proportion to their number.
     ///
     /// # Errors
     ///
@@ -255,6 +366,10 @@ impl Document {
 
     /// Detaches an attribute node from its element.
     ///
+    /// The attribute is looked for among all the attributes of `element` in
+    /// turn, and the ones after it move up, so the call takes time in
+    /// proportion to their number.
+    ///
     /// # Errors
     ///
     /// Returns [`DomError::NotFound`] when either identifier is unknown or when
@@ -286,6 +401,10 @@ impl Document {
 
     /// Declares a namespace on `element` by adding the corresponding
     /// `xmlns` / `xmlns:prefix` attribute.
+    ///
+    /// As with [`Self::set_attribute_ns`], an existing declaration of the
+    /// prefix is looked for among all the attributes of `element` in turn, so
+    /// the call takes time in proportion to their number.
     ///
     /// # Errors
     ///

@@ -12,7 +12,7 @@ heuristic for `<?xml ... encoding="..."?>` prologues.
 
 ```toml
 [dependencies]
-oxixml-encoding = "0.1.2"
+oxixml-encoding = "0.1.3"
 ```
 
 ## Usage

@@ -476,7 +476,7 @@ fn read_literal(s: &str) -> Result<(Literal, &str), TermParseError> {
             }
             if count_exponent > 0 {
                 Ok((
-                    Literal::new_typed_literal(OxString::new_owned(s), xsd::DOUBLE),
+                    Literal::new_typed_literal(OxString::new_owned(&s[..cursor]), xsd::DOUBLE),
                     &s[cursor..],
                 ))
             } else {
@@ -487,7 +487,7 @@ fn read_literal(s: &str) -> Result<(Literal, &str), TermParseError> {
         } else if with_dot {
             if count_after > 0 {
                 Ok((
-                    Literal::new_typed_literal(OxString::new_owned(s), xsd::DECIMAL),
+                    Literal::new_typed_literal(OxString::new_owned(&s[..cursor]), xsd::DECIMAL),
                     &s[cursor..],
                 ))
             } else {
@@ -497,7 +497,7 @@ fn read_literal(s: &str) -> Result<(Literal, &str), TermParseError> {
             }
         } else if count_before > 0 {
             Ok((
-                Literal::new_typed_literal(OxString::new_owned(s), xsd::INTEGER),
+                Literal::new_typed_literal(OxString::new_owned(&s[..cursor]), xsd::INTEGER),
                 &s[cursor..],
             ))
         } else {
@@ -698,6 +698,46 @@ mod tests {
                 GraphName::DefaultGraph
             )
         );
+        Ok(())
+    }
+
+    /// A numeric or boolean shorthand ends where its token ends: inside a triple term the text
+    /// after it (` )>>`) is not part of its lexical form.
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn parse_a_shorthand_literal_inside_a_triple_term() -> Result<(), TermParseError> {
+        for (text, value, datatype) in [
+            ("1", "1", xsd::INTEGER),
+            ("-12", "-12", xsd::INTEGER),
+            ("+1.5", "+1.5", xsd::DECIMAL),
+            (".5", ".5", xsd::DECIMAL),
+            ("1e3", "1e3", xsd::DOUBLE),
+            ("-1.5E-3", "-1.5E-3", xsd::DOUBLE),
+            ("true", "true", xsd::BOOLEAN),
+        ] {
+            let expected = Term::from(Triple::new(
+                NamedNode::new_unchecked("http://example.com/s"),
+                NamedNode::new_unchecked("http://example.com/p"),
+                Literal::new_typed_literal(value, datatype),
+            ));
+            for spacing in [" )>>", ")>>"] {
+                let serialized =
+                    format!("<<( <http://example.com/s> <http://example.com/p> {text}{spacing}");
+                assert_eq!(Term::from_str(&serialized)?, expected, "{serialized}");
+            }
+            let nested = format!(
+                "<<( <http://example.com/s> <http://example.com/p> <<( <http://example.com/s> <http://example.com/p> {text} )>> )>>"
+            );
+            assert_eq!(
+                Term::from_str(&nested)?,
+                Term::from(Triple::new(
+                    NamedNode::new_unchecked("http://example.com/s"),
+                    NamedNode::new_unchecked("http://example.com/p"),
+                    expected,
+                )),
+                "{nested}"
+            );
+        }
         Ok(())
     }
 

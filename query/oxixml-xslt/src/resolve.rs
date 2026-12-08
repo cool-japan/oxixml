@@ -217,10 +217,10 @@ fn percent_decode(value: &str) -> String {
 /// Applies the stylesheet's whitespace-stripping rules to every source document a
 /// transformation loads, not only to the initial one.
 ///
-/// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#strip) scopes `xsl:strip-space` to "all
-/// documents in the input", which includes the trees `fn:doc`, `fn:document` and
-/// `fn:collection` return. The stripped copy is cached per URI so that two references to the
-/// same document keep node identity — `doc('x') is doc('x')` has to hold.
+/// [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#preprocessing-source-docs) scopes
+/// `xsl:strip-space` to "all documents in the input", which includes the trees `fn:doc`,
+/// `fn:document` and `fn:collection` return. The stripped copy is cached per URI so that two
+/// references to the same document keep node identity — `doc('x') is doc('x')` has to hold.
 pub(crate) struct DocumentStripper {
     ir: Arc<crate::compile::StylesheetIr>,
     cache: Mutex<HashMap<String, NodeRef>>,

@@ -69,8 +69,8 @@ impl RequiredType {
 
     /// Whether `value` matches this type *as it stands*, with no conversion at all.
     ///
-    /// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#context-item) needs exactly this for
-    /// `xsl:context-item`: "No attempt is made to convert the context item to the required type
+    /// [XSLT 3.0 §10.1.1](https://www.w3.org/TR/xslt-30/#declaring-context-item) needs exactly this
+    /// for `xsl:context-item`: "No attempt is made to convert the context item to the required type
     /// (using the function conversion rules or otherwise)." A type this processor could not
     /// parse is left unenforced, as in [`RequiredType::convert`].
     pub(crate) fn matches(&self, value: &XpathValue) -> bool {
@@ -81,7 +81,7 @@ impl RequiredType {
 
     /// Whether the empty sequence is a valid instance of this type.
     ///
-    /// [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#parameters) turns on this question: a
+    /// [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#parameters) turns on this question: a
     /// parameter whose implicit default (the empty sequence) "cannot be converted to the
     /// required type … is implicitly mandatory".
     pub(crate) fn permits_empty(&self) -> bool {

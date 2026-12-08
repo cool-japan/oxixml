@@ -163,6 +163,10 @@ impl Node {
     }
 
     /// Visits every entry, in trie order, stopping as soon as `predicate` answers `false`.
+    ///
+    /// Trie order follows the hashes, which are keyed at random for each process, so no caller
+    /// may let it show: a caller either sorts what it collects by [`Entry::order`] or asks a
+    /// question whose answer does not depend on the order of the visits.
     fn all<'a>(&'a self, predicate: &mut impl FnMut(&'a Entry) -> bool) -> bool {
         match self {
             Self::Branch { children, .. } => children.iter().all(|child| child.all(predicate)),
@@ -499,6 +503,16 @@ fn drain(node: Arc<Node>, out: &mut Vec<Entry>) {
 ///   or holding both the old and the new map after a `map:put`, costs nothing;
 /// * [`put`](XdmMap::put) and [`remove`](XdmMap::remove) are `O(log n)` and share every node
 ///   they do not change with the map they came from.
+///
+/// The trie consumes all 64 bits of a key's hash before it falls back to a list, so only keys
+/// whose whole hashes agree share one. [`same_key_hash`] is keyed at random once per process and
+/// hashes a number through its exact value, so two distinct numbers share a hash only by chance;
+/// among the other kinds of key, at most two distinct keys ever give it the same input — a date
+/// or time with a timezone and one without, at the same point on the timeline. The keys a
+/// document or a query supplies therefore cannot be chosen to share hashes, and a lookup stays
+/// `O(log n)` whatever they are. Nothing a caller observes depends on the hashes: iteration
+/// follows insertion order and equality ignores order, so the same map behaves identically in
+/// every process.
 ///
 /// # Order
 ///
@@ -1160,6 +1174,103 @@ mod tests {
         assert!(matches!(node.as_ref(), Node::Collision { .. }));
         assert!(node.find(3, &AtomicValue::string("a")).is_some());
         assert!(node.find(3, &AtomicValue::integer(1_i64)).is_some());
+    }
+
+    /// The number of entries in the largest collision node of `map`'s trie, or zero when it has
+    /// none.
+    fn largest_collision(map: &XdmMap) -> usize {
+        fn walk(node: &Node) -> usize {
+            match node {
+                Node::Branch { children, .. } => {
+                    children.iter().map(|child| walk(child)).max().unwrap_or(0)
+                }
+                Node::Leaf { .. } => 0,
+                Node::Collision { entries, .. } => entries.len(),
+            }
+        }
+        map.root.as_deref().map_or(0, walk)
+    }
+
+    /// Integers that differ by less than half an `xs:float` step round to one `xs:float`, so a
+    /// hash of that rounding gives all of them one hash under any key, and every insertion then
+    /// scans one ever-growing collision node. Hashed through their exact values they spread over
+    /// the trie: two distinct keys share a whole 64-bit hash only by chance, and three never do
+    /// in practice.
+    #[test]
+    fn integers_in_one_float_rounding_class_do_not_share_a_collision_node() {
+        let count = 4_096_i64;
+        for base in [1_i64 << 40, 1_i64 << 60] {
+            let mut map = XdmMap::new();
+            for offset in 0..count {
+                map.insert(
+                    AtomicValue::integer(base + offset),
+                    Sequence::from(AtomicValue::integer(offset)),
+                );
+            }
+            assert_eq!(map.len(), count as usize);
+            let largest = largest_collision(&map);
+            assert!(
+                largest <= 2,
+                "{largest} of the {count} keys from {base} up share one collision node"
+            );
+            for offset in 0..count {
+                assert_eq!(
+                    map.get(&AtomicValue::integer(base + offset))
+                        .and_then(Sequence::first)
+                        .map(Item::to_string),
+                    Some(offset.to_string()),
+                    "key {base} + {offset}"
+                );
+            }
+            let order: Vec<String> = map.keys().map(AtomicValue::string_value).collect();
+            let expected: Vec<String> = (0..count)
+                .map(|offset| (base + offset).to_string())
+                .collect();
+            assert_eq!(order, expected, "keys come back in insertion order");
+        }
+    }
+
+    /// The same numbers spelled as `xs:decimal` and as `xs:double` are the same keys: they find
+    /// the integers' entries, and putting them replaces those entries where they stand.
+    #[test]
+    fn one_float_rounding_class_stays_one_key_per_value_across_the_numeric_tower() {
+        let base = 1_i64 << 40;
+        let count = 256_i64;
+        let mut map = XdmMap::from_iter((0..count).map(|offset| {
+            (
+                AtomicValue::integer(base + offset),
+                Sequence::from(AtomicValue::integer(offset)),
+            )
+        }));
+        for offset in 0..count {
+            let value = base + offset;
+            assert!(map.contains_key(&AtomicValue::decimal(value)), "{value}");
+            // `2^40 + offset` is well inside the doubles that hold every integer exactly.
+            assert!(
+                map.contains_key(&AtomicValue::double(value as f64)),
+                "{value}"
+            );
+        }
+        for offset in (0..count).rev() {
+            map.insert(
+                AtomicValue::double((base + offset) as f64),
+                Sequence::empty(),
+            );
+        }
+        assert_eq!(
+            map.len(),
+            count as usize,
+            "every double replaced an integer"
+        );
+        assert!(largest_collision(&map) <= 2);
+        assert!(
+            map.keys()
+                .all(|key| key.atomic_type() == crate::AtomicType::Double),
+            "the replacing keys are kept"
+        );
+        let order: Vec<f64> = map.keys().filter_map(AtomicValue::as_f64).collect();
+        let expected: Vec<f64> = (0..count).map(|offset| (base + offset) as f64).collect();
+        assert_eq!(order, expected, "replacement keeps each entry's position");
     }
 
     #[test]

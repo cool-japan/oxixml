@@ -7,19 +7,24 @@ use crate::fo::FoElement;
 /// Result alias for the fallible operations of this crate.
 pub type Result<T> = core::result::Result<T, FoError>;
 
-/// Position of an error inside the source document, in bytes from its start.
+/// Position of an error inside the source document, as a byte offset.
 ///
-/// The offset is the one reported by the underlying [`oxixml_xml`] reader for the
-/// event that was being processed, so it points at the *end* of the offending
-/// markup rather than at its first character.
+/// The offset is the one the underlying [`oxixml_xml`] reader reported just
+/// before it read the event that was being processed, so it points at the first
+/// byte of the offending markup, or of the offending character data, rather
+/// than at its end. Like every offset that reader reports, it leaves a leading
+/// byte order mark out: in a document that begins with one, the same markup is
+/// three bytes further into the text than the offset says.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SourcePosition {
-    /// Byte offset from the beginning of the document.
+    /// Byte offset from the beginning of the document, as the [`oxixml_xml`]
+    /// reader counts it: a leading byte order mark is not counted.
     pub offset: usize,
 }
 
 impl SourcePosition {
-    /// Creates a position at `offset` bytes from the start of the document.
+    /// Creates a position at `offset` bytes from the start of the document,
+    /// counted as [`offset`](Self::offset) is.
     #[must_use]
     pub const fn new(offset: usize) -> Self {
         Self { offset }
@@ -40,7 +45,7 @@ pub enum FoError {
     Xml {
         /// Human-readable rendering of the [`oxixml_xml`] error.
         message: String,
-        /// Where the reader stopped.
+        /// Where the markup or character data the reader failed on begins.
         position: SourcePosition,
     },
     /// An element in the XSL-FO namespace is not a formatting object defined by

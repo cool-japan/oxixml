@@ -21,6 +21,14 @@
 //! [`NsReader`](oxixml_xml::reader::NsReader); the serializer ([`TriXSerializer`]) writes
 //! quads back out, grouping consecutive same-graph quads under one `<graph>` element.
 //!
+//! # RDF 1.2
+//!
+//! TriX predates RDF 1.2 and has no element for a triple term nor an attribute for the base
+//! direction of a language-tagged string. When `oxixml-model` is built with its `rdf-12` feature —
+//! which any crate of the build may switch on — the serializer refuses a quad whose object is either
+//! with an [`InvalidInput`](std::io::ErrorKind::InvalidInput) error, before anything of that quad
+//! is written. The parser only ever produces RDF 1.1 terms.
+//!
 //! # Example
 //!
 //! ```

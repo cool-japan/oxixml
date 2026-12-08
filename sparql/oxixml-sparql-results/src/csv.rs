@@ -64,10 +64,12 @@ impl<W: Write> WriterCsvSolutionsSerializer<W> {
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
-        self.inner.write(&mut self.buffer, solution);
-        self.writer.write_all(self.buffer.as_bytes())?;
+        let written = self.inner.write(&mut self.buffer, solution);
+        if written.is_ok() {
+            self.writer.write_all(self.buffer.as_bytes())?;
+        }
         self.buffer.clear();
-        Ok(())
+        written
     }
 
     pub(crate) fn finish(self) -> W {
@@ -98,7 +100,7 @@ impl InnerCsvSolutionsSerializer {
         &self,
         output: &mut String,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
-    ) {
+    ) -> io::Result<()> {
         let mut values = vec![None; self.variables.len()];
         for (variable, value) in solution {
             if let Some(position) = self.variables.iter().position(|v| v == variable) {
@@ -113,14 +115,19 @@ impl InnerCsvSolutionsSerializer {
                 output.push(',');
             }
             if let Some(value) = value {
-                write_csv_term(output, value);
+                write_csv_term(output, value)?;
             }
         }
         output.push_str("\r\n");
+        Ok(())
     }
 }
 
-fn write_csv_term(output: &mut String, term: &Term) {
+/// Writes `term` as a SPARQL Results CSV field.
+///
+/// CSV writes every literal as its lexical form only, so a directional language-tagged string
+/// needs no special case. A triple term the crate cannot read (see the fallback arm) fails.
+fn write_csv_term(output: &mut String, term: &Term) -> io::Result<()> {
     match term {
         Term::NamedNode(uri) => write_csv_named_node(output, uri),
         Term::BlankNode(bnode) => write_csv_blank_node(output, bnode),
@@ -134,21 +141,21 @@ fn write_csv_term(output: &mut String, term: &Term) {
             output.push(' ');
             write_csv_named_node(output, &triple.predicate);
             output.push(' ');
-            write_csv_term(output, &triple.object);
+            write_csv_term(output, &triple.object)?;
         }
         // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature,
         // which any other crate of the build may switch on through Cargo feature unification even
         // when this crate's `rdf-12` feature is off. Without this arm the match would then stop
-        // being exhaustive and the crate would fail to compile. `write_csv_term` is a pure
-        // appender with no return value, and the caller (`write`, above) already pushes the field
-        // separator unconditionally and represents "nothing here" as an empty cell, so a silent
-        // no-op is the correct, spec-consistent fallback.
+        // being exhaustive and the crate would fail to compile. This crate cannot read the parts
+        // of the triple term then, and an empty field would claim the variable is unbound, so
+        // the solution is refused instead.
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build without this crate's own rdf-12"
         )]
-        _ => {}
+        _ => return Err(crate::serializer::rdf_12_required("a triple term")),
     }
+    Ok(())
 }
 
 fn write_csv_named_node(output: &mut String, uri: &NamedNode) {
@@ -204,10 +211,12 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterCsvSolutionsSerializer<W> {
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
-        self.inner.write(&mut self.buffer, solution);
-        self.writer.write_all(self.buffer.as_bytes()).await?;
+        let written = self.inner.write(&mut self.buffer, solution);
+        if written.is_ok() {
+            self.writer.write_all(self.buffer.as_bytes()).await?;
+        }
         self.buffer.clear();
-        Ok(())
+        written
     }
 
     pub(crate) fn finish(self) -> W {
@@ -240,10 +249,12 @@ impl<W: Write> WriterTsvSolutionsSerializer<W> {
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
-        self.inner.write(&mut self.buffer, solution);
-        self.writer.write_all(self.buffer.as_bytes())?;
+        let written = self.inner.write(&mut self.buffer, solution);
+        if written.is_ok() {
+            self.writer.write_all(self.buffer.as_bytes())?;
+        }
         self.buffer.clear();
-        Ok(())
+        written
     }
 
     pub(crate) fn finish(self) -> W {
@@ -275,7 +286,7 @@ impl InnerTsvSolutionsSerializer {
         &self,
         output: &mut String,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
-    ) {
+    ) -> io::Result<()> {
         let mut values = vec![None; self.variables.len()];
         for (variable, value) in solution {
             if let Some(position) = self.variables.iter().position(|v| v == variable) {
@@ -290,17 +301,29 @@ impl InnerTsvSolutionsSerializer {
                 output.push('\t');
             }
             if let Some(value) = value {
-                write_tsv_term(output, value);
+                write_tsv_term(output, value)?;
             }
         }
         output.push('\n');
+        Ok(())
     }
 }
 
-fn write_tsv_term(output: &mut String, term: &Term) {
+/// Writes `term` as a SPARQL Results TSV field, in the Turtle syntax of the term.
+///
+/// Never fails today; it returns a result like `write_csv_term` so both share the caller's shape.
+fn write_tsv_term(output: &mut String, term: &Term) -> io::Result<()> {
     match term {
         Term::NamedNode(node) => write_tsv_named_node(output, node),
         Term::BlankNode(node) => write_tsv_blank_node(output, node),
+        // `oxixml-model` may have been built with its own `rdf-12` feature by another crate of
+        // the build (Cargo feature unification), so a literal can be a directional
+        // language-tagged string even though this crate cannot read its direction. The data
+        // model's own `Display` writes it as `"text"@lang--dir`, a valid TSV term.
+        #[cfg(not(feature = "rdf-12"))]
+        Term::Literal(literal) if crate::serializer::is_directional(literal) => {
+            output.push_str(&literal.to_string());
+        }
         Term::Literal(literal) => {
             let value = literal.value();
             if let Some(language) = literal.language() {
@@ -341,22 +364,21 @@ fn write_tsv_term(output: &mut String, term: &Term) {
             output.push(' ');
             write_tsv_named_node(output, &triple.predicate);
             output.push(' ');
-            write_tsv_term(output, &triple.object);
+            write_tsv_term(output, &triple.object)?;
             output.push_str(" )>>");
         }
         // `Term::Triple` exists as soon as `oxixml-model` is built with its own `rdf-12` feature,
         // which any other crate of the build may switch on through Cargo feature unification even
         // when this crate's `rdf-12` feature is off. Without this arm the match would then stop
-        // being exhaustive and the crate would fail to compile. `write_tsv_term` is a pure
-        // appender with no return value, and the caller (`write`, above) already pushes the field
-        // separator unconditionally and represents "nothing here" as an empty cell, so a silent
-        // no-op is the correct, spec-consistent fallback.
+        // being exhaustive and the crate would fail to compile. The data model's own `Display`
+        // writes the triple term as `<<( s p o )>>` in N-Triples syntax, a valid TSV term.
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build without this crate's own rdf-12"
         )]
-        _ => {}
+        term => output.push_str(&term.to_string()),
     }
+    Ok(())
 }
 
 fn write_tsv_named_node<'a>(output: &mut String, node: impl Into<NamedNodeRef<'a>>) {
@@ -481,10 +503,12 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterTsvSolutionsSerializer<W> {
         &mut self,
         solution: impl IntoIterator<Item = (&'a Variable, &'a Term)>,
     ) -> io::Result<()> {
-        self.inner.write(&mut self.buffer, solution);
-        self.writer.write_all(self.buffer.as_bytes()).await?;
+        let written = self.inner.write(&mut self.buffer, solution);
+        if written.is_ok() {
+            self.writer.write_all(self.buffer.as_bytes()).await?;
+        }
         self.buffer.clear();
-        Ok(())
+        written
     }
 
     pub(crate) fn finish(self) -> W {
@@ -954,7 +978,7 @@ mod tests {
     }
 
     #[test]
-    fn test_csv_serialization() {
+    fn test_csv_serialization() -> io::Result<()> {
         let (variables, solutions) = build_example();
         let mut buffer = String::new();
         let serializer = InnerCsvSolutionsSerializer::start(&mut buffer, variables.clone());
@@ -965,10 +989,11 @@ mod tests {
                     .iter()
                     .zip(&solution)
                     .filter_map(|(v, s)| s.as_ref().map(|s| (v, s))),
-            );
+            )?;
         }
         let expected = "x,literal\r\nhttp://example/x,String\r\nhttp://example/x,\"String-with-dquote\"\"\"\r\n_:b0,Blank node\r\n,Missing 'x'\r\n,\r\nhttp://example/x,\r\n_:b1,String-with-lang\r\n_:b1,123\r\n,\"escape,\t\r\n\"\r\n".to_owned();
         assert_eq!(buffer, expected);
+        Ok(())
     }
 
     #[test]
@@ -984,7 +1009,7 @@ mod tests {
                     .iter()
                     .zip(solution)
                     .filter_map(|(v, s)| s.as_ref().map(|s| (v, s))),
-            );
+            )?;
         }
         let expected = "?x\t?literal\n<http://example/x>\t\"String\"\n<http://example/x>\t\"String-with-dquote\\\"\"\n_:b0\t\"Blank node\"\n\t\"Missing 'x'\"\n\t\n<http://example/x>\t\n_:b1\t\"String-with-lang\"@en\n_:b1\t123\n\t\"escape,\\t\\r\\n\"\n".to_owned();
         assert_eq!(buffer, expected);
@@ -1034,19 +1059,21 @@ mod tests {
     }
 
     #[test]
-    fn test_no_columns_csv_serialization() {
+    fn test_no_columns_csv_serialization() -> io::Result<()> {
         let mut buffer = String::new();
         let serializer = InnerCsvSolutionsSerializer::start(&mut buffer, Vec::new());
-        serializer.write(&mut buffer, []);
+        serializer.write(&mut buffer, [])?;
         assert_eq!(buffer, "\r\n\r\n");
+        Ok(())
     }
 
     #[test]
-    fn test_no_columns_tsv_serialization() {
+    fn test_no_columns_tsv_serialization() -> io::Result<()> {
         let mut buffer = String::new();
         let serializer = InnerTsvSolutionsSerializer::start(&mut buffer, Vec::new());
-        serializer.write(&mut buffer, []);
+        serializer.write(&mut buffer, [])?;
         assert_eq!(buffer, "\n\n");
+        Ok(())
     }
 
     #[test]

@@ -530,8 +530,8 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
     // therefore gets a registry of its own: the built-ins, every public declared function, and
     // its own private ones.
     let store = Arc::new(FunctionStore::default());
-    let mut declared: Vec<(ExpandedName, usize)> = Vec::new();
-    let mut visible: Vec<(usize, ExpandedName, usize)> = Vec::new();
+    let mut declared: HashSet<(Tallied<ExpandedName>, usize)> = HashSet::new();
+    let mut visible: TalliedVec<(usize, ExpandedName, usize)> = TalliedVec::default();
     for (index, unit) in units.iter().enumerate() {
         for function in &unit.module.prolog.functions {
             if function.external {
@@ -542,21 +542,20 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                 function_name(unit, function)?;
                 continue;
             }
-            let name = function_name(unit, function)?;
+            let name = Tallied(function_name(unit, function)?);
             let arity = function.parameters.len();
-            if declared.contains(&(name.clone(), arity)) {
+            if !first_declaration(&mut declared, (name.clone(), arity)) {
                 return Err(XQueryError::new(
                     XQueryErrorCode::Xqst0034,
-                    format!("`{name}#{arity}` is declared more than once"),
+                    format!("`{}#{arity}` is declared more than once", name.0),
                 ));
             }
-            declared.push((name.clone(), arity));
-            visible.push((index, name, arity));
+            visible.push((index, name.0, arity));
         }
     }
     let mut registry = builtins();
     let mut private: Vec<(usize, ExpandedName, usize)> = Vec::new();
-    for (owner, name, arity) in &visible {
+    for (owner, name, arity) in visible.iter() {
         let hidden = units.get(*owner).is_some_and(|unit| {
             unit.target_namespace.is_some()
                 && unit.module.prolog.functions.iter().any(|function| {
@@ -572,7 +571,8 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
     }
     check_private_calls(&units, &private)?;
 
-    let mut variables: Vec<PrologVariable> = Vec::new();
+    let mut variables: TalliedVec<PrologVariable> = TalliedVec::default();
+    let mut variable_names: HashSet<Tallied<ExpandedName>> = HashSet::new();
     let mut functions: HashMap<(ExpandedName, usize), Arc<UserFunction>> = HashMap::new();
     let mut body = None;
     let mut context_item = None;
@@ -602,10 +602,7 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                 XQueryErrorCode::Xqst0116,
             )?;
             let variable = compile_variable(&mut compiler, declaration, Arc::clone(&unit.options))?;
-            if variables
-                .iter()
-                .any(|existing| existing.name == variable.name)
-            {
+            if !first_declaration(&mut variable_names, Tallied(variable.name.clone())) {
                 return Err(XQueryError::new(
                     XQueryErrorCode::Xqst0049,
                     format!(
@@ -700,7 +697,7 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
         source: query.to_owned(),
         statik,
         options,
-        variables,
+        variables: variables.into_vec(),
         context_item,
         body,
         collations: context.collations.clone(),
@@ -708,6 +705,103 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
         output,
         functions: store,
     })
+}
+
+/// Adds `key` to `seen`, answering whether it was not there yet.
+fn first_declaration<K: std::hash::Hash + Eq>(seen: &mut HashSet<K>, key: K) -> bool {
+    bookkeeping::tally(1);
+    seen.insert(key)
+}
+
+use bookkeeping::{Tallied, TalliedVec};
+
+/// A count of the work compiling a program spends on bookkeeping — duplicate checks, the lookups
+/// that decide which declarations each module sees, every comparison of two declared names and
+/// every element read from the lists of declarations — kept only in test builds.
+///
+/// Compiling a program has to cost time in proportion to its size: a library may be a chain of
+/// thousands of modules, and a step repeated for every pair of modules makes such a chain take
+/// quadratic time. The declared names are compared only through [`Tallied`], and the lists of
+/// declarations are read only through [`TalliedVec::iter`], so a scan over either is counted
+/// element by element, and a test can bound the work without a clock.
+pub(crate) mod bookkeeping {
+    use std::fmt;
+    use std::hash::{Hash, Hasher};
+
+    /// A declared name, or anything else bookkeeping compares, whose every comparison is
+    /// counted. Hashing is not counted: it looks at one value, not at the others.
+    #[derive(Clone, Debug)]
+    pub(crate) struct Tallied<T>(pub(crate) T);
+
+    impl<T: PartialEq> PartialEq for Tallied<T> {
+        fn eq(&self, other: &Self) -> bool {
+            tally(1);
+            self.0 == other.0
+        }
+    }
+
+    impl<T: Eq> Eq for Tallied<T> {}
+
+    impl<T: Hash> Hash for Tallied<T> {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.0.hash(state);
+        }
+    }
+
+    impl<T: fmt::Display> fmt::Display for Tallied<T> {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            self.0.fmt(f)
+        }
+    }
+
+    /// A list of declarations whose elements can only be read one by one through
+    /// [`Self::iter`], which counts each element it yields.
+    #[derive(Debug)]
+    pub(crate) struct TalliedVec<T>(Vec<T>);
+
+    impl<T> Default for TalliedVec<T> {
+        fn default() -> Self {
+            Self(Vec::new())
+        }
+    }
+
+    impl<T> TalliedVec<T> {
+        pub(crate) fn push(&mut self, value: T) {
+            self.0.push(value);
+        }
+
+        /// The elements, each counted as it is yielded.
+        pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
+            self.0.iter().inspect(|_| tally(1))
+        }
+
+        /// The list itself, once bookkeeping is done with it.
+        pub(crate) fn into_vec(self) -> Vec<T> {
+            self.0
+        }
+    }
+
+    #[cfg(test)]
+    thread_local! {
+        static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    /// Records `steps` steps of bookkeeping.
+    #[cfg(test)]
+    pub(crate) fn tally(steps: usize) {
+        STEPS.with(|count| count.set(count.get().saturating_add(steps)));
+    }
+
+    /// Records nothing outside test builds.
+    #[cfg(not(test))]
+    #[inline(always)]
+    pub(crate) fn tally(_steps: usize) {}
+
+    /// The steps recorded on this thread since the last call, resetting the count.
+    #[cfg(test)]
+    pub(crate) fn take() -> usize {
+        STEPS.with(|count| count.replace(0))
+    }
 }
 
 /// Checks the annotation assertions that appeared inside sequence types.
@@ -842,7 +936,10 @@ fn check_private_calls(
 fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQueryResult<()> {
     // The public declarations of each unit, paired with the namespace a module has to import to
     // see them. `None` is a main module, whose declarations no other module can see.
-    let mut published: Vec<(Option<String>, ExpandedName)> = Vec::new();
+    // Indexed by that namespace, so that each module looks only at the declarations of the modules
+    // it imports: scanning every module's declarations for every module would make a long chain
+    // of imports quadratic.
+    let mut published: HashMap<&str, TalliedVec<ExpandedName>> = HashMap::new();
     for unit in units {
         for declaration in &unit.module.prolog.variables {
             // A `%private` variable of a library module is not visible to its importers.
@@ -851,32 +948,32 @@ fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQ
             {
                 continue;
             }
+            let Some(namespace) = unit.target_namespace.as_deref() else {
+                continue;
+            };
             if let Ok(name) = resolve_name(&unit.namespaces, None, &declaration.name) {
-                published.push((unit.target_namespace.clone(), name));
+                published.entry(namespace).or_default().push(name);
             }
         }
     }
     for unit in units {
-        let mut declared: Vec<ExpandedName> = context.external_variables.clone();
-        let imported: Vec<&str> = unit
-            .module
-            .prolog
-            .module_imports
-            .iter()
-            .map(|import| import.target_namespace.as_str())
-            .collect();
-        for (owner, name) in &published {
-            if owner
-                .as_deref()
-                .is_some_and(|namespace| imported.contains(&namespace))
-            {
-                declared.push(name.clone());
+        let mut declared: HashSet<ExpandedName> =
+            context.external_variables.iter().cloned().collect();
+        let mut imported: HashSet<&str> = HashSet::new();
+        for import in &unit.module.prolog.module_imports {
+            let namespace = import.target_namespace.as_str();
+            if !imported.insert(namespace) {
+                continue;
+            }
+            bookkeeping::tally(1);
+            if let Some(names) = published.get(namespace) {
+                declared.extend(names.iter().cloned());
             }
         }
         // A module always sees its own declarations, private ones included.
         for declaration in &unit.module.prolog.variables {
             if let Ok(name) = resolve_name(&unit.namespaces, None, &declaration.name) {
-                declared.push(name);
+                declared.insert(name);
             }
         }
         let mut bound: Vec<(usize, usize, ExpandedName)> = Vec::new();
@@ -1644,6 +1741,70 @@ mod tests {
             run("string-join(for $x in 1 to 3 return string($x), '-')")?,
             "1-2-3"
         );
+        Ok(())
+    }
+
+    /// Compiles a main module that imports the head of a chain of `length` library modules, each
+    /// of which imports the next and declares one function and one variable, and returns the
+    /// bookkeeping steps the compilation took.
+    fn bookkeeping_for_a_chain(length: usize) -> XQueryResult<(usize, u64)> {
+        let mut library = crate::InMemoryModules::new();
+        for index in 0..length {
+            let import = if index + 1 == length {
+                String::new()
+            } else {
+                format!("import module namespace next = 'urn:chain:{}';", index + 1)
+            };
+            library = library.with_module(
+                format!("urn:chain:{index}"),
+                format!(
+                    "module namespace m = 'urn:chain:{index}'; {import} \
+                     declare variable $m:v := {index}; \
+                     declare function m:value() {{ $m:v }};"
+                ),
+            );
+        }
+        let context = StaticQueryContext::new().with_module_resolver(Arc::new(library));
+        bookkeeping::take();
+        let copied_before = FunctionRegistry::entries_copied_on_this_thread();
+        let compiled = XQuery::compile(
+            "import module namespace m = 'urn:chain:0'; m:value()",
+            context,
+        )?;
+        let steps = bookkeeping::take();
+        let copied = FunctionRegistry::entries_copied_on_this_thread() - copied_before;
+        assert_eq!(
+            compiled.execute_to_string(&DynamicQueryContext::new())?,
+            "0"
+        );
+        Ok((steps, copied))
+    }
+
+    /// Compiling a chain of imports takes work in proportion to the chain.
+    ///
+    /// The count covers every duplicate check, every comparison of two declared names and every
+    /// element read from the lists of declarations ([`bookkeeping`]): five per module — the
+    /// duplicate checks of its function and its variable, the lookup of the module it imports
+    /// and the one variable that module publishes, and the registration of its function — plus
+    /// the odd comparison a hash collision costs. A scan over earlier declarations repeated for
+    /// every module would add a number of steps growing with the square of the length. And the
+    /// function catalogue is copied once, when the declared functions join it, however long the
+    /// chain: a copy per module would multiply it by the length.
+    #[test]
+    fn a_chain_of_imports_compiles_with_bookkeeping_proportional_to_its_length() -> XQueryResult<()>
+    {
+        let catalogue = u64::try_from(builtins().len()).unwrap_or(u64::MAX);
+        for length in [10, 250, 500, 1_000] {
+            let (steps, copied) = bookkeeping_for_a_chain(length)?;
+            assert!(
+                (5 * length..=6 * length).contains(&steps),
+                "{length} modules: {steps} steps"
+            );
+            assert_eq!(
+                copied, catalogue,
+                "{length} modules: {copied} entries copied"
+            );
+        }
         Ok(())
     }
 

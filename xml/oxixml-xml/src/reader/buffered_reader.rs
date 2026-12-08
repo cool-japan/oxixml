@@ -9,12 +9,13 @@ use std::fs::File;
 use std::io::{self, BufRead, BufReader};
 use std::path::Path;
 
-use crate::encoding;
-use crate::errors::{Error, Result};
-use crate::events::{BytesText, Event};
+use crate::encoding::DetectedEncoding;
+use crate::errors::{Error, IllFormedError, Result, SyntaxError};
+use crate::events::{BytesRef, BytesText, Event};
 use crate::name::QName;
-use crate::parser::Parser;
-use crate::reader::{BangType, ReadRefResult, ReadTextResult, Reader, Span, XmlSource};
+use crate::parser::{ElementParser, Parser, PiParser};
+use crate::reader::lookahead::{LookaheadReader, Sniff};
+use crate::reader::{BangType, ParseState, ReadRefResult, ReadTextResult, Reader, Span, XmlSource};
 use crate::utils::is_whitespace;
 
 /// Generates the body of [`XmlSource`] for a buffered byte source, either
@@ -35,42 +36,6 @@ use crate::utils::is_whitespace;
 ///   asynchronous instantiation
 macro_rules! impl_buffered_source {
     ($($lf:lifetime, $reader:tt, $async:ident, $await:ident)?) => {
-        #[cfg(not(feature = "encoding"))]
-        #[inline]
-        $($async)? fn remove_utf8_bom(&mut self) -> io::Result<()> {
-            loop {
-                break match self $(.$reader)? .fill_buf() $(.$await)? {
-                    Ok(n) => {
-                        if n.starts_with(encoding::UTF8_BOM) {
-                            self $(.$reader)? .consume(encoding::UTF8_BOM.len());
-                        }
-                        Ok(())
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => Err(e),
-                };
-            }
-        }
-
-        #[cfg(feature = "encoding")]
-        #[inline]
-        $($async)? fn detect_encoding(&mut self) -> io::Result<Option<encoding::DetectedEncoding>> {
-            loop {
-                break match self $(.$reader)? .fill_buf() $(.$await)? {
-                    Ok(n) => {
-                        if let Some(detected) = encoding::detect_encoding(n) {
-                            self $(.$reader)? .consume(detected.bom_len());
-                            Ok(Some(detected))
-                        } else {
-                            Ok(None)
-                        }
-                    }
-                    Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(e) => Err(e),
-                };
-            }
-        }
-
         #[inline]
         $($async)? fn read_text $(<$lf>)? (
             &mut self,
@@ -421,8 +386,45 @@ impl<R: BufRead> Reader<R> {
     /// assert_eq!(txt, vec!["Test".to_string(), "Test 2".to_string()]);
     /// ```
     #[inline]
-    pub fn read_event_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>> {
-        self.read_event_impl(buf)
+    pub fn read_event_into<'b>(&mut self, mut buf: &'b mut Vec<u8>) -> Result<Event<'b>> {
+        read_event_impl!(
+            self,
+            buf,
+            LookaheadReader::new(&mut self.reader, &mut self.lookahead),
+            read_until_close_into,
+            sniff_buffered
+        )
+    }
+
+    /// Reads until `>` is found. This function expects that it was called just
+    /// after encounter a `<` symbol.
+    fn read_until_close_into<'b>(&mut self, buf: &'b mut Vec<u8>) -> Result<Event<'b>> {
+        read_until_close!(
+            self,
+            buf,
+            LookaheadReader::new(&mut self.reader, &mut self.lookahead)
+        )
+    }
+
+    /// Recognizes the encoding signature at the start of the input and strips a
+    /// byte order mark, taking the bytes it inspects from the reader as long as
+    /// the reader offers too few of them at once to tell, and keeping those that
+    /// are not part of a byte order mark to be parsed first.
+    fn sniff_buffered(&mut self) -> io::Result<Option<DetectedEncoding>> {
+        loop {
+            let available = match self.reader.fill_buf() {
+                Ok(available) => available,
+                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(e),
+            };
+            match self.lookahead.sniff(available) {
+                Sniff::Settled { detected, consume } => {
+                    self.reader.consume(consume);
+                    return Ok(detected);
+                }
+                Sniff::Unsettled { consume } => self.reader.consume(consume),
+            }
+        }
     }
 
     /// Reads until end element is found using provided buffer as intermediate
@@ -449,7 +451,7 @@ impl<R: BufRead> Reader<R> {
     /// [`Error::IllFormed`]: crate::errors::Error::IllFormed
     /// [`expand_empty_elements`]: crate::reader::Config::expand_empty_elements
     pub fn read_to_end_into(&mut self, end: QName, buf: &mut Vec<u8>) -> Result<Span> {
-        Ok(read_to_end!(self, end, buf, read_event_impl, {
+        Ok(read_to_end!(self, end, buf, read_event_into, {
             buf.clear();
         }))
     }
@@ -471,7 +473,7 @@ impl<R: BufRead> Reader<R> {
         buf: &'b mut Vec<u8>,
     ) -> Result<BytesText<'b>> {
         let start = buf.len();
-        let span = read_to_end!(self, end, buf, read_event_impl, {});
+        let span = read_to_end!(self, end, buf, read_event_into, {});
 
         let len = span.end - span.start;
         // `buf` may contain not more than isize::MAX bytes and because it is
@@ -504,7 +506,7 @@ mod test {
 
     check!(
         #[test]
-        read_event_impl,
+        read_event_into,
         identity,
         1,
         &mut Vec::new()

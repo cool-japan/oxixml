@@ -246,8 +246,8 @@ impl Emitter {
     /// Every instruction that reaches here builds a text node rather than merely contributing
     /// characters: `xsl:text` (with or without an expanded body), `xsl:value-of`, `xsl:number`,
     /// and the text-only-copy built-in template rule.
-    /// [XSLT 3.0 §11.4.2](https://www.w3.org/TR/xslt-30/#value-of) makes that true even when
-    /// the string is zero-length, so such a node is a real item of a sequence — `seqtor-041`
+    /// [XSLT 3.0 §11.4](https://www.w3.org/TR/xslt-30/#creating-text-nodes) makes that true even
+    /// when the string is zero-length, so such a node is a real item of a sequence — `seqtor-041`
     /// binds three of them to an `as="text()*"` variable and asserts `count()` is 3.
     ///
     /// Inside constructed content the zero-length node is discarded instead, but not before it
@@ -432,7 +432,7 @@ impl Emitter {
     /// sequence constructor not building a tree may return.
     ///
     /// A function item that reaches the *top level of a final result* is a different fault
-    /// again. [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#result-trees) keeps result-tree
+    /// again. [XSLT 3.0 §2.3.6](https://www.w3.org/TR/xslt-30/#post-processing) keeps result-tree
     /// construction and serialization apart — "the raw result may be serialized", and the
     /// decision to build a tree first "is determined by the rules of the transformation API …
     /// and is not influenced by anything in the stylesheet" — so an item that never enters

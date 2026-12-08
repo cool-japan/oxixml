@@ -9,6 +9,7 @@ use tokio::io::{AsyncRead, AsyncReadExt};
 use oxixml_model::{BlankNode, GraphName, Literal, NamedNode, NamedOrBlankNode, Quad, Term};
 use oxixml_qname::is_ncname;
 use oxixml_xml::XmlVersion;
+use oxixml_xml::errors::{Error as XmlError, IllFormedError, WellFormedError};
 use oxixml_xml::escape::resolve_predefined_entity;
 use oxixml_xml::events::{BytesStart, Event};
 use oxixml_xml::name::{Namespace, QName, ResolveResult};
@@ -255,6 +256,8 @@ struct InternalTriXParser<R: BufRead> {
     started: bool,
     finished: bool,
     pending: Option<Quad>,
+    /// Where the reader was when the current step began to read.
+    read_from: u64,
 }
 
 impl<R: BufRead> InternalTriXParser<R> {
@@ -263,6 +266,10 @@ impl<R: BufRead> InternalTriXParser<R> {
         // Keep `Start`/`End` and `Empty` distinguishable: the engine relies on
         // `Empty` never producing a matching `End` event.
         reader.config_mut().expand_empty_elements = false;
+        // A document that is not well-formed XML is not a TriX document, even
+        // where nothing in it is read: an attribute given twice, on an element
+        // whose attributes are ignored, must be rejected too.
+        reader.config_mut().check_well_formedness = true;
         Self {
             reader,
             buffer: Vec::new(),
@@ -271,6 +278,7 @@ impl<R: BufRead> InternalTriXParser<R> {
             started: false,
             finished: false,
             pending: None,
+            read_from: 0,
         }
     }
 
@@ -297,10 +305,7 @@ impl<R: BufRead> InternalTriXParser<R> {
     }
 
     fn xml_err(&self, error: oxixml_xml::errors::Error) -> TriXParseError {
-        if let oxixml_xml::errors::Error::Io(io_error) = &error {
-            return TriXParseError::Io(std::io::Error::new(io_error.kind(), io_error.to_string()));
-        }
-        TriXSyntaxError::xml(self.reader.error_position(), error.to_string()).into()
+        xml_parse_error(&self.reader, error, self.read_from)
     }
 
     fn wrap_leaf_error(&self, error: LeafTextError) -> TriXParseError {
@@ -349,14 +354,23 @@ impl<R: BufRead> InternalTriXParser<R> {
     /// with a fresh `&mut self`/`&self` call would not borrow-check.
     fn step(&mut self) -> Result<(), TriXParseError> {
         self.buffer.clear();
+        self.read_from = self.reader.buffer_position();
+        let read_from = self.read_from;
         // The two conversions below deliberately reference `self.reader` (a field
         // projection) rather than call `self.xml_err`/`self.err` (which would need
         // to borrow the whole of `self`, including `self.buffer`, conflicting with
         // the `&mut self.buffer` borrow that is still needed for `event`).
-        let event = self
-            .reader
-            .read_event_into(&mut self.buffer)
-            .map_err(|e| xml_parse_error(&self.reader, e))?;
+        let event = match self.reader.read_event_into(&mut self.buffer) {
+            Ok(event) => event,
+            // What the reader's well-formedness checks find at the end of the
+            // input, no root element or one left open, is what `on_eof` reports
+            // in the terms of TriX.
+            Err(
+                XmlError::NotWellFormed(WellFormedError::MissingRootElement)
+                | XmlError::IllFormed(IllFormedError::MissingEndTag(_)),
+            ) => Event::Eof,
+            Err(error) => return Err(xml_parse_error(&self.reader, error, read_from)),
+        };
         let (start, is_empty) = match event {
             Event::Decl(decl) => {
                 self.xml_version = decl.xml_version().map_err(|e| self.xml_err(e))?;
@@ -594,17 +608,28 @@ enum TermElemKind {
 /// Converts an [`oxixml_xml::errors::Error`] into a [`TriXParseError`], reading the reported
 /// position off `reader`.
 ///
+/// `read_from` is where the read that failed began. The reader does not record a position for
+/// every error it reports (the namespace checks of a start tag record none); a recorded position
+/// before `read_from` belongs to an earlier error, and the position the reader stopped at is
+/// given instead.
+///
 /// A free function (rather than a method taking `&self`) so that it can be called from inside a
 /// closure that must only capture the `reader` field, not the whole parser: at the call sites
 /// that need it, `self.buffer` is still mutably borrowed by the very expression being mapped.
 fn xml_parse_error<R: BufRead>(
     reader: &NsReader<R>,
     error: oxixml_xml::errors::Error,
+    read_from: u64,
 ) -> TriXParseError {
     if let oxixml_xml::errors::Error::Io(io_error) = &error {
         return TriXParseError::Io(std::io::Error::new(io_error.kind(), io_error.to_string()));
     }
-    TriXSyntaxError::xml(reader.error_position(), error.to_string()).into()
+    let position = if reader.error_position() < read_from {
+        reader.buffer_position()
+    } else {
+        reader.error_position()
+    };
+    TriXSyntaxError::xml(position, error.to_string()).into()
 }
 
 /// Builds a free-form [`TriXParseError`] at `reader`'s current buffer position.

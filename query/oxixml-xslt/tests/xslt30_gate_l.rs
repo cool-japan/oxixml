@@ -114,8 +114,8 @@ fn a_bare_dot_pattern_does_not_outrank_a_kind_test() {
     assert_eq!(text(run_source(xsl, "<doc><e/></doc>")), "<out>node</out>");
 }
 
-/// A predicate pattern with predicates keeps the priority XSLT 3.0 §6.5 gives it, half a point
-/// each, so it still wins over the bare `.` for the items it selects.
+/// A predicate pattern with predicates takes the priority XSLT 3.0 §6.5 gives it, 1, and the bare
+/// `.` takes −1, so the first still wins over the second for the items it selects.
 #[test]
 fn a_predicate_pattern_outranks_the_bare_dot() {
     let xsl = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"
@@ -134,23 +134,27 @@ fn a_predicate_pattern_outranks_the_bare_dot() {
     assert_eq!(text(produced), "<out>otherint</out>");
 }
 
-/// A pattern that only *starts* with a dot is an ordinary path pattern and keeps matching nodes
-/// only: `..` selects the parent, which no atomic value has.
+/// A pattern that only *starts* with a dot is not a predicate pattern, which is `.` and its
+/// predicates and nothing more. `..` and `../e` start with one, and they are not patterns at all:
+/// the abbreviated parent step is a reverse step, which the pattern grammar of XSLT 3.0 §5.5.2
+/// does not have. Taken for a predicate pattern, either would compile and match the string.
 #[test]
 fn a_dot_that_starts_a_path_is_not_a_predicate_pattern() {
-    let xsl = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
-          <xsl:output omit-xml-declaration="yes"/>
-          <xsl:template name="main">
-            <out><xsl:apply-templates select="'s'" mode="m"/></out>
-          </xsl:template>
-          <xsl:template match="e/.." mode="m">path</xsl:template>
-        </xsl:stylesheet>"#;
-    let compiled = Stylesheet::compile_str(xsl).expect("the stylesheet compiles");
-    let produced = compiled
-        .transform_optional(None, &Parameters::new().with_initial_template("main"))
-        .map(|transformation| transformation.as_str().to_owned());
-    // No rule matches the string, so the built-in rule for an atomic value copies it.
-    assert_eq!(text(produced), "<out>s</out>");
+    for pattern in ["..", "../e", "e/.."] {
+        let xsl = format!(
+            r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                 <xsl:output omit-xml-declaration="yes"/>
+                 <xsl:template name="main">
+                   <out><xsl:apply-templates select="'s'" mode="m"/></out>
+                 </xsl:template>
+                 <xsl:template match="{pattern}" mode="m">path</xsl:template>
+               </xsl:stylesheet>"#
+        );
+        match Stylesheet::compile_str(&xsl) {
+            Ok(_) => panic!("`{pattern}` compiled"),
+            Err(error) => assert_eq!(error.code(), Some("XTSE0340"), "{pattern}: {error}"),
+        }
+    }
 }
 
 /// `document-1001`'s stylesheet carries two `ped:test` elements at the top level. XSLT 3.0 §3.6.2

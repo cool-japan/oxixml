@@ -4,8 +4,8 @@
 //! `xsl:variable` or `xsl:param` carrying `static="yes"` a *static variable*: its value is known
 //! while the stylesheet is being compiled, so it can decide what the stylesheet even *is*.
 //! Two constructs consume it — the `[xsl:]use-when` attribute of
-//! [§3.14.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion), and the *shadow attributes*
-//! of [§3.14.2](https://www.w3.org/TR/xslt-30/#shadow-attributes), where `_href="lib{$V}.xsl"`
+//! [§3.13.1](https://www.w3.org/TR/xslt-30/#conditional-inclusion), and the *shadow attributes*
+//! of [§3.13.2](https://www.w3.org/TR/xslt-30/#shadow-attributes), where `_href="lib{$V}.xsl"`
 //! supplies the value of the `href` attribute the element does not carry.
 //!
 //! The bindings are collected in *stylesheet tree order* — the order the declarations appear in
@@ -129,6 +129,10 @@ impl StaticBindings {
 /// "static variables and parameters are global variables and can be used in the same way as
 /// other global variables", so the name has to be readable from a non-static expression too.
 ///
+/// The expansion only hands over a declaration `[xsl:]use-when` did not exclude, on every load
+/// of its module: one it excluded is not a declaration at all, and none of its attributes —
+/// `static` included — is read.
+///
 /// # Errors
 ///
 /// `XPST0008` when the `select` expression refers to a static variable that is not yet
@@ -150,10 +154,6 @@ pub(crate) fn collect_declaration(
     if !super::instr::yes(&env.shadowed_attribute(element, "static")?) {
         return Ok(());
     }
-    // A declaration the stylesheet has conditioned away is not a declaration at all.
-    if !super::instr::use_when_holds(element, env)? {
-        return Ok(());
-    }
     let Some(lexical) = env.shadowed_attribute(element, "name")? else {
         return Err(XsltError::stat1c(
             "XTSE0010",
@@ -166,11 +166,18 @@ pub(crate) fn collect_declaration(
     // `xsl:param` element must have empty content. In the case of `xsl:variable` the `select`
     // attribute must be present to define the value of the variable." A value that is not
     // available before the stylesheet is compiled is no use to a `use-when` expression, and a
-    // sequence constructor is exactly such a value.
-    if element.children().into_iter().any(|child| {
-        !matches!(child.node_kind(), NodeKind::Text)
-            || !super::is_xml_whitespace(&child.string_value())
-    }) {
+    // sequence constructor is exactly such a value. Content is what a sequence constructor would
+    // hold — elements and text that is not whitespace; comments and processing instructions are
+    // no part of a stylesheet's content (§4.3), and an element `[xsl:]use-when` excluded is not
+    // there at all (`use-when-0421` writes a comment and an excluded element inside one).
+    if super::exclusion::children(element)
+        .into_iter()
+        .any(|child| match child.node_kind() {
+            NodeKind::Element => true,
+            NodeKind::Text => !super::is_xml_whitespace(&child.string_value()),
+            _ => false,
+        })
+    {
         return Err(XsltError::stat1c(
             "XTSE0010",
             format!("the static `{name}` must have empty content"),
@@ -204,7 +211,7 @@ pub(crate) fn collect_declaration(
                 format!("no value was supplied for the required static parameter `{name}`"),
             ));
         }
-        // [XSLT 3.0 §9.3](https://www.w3.org/TR/xslt-30/#parameters) settles the implicit default
+        // [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#parameters) settles the implicit default
         // of a declaration with neither a `select` attribute nor content, and the two halves of
         // the rule are both measured: "the implicit default value is the empty sequence if there
         // is an `as` attribute" (`static-009` … `-011`, whose `as` clauses expect `empty($p)` to
@@ -260,9 +267,8 @@ pub(crate) fn evaluate(text: &str, env: &StaticEnv) -> XsltResult<XpathValue> {
     // A static expression may ask what is available, and the availability functions expand the
     // name they are given against the namespaces in scope for the expression they are written
     // in — which is all the context there is before a transformation exists.
-    let _scope = crate::run::functions::enter_static_expression(std::sync::Arc::clone(
-        compiled.static_context(),
-    ));
+    let _scope =
+        crate::run::enter_static_expression(std::sync::Arc::clone(compiled.static_context()));
     compiled
         .evaluate_value_in(&context)
         .map_err(|error| XsltError::from(error).as_static())
@@ -270,7 +276,7 @@ pub(crate) fn evaluate(text: &str, env: &StaticEnv) -> XsltResult<XpathValue> {
 
 /// Expands a shadow attribute's value template.
 ///
-/// §3.14.2 makes the value of a shadow attribute "a value template in which all expressions
+/// §3.13.2 makes the value of a shadow attribute "a value template in which all expressions
 /// enclosed between curly braces must be static expressions", so it is expanded exactly like an
 /// attribute value template — doubled braces and all — except that the expressions inside it are
 /// evaluated now, against the static variables, rather than against a source document later.
@@ -315,7 +321,7 @@ fn string_value(value: &XpathValue) -> XsltResult<String> {
 
 /// The value an XSLT element's attribute has once shadow attributes are applied.
 ///
-/// §3.14.2 restricts the mechanism to "attributes in the stylesheet where the attribute name is
+/// §3.13.2 restricts the mechanism to "attributes in the stylesheet where the attribute name is
 /// in no namespace and the name of the parent element is in the XSLT namespace": an `_x`
 /// attribute on a literal result element is an ordinary attribute called `_x`, and must be
 /// copied through untouched.

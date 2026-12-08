@@ -28,8 +28,8 @@ enum Inheritance {
     /// Whatever the element itself inherited, without the namespace nodes it added:
     /// `inherit-namespaces="no"`.
     ///
-    /// [XSLT 3.0 §11.4.2](https://www.w3.org/TR/xslt-30/#element-element) is precise about which
-    /// nodes stop here — "the namespace nodes created *for the newly constructed element*
+    /// [XSLT 3.0 §11.2.3](https://www.w3.org/TR/xslt-30/#xsl-element-properties) is precise about
+    /// which nodes stop here — "the namespace nodes created *for the newly constructed element*
     /// (whether these were copied from those of the source node, or generated as a result of
     /// namespace fixup) … are not automatically copied to the children" — and the ones the
     /// element merely inherited from *its* parent are not among them. `element-0306` measures
@@ -137,7 +137,7 @@ impl ResultBuilder {
 
     /// Sets the base URI the tree is built under.
     ///
-    /// [XSLT 3.0 §9.2](https://www.w3.org/TR/xslt-30/#temporary-trees): the nodes of a temporary
+    /// [XSLT 3.0 §9.4](https://www.w3.org/TR/xslt-30/#temporary-trees): the nodes of a temporary
     /// tree take their base URI "as if all the nodes in the temporary tree came from a single
     /// entity whose URI was the base URI of the variable-binding element", so this is the static
     /// base URI of the instruction that builds the tree — the one an `xml:base` in the
@@ -273,7 +273,8 @@ impl ResultBuilder {
     }
 
     /// Adds an attribute to the innermost open element, replacing any attribute of the same
-    /// name, as [XSLT 3.0 §11.2](https://www.w3.org/TR/xslt-30/#creating-attributes) requires.
+    /// name, as [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content)
+    /// requires.
     ///
     /// # Errors
     ///
@@ -290,7 +291,7 @@ impl ResultBuilder {
     /// Adds an attribute that carries the ID typing of the source attribute it copies.
     ///
     /// Only the re-materialization of a *source* document uses this — a whitespace-stripped tree
-    /// is the same document under [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stripping), so
+    /// is the same document under [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip), so
     /// the `[is-id]` and `[is-idrefs]` properties a DTD gave its attributes survive it. An
     /// attribute a stylesheet *constructs* is untyped whatever it is copied from, which is what
     /// [`Self::attribute`] builds.
@@ -376,8 +377,8 @@ impl ResultBuilder {
 
     /// Adds a zero-length text node at the top level of a sequence.
     ///
-    /// [XSLT 3.0 §11.4.2](https://www.w3.org/TR/xslt-30/#value-of) makes `xsl:value-of` and
-    /// `xsl:text` construct a text node even when the string is empty; such a node is ignored
+    /// [XSLT 3.0 §11.4](https://www.w3.org/TR/xslt-30/#creating-text-nodes) makes `xsl:value-of`
+    /// and `xsl:text` construct a text node even when the string is empty; such a node is ignored
     /// only when it goes on to form the content of another node.
     pub(crate) fn empty_text(&mut self) {
         self.push_child(RawNode::new(NodeKind::Text));
@@ -673,7 +674,7 @@ impl ResultBuilder {
         // XSLT 3.0 §11.1.4 and §11.2.3: an `xml:base` attribute among the element's content
         // gives the element — and everything under it — that base URI, resolved where it is
         // relative against the base URI in force where the element was written. This is the same
-        // rule XML Base gives a parsed document, which is what §9.2 asks a temporary tree to
+        // rule XML Base gives a parsed document, which is what §9.4 asks a temporary tree to
         // behave like.
         let declared_base = self
             .declared_base_uri(raw)

@@ -63,7 +63,7 @@ fn run_named(body: &str, template: &str) -> Result<String, XsltError> {
 }
 
 /// Like [`run_named`], but with a genuinely **absent** global context item — no source document
-/// at all, per [XSLT 3.0 §2.3.4](https://www.w3.org/TR/xslt-30/#initiating-transformation) —
+/// at all, per [XSLT 3.0 §2.3.4](https://www.w3.org/TR/xslt-30/#invoking-initial-template) —
 /// rather than a fabricated one.
 fn run_named_without_source(body: &str, template: &str) -> Result<String, XsltError> {
     let compiled = Stylesheet::compile_str(&stylesheet(body))?;

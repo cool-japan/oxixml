@@ -11,9 +11,10 @@ use crate::escape::{escape, resolve_predefined_entity};
 use crate::name::{LocalName, Namespace, NamespaceResolver, QName};
 use crate::utils::{Bytes, is_whitespace};
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt::{self, Debug, Display, Formatter};
-use std::hash::{BuildHasherDefault, DefaultHasher, Hasher};
+use std::hash::{BuildHasher, BuildHasherDefault, Hasher, RandomState};
 use std::iter::FusedIterator;
 use std::{borrow::Cow, ops::Range};
 
@@ -39,6 +40,10 @@ impl<'a> Attribute<'a> {
     /// replaced with a space (`0x20`), and the five predefined entities are
     /// unescaped. This allocates unless no normalization is required.
     ///
+    /// The value of a document read in another encoding is decoded by
+    /// [`decoded_and_normalized_value`](Self::decoded_and_normalized_value) with
+    /// the reader's [`decoder`](crate::reader::Reader::decoder) instead.
+    ///
     /// [the XML specification]: https://www.w3.org/TR/xml11/#AVNormalize
     pub fn normalized_value(&self, version: XmlVersion) -> XmlResult<Cow<'a, str>> {
         // `resolve_predefined_entity` returns only non-recursive replacements,
@@ -47,7 +52,9 @@ impl<'a> Attribute<'a> {
     }
 
     /// Returns the attribute value normalized as per [the XML specification], using
-    /// a custom entity resolver. The document **must** be UTF-8 encoded.
+    /// a custom entity resolver. The document **must** be UTF-8 encoded; see
+    /// [`decoded_and_normalized_value_with`](Self::decoded_and_normalized_value_with)
+    /// for one read in another encoding.
     ///
     /// # Parameters
     ///
@@ -552,14 +559,18 @@ enum State {
     SkipEqValue(usize),
 }
 
-/// Number of attributes a start tag may have before the duplicate-name check
-/// switches from a linear scan to a hash pre-filter, keeping the whole tag O(N).
-const SMALL_ATTRIBUTE_COUNT: usize = 32;
+/// Number of attributes a start tag may have before the check for repeated
+/// names stops comparing each name with every earlier one and looks it up in a
+/// hash table instead, so that the check costs about the same for each name
+/// however many names the tag has. The well-formedness checks that keep the
+/// names of a tag in a [`SeenNames`](crate::utils::SeenNames) compare a new
+/// name with this many of them too.
+pub(crate) const SMALL_ATTRIBUTE_COUNT: usize = 32;
 
-/// A no-op [`Hasher`] for the `key_hashes` set, whose values are already 64-bit
-/// hashes of attribute names.
+/// A [`Hasher`] that passes on the value it is given, for a table whose keys
+/// are already hashes.
 #[derive(Default)]
-struct IdentityHasher(u64);
+pub(crate) struct IdentityHasher(u64);
 
 impl Hasher for IdentityHasher {
     #[inline]
@@ -568,9 +579,12 @@ impl Hasher for IdentityHasher {
     }
 
     #[inline]
-    fn write(&mut self, _: &[u8]) {
-        // The set only ever stores `u64` keys, which route through `write_u64`.
-        unreachable!("IdentityHasher only supports u64 keys")
+    fn write(&mut self, bytes: &[u8]) {
+        // The table only ever holds `u64` keys, which arrive through
+        // `write_u64`; anything else is folded in rather than relied upon.
+        for &byte in bytes {
+            self.0 = self.0.rotate_left(8) ^ u64::from(byte);
+        }
     }
 
     #[inline]
@@ -579,12 +593,34 @@ impl Hasher for IdentityHasher {
     }
 }
 
-/// Hashes a single attribute name with a fresh [`DefaultHasher`] (DoS-resistant).
+/// The hash of the attribute name `name` under the key of `hasher`.
 #[inline]
-fn hash_name(name: &[u8]) -> u64 {
-    let mut hasher = DefaultHasher::new();
-    hasher.write(name);
-    hasher.finish()
+fn hash_of(hasher: &RandomState, name: &[u8]) -> u64 {
+    let mut state = hasher.build_hasher();
+    state.write(name);
+    state.finish()
+}
+
+/// The names a start tag with many attributes has given so far, by hash.
+#[derive(Clone)]
+struct KeyIndex {
+    /// Hashes the names under a key chosen at random when the index is made,
+    /// so that names cannot be picked to share a slot of the table: with a key
+    /// known in advance, names chosen to agree in the low bits of their hash
+    /// all land in one place, and each makes the next one slower to add.
+    hasher: RandomState,
+    /// For the hash of each name given so far, where in `keys` the first name
+    /// with that hash is.
+    first: HashMap<u64, usize, BuildHasherDefault<IdentityHasher>>,
+}
+
+/// Shows nothing of the table: its hashes, and the order it holds them in,
+/// depend on the key chosen at random, so they would print differently on
+/// every run, and it holds nothing the list of names it indexes does not.
+impl Debug for KeyIndex {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("KeyIndex").finish_non_exhaustive()
+    }
 }
 
 /// External iterator over the spans of attribute keys and values.
@@ -598,9 +634,9 @@ pub(crate) struct IterState {
     check_duplicates: bool,
     /// Ranges of already-parsed attribute names (only if `check_duplicates`).
     keys: Vec<Range<usize>>,
-    /// 64-bit hashes of `keys`, used as an O(1) pre-filter once a start tag
-    /// declares more than `SMALL_ATTRIBUTE_COUNT` attributes.
-    key_hashes: Option<HashSet<u64, BuildHasherDefault<IdentityHasher>>>,
+    /// The names in `keys` by hash, made once a start tag has more than
+    /// [`SMALL_ATTRIBUTE_COUNT`] attributes.
+    key_index: Option<KeyIndex>,
 }
 
 impl IterState {
@@ -610,7 +646,7 @@ impl IterState {
             html,
             check_duplicates: true,
             keys: Vec::new(),
-            key_hashes: None,
+            key_index: None,
         }
     }
 
@@ -653,8 +689,9 @@ impl IterState {
     }
 
     /// Checks that the attribute name `key` was not seen earlier in the same tag,
-    /// recording it. Uses a linear scan for small tags and a hash pre-filter above
-    /// `SMALL_ATTRIBUTE_COUNT`.
+    /// recording it. Compares the name with each earlier one while the tag has
+    /// at most [`SMALL_ATTRIBUTE_COUNT`] names, and looks it up by hash after
+    /// that.
     #[inline]
     fn check_for_duplicates(
         &mut self,
@@ -678,7 +715,12 @@ impl IterState {
     }
 
     /// Cold path of [`check_for_duplicates`](Self::check_for_duplicates) for tags
-    /// with many attributes: an O(1) hash pre-filter keeps iteration O(N).
+    /// with many attributes, which finds an earlier name with the same hash, if
+    /// any, and compares it with `key`.
+    ///
+    /// Two different names with the same hash under the random key are told
+    /// apart by comparing `key` with every earlier name, which their rarity
+    /// makes affordable.
     #[cold]
     fn check_for_duplicates_hashed(
         &mut self,
@@ -686,23 +728,35 @@ impl IterState {
         key: Range<usize>,
     ) -> Result<Range<usize>, AttrError> {
         let keys = &self.keys;
-        let key_hashes = self.key_hashes.get_or_insert_with(|| {
-            let mut set = HashSet::with_capacity_and_hasher(
+        let index = self.key_index.get_or_insert_with(|| {
+            let hasher = RandomState::new();
+            let mut first = HashMap::with_capacity_and_hasher(
                 keys.len() * 2,
                 BuildHasherDefault::<IdentityHasher>::default(),
             );
-            for r in keys {
-                set.insert(hash_name(&slice[r.clone()]));
+            for (position, r) in keys.iter().enumerate() {
+                first
+                    .entry(hash_of(&hasher, &slice[r.clone()]))
+                    .or_insert(position);
             }
-            set
+            KeyIndex { hasher, first }
         });
-        if !key_hashes.insert(hash_name(&slice[key.clone()])) {
-            if let Some(prev) = self
-                .keys
-                .iter()
-                .find(|r| slice[(*r).clone()] == slice[key.clone()])
-            {
-                return Err(AttrError::Duplicated(key.start, prev.start));
+        let name = &slice[key.clone()];
+        match index.first.entry(hash_of(&index.hasher, name)) {
+            Entry::Occupied(first) => {
+                let earlier = match keys.get(*first.get()) {
+                    Some(r) if slice[r.clone()] == *name => Some(r.start),
+                    _ => keys
+                        .iter()
+                        .find(|r| slice[(*r).clone()] == *name)
+                        .map(|r| r.start),
+                };
+                if let Some(prev) = earlier {
+                    return Err(AttrError::Duplicated(key.start, prev));
+                }
+            }
+            Entry::Vacant(slot) => {
+                slot.insert(keys.len());
             }
         }
         self.keys.push(key.clone());

@@ -227,6 +227,11 @@ impl RdfParser {
     ///
     /// Avoids id conflicts when merging separately-parsed graphs together.
     ///
+    /// Without this crate's `rdf-12` feature, a backend may still yield a triple term when
+    /// another crate of the build enables `oxixml-turtle/rdf-12`. Its blank nodes cannot be
+    /// renamed then, so such a statement is reported as an error rather than returned with blank
+    /// nodes that no longer match their renamed occurrences elsewhere.
+    ///
     /// ```
     /// use oxixml_io::{RdfFormat, RdfParser};
     ///

@@ -228,19 +228,15 @@ impl TreeBuilder<'_> {
     pub(crate) fn foreign_content(&mut self, token: Token) -> Action {
         match token {
             Token::Characters(text) => {
-                for ch in text.chars() {
-                    if ch == '\0' {
-                        self.error(codes::UNEXPECTED_NULL_CHARACTER);
-                        self.insert_characters("\u{fffd}");
-                    } else {
-                        if !matches!(ch, '\t' | '\n' | '\u{c}' | '\r' | ' ') {
-                            self.frameset_ok = false;
-                        }
-                        let mut buffer = [0_u8; 4];
-                        let text = ch.encode_utf8(&mut buffer).to_owned();
-                        self.insert_characters(&text);
-                    }
+                // Each character is handled on its own, which
+                // `insert_foreign_characters` does for the whole run at once.
+                if text
+                    .chars()
+                    .any(|ch| !matches!(ch, '\0' | '\t' | '\n' | '\u{c}' | '\r' | ' '))
+                {
+                    self.frameset_ok = false;
                 }
+                self.insert_foreign_characters(&text);
                 Action::Done
             }
             Token::Comment(_) | Token::ProcessingInstruction(_) => {

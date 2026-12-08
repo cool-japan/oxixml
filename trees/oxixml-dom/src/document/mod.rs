@@ -9,6 +9,7 @@ mod query;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 
+use oxixml_support::pos::TextPosition;
 use oxixml_xml::XmlVersion;
 
 use crate::error::{DomError, DomResult, NotFound};
@@ -107,6 +108,10 @@ pub struct Document {
     /// qualified names declared with the `ID` attribute type.
     id_declarations: HashMap<Option<String>, HashSet<String>>,
     order: RefCell<OrderIndex>,
+    /// Where nodes began in the text the document was parsed from, indexed like
+    /// `nodes` — empty unless the builder was asked to record source positions,
+    /// and no longer than the last node given a position needs.
+    source_positions: Vec<Option<TextPosition>>,
 }
 
 impl Default for Document {
@@ -114,6 +119,9 @@ impl Default for Document {
         Self::new()
     }
 }
+
+/// Checks a whole value that a node of one kind of character data is to hold.
+type ValueCheck = fn(&str, XmlVersion) -> DomResult<()>;
 
 impl Document {
     /// Creates an empty document that contains nothing but its document node.
@@ -127,6 +135,7 @@ impl Document {
             standalone: None,
             id_declarations: HashMap::new(),
             order: RefCell::new(OrderIndex::default()),
+            source_positions: Vec::new(),
         }
     }
 
@@ -213,6 +222,70 @@ impl Document {
     /// Sets the value reported by [`Self::standalone`].
     pub const fn set_standalone(&mut self, standalone: Option<bool>) {
         self.standalone = standalone;
+    }
+
+    /// Returns where `node` began in the text the document was parsed from.
+    ///
+    /// Positions are recorded only by the [`build`](crate::build) parsing
+    /// functions, and only when
+    /// [`BuilderOptions::with_source_positions`](crate::BuilderOptions::with_source_positions)
+    /// is turned on; that method lists the position each kind of node is given
+    /// — for an attribute, the first character of its name in the start tag.
+    /// Otherwise this returns `None` for every node. It also returns `None` for
+    /// the document node, and for every node created, cloned or imported after
+    /// parsing, since those did not come from the text. A parsed node keeps its
+    /// position when it is moved, a parsed attribute keeps its own when its
+    /// value is set again, and [`Document::normalize`] keeps the position of
+    /// the first of the text nodes it merges.
+    ///
+    /// Like every [`TextPosition`], the line, the column (counted in Unicode
+    /// scalar values) and the byte offset are 0-based; its `Display` renders the
+    /// 1-based form. A UTF-8 byte-order mark at the start of the input is not
+    /// part of the document, so it shifts neither lines nor columns, but the
+    /// byte offset indexes the input as given, mark included: after a mark it is
+    /// three more than the reader's own
+    /// [`buffer_position`](oxixml_xml::reader::Reader::buffer_position), which
+    /// does not count the mark.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuilderOptions, NodeKind, build};
+    ///
+    /// let options = BuilderOptions::new().with_source_positions(true);
+    /// let doc = build::parse_str_with("<list>\n  <item>one</item>\n</list>", &options)?;
+    /// let list = doc.document_element().expect("a document element");
+    /// let item = doc
+    ///     .children(list)
+    ///     .find(|&child| doc.kind(child) == Some(NodeKind::Element))
+    ///     .expect("an item");
+    ///
+    /// let position = doc.source_position(item).expect("recorded");
+    /// assert_eq!((position.line, position.column), (1, 2));
+    /// assert_eq!(position.to_string(), "line 2, column 3");
+    ///
+    /// // Nothing is recorded unless it was asked for.
+    /// let plain = build::parse_str("<list/>")?;
+    /// let list = plain.document_element().expect("a document element");
+    /// assert_eq!(plain.source_position(list), None);
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn source_position(&self, node: NodeId) -> Option<TextPosition> {
+        self.source_positions.get(node.index()).copied().flatten()
+    }
+
+    /// Records where `node` began in the text the document is parsed from.
+    pub(crate) fn record_source_position(&mut self, node: NodeId, position: TextPosition) {
+        let index = node.index();
+        if let Some(slot) = self.source_positions.get_mut(index) {
+            *slot = Some(position);
+            return;
+        }
+        // Nodes are created in order and most are given a position, so the
+        // table grows like the arena itself, mostly by one node at a time.
+        self.source_positions.resize(index, None);
+        self.source_positions.push(Some(position));
     }
 
     // ---------------------------------------------------------------- storage
@@ -403,6 +476,73 @@ impl Document {
             NodeContent::Attr(data) => data.value = value,
             NodeContent::ProcessingInstruction(data) => data.data = value,
             _ => unreachable!("kind checked above"),
+        }
+        Ok(())
+    }
+
+    /// Appends `data` to the character data of a text, CDATA section, comment
+    /// or processing-instruction node, as DOM `CharacterData.appendData` does.
+    ///
+    /// The checks are those [`Self::set_node_value`] makes of the whole new
+    /// value, as far as `data` can change their outcome: the characters of
+    /// `data`, and the sequences a node of that kind may not hold — `--` or a
+    /// final `-` in a comment, `]]>` in a CDATA section, `?>` in a processing
+    /// instruction — including those that would begin in the current value
+    /// and end in `data`. The characters already in the node are not checked
+    /// again, just as [`Self::set_xml_version`] does not check them again;
+    /// the value is extended in place. So building a node up from many pieces
+    /// takes time in proportion to its length, not to the square of the
+    /// number of pieces.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DomError::NotFound`] for an unknown identifier,
+    /// [`DomError::NotSupported`] for a node of any other kind, and
+    /// [`DomError::InvalidCharacter`] when the value followed by `data` cannot
+    /// be represented in XML: the error [`Self::set_node_value`] reports for
+    /// that value. The node is left unchanged.
+    pub fn append_data(&mut self, id: NodeId, data: &str) -> DomResult<()> {
+        let version = self.char_version;
+        let (current, check): (&str, ValueCheck) = match &self.node(id)?.content {
+            NodeContent::Text(text) => (text, check_chars),
+            NodeContent::CdataSection(text) => (text, check_cdata),
+            NodeContent::Comment(text) => (text, check_comment),
+            NodeContent::ProcessingInstruction(pi) => (&pi.data, check_pi_data),
+            _ => {
+                return Err(DomError::NotSupported {
+                    detail: "data can only be appended to character data",
+                });
+            }
+        };
+        let accepted = if matches!(self.kind(id), Some(NodeKind::Text)) {
+            // Text may hold any sequence of characters it may hold one by one.
+            check(data, version).is_ok()
+        } else {
+            // `]]>`, the longest sequence the other kinds may not hold, can begin two
+            // characters before the join.
+            let tail = current
+                .char_indices()
+                .rev()
+                .nth(1)
+                .map_or(current, |(start, _)| &current[start..]);
+            let mut joined = String::with_capacity(tail.len() + data.len());
+            joined.push_str(tail);
+            joined.push_str(data);
+            check(&joined, version).is_ok()
+        };
+        if !accepted {
+            // The error names the value as a whole, as `set_node_value` reports it.
+            let mut whole = String::with_capacity(current.len() + data.len());
+            whole.push_str(current);
+            whole.push_str(data);
+            check(&whole, version)?;
+        }
+        match &mut self.node_mut(id)?.content {
+            NodeContent::Text(text)
+            | NodeContent::CdataSection(text)
+            | NodeContent::Comment(text) => text.push_str(data),
+            NodeContent::ProcessingInstruction(pi) => pi.data.push_str(data),
+            _ => {}
         }
         Ok(())
     }

@@ -16,7 +16,7 @@ the crate documentation for the precise scope boundary (no secondary sort-order 
 ## Install
 
 ```sh
-cargo add oxixml-hdt@0.1.2
+cargo add oxixml-hdt@0.1.3
 ```
 
 ## Example
