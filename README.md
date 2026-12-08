@@ -19,8 +19,10 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
 > separate effort. 436,333 lines of Rust across 1,201 files in 46 crates; 10,465 tests and 916
 > doc-tests passing with `--all-features` (7,751 and 835 with default features), 0 failures.
-> 0.1.2 breaks compatibility with 0.1.1 deliberately (`oxrdf`/`oxttl` API parity in
-> `oxixml-model`) — see [`CHANGELOG.md`](CHANGELOG.md). See [`TODO.md`](TODO.md) for
+> 0.1.3 breaks compatibility with 0.1.2 deliberately: some calls now give the answer their
+> specification requires, some inputs, stylesheets and schemas that were accepted are now
+> rejected, and a few public APIs changed — see [`CHANGELOG.md`](CHANGELOG.md) (0.1.2's own
+> break, `oxrdf`/`oxttl` API parity in `oxixml-model`, is listed there too). See [`TODO.md`](TODO.md) for
 > phase-by-phase detail and the published gap list.
 
 ## Installation
