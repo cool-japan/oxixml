@@ -17,9 +17,9 @@ directional string, and JSON-LD for a triple term, since those syntaxes cannot e
 ## Install
 
 ```sh
-cargo add oxixml-io@0.1.2
+cargo add oxixml-io@0.1.3
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-io@0.1.2 --features rdf-12
+cargo add oxixml-io@0.1.3 --features rdf-12
 ```
 
 ## Example

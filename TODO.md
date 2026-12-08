@@ -4,7 +4,7 @@
 processing in COOLJAPAN — present and future. Natively: Apache **Xerces + Xalan + FOP** +
 **Saxon** + **Oxigraph**, in one workspace. **Foundation-pure:** 0 external crates in default
 features (serde/tokio only behind off-by-default features). Budget ~200–300k LOC — 0.1.0 shipped
-at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k.
+at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k, 0.1.3 stands at 436k.
 
 **Key decisions:** bundle the Xerces/Xalan tier from the start · spec depth = 1.0→3.x staircase ·
 lead the processing tier with DOM+XPath+c14n · OxiXML owns syntax/model/validation, execution
@@ -115,7 +115,8 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
   Rust (297,939 total SLoC); COCOMO estimate ~$10.7M / 33.9 months / 28.1 people.
   (At 0.1.1: 1,114 Rust files, 396,372 LoC Rust, 398,021 total SLoC; ~$14.5M / 38.0 months /
   33.9 people.) (At 0.1.2: 1,114 Rust files, 396,895 LoC Rust, 398,544 total SLoC; ~$14.5M /
-  38.0 months / 33.9 people.)
+  38.0 months / 33.9 people.) (At 0.1.3: 1,201 Rust files, 436,333 LoC Rust, 438,026 total SLoC;
+  ~$16.0M / 39.5 months / 36.1 people.)
 - [x] Final stub sweep: no `todo!`/`unimplemented!`/empty pub fns anywhere (4 quick-xml-heritage FIXME comments in oxixml-xml tracked separately).
 - [x] LICENSE copied into each of the 44 publishable crate dirs (verified packaged via `cargo package --list`). The crates.io `oxixml` 0.0.1 placeholder is superseded by the 0.1.0 release version.
 - [x] Version bump to **0.1.0** (2026-07-29): `[workspace.package] version` + all 44 `[workspace.dependencies]` entries, README install snippets, facade/compat doc snippets, RELEASING.md baseline, CHANGELOG heading, Cargo.lock.

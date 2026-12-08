@@ -17,7 +17,7 @@ contexts, and `@role` per the Role Attribute 1.0 spec.
 
 ```toml
 [dependencies]
-oxixml-rdfa = "0.1.2"
+oxixml-rdfa = "0.1.3"
 ```
 
 ## Example

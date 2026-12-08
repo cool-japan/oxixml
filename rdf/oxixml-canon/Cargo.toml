@@ -47,7 +47,7 @@ oxixml-support = { workspace = true }
 oxixml-model = { workspace = true }
 
 [dev-dependencies]
-oxixml-turtle = { workspace = true }
+oxixml-turtle = { path = "../oxixml-turtle" }
 
 [lints]
 workspace = true
