@@ -10,6 +10,8 @@
 
 use core::fmt;
 
+use crate::property::spec::PercentBase;
+
 /// A unit of measure, as defined by [XSL 1.1 §5.9.13].
 ///
 /// `em` is the only *relative* unit; it is resolved against the font size in
@@ -203,6 +205,66 @@ impl fmt::Display for Length {
     }
 }
 
+/// `length + percent% of base`: a sum that refinement cannot finish because the
+/// base is a layout result.
+///
+/// Unlike a plain percentage, whose base follows from the property it was
+/// written on, the base is part of the value: a `margin-left` percentage that
+/// ends up in `start-indent` still refers to the containing block.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Linear {
+    /// The absolute part.
+    pub length: Length,
+    /// The percentage part, `100.0` meaning 100%.
+    ///
+    /// Single precision keeps a [`Measure`], and with it every
+    /// [`Value`](crate::property::Value), as small as it is without this type.
+    pub percent: f32,
+    /// What the percentage refers to.
+    pub base: PercentBase,
+}
+
+impl Linear {
+    /// A sum without a percentage part.
+    #[must_use]
+    pub const fn fixed(length: Length) -> Self {
+        Self {
+            length,
+            percent: 0.0,
+            base: PercentBase::None,
+        }
+    }
+
+    /// `self + factor * other`, or `None` when the two percentages refer to
+    /// different things.
+    #[must_use]
+    pub fn add_scaled(self, other: Self, factor: f64) -> Option<Self> {
+        let base = match (self.percent == 0.0, other.percent == 0.0) {
+            (_, true) => self.base,
+            (true, false) => other.base,
+            (false, false) if self.base == other.base => self.base,
+            (false, false) => return None,
+        };
+        Some(Self {
+            length: self.length + other.length * factor,
+            percent: self.percent + other.percent * factor as f32,
+            base,
+        })
+    }
+
+    /// The length this stands for once the base is known.
+    #[must_use]
+    pub fn resolve(self, reference: Length) -> Length {
+        self.length + reference * (f64::from(self.percent) / 100.0)
+    }
+}
+
+impl fmt::Display for Linear {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} + {}% of {:?}", self.length, self.percent, self.base)
+    }
+}
+
 /// A length that may still be relative to something the formatter has not
 /// determined yet.
 ///
@@ -216,6 +278,8 @@ pub enum Measure {
     /// A percentage of the property-specific reference value, `100.0` meaning
     /// 100%.
     Percent(f64),
+    /// The sum of a length and a percentage.
+    Linear(Linear),
     /// The `auto` keyword.
     #[default]
     Auto,
@@ -241,6 +305,7 @@ impl Measure {
         match self {
             Self::Length(length) => Some(length),
             Self::Percent(pct) => Some(Length::from_points(reference.points() * pct / 100.0)),
+            Self::Linear(linear) => Some(linear.resolve(reference)),
             Self::Auto => None,
         }
     }
@@ -251,6 +316,7 @@ impl fmt::Display for Measure {
         match self {
             Self::Length(length) => write!(f, "{length}"),
             Self::Percent(pct) => write!(f, "{pct}%"),
+            Self::Linear(linear) => write!(f, "{linear}"),
             Self::Auto => f.write_str("auto"),
         }
     }
@@ -557,19 +623,50 @@ impl Color {
         blue: 0,
     };
 
+    /// The profile name of an uncalibrated CMYK colour in `rgb-icc()`.
+    ///
+    /// It is not in XSL 1.1, where a profile has to be declared, but an
+    /// extension of Apache FOP.
+    pub const CMYK_PROFILE: &'static str = "#CMYK";
+
+    /// Builds an uncalibrated CMYK colour from components between 0 and 1.
+    ///
+    /// The result is a [`Color::RgbIcc`] of the profile
+    /// [`CMYK_PROFILE`](Self::CMYK_PROFILE), whose sRGB fallback is the plain
+    /// conversion `(1 - c)(1 - k)`.
+    ///
+    /// ```
+    /// use oxixml_fo::property::Color;
+    ///
+    /// assert_eq!(Color::cmyk(0.0, 1.0, 1.0, 0.0).to_string(), "#ff0000");
+    /// ```
+    #[must_use]
+    pub fn cmyk(cyan: f64, magenta: f64, yellow: f64, black: f64) -> Self {
+        let channel = |ink: f64| ((1.0 - ink) * (1.0 - black) * 255.0).round() as u8;
+        Self::RgbIcc {
+            red: channel(cyan),
+            green: channel(magenta),
+            blue: channel(yellow),
+            profile: Self::CMYK_PROFILE.to_owned(),
+            components: vec![cyan, magenta, yellow, black],
+        }
+    }
+
     /// Builds an sRGB colour from three channel values.
     #[must_use]
     pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
         Self::Rgb { red, green, blue }
     }
 
-    /// Resolves one of the sixteen colour keywords listed in XSL 1.1 §5.11.
+    /// Resolves a colour keyword: the sixteen of XSL 1.1 §5.11, `transparent`,
+    /// and, as an extension, the other colour names of SVG 1.1 §4.2.
     ///
     /// ```
     /// use oxixml_fo::property::Color;
     ///
     /// assert_eq!(Color::from_keyword("navy"), Some(Color::rgb(0x00, 0x00, 0x80)));
-    /// assert_eq!(Color::from_keyword("chartreuse"), None);
+    /// assert_eq!(Color::from_keyword("chartreuse"), Some(Color::rgb(0x7f, 0xff, 0x00)));
+    /// assert_eq!(Color::from_keyword("nonesuch"), None);
     /// ```
     #[must_use]
     pub fn from_keyword(name: &str) -> Option<Self> {
@@ -591,7 +688,8 @@ impl Color {
             "white" => (0xff, 0xff, 0xff),
             "yellow" => (0xff, 0xff, 0x00),
             "transparent" => return Some(Self::Transparent),
-            _ => return None,
+            // Not in XSL 1.1, but written by every major stylesheet family.
+            other => return crate::property::svg_colors::lookup(other),
         };
         Some(Self::Rgb { red, green, blue })
     }

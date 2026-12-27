@@ -6,13 +6,15 @@
 //! component of a compound one — which is evaluated as an expression and then
 //! converted into the datatype the property expects.
 
+use std::sync::OnceLock;
+
 use crate::error::{FoError, Result};
 use crate::property::datatype::{
-    Conditionality, Keep, KeepValue, Length, LengthBpIp, LengthConditional, LengthRange, Measure,
-    Precedence, Shape, Space,
+    Conditionality, Keep, KeepValue, Length, LengthBpIp, LengthConditional, LengthRange, Linear,
+    Measure, Precedence, Shape, Space,
 };
 use crate::property::expr::{Eval, EvalContext, evaluate, parse as parse_expr};
-use crate::property::id::PropertyId;
+use crate::property::id::{PROPERTY_COUNT, PropertyId};
 use crate::property::key::PropertyKey;
 use crate::property::spec::{Compound, PropertySpec, forms};
 use crate::property::value::Value;
@@ -42,6 +44,7 @@ fn list_kind(id: PropertyId) -> Option<ListKind> {
         }
         PropertyId::SourceDocument
         | PropertyId::SwitchTo
+        | PropertyId::TextDecoration
         | PropertyId::AllowedHeightScale
         | PropertyId::AllowedWidthScale => Some(ListKind::Whitespace),
         _ => None,
@@ -62,20 +65,21 @@ pub(crate) fn border_width_keyword(keyword: &str) -> Option<Length> {
     }))
 }
 
-/// The `<absolute-size>` scale of CSS2, anchored at `medium = 12pt` with the
-/// recommended 1.2 scaling factor.
+/// The `<absolute-size>` scale of CSS2, with the recommended scaling factor of
+/// 1.2 between neighbours, starting from the length `medium` stands for.
 #[must_use]
-pub(crate) fn absolute_font_size(keyword: &str) -> Option<Length> {
-    Some(Length::from_points(match keyword {
-        "xx-small" => 12.0 / 1.2 / 1.2 / 1.2,
-        "x-small" => 12.0 / 1.2 / 1.2,
-        "small" => 12.0 / 1.2,
-        "medium" => 12.0,
-        "large" => 12.0 * 1.2,
-        "x-large" => 12.0 * 1.2 * 1.2,
-        "xx-large" => 12.0 * 1.2 * 1.2 * 1.2,
+pub(crate) fn absolute_font_size(keyword: &str, medium: Length) -> Option<Length> {
+    let steps = match keyword {
+        "xx-small" => -3,
+        "x-small" => -2,
+        "small" => -1,
+        "medium" => 0,
+        "large" => 1,
+        "x-large" => 2,
+        "xx-large" => 3,
         _ => return None,
-    }))
+    };
+    Some(medium * 1.2_f64.powi(steps))
 }
 
 /// Splits `input` at top-level separators, ignoring anything inside parentheses
@@ -122,11 +126,34 @@ pub(crate) fn split_top_level(input: &str, kind_comma: bool) -> Vec<String> {
     if !current.trim().is_empty() {
         parts.push(current);
     }
-    parts
+    let parts = parts
         .into_iter()
         .map(|part| part.trim().to_owned())
-        .filter(|part| !part.is_empty())
-        .collect()
+        .filter(|part| !part.is_empty());
+    if kind_comma {
+        parts.collect()
+    } else {
+        join_operands(parts)
+    }
+}
+
+/// Puts `3mm + 1mm` back together: whitespace around a binary operator does not
+/// separate two values of a shorthand.
+fn join_operands(parts: impl Iterator<Item = String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut open = false;
+    for part in parts {
+        let operator = matches!(part.as_str(), "+" | "-" | "*" | "div" | "mod");
+        match out.last_mut() {
+            Some(previous) if operator || open => {
+                previous.push(' ');
+                previous.push_str(&part);
+            }
+            _ => out.push(part),
+        }
+        open = operator;
+    }
+    out
 }
 
 /// Extracts the IRI from a `url( … )` specification.
@@ -162,6 +189,7 @@ fn parse_measure(raw: &str, context: &dyn EvalContext) -> Result<Measure> {
             power: 0,
         } => Ok(Measure::ZERO),
         Eval::Percent(percent) => Ok(Measure::Percent(percent)),
+        Eval::Partial { linear, share: 0.0 } => Ok(Measure::Linear(linear)),
         Eval::Token(token) if token == "auto" => Ok(Measure::Auto),
         Eval::Value(Value::Length(length)) => Ok(Measure::Length(length)),
         Eval::Value(Value::Percent(percent)) => Ok(Measure::Percent(percent)),
@@ -227,6 +255,7 @@ fn parse_component(
             Ok(match parse_measure(trimmed, context)? {
                 Measure::Length(length) => Value::Length(length),
                 Measure::Percent(percent) => Value::Percent(percent),
+                Measure::Linear(linear) => Value::Linear(linear),
                 Measure::Auto => Value::keyword("auto"),
             })
         }
@@ -389,6 +418,8 @@ fn convert(spec: &PropertySpec, raw: &str, value: Eval) -> Result<Value> {
                 Ok(Value::Angle(value.rem_euclid(360.0)))
             } else if accepts(forms::STRING) {
                 Ok(Value::Text(raw.trim().into()))
+            } else if spec.forms == forms::NAME {
+                Ok(Value::Name(raw.trim().into()))
             } else {
                 Err(FoError::invalid_value(
                     spec.name,
@@ -424,6 +455,24 @@ fn convert(spec: &PropertySpec, raw: &str, value: Eval) -> Result<Value> {
                 ))
             }
         }
+        Eval::Partial { linear, share } => {
+            if !accepts(forms::PERCENT) {
+                Err(FoError::invalid_value(
+                    spec.name,
+                    raw,
+                    "a percentage is not allowed here",
+                ))
+            } else if share == 0.0 {
+                Ok(Value::Linear(linear))
+            } else if linear == Linear::fixed(Length::ZERO) {
+                Ok(Value::ProportionalColumnWidth(share))
+            } else {
+                Ok(Value::ColumnWidth {
+                    fixed: linear,
+                    share,
+                })
+            }
+        }
         Eval::Color(color) => {
             if accepts(forms::COLOR) {
                 Ok(Value::Color(color))
@@ -447,6 +496,17 @@ fn parse_atom(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Resu
         && let Some(uri) = parse_uri_specification(trimmed)
     {
         return Ok(Value::Uri(uri.into()));
+    }
+    // A bare URI is not a <uri-specification>, but Apache FOP reads one and
+    // older stylesheets write one.
+    if accepts(forms::URI)
+        && !accepts(forms::STRING)
+        && !trimmed.is_empty()
+        && !trimmed.starts_with(['"', '\''])
+        && !starts_with_function(trimmed)
+        && !spec.accepts_keyword(trimmed)
+    {
+        return Ok(Value::Uri(trimmed.into()));
     }
     if accepts(forms::SHAPE) && trimmed.starts_with("rect") {
         return parse_shape(spec, trimmed, context);
@@ -476,7 +536,11 @@ fn parse_atom(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Resu
     match parse_expr(spec.name, trimmed).and_then(|expr| evaluate(&expr, context)) {
         Ok(value) => convert(spec, trimmed, value),
         Err(error) => {
-            if accepts(forms::STRING) {
+            if spec.forms == forms::NAME && !trimmed.is_empty() && !trimmed.contains('(') {
+                // Names such as `Body Page` are not NCNames, yet they work as
+                // identifiers in every formatter.
+                Ok(Value::Name(trimmed.into()))
+            } else if accepts(forms::STRING) {
                 // §5.11 note: an implementation may recover from an
                 // unevaluatable <string> by using the unevaluated text.
                 Ok(Value::Text(trimmed.into()))
@@ -485,6 +549,53 @@ fn parse_atom(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Resu
             }
         }
     }
+}
+
+/// Whether `input` calls one of the functions that can yield a URI, which a
+/// file name with parentheses does not.
+fn starts_with_function(input: &str) -> bool {
+    input.split_once('(').is_some_and(|(name, _)| {
+        name.trim_end() == "url" || is_property_value_function(name.trim_end())
+    })
+}
+
+/// The functions of §5.10.4 that return a value of any property.
+pub(crate) fn is_property_value_function(name: &str) -> bool {
+    matches!(
+        name,
+        "from-parent"
+            | "from-nearest-specified-value"
+            | "from-page-master-region"
+            | "from-table-column"
+            | "inherited-property-value"
+            | "merge-property-values"
+    )
+}
+
+/// The value of a compound property given by a property value function, which
+/// stands for all of the components (§5.10.4).
+fn compound_from_function(
+    compound: Compound,
+    input: &str,
+    context: &dyn EvalContext,
+) -> Option<Value> {
+    let (name, _) = input.split_once('(')?;
+    if !is_property_value_function(name.trim_end()) {
+        return None;
+    }
+    let expr = parse_expr(context.property_name(), input).ok()?;
+    let Eval::Value(value) = evaluate(&expr, context).ok()? else {
+        return None;
+    };
+    let matches = matches!(
+        (compound, &value),
+        (Compound::Space, Value::Space(_))
+            | (Compound::Keep, Value::Keep(_))
+            | (Compound::LengthRange, Value::LengthRange(_))
+            | (Compound::LengthConditional, Value::LengthConditional(_))
+            | (Compound::LengthBpIp, Value::LengthBpIp(_))
+    );
+    matches.then_some(value)
 }
 
 fn parse_angle(input: &str) -> Option<f64> {
@@ -516,8 +627,13 @@ fn parse_whole(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Res
         }
     }
 
+    if let Some(value) = compound_from_function(spec.compound, trimmed, context) {
+        return Ok(value);
+    }
+
     match spec.compound {
-        Compound::None => parse_atom(spec, trimmed, context),
+        // `raw`, because `character=" "` is a value.
+        Compound::None => parse_atom(spec, raw, context),
         Compound::Keep => {
             let keep = KeepValue::parse(trimmed).map_or_else(
                 || parse_integer(trimmed, context).map(|value| KeepValue::Strength(value as i32)),
@@ -598,7 +714,14 @@ pub(crate) fn initial_value(id: PropertyId, context: &dyn EvalContext) -> Value 
             _ => Value::Absent,
         };
     }
-    parse_whole(spec, spec.initial, context).unwrap_or(Value::Absent)
+    let parse = || parse_whole(spec, spec.initial, context).unwrap_or(Value::Absent);
+    if spec.initial.contains('%') {
+        // The reference value may be known in this context.
+        return parse();
+    }
+    static CONSTANTS: [OnceLock<Value>; PROPERTY_COUNT] =
+        [const { OnceLock::new() }; PROPERTY_COUNT];
+    CONSTANTS[id as usize].get_or_init(parse).clone()
 }
 
 #[cfg(test)]
@@ -648,9 +771,9 @@ mod tests {
             Some(Length::from_points(1.0))
         );
         assert_eq!(
-            absolute_font_size("medium"),
+            absolute_font_size("medium", Length::from_points(12.0)),
             Some(Length::from_points(12.0))
         );
-        assert!(absolute_font_size("large").is_some());
+        assert!(absolute_font_size("large", Length::from_points(12.0)).is_some());
     }
 }

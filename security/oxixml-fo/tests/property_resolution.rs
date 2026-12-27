@@ -8,7 +8,8 @@
 use oxixml_fo::area::Dimensions;
 use oxixml_fo::fo::FoElement;
 use oxixml_fo::property::{
-    Conditionality, Length, Measure, PropertyId, RefineOptions, Value, WritingMode,
+    Conditionality, Length, Linear, Measure, PercentBase, PropertyId, RefineOptions, Value,
+    WritingMode,
 };
 use oxixml_fo::{FoDocument, FoTree, NodeId, ParseOptions};
 
@@ -544,10 +545,17 @@ fn body_start_uses_the_provisional_distance_of_the_list_block() {
     let body = nth(&tree, FoElement::ListItemBody, 0);
     assert!(close(points(&tree, body, PropertyId::StartIndent), 24.0));
 
-    // Without a reference inline-progression-dimension, `label-end()` cannot be
-    // computed and refinement leaves the value open for the formatter.
+    // Without a reference inline-progression-dimension, `label-end()` stays a
+    // sum relative to the reference area: 100% - (24pt + 0pt - 6pt).
     let label = nth(&tree, FoElement::ListItemLabel, 0);
-    assert_eq!(value(&tree, label, PropertyId::EndIndent), Value::Absent);
+    assert_eq!(
+        value(&tree, label, PropertyId::EndIndent),
+        Value::Linear(Linear {
+            length: Length::from_points(-18.0),
+            percent: 100.0,
+            base: PercentBase::InlineProgressionDimension,
+        })
+    );
 }
 
 #[test]

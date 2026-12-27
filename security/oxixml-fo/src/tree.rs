@@ -8,6 +8,7 @@
 
 use core::fmt;
 
+use crate::error::FoError;
 use crate::fo::FoElement;
 use crate::property::{PropertyId, PropertyKey, Value};
 
@@ -75,6 +76,14 @@ impl ResolvedProperties {
         pairs.sort_by_key(|(id, _)| *id);
         pairs.dedup_by_key(|(id, _)| *id);
         Self { entries: pairs }
+    }
+
+    /// An empty set with room for `capacity` properties.
+    #[must_use]
+    pub fn with_capacity(capacity: usize) -> Self {
+        Self {
+            entries: Vec::with_capacity(capacity),
+        }
     }
 
     /// The refined value of `property`, if it applies to this object.
@@ -228,9 +237,17 @@ pub struct FoTree {
     pub(crate) nodes: Vec<FoNode>,
     pub(crate) root: NodeId,
     pub(crate) element_order: Vec<NodeId>,
+    pub(crate) warnings: Vec<FoError>,
 }
 
 impl FoTree {
+    /// What refinement had to approximate, in document order: every
+    /// [`FoError::MixedPercentages`] of the document.
+    #[must_use]
+    pub fn warnings(&self) -> &[FoError] {
+        &self.warnings
+    }
+
     /// The `fo:root` node.
     #[must_use]
     pub fn root(&self) -> NodeId {
@@ -406,6 +423,7 @@ mod tests {
             nodes,
             root: NodeId::from_index(0),
             element_order: Vec::new(),
+            warnings: Vec::new(),
         };
 
         let outline = tree.outline();

@@ -118,6 +118,8 @@ pub enum PercentBase {
     IntrinsicWidth,
     /// The intrinsic height of a graphic.
     IntrinsicHeight,
+    /// The matching dimension of the page viewport area.
+    PageViewport,
     /// The inherited value of the same property.
     InheritedValue,
 }

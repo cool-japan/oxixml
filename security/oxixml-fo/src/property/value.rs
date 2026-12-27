@@ -3,7 +3,7 @@
 use core::fmt;
 
 use crate::property::datatype::{
-    Color, Keep, Length, LengthBpIp, LengthConditional, LengthRange, Measure, Shape, Space,
+    Color, Keep, Length, LengthBpIp, LengthConditional, LengthRange, Linear, Measure, Shape, Space,
 };
 
 /// The computed value of a formatting property.
@@ -29,6 +29,8 @@ pub enum Value {
     Length(Length),
     /// An unresolved percentage; `100.0` means 100%.
     Percent(f64),
+    /// An unresolved sum of a length and a percentage.
+    Linear(Linear),
     /// A `<number>`.
     Number(f64),
     /// An `<integer>`.
@@ -61,6 +63,14 @@ pub enum Value {
     /// The result of `proportional-column-width(n)`; the column takes a share
     /// `n` of the space left over after the fixed column widths.
     ProportionalColumnWidth(f64),
+    /// A column width mixing a fixed or percentage part with a share of the
+    /// left-over space, such as `1in + proportional-column-width(1)`.
+    ColumnWidth {
+        /// The fixed and percentage part.
+        fixed: Linear,
+        /// The share of the left-over space.
+        share: f64,
+    },
     /// A whitespace- or comma-separated list, as used by `font-family`,
     /// `text-decoration` and friends.
     List(Vec<Value>),
@@ -103,6 +113,7 @@ impl Value {
         match self {
             Self::Length(length) => Some(Measure::Length(*length)),
             Self::Percent(pct) => Some(Measure::Percent(*pct)),
+            Self::Linear(linear) => Some(Measure::Linear(*linear)),
             Self::Keyword(keyword) if &**keyword == "auto" => Some(Measure::Auto),
             _ => None,
         }
@@ -218,6 +229,7 @@ impl fmt::Display for Value {
             Self::Uri(text) => write!(f, "url(\"{text}\")"),
             Self::Length(length) => write!(f, "{length}"),
             Self::Percent(pct) => write!(f, "{pct}%"),
+            Self::Linear(linear) => write!(f, "{linear}"),
             Self::Number(number) => write!(f, "{number}"),
             Self::Integer(integer) => write!(f, "{integer}"),
             Self::Color(color) => write!(f, "{color}"),
@@ -261,6 +273,9 @@ impl fmt::Display for Value {
             ),
             Self::ProportionalColumnWidth(share) => {
                 write!(f, "proportional-column-width({share})")
+            }
+            Self::ColumnWidth { fixed, share } => {
+                write!(f, "{} + {}% + {share} shares", fixed.length, fixed.percent)
             }
             Self::List(items) => {
                 for (index, item) in items.iter().enumerate() {

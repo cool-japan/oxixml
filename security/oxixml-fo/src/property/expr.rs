@@ -9,8 +9,9 @@
 //! `from-nearest-specified-value()`, …).
 
 use crate::error::{FoError, Result};
-use crate::property::datatype::{Color, Length, Unit};
+use crate::property::datatype::{Color, Length, Linear, Unit};
 use crate::property::lexer::{Operator, Token, tokenize};
+use crate::property::spec::PercentBase;
 use crate::property::value::Value;
 
 /// A parsed property value expression.
@@ -48,6 +49,14 @@ pub(crate) enum Eval {
     },
     /// A percentage that no conversion was available for.
     Percent(f64),
+    /// A sum with a part that only layout can resolve: a percentage, or a share
+    /// of the space left over between table columns.
+    Partial {
+        /// The length and percentage part.
+        linear: Linear,
+        /// The `proportional-column-width()` part.
+        share: f64,
+    },
     /// An enumeration token.
     Token(String),
     /// A string literal.
@@ -95,6 +104,11 @@ pub(crate) trait EvalContext {
 
     /// The reference value a percentage refers to, when refinement knows it.
     fn percent_reference(&self) -> Option<Length>;
+
+    /// What a percentage written for this property refers to.
+    fn percent_base(&self) -> PercentBase {
+        PercentBase::None
+    }
 
     /// `from-parent()`.
     fn from_parent(&self, property: Option<&str>) -> Result<Value>;
@@ -331,6 +345,11 @@ pub(crate) fn evaluate(expr: &Expr, context: &dyn EvalContext) -> Result<Eval> {
                 power,
             }),
             Eval::Percent(value) => Ok(Eval::Percent(-value)),
+            Eval::Partial { linear, share } => Ok(partial(
+                Linear::fixed(Length::ZERO).add_scaled(linear, -1.0),
+                -share,
+                context,
+            )?),
             other => Err(FoError::expression(
                 context.property_name(),
                 format!("cannot negate {other:?}"),
@@ -370,7 +389,102 @@ fn numeric(value: &Eval, context: &dyn EvalContext) -> Result<(f64, i32)> {
     }
 }
 
+/// Splits a value of unit power one into the parts of [`Eval::Partial`].
+fn as_partial(value: &Eval, context: &dyn EvalContext) -> Option<(Linear, f64)> {
+    let fixed = |points: f64| Some((Linear::fixed(Length::from_points(points)), 0.0));
+    match value {
+        Eval::Numeric { value, power: 1 } => fixed(*value),
+        Eval::Value(Value::Length(length)) => fixed(length.points()),
+        Eval::Percent(percent) | Eval::Value(Value::Percent(percent)) => {
+            match context.percent_reference() {
+                Some(reference) => fixed(reference.points() * percent / 100.0),
+                None => Some((
+                    Linear {
+                        length: Length::ZERO,
+                        percent: *percent as f32,
+                        base: context.percent_base(),
+                    },
+                    0.0,
+                )),
+            }
+        }
+        Eval::Value(Value::Linear(linear)) => Some((*linear, 0.0)),
+        Eval::Value(Value::ProportionalColumnWidth(share)) => {
+            Some((Linear::fixed(Length::ZERO), *share))
+        }
+        Eval::Value(Value::ColumnWidth { fixed, share }) => Some((*fixed, *share)),
+        Eval::Partial { linear, share } => Some((*linear, *share)),
+        _ => None,
+    }
+}
+
+fn partial(linear: Option<Linear>, share: f64, context: &dyn EvalContext) -> Result<Eval> {
+    let linear = linear.ok_or_else(|| {
+        FoError::expression(
+            context.property_name(),
+            "percentages of different reference values cannot be added",
+        )
+    })?;
+    Ok(if linear.percent == 0.0 && share == 0.0 {
+        Eval::length(linear.length.points())
+    } else if share == 0.0 && linear.length == Length::ZERO && linear.base == context.percent_base()
+    {
+        // `50% * 2` is a plain percentage of what the property prescribes.
+        Eval::Percent(f64::from(linear.percent))
+    } else {
+        Eval::Partial { linear, share }
+    })
+}
+
+/// Arithmetic with an operand only layout can resolve. Sums and scaling stay
+/// linear and can be carried along; `None` means the operands are ordinary.
+fn apply_partial(
+    op: Operator,
+    left: &Eval,
+    right: &Eval,
+    context: &dyn EvalContext,
+) -> Option<Result<Eval>> {
+    let open = |value: &Eval| {
+        as_partial(value, context)
+            .is_some_and(|(linear, share)| linear.percent != 0.0 || share != 0.0)
+    };
+    if !open(left) && !open(right) {
+        return None;
+    }
+    let scalar = |value: &Eval| match numeric(value, context) {
+        Ok((value, 0)) => Some(value),
+        _ => None,
+    };
+    let scaled = |value: &Eval, factor: f64| {
+        let (linear, share) = as_partial(value, context)?;
+        let linear = Linear::fixed(Length::ZERO).add_scaled(linear, factor);
+        Some(partial(linear, share * factor, context))
+    };
+    match op {
+        Operator::Add | Operator::Subtract => {
+            let sign = if op == Operator::Add { 1.0 } else { -1.0 };
+            let (left, left_share) = as_partial(left, context)?;
+            let (right, right_share) = as_partial(right, context)?;
+            Some(partial(
+                left.add_scaled(right, sign),
+                left_share + sign * right_share,
+                context,
+            ))
+        }
+        Operator::Multiply => match (scalar(left), scalar(right)) {
+            (Some(factor), _) => scaled(right, factor),
+            (_, Some(factor)) => scaled(left, factor),
+            _ => None,
+        },
+        Operator::Divide => scaled(left, 1.0 / scalar(right)?),
+        Operator::Modulo => None,
+    }
+}
+
 fn apply(op: Operator, left: Eval, right: Eval, context: &dyn EvalContext) -> Result<Eval> {
+    if let Some(result) = apply_partial(op, &left, &right, context) {
+        return result;
+    }
     let (left_value, left_power) = numeric(&left, context)?;
     let (right_value, right_power) = numeric(&right, context)?;
     match op {
@@ -423,6 +537,39 @@ fn argument_name(arguments: &[Expr]) -> Option<&str> {
     }
 }
 
+/// The colour profile of `rgb-icc()`: a name, or Apache FOP's `#CMYK`.
+fn profile_name(arguments: &[Expr]) -> Option<&str> {
+    match arguments.first() {
+        Some(Expr::Color(name)) if name == Color::CMYK_PROFILE => Some(name),
+        _ => argument_name(arguments),
+    }
+}
+
+/// Evaluates the four components of a CMYK colour: numbers from 0 to 1 or
+/// percentages.
+fn cmyk_components(
+    function: &str,
+    arguments: &[Expr],
+    context: &dyn EvalContext,
+) -> Result<[f64; 4]> {
+    arity(function, arguments, 4, context)?;
+    let mut components = [0.0; 4];
+    for (slot, argument) in components.iter_mut().zip(arguments) {
+        let value = match evaluate(argument, context)? {
+            Eval::Percent(percent) => percent / 100.0,
+            other => zero_power(&other, context, function)?,
+        };
+        if !(0.0..=1.0).contains(&value) {
+            return Err(FoError::expression(
+                context.property_name(),
+                format!("the CMYK component {value} is not between 0 and 1"),
+            ));
+        }
+        *slot = value;
+    }
+    Ok(components)
+}
+
 fn zero_power(value: &Eval, context: &dyn EvalContext, function: &str) -> Result<f64> {
     let (value, power) = numeric(value, context)?;
     if power != 0 {
@@ -469,6 +616,14 @@ fn channel(value: f64) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
+/// A colour component: a number up to 255 or, as in CSS, a percentage of it.
+fn color_channel(value: &Eval, context: &dyn EvalContext, function: &str) -> Result<u8> {
+    match value {
+        Eval::Percent(percent) => Ok(channel(percent * 255.0 / 100.0)),
+        other => zero_power(other, context, function).map(channel),
+    }
+}
+
 fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eval> {
     match name {
         // 5.10.1 Number functions.
@@ -508,7 +663,7 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
             let mut channels = [0u8; 3];
             for (slot, argument) in channels.iter_mut().zip(arguments) {
                 let value = evaluate(argument, context)?;
-                *slot = channel(zero_power(&value, context, "rgb")?);
+                *slot = color_channel(&value, context, "rgb")?;
             }
             Ok(Eval::Color(Color::rgb(
                 channels[0],
@@ -526,18 +681,22 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
             let mut fallback = [0u8; 3];
             for (slot, argument) in fallback.iter_mut().zip(&arguments[..3]) {
                 let value = evaluate(argument, context)?;
-                *slot = channel(zero_power(&value, context, "rgb-icc")?);
+                *slot = color_channel(&value, context, "rgb-icc")?;
             }
-            let profile = argument_name(&arguments[3..]).ok_or_else(|| {
+            let profile = profile_name(&arguments[3..]).ok_or_else(|| {
                 FoError::expression(
                     context.property_name(),
                     "the fourth argument of `rgb-icc()` must be a colour profile name",
                 )
             })?;
             let mut components = Vec::new();
-            for argument in &arguments[4..] {
-                let value = evaluate(argument, context)?;
-                components.push(zero_power(&value, context, "rgb-icc")?);
+            if profile == Color::CMYK_PROFILE {
+                components.extend(cmyk_components("#CMYK", &arguments[4..], context)?);
+            } else {
+                for argument in &arguments[4..] {
+                    let value = evaluate(argument, context)?;
+                    components.push(zero_power(&value, context, "rgb-icc")?);
+                }
             }
             Ok(Eval::Color(Color::RgbIcc {
                 red: fallback[0],
@@ -547,6 +706,10 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
                 components,
             }))
         }
+        // Not in XSL 1.1; an extension of Apache FOP.
+        "cmyk" => cmyk_components("cmyk", arguments, context)
+            .map(|[cyan, magenta, yellow, black]| Color::cmyk(cyan, magenta, yellow, black))
+            .map(Eval::Color),
         "system-color" => {
             arity(name, arguments, 1, context)?;
             let color = argument_name(arguments).ok_or_else(|| {
@@ -756,6 +919,10 @@ mod tests {
     fn colour_functions() {
         assert_eq!(eval("rgb(255, 0, 0)"), Eval::Color(Color::rgb(255, 0, 0)));
         assert_eq!(eval("#00ff00"), Eval::Color(Color::rgb(0, 255, 0)));
+        assert_eq!(
+            eval("rgb(100%, 0%, 40% + 10%)"),
+            Eval::Color(Color::rgb(255, 0, 128))
+        );
     }
 
     #[test]
@@ -786,6 +953,52 @@ mod tests {
             eval("inherited-property-value()"),
             Eval::Value(Value::Length(Length::from_points(5.0)))
         );
+    }
+
+    #[test]
+    fn linear_arithmetic_keeps_what_only_layout_can_resolve() {
+        assert_eq!(eval("50% * 2"), Eval::Percent(100.0));
+        assert_eq!(eval("50% - 50% + 3pt"), Eval::length(3.0));
+        assert_eq!(
+            eval("-(50% - 4pt) div 2"),
+            Eval::Partial {
+                linear: Linear {
+                    length: Length::from_points(2.0),
+                    percent: -25.0,
+                    base: PercentBase::None,
+                },
+                share: 0.0,
+            }
+        );
+        assert_eq!(
+            eval("2 * (1in + proportional-column-width(3)) - 10%"),
+            Eval::Partial {
+                linear: Linear {
+                    length: Length::from_points(144.0),
+                    percent: -10.0,
+                    base: PercentBase::None,
+                },
+                share: 6.0,
+            }
+        );
+    }
+
+    #[test]
+    fn percentages_of_different_reference_values_do_not_add_up() {
+        let of = |base| Linear {
+            length: Length::ZERO,
+            percent: 10.0,
+            base,
+        };
+        let width = of(PercentBase::ContainingBlockWidth);
+        let area = of(PercentBase::InlineProgressionDimension);
+        assert_eq!(width.add_scaled(area, 1.0), None);
+        let context = Bare {
+            font_size: 10.0,
+            reference: None,
+        };
+        let left = Eval::Value(Value::Linear(width));
+        assert!(apply(Operator::Add, left, Eval::Percent(1.0), &context).is_err());
     }
 
     #[test]

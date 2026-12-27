@@ -26,8 +26,14 @@
 //!
 //! Refinement also stops short where the specification says it must: a
 //! percentage whose reference value is the geometry of an area survives into
-//! the computed value as [`property::Value::Percent`] unless the caller
+//! the computed value as [`property::Value::Percent`], or as
+//! [`property::Value::Linear`] when a length is added to it, unless the caller
 //! supplies the reference through [`property::RefineOptions`].
+//!
+//! A caller with a tree of its own can refine one object at a time with
+//! [`property::refine_element`]. Nothing outside the document is ever read:
+//! entities declared in its internal DTD subset are replaced, and a reference
+//! to an external one is an error.
 //!
 //! # Example
 //!

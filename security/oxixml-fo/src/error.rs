@@ -3,6 +3,7 @@
 use core::fmt;
 
 use crate::fo::FoElement;
+use crate::property::PercentBase;
 
 /// Result alias for the fallible operations of this crate.
 pub type Result<T> = core::result::Result<T, FoError>;
@@ -131,6 +132,21 @@ pub enum FoError {
         /// The rejected component name.
         component: String,
     },
+    /// A computed value adds up percentages of different reference values, for
+    /// example a `margin-left` in percent of the containing block and an
+    /// inherited `start-indent` in percent of the reference area.
+    ///
+    /// The specification allows this, but only layout can carry it out. It is
+    /// therefore a warning: refinement goes on with a value in which all the
+    /// percentages refer to `assumed`. It does not occur when
+    /// [`RefineOptions`](crate::property::RefineOptions) supplies the reference
+    /// values.
+    MixedPercentages {
+        /// The property whose value is approximated.
+        property: String,
+        /// The reference value all the percentages are taken to refer to.
+        assumed: PercentBase,
+    },
 }
 
 impl fmt::Display for FoError {
@@ -191,6 +207,11 @@ impl fmt::Display for FoError {
                 property,
                 component,
             } => write!(f, "`{property}` has no `.{component}` component"),
+            Self::MixedPercentages { property, assumed } => write!(
+                f,
+                "`{property}` adds up percentages of different reference values; \
+                 all of them are taken to refer to {assumed:?}"
+            ),
         }
     }
 }

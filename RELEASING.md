@@ -73,7 +73,6 @@ cargo publish -p oxixml-xml
 cargo publish -p oxixml-catalog
 cargo publish -p oxixml-dom
 cargo publish -p oxixml-dtd
-cargo publish -p oxixml-fo
 cargo publish -p oxixml-infoset
 cargo publish -p oxixml-model
 cargo publish -p oxixml-quickxml-compat
@@ -83,6 +82,7 @@ cargo publish -p oxixml-sax
 cargo publish -p oxixml-c14n
 cargo publish -p oxixml-enc
 cargo publish -p oxixml-fn
+cargo publish -p oxixml-fo
 cargo publish -p oxixml-hdt
 cargo publish -p oxixml-html
 cargo publish -p oxixml-relaxng

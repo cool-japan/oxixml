@@ -1,8 +1,14 @@
 //! Building an [`FoTree`] from an XSL-FO source document.
 
+use oxixml_dtd::entity::builtin_entity;
+use oxixml_dtd::{
+    Budget, Dtd, DtdParser, EntityResolver, ResolveRequest, ResolvedEntity, ResolverError,
+};
+use oxixml_xml::XmlVersion;
+use oxixml_xml::escape::escape;
 use oxixml_xml::events::attributes::Attribute;
-use oxixml_xml::events::{BytesStart, Event};
-use oxixml_xml::name::ResolveResult;
+use oxixml_xml::events::{BytesRef, BytesStart, Event};
+use oxixml_xml::name::{PrefixDeclaration, ResolveResult};
 use oxixml_xml::reader::NsReader;
 
 use crate::error::{FoError, Result, SourcePosition};
@@ -115,6 +121,28 @@ struct Builder<'a> {
     stack: Vec<Frame>,
     root: Option<NodeId>,
     element_order: Vec<NodeId>,
+    /// Character data not yet in the tree, and where it begins. Comments,
+    /// CDATA sections and references divide the source text but not the
+    /// character data of the element, so nothing is added before the next tag.
+    pending_text: String,
+    pending_position: usize,
+    /// The declarations of the internal DTD subset.
+    dtd: Dtd,
+    /// What the expansion of its entities may still cost.
+    budget: Budget,
+}
+
+/// Leaves out the external parts of a DTD: this crate reads no other resource
+/// than the document it is given.
+struct SkipExternal;
+
+impl EntityResolver for SkipExternal {
+    fn resolve(
+        &mut self,
+        _: &ResolveRequest<'_>,
+    ) -> core::result::Result<ResolvedEntity, ResolverError> {
+        Ok(ResolvedEntity::new(""))
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -125,6 +153,10 @@ impl<'a> Builder<'a> {
             stack: Vec::new(),
             root: None,
             element_order: Vec::new(),
+            pending_text: String::new(),
+            pending_position: 0,
+            dtd: Dtd::new(),
+            budget: Budget::default(),
         }
     }
 
@@ -160,42 +192,209 @@ impl<'a> Builder<'a> {
             let (namespace, event) = reader
                 .read_resolved_event()
                 .map_err(|error| FoError::xml(&error, position))?;
-            let namespace = match namespace {
-                ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_vec()),
-                _ => None,
-            };
-            match event {
-                Event::Start(start) => {
-                    self.start_element(&reader, namespace.as_deref(), &start, position, false)?;
-                }
-                Event::Empty(start) => {
-                    self.start_element(&reader, namespace.as_deref(), &start, position, true)?;
-                }
-                Event::End(_) => self.end_element(position)?,
-                Event::Text(text) => {
-                    let decoded = text
-                        .xml_content(oxixml_xml::XmlVersion::Explicit1_0)
-                        .map_err(|error| FoError::Xml {
-                            message: error.to_string(),
-                            position: SourcePosition::new(position),
-                        })?;
-                    self.text(&decoded, position)?;
-                }
-                Event::CData(cdata) => {
-                    let decoded = cdata.decode().map_err(|error| FoError::Xml {
-                        message: error.to_string(),
-                        position: SourcePosition::new(position),
-                    })?;
-                    self.text(&decoded, position)?;
-                }
-                Event::Eof => break,
-                // Comments, processing instructions, the XML declaration, the
-                // doctype and general entity references carry no formatting
-                // semantics.
-                _ => {}
+            let namespace = bound(namespace);
+            if matches!(event, Event::Eof) {
+                return self.flush_text();
             }
+            self.event(&reader, namespace.as_deref(), &event, position, 0)?;
+        }
+    }
+
+    /// Adds one event to the tree. `entities` is the number of entities whose
+    /// replacement text the event is in.
+    fn event<R>(
+        &mut self,
+        reader: &NsReader<R>,
+        namespace: Option<&[u8]>,
+        event: &Event<'_>,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        match event {
+            Event::Start(start) => {
+                self.flush_text()?;
+                self.start_element(reader, namespace, start, position, false)?;
+            }
+            Event::Empty(start) => {
+                self.flush_text()?;
+                self.start_element(reader, namespace, start, position, true)?;
+            }
+            Event::End(_) => {
+                self.flush_text()?;
+                self.end_element(position)?;
+            }
+            Event::Text(text) => {
+                let decoded = text
+                    .xml_content(XmlVersion::Explicit1_0)
+                    .map_err(|error| xml(error.to_string()))?;
+                self.append_text(&decoded, position);
+            }
+            Event::CData(cdata) => {
+                let decoded = cdata
+                    .xml_content(XmlVersion::Explicit1_0)
+                    .map_err(|error| xml(error.to_string()))?;
+                self.append_text(&decoded, position);
+            }
+            Event::GeneralRef(reference) => {
+                self.reference(reader, reference, position, entities)?;
+            }
+            Event::DocType(doctype) => {
+                let declaration = doctype.decode().map_err(|error| xml(error.to_string()))?;
+                let mut parser = DtdParser::new().with_resolver(Box::new(SkipExternal));
+                self.dtd = parser
+                    .parse_doctype(&declaration)
+                    .map_err(|error| xml(error.to_string()))?;
+                self.budget = parser.budget();
+            }
+            // Comments, processing instructions and the XML declaration carry
+            // no formatting semantics.
+            _ => {}
         }
         Ok(())
+    }
+
+    /// Replaces a character or general entity reference in content.
+    fn reference<R>(
+        &mut self,
+        reader: &NsReader<R>,
+        reference: &BytesRef<'_>,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        if let Some(character) = reference
+            .resolve_char_ref()
+            .map_err(|error| FoError::xml(&error, position))?
+        {
+            self.append_text(character.encode_utf8(&mut [0; 4]), position);
+            return Ok(());
+        }
+        let name = reference.decode().map_err(|error| xml(error.to_string()))?;
+        if let Some(text) = builtin_entity(&name) {
+            self.append_text(text, position);
+            return Ok(());
+        }
+        let entity = self.dtd.general_entity(&name).ok_or_else(|| {
+            xml(format!(
+                "the entity `{name}` is not declared in the document"
+            ))
+        })?;
+        let text = entity
+            .internal_text()
+            .ok_or_else(|| xml(format!("the external entity `{name}` is not read")))?
+            .to_owned();
+        self.budget
+            .check_depth(entities + 1)
+            .and_then(|()| self.budget.charge_expansion(text.chars().count()))
+            .map_err(|error| xml(error.to_string()))?;
+        if text.contains(['<', '&']) {
+            self.markup_entity(reader, &text, position, entities + 1)
+        } else {
+            self.append_text(&text, position);
+            Ok(())
+        }
+    }
+
+    /// Reads replacement text that contains markup or further references.
+    ///
+    /// The reader of the document has already checked that it is well-formed
+    /// content. Prefixes in it have the bindings in force at the reference,
+    /// which the wrapper element declares.
+    fn markup_entity<R>(
+        &mut self,
+        outer: &NsReader<R>,
+        text: &str,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let mut source = String::from("<entity");
+        for (prefix, namespace) in outer.prefixes() {
+            match prefix {
+                PrefixDeclaration::Default => source.push_str(" xmlns"),
+                PrefixDeclaration::Named(b"xml" | b"xmlns") => continue,
+                PrefixDeclaration::Named(name) => {
+                    source.push_str(" xmlns:");
+                    source.push_str(&String::from_utf8_lossy(name));
+                }
+            }
+            source.push_str("=\"");
+            source.push_str(&escape(String::from_utf8_lossy(namespace.as_ref())));
+            source.push('"');
+        }
+        source.push('>');
+        source.push_str(text);
+        source.push_str("</entity>");
+
+        let mut reader = NsReader::from_str(&source);
+        // The number of open elements, the wrapper included.
+        let mut depth = 0usize;
+        loop {
+            let (namespace, event) = reader
+                .read_resolved_event()
+                .map_err(|error| FoError::xml(&error, position))?;
+            let namespace = bound(namespace);
+            match &event {
+                Event::Start(_) => {
+                    depth += 1;
+                    if depth == 1 {
+                        continue;
+                    }
+                }
+                Event::End(_) => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return Ok(());
+                    }
+                }
+                Event::Eof => return Ok(()),
+                _ => {}
+            }
+            self.event(&reader, namespace.as_deref(), &event, position, entities)?;
+        }
+    }
+
+    fn append_text(&mut self, text: &str, position: usize) {
+        if self.pending_text.is_empty() {
+            self.pending_position = position;
+        }
+        self.pending_text.push_str(text);
+    }
+
+    fn flush_text(&mut self) -> Result<()> {
+        if self.pending_text.is_empty() {
+            return Ok(());
+        }
+        let text = core::mem::take(&mut self.pending_text);
+        self.text(text, self.pending_position)
+    }
+
+    /// The normalized value of an attribute, with its references replaced.
+    fn attribute_value(&mut self, attribute: &Attribute<'_>, position: usize) -> Result<String> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        let has_entities = self.dtd.general_entities().next().is_some();
+        if has_entities && attribute.value.contains(&b'&') {
+            let raw = core::str::from_utf8(&attribute.value)
+                .map_err(|error| xml(error.to_string()))?
+                .replace("\r\n", "\n");
+            return self
+                .dtd
+                .normalize_attribute_value(&raw, false, &mut self.budget)
+                .map_err(|error| xml(error.to_string()));
+        }
+        attribute
+            .normalized_value(XmlVersion::Explicit1_0)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|error| xml(error.to_string()))
     }
 
     fn start_element<R>(
@@ -267,7 +466,7 @@ impl<'a> Builder<'a> {
                 });
             }
         }
-        let foreign = self.read_foreign(reader, &local_name, namespace, start)?;
+        let foreign = self.read_foreign(reader, &local_name, namespace, start, position)?;
         let id = self.push_node(NodeKind::Foreign(foreign));
         self.stack.push(Frame {
             id,
@@ -282,17 +481,18 @@ impl<'a> Builder<'a> {
     }
 
     fn read_foreign<R>(
-        &self,
+        &mut self,
         reader: &NsReader<R>,
         local_name: &str,
         namespace: Option<&[u8]>,
         start: &BytesStart<'_>,
+        position: usize,
     ) -> Result<ForeignElement> {
         let mut attributes = Vec::new();
         for attribute in start.attributes() {
             let attribute = attribute.map_err(|error| FoError::Xml {
                 message: error.to_string(),
-                position: SourcePosition::default(),
+                position: SourcePosition::new(position),
             })?;
             if is_namespace_declaration(&attribute) {
                 continue;
@@ -307,7 +507,7 @@ impl<'a> Builder<'a> {
             attributes.push((
                 namespace,
                 String::from_utf8_lossy(local.as_ref()).into_owned(),
-                decode_attribute(&attribute)?,
+                self.attribute_value(&attribute, position)?,
             ));
         }
         Ok(ForeignElement {
@@ -335,7 +535,7 @@ impl<'a> Builder<'a> {
             }
             let (resolved, local) = reader.resolve_attribute(attribute.key);
             let local_name = String::from_utf8_lossy(local.as_ref()).into_owned();
-            let value = decode_attribute(&attribute)?;
+            let value = self.attribute_value(&attribute, position)?;
             let key = match resolved {
                 ResolveResult::Unbound => PropertyKey::parse(&local_name),
                 ResolveResult::Bound(namespace)
@@ -402,14 +602,14 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn text(&mut self, text: &str, position: usize) -> Result<()> {
+    fn text(&mut self, text: String, position: usize) -> Result<()> {
         let Some(frame) = self.stack.last() else {
             // Whitespace around the document element.
             return Ok(());
         };
         let parent = frame.element;
         let allows_text = parent.is_none_or(|element| element.content_model().text);
-        let blank = text.trim().is_empty();
+        let blank = is_blank(&text);
         if !allows_text {
             if blank && self.options.ignore_structural_whitespace {
                 return Ok(());
@@ -424,7 +624,7 @@ impl<'a> Builder<'a> {
         if let Some(frame) = self.stack.last_mut() {
             frame.saw_text |= !blank;
         }
-        self.push_node(NodeKind::Text(text.to_owned()));
+        self.push_node(NodeKind::Text(text));
         Ok(())
     }
 
@@ -448,6 +648,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes,
             root,
             element_order: self.element_order,
+            warnings: Vec::new(),
         })
     }
 }
@@ -457,14 +658,18 @@ fn is_namespace_declaration(attribute: &Attribute<'_>) -> bool {
     key == b"xmlns" || key.starts_with(b"xmlns:")
 }
 
-fn decode_attribute(attribute: &Attribute<'_>) -> Result<String> {
-    attribute
-        .normalized_value(oxixml_xml::XmlVersion::Explicit1_0)
-        .map(std::borrow::Cow::into_owned)
-        .map_err(|error| FoError::Xml {
-            message: error.to_string(),
-            position: SourcePosition::default(),
-        })
+fn bound(namespace: ResolveResult<'_>) -> Option<Vec<u8>> {
+    match namespace {
+        ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_vec()),
+        _ => None,
+    }
+}
+
+/// Whether `text` is white space as XML defines it. A no-break or ideographic
+/// space is content.
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// Checks the children of a finished element against its content model.

@@ -17,6 +17,7 @@ all-features = true
 rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
+oxixml-dtd = { workspace = true }
 oxixml-xml = { workspace = true }
 
 [lints]

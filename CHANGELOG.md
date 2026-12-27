@@ -5,6 +5,55 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ## 0.1.4 - Unreleased
 
+### Breaking
+
+- `oxixml-fo`: `Measure` has the new variant `Linear`, a length plus a percentage, so an exhaustive
+  `match` on it no longer compiles.
+- `oxixml-fo`: character data between two tags is one text node; comments, processing instructions
+  and CDATA sections no longer divide it. Only XML white space (space, tab, CR, LF) counts as
+  blank, so a no-break space is content, and an error where character data is not allowed.
+- `oxixml-fo`: a reference to an external entity, or to one the document does not declare, is an
+  error; it used to vanish from the text.
+- `oxixml-fo`: computed values that now follow XSL 1.1:
+  - a `margin-*` written on the object takes precedence over the corresponding indent (§5.3.2);
+  - `fo:table` is not a reference area, so an inherited indent is added to its margin; `fo:table-caption`,
+    `fo:external-graphic` and `fo:instream-foreign-object` are (§6.7.3, §6.7.5, §6.6.5, §6.6.6);
+  - a maximum below the optimum is raised to it, and a minimum above is lowered (§5.11);
+  - a border width is zero only when the style is `none` in both the relative and the absolute
+    spelling;
+  - an absolute property written on the object determines all components of the relative one (§5.11);
+  - `bolder` and `lighter` become a number on the scale of CSS Fonts;
+  - `label-end()` and `body-start()` keep percentages for layout; `label-end()` was `Absent`
+    without a known reference width;
+  - a percentage in a `margin-*` keeps its reference value in the `space-*` derived from it;
+  - the implied `column-number` follows the `column-number` of the preceding cell or column, and
+    starts at 1 after `ends-row` and at `starts-row` (§7.28.8);
+  - `merge-property-values()` falls back to the value of the parent (§5.10.4);
+  - `RefineOptions::initial_font_size` is the length of `medium`, as documented; it had no effect
+    on the keyword.
+
+### Added
+
+- `oxixml-fo`: `refine_element` and `StyleScope` refine one object at a time, without a `FoTree`.
+- `oxixml-fo`: `Linear`, `Value::Linear` and `Value::ColumnWidth` hold sums such as `100% - 32pt`
+  and `1in + proportional-column-width(1)`.
+- `oxixml-fo`: `FoError::MixedPercentages` and `FoTree::warnings` report a computed value that adds
+  percentages of different reference values and is therefore approximated.
+- `oxixml-fo`: the colour names of SVG, percentages in `rgb()`, `cmyk()`, `Color::cmyk`, and the
+  profile name `#CMYK` in `rgb-icc()`.
+- `oxixml-fo`: unquoted URIs in `src` and `external-destination`.
+
+### Fixed
+
+- `oxixml-fo`: character references, the predefined entities and entities of the internal DTD
+  subset are replaced in text, and the latter in attribute values too. An entity may contain
+  markup. The expansion limits of `oxixml-dtd`, a new dependency, apply.
+- `oxixml-fo`: `from-table-column()` works on the `fo:table-cell` itself, for columns with
+  `number-columns-repeated`, and, like the other property value functions, on compound properties and
+  shorthands.
+- `oxixml-fo`: spaces inside an expression do not divide the value of a shorthand.
+- `oxixml-fo`: an error in the value of a shorthand names the shorthand.
+
 ## 0.1.3 - 2026-12-08
 
 ### Breaking

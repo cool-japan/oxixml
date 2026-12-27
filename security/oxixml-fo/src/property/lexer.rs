@@ -42,7 +42,8 @@ pub(crate) enum Token {
     Numeric(f64, Option<String>),
     /// A percentage, e.g. `110%`.
     Percent(f64),
-    /// A hexadecimal colour, e.g. `#f0f0f0`.
+    /// A `#` with the letters and digits after it: a hexadecimal colour such as
+    /// `#f0f0f0`, or the pseudo profile name `#CMYK`.
     Color(String),
     /// A quoted string literal.
     Literal(String),
@@ -111,7 +112,7 @@ pub(crate) fn tokenize(property: &str, input: &str) -> Result<Vec<Token>> {
             '#' => {
                 let start = index;
                 index += 1;
-                while index < chars.len() && chars[index].is_ascii_hexdigit() {
+                while index < chars.len() && chars[index].is_ascii_alphanumeric() {
                     index += 1;
                 }
                 if index == start + 1 {

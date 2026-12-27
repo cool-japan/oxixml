@@ -18,7 +18,9 @@ use crate::error::{FoError, Result};
 use crate::property::datatype::Color;
 use crate::property::id::PropertyId;
 use crate::property::key::PropertyKey;
-use crate::property::parse::{border_width_keyword, parse_uri_specification, split_top_level};
+use crate::property::parse::{
+    border_width_keyword, is_property_value_function, parse_uri_specification, split_top_level,
+};
 
 /// The precedence class of a shorthand: lower expands first, so later, more
 /// precise specifications overwrite earlier ones.
@@ -195,6 +197,7 @@ fn is_color(token: &str) -> bool {
         || token.starts_with('#')
         || token.starts_with("rgb(")
         || token.starts_with("rgb-icc(")
+        || token.starts_with("cmyk(")
         || token.starts_with("system-color(")
         || Color::from_keyword(token).is_some()
 }
@@ -291,6 +294,17 @@ fn background_position(raw: &str) -> Result<(String, String)> {
             "expected one or two values",
         )),
     }
+}
+
+/// The function name when `raw` is nothing but a property value function of the
+/// shorthand itself, such as `border="from-table-column()"`. §5.10.4 has it
+/// expanded into the same function of each individual property.
+fn own_value_function(id: PropertyId, raw: &str) -> Option<&str> {
+    let (function, argument) = raw.strip_suffix(')')?.split_once('(')?;
+    let function = function.trim_end();
+    let argument = argument.trim();
+    (is_property_value_function(function) && (argument.is_empty() || argument == id.name()))
+        .then_some(function)
 }
 
 fn expand_font(raw: &str) -> Result<Vec<(PropertyKey, String)>> {
@@ -403,6 +417,12 @@ pub(crate) fn expand(id: PropertyId, raw: &str) -> Result<Vec<(PropertyKey, Stri
         return Ok(expansion_targets(id)
             .iter()
             .map(|target| assign(*target, "inherit"))
+            .collect());
+    }
+    if let Some(function) = own_value_function(id, trimmed) {
+        return Ok(expansion_targets(id)
+            .iter()
+            .map(|target| assign(*target, &format!("{function}({})", target.name())))
             .collect());
     }
 
