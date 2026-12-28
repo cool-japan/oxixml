@@ -248,6 +248,7 @@ impl XpathFunction {
         // evaluator, but a host-supplied one may recurse without ever passing through it, so the
         // call itself takes a level of the shared budget.
         let _guard = crate::eval::CallGuard::enter()?;
+        let _call = crate::context::DynamicCall::enter();
         if arguments.len() != self.arity {
             return Err(XPathError::type_error(format!(
                 "{} expects {} argument(s) but was given {}",
@@ -267,6 +268,7 @@ impl XpathFunction {
                 // the call site is published around it for the same reasons dispatch publishes
                 // it around a static one — see [`crate::InvocationKind`].
                 let result = crate::context::with_call_site(
+                    context.static_context(),
                     context.focus(),
                     crate::context::InvocationKind::Dynamic,
                     || function.call(context.fn_context(), &converted),

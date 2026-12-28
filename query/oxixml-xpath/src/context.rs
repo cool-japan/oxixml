@@ -102,7 +102,7 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
 
     /// The *items* `fn:collection(uri)` returns; `None` selects the default collection.
     ///
-    /// [F&O 3.1 §14.7.3](https://www.w3.org/TR/xpath-functions-31/#func-collection) defines the
+    /// [F&O 3.1 §14.6.3](https://www.w3.org/TR/xpath-functions-31/#func-collection) defines the
     /// available collections as a mapping from URI to "a sequence of items", not to a sequence of
     /// *nodes*: a collection may perfectly well be `(1, 'hello', 1e0)`. This is the method
     /// `fn:collection` and `fn:uri-collection` consult, and the one to implement for a
@@ -168,6 +168,44 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
             other => other,
         }
     }
+}
+
+/// Where the values of variables come from that are not worth computing before an expression asks
+/// for them.
+///
+/// ```
+/// use oxixml_infoset::{AtomicValue, ExpandedName};
+/// use oxixml_xpath::{
+///     DynamicContext, StaticContext, VariableResolver, XPath, XPathResult, XPathVersion, XpathValue,
+/// };
+/// use std::sync::Arc;
+///
+/// #[derive(Debug)]
+/// struct Lengths;
+///
+/// impl VariableResolver for Lengths {
+///     fn variable(&self, name: &ExpandedName) -> XPathResult<Option<XpathValue>> {
+///         let length = i64::try_from(name.local_name().len()).unwrap_or(i64::MAX);
+///         Ok(Some(XpathValue::from(AtomicValue::integer(length))))
+///     }
+/// }
+///
+/// let statics = StaticContext::new().with_undeclared_variables();
+/// let compiled = XPath::compile("$three + $x", XPathVersion::XPath31, statics.clone())?;
+/// let context = DynamicContext::new(Arc::new(statics)).with_variable_resolver(Arc::new(Lengths));
+/// assert_eq!(compiled.evaluate_to_string_in(&context)?, "6");
+/// # Ok::<(), oxixml_xpath::XPathError>(())
+/// ```
+pub trait VariableResolver: fmt::Debug + Send + Sync {
+    /// The value of `name`, or `None` when there is no such variable.
+    ///
+    /// Two calls for the same name are to give the same value, as an expression may refer to a
+    /// variable any number of times.
+    ///
+    /// # Errors
+    ///
+    /// Whatever computing the value raises, which becomes the error of the variable reference.
+    fn variable(&self, name: &ExpandedName) -> XPathResult<Option<XpathValue>>;
 }
 
 /// Why [`DocumentResolver::unparsed_text_result`] could not produce the text.
@@ -640,7 +678,8 @@ impl StaticContext {
                 None => Err(XPathError::new(
                     XPathErrorCode::Xpst0081,
                     format!("the namespace prefix `{prefix}` is not bound"),
-                )),
+                )
+                .with_unbound_prefixes(vec![prefix.to_owned()])),
             },
         }
     }
@@ -741,6 +780,7 @@ pub enum InvocationKind {
 
 /// One registered-function call in progress.
 struct CallSite {
+    static_context: Arc<StaticContext>,
     focus: Option<Focus>,
     kind: InvocationKind,
 }
@@ -750,17 +790,78 @@ thread_local! {
     /// and [`calling_invocation`].
     static CALL_SITES: std::cell::RefCell<Vec<CallSite>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    /// How many calls of function items are running, one within the other. See
+    /// [`dynamic_call_depth`].
+    static DYNAMIC_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Runs `body` with `focus` and `kind` published as the current call site, restoring the previous
-/// one after.
+/// A call of a function item in progress, until it is dropped.
+pub(crate) struct DynamicCall(());
+
+impl DynamicCall {
+    pub(crate) fn enter() -> Self {
+        DYNAMIC_CALLS.set(DYNAMIC_CALLS.get() + 1);
+        Self(())
+    }
+}
+
+impl Drop for DynamicCall {
+    fn drop(&mut self) {
+        DYNAMIC_CALLS.set(DYNAMIC_CALLS.get().saturating_sub(1));
+    }
+}
+
+/// How many calls of function items are running on this thread, one within the other.
+///
+/// [`invoked_through_function_item`] tells how the registered function now running was itself
+/// reached. This also counts the calls further out, so that a host can tell that an expression is
+/// evaluated within the body of `function() { … }`: it compares the depth with the one it noted
+/// when it started the evaluation. XSLT 3.0 clears the current output URI "while evaluating …
+/// dynamic function calls"
+/// ([§25.3.1](https://www.w3.org/TR/xslt-30/#func-current-output-uri)), which is such a rule.
+///
+/// ```
+/// use oxixml_fn::{FN_NAMESPACE, FunctionRegistry};
+/// use oxixml_infoset::{AtomicValue, Sequence};
+/// use oxixml_xpath::{DynamicContext, StaticContext, XPath, XPathVersion, dynamic_call_depth};
+/// use std::sync::Arc;
+///
+/// let mut registry = FunctionRegistry::new();
+/// registry.add(FN_NAMESPACE, "depth", 0, |_context, _arguments| {
+///     let depth = i64::try_from(dynamic_call_depth()).unwrap_or(i64::MAX);
+///     Ok(Sequence::from(AtomicValue::integer(depth)))
+/// });
+/// let statics = StaticContext::new().with_functions(registry);
+/// let compiled = XPath::compile(
+///     "fn:depth(), function() { fn:depth() }(), function() { fn:depth#0() }()",
+///     XPathVersion::XPath31,
+///     statics.clone(),
+/// )?;
+/// let context = DynamicContext::new(Arc::new(statics));
+/// let depths: Vec<String> = compiled
+///     .evaluate_in(&context)?
+///     .iter()
+///     .map(ToString::to_string)
+///     .collect();
+/// assert_eq!(depths, ["0", "1", "2"]);
+/// # Ok::<(), Box<dyn std::error::Error>>(())
+/// ```
+#[must_use]
+pub fn dynamic_call_depth() -> usize {
+    DYNAMIC_CALLS.get()
+}
+
+/// Runs `body` with `static_context`, `focus` and `kind` published as the current call site,
+/// restoring the previous one after.
 pub(crate) fn with_call_site<R>(
+    static_context: &Arc<StaticContext>,
     focus: Option<&Focus>,
     kind: InvocationKind,
     body: impl FnOnce() -> R,
 ) -> R {
     CALL_SITES.with(|stack| {
         stack.borrow_mut().push(CallSite {
+            static_context: Arc::clone(static_context),
             focus: focus.cloned(),
             kind,
         });
@@ -791,6 +892,24 @@ pub(crate) fn with_call_site<R>(
 #[must_use]
 pub fn calling_focus() -> Option<Focus> {
     CALL_SITES.with(|stack| stack.borrow().last().and_then(|site| site.focus.clone()))
+}
+
+/// The static context of the expression that the registered function currently running is called
+/// from, if any.
+///
+/// Where it was reached through a named function reference or a partial application, that is the
+/// expression the function item was made in, however far away it is applied: XPath 3.1 §3.1.6
+/// makes such an item, for a context-dependent function, a closure over "the static and dynamic
+/// context" of the reference. A host function that expands a prefix needs the namespaces of that
+/// place.
+#[must_use]
+pub fn calling_static_context() -> Option<Arc<StaticContext>> {
+    CALL_SITES.with(|stack| {
+        stack
+            .borrow()
+            .last()
+            .map(|site| Arc::clone(&site.static_context))
+    })
 }
 
 /// How the registered function currently running was invoked, or `None` outside such a call.
@@ -900,6 +1019,7 @@ pub struct DynamicContext {
     focus: Option<Arc<Focus>>,
     bindings: Option<Arc<Binding>>,
     resolver: Option<Arc<dyn DocumentResolver>>,
+    variables: Option<Arc<dyn VariableResolver>>,
     version: XPathVersion,
 }
 
@@ -927,6 +1047,7 @@ impl DynamicContext {
             focus: None,
             bindings: None,
             resolver: None,
+            variables: None,
             version: XPathVersion::default(),
         }
     }
@@ -1057,6 +1178,13 @@ impl DynamicContext {
         self
     }
 
+    /// Installs what is asked for the value of a variable that has no binding here.
+    #[must_use]
+    pub fn with_variable_resolver(mut self, variables: Arc<dyn VariableResolver>) -> Self {
+        self.variables = Some(variables);
+        self
+    }
+
     /// The static context this evaluation compiles against.
     #[must_use]
     pub fn static_context(&self) -> &Arc<StaticContext> {
@@ -1068,7 +1196,7 @@ impl DynamicContext {
     /// A host language whose expressions do not all share one static context needs it. XQuery is
     /// the case in point: a namespace declaration attribute extends the statically known
     /// namespaces "for the whole of the constructor's content"
-    /// ([XQuery 3.1 §3.9.1](https://www.w3.org/TR/xquery-31/#id-computed-namespace-constructors)),
+    /// ([XQuery 3.1 §3.9.1.2](https://www.w3.org/TR/xquery-31/#id-namespaces)),
     /// so each enclosed expression is compiled against a context of its own, and every *runtime*
     /// use of the statically known namespaces — resolving the prefix of a lexical `xs:QName`,
     /// above all — has to see that context rather than the module's.
@@ -1177,7 +1305,28 @@ impl DynamicContext {
         }
     }
 
-    /// The value bound to `name`, if any.
+    /// The value a reference to `name` has: the one bound to it, or else the one the
+    /// [`VariableResolver`] gives it.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathErrorCode::Xpst0008`] when the variable has no value, and whatever the resolver
+    /// raises.
+    pub fn resolve_variable(&self, name: &ExpandedName) -> XPathResult<XpathValue> {
+        if let Some(value) = self.variable(name) {
+            return Ok(value.clone());
+        }
+        let resolved = match &self.variables {
+            Some(variables) => variables.variable(name)?,
+            None => None,
+        };
+        match resolved {
+            Some(value) => Ok(value),
+            None => self.require_variable(name).cloned(),
+        }
+    }
+
+    /// The value bound to `name`, if any. A [`VariableResolver`] is not asked.
     #[must_use]
     pub fn variable(&self, name: &ExpandedName) -> Option<&XpathValue> {
         let mut current = self.bindings.as_deref();
@@ -1190,7 +1339,8 @@ impl DynamicContext {
         None
     }
 
-    /// The value bound to `name`.
+    /// The value bound to `name`. A [`VariableResolver`] is not asked, see
+    /// [`resolve_variable`](Self::resolve_variable).
     ///
     /// # Errors
     ///
@@ -1351,12 +1501,12 @@ mod tests {
         // or an arity-zero function called with no focus would look like no call at all.
         assert_eq!(calling_invocation(), None);
         assert!(!invoked_through_function_item());
-        with_call_site(None, InvocationKind::Dynamic, || {
+        with_call_site(&Arc::default(), None, InvocationKind::Dynamic, || {
             assert!(calling_focus().is_none());
             assert_eq!(calling_invocation(), Some(InvocationKind::Dynamic));
             assert!(invoked_through_function_item());
             // The innermost call is the one reported, and the stack unwinds to the outer one.
-            with_call_site(None, InvocationKind::Static, || {
+            with_call_site(&Arc::default(), None, InvocationKind::Static, || {
                 assert_eq!(calling_invocation(), Some(InvocationKind::Static));
                 assert!(!invoked_through_function_item());
             });

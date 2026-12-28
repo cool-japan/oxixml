@@ -521,3 +521,35 @@ fn a_memory_resolver_reports_a_document_that_does_not_parse() {
         ResourceError::NotFound
     );
 }
+
+/// XSLT 3.0 §5.4.3 makes the static base URI of an expression the base URI of the element it is
+/// written on, and XML 1.0 §4.2.2 makes that of an element an external entity contributes the
+/// entity's, in the static expressions that decide on it as well. An `xml:base` in the entity is
+/// relative to the entity.
+#[test]
+fn the_static_base_uri_within_an_external_entity_is_that_of_the_entity() {
+    let scratch = Scratch::new();
+    std::fs::create_dir_all(scratch.allowed().join("sub")).expect("a scratch directory");
+    scratch.write(
+        "allowed/module.xsl",
+        r#"<!DOCTYPE xsl:stylesheet [<!ENTITY e SYSTEM "sub/part.ent">]>
+<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><o><xsl:value-of select="tokenize(static-base-uri(), '/')[last()]"/>;<xsl:call-template name="t"/></o></xsl:template>&e;</xsl:stylesheet>"#,
+    );
+    scratch.write(
+        "allowed/sub/part.ent",
+        r#"<xsl:template name="t" use-when="ends-with(static-base-uri(), '/sub/part.ent')" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:value-of select="tokenize(static-base-uri(), '/')[position() ge last() - 1]"/>;<b xml:base="deeper/"><xsl:value-of select="tokenize(static-base-uri(), '/')[position() ge last() - 2]"/></b></xsl:template>"#,
+    );
+    let resolver = FileResolver::new(scratch.allowed()).with_external_entities();
+    let including = r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output omit-xml-declaration="yes"/><xsl:include href="module.xsl"/></xsl:stylesheet>"#;
+    let compiled = Stylesheet::compile_str_with(
+        including,
+        StaticOptions::new().with_resolver(Arc::new(resolver)),
+    )
+    .expect("compiles");
+    let source = oxixml_infoset::Tree::parse_str("<r/>").expect("well-formed");
+    let result = compiled.transform(&source.root()).expect("runs");
+    assert_eq!(
+        result.as_str(),
+        r#"<o>module.xsl;sub part.ent;<b xml:base="deeper/">sub deeper </b></o>"#
+    );
+}

@@ -9,6 +9,7 @@
 use super::{Context, Transformer};
 use crate::compile::{NumberLevel, NumberSpec};
 use crate::error::XsltResult;
+use crate::names::XmlText as _;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
 
 mod count;
@@ -35,7 +36,7 @@ impl Transformer {
                     let number = item
                         .as_atomic()
                         .and_then(oxixml_infoset::AtomicValue::as_f64)
-                        .or_else(|| item.string_value().ok()?.trim().parse::<f64>().ok())
+                        .or_else(|| item.string_value().ok()?.xml_trim().parse::<f64>().ok())
                         .unwrap_or(f64::NAN);
                     // XSLT 3.0 §12.3: an item that cannot be converted to a non-negative
                     // integer is `XTDE0980`. XSLT 1.0 behaviour instead formats the value as
@@ -110,7 +111,7 @@ impl Transformer {
         let language = match &spec.language {
             Some(avt) => {
                 let language = self.evaluate_avt(avt, context)?;
-                if !crate::names::is_language(language.trim()) {
+                if !crate::names::is_language(language.xml_trim()) {
                     return Err(crate::error::XsltError::dynamic(
                         "XTDE0030",
                         format!("`{language}` is not a value for the `lang` attribute"),
@@ -132,7 +133,7 @@ impl Transformer {
         let grouping_size = match &spec.grouping_size {
             Some(avt) => self
                 .evaluate_avt(avt, context)?
-                .trim()
+                .xml_trim()
                 .parse::<usize>()
                 .ok(),
             None => None,
@@ -146,7 +147,7 @@ impl Transformer {
             Some(avt) => {
                 let starts: Vec<i64> = self
                     .evaluate_avt(avt, context)?
-                    .split_whitespace()
+                    .xml_words()
                     .map(|token| token.parse::<i64>().unwrap_or(1))
                     .collect();
                 let mut shifted = Vec::with_capacity(numbers.len());
@@ -1015,7 +1016,7 @@ impl NumberLanguage {
     /// The language `tag` names, read from its primary subtag so that `de-AT` spells German.
     fn parse(tag: Option<&str>) -> Self {
         let tag = tag.unwrap_or_default();
-        let primary = tag.trim().split(['-', '_']).next().unwrap_or_default();
+        let primary = tag.xml_trim().split(['-', '_']).next().unwrap_or_default();
         match primary.to_ascii_lowercase().as_str() {
             "de" => Self::German,
             "it" => Self::Italian,
@@ -1196,7 +1197,7 @@ fn german_ordinal_stem(number: u64) -> String {
 /// `%spellout-ordinal` names no ending, and `number-0828` — which appends the declension as
 /// literal text — shows the bare `e` is what it must produce.
 fn german_ordinal_ending(spec: &str) -> &str {
-    match spec.trim() {
+    match spec.xml_trim() {
         rest if rest.starts_with('-') => rest.trim_start_matches('-'),
         _ => "e",
     }

@@ -7,6 +7,7 @@
 //! the `disable-output-escaping` flag XSLT 1.0 puts on individual text nodes.
 
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use crate::output::{OutputMethod, OutputProperties, Standalone};
 use crate::tree::ResultTree;
 use oxixml_infoset::{ExpandedName, NodeKind, Sequence};
@@ -116,7 +117,7 @@ pub(crate) fn builds_a_tree(properties: &OutputProperties) -> bool {
 /// under `properties`.
 ///
 /// The `json` and `adaptive` methods of
-/// [Serialization 3.1 §10 and §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+/// [Serialization 3.1 §9 and §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
 /// write items rather than nodes, and [`oxixml_fn::xmlio`] already implements both for
 /// `fn:serialize`. This translates the `xsl:output` parameter set into the one that function
 /// takes and hands the sequence over, so the two spellings of a serialization cannot drift.
@@ -222,7 +223,7 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
     // "It is a serialization error if the value of the normalization-form parameter specifies a
     // normalization form that is not supported." `fully-normalized` is a documented gap.
     if let Some(form) = properties.normalization_form.as_deref()
-        && !matches!(form.trim(), "none" | "NFC" | "NFD" | "NFKC" | "NFKD")
+        && !matches!(form.xml_trim(), "none" | "NFC" | "NFD" | "NFKC" | "NFKD")
     {
         return Err(XsltError::dynamic(
             "SESU0011",
@@ -233,8 +234,8 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
     // specified by the version parameter."
     if let Some(version) = properties.version.as_deref() {
         let supported = match method {
-            OutputMethod::Html => matches!(version.trim(), "4.0" | "4.01" | "5" | "5.0"),
-            OutputMethod::Xhtml => matches!(version.trim(), "1.0" | "1.1" | "5" | "5.0"),
+            OutputMethod::Html => matches!(version.xml_trim(), "4.0" | "4.01" | "5" | "5.0"),
+            OutputMethod::Xhtml => matches!(version.xml_trim(), "1.0" | "1.1" | "5" | "5.0"),
             // `version` is not a parameter of the `json` or `adaptive` methods at all
             // (Serialization 3.1 §10, §11), so no value of it can be unsupported.
             OutputMethod::Xml
@@ -288,7 +289,7 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
                 && properties
                     .version
                     .as_deref()
-                    .is_some_and(|version| version.trim() != "1.0")
+                    .is_some_and(|version| version.xml_trim() != "1.0")
             {
                 return Err(XsltError::dynamic(
                     "SEPM0009",
@@ -391,7 +392,7 @@ fn states_html_before_5(properties: &OutputProperties) -> bool {
         .as_deref()
         .or(properties.version.as_deref())
         .and_then(|value| value.split('.').next())
-        .and_then(|major| major.trim().parse::<u32>().ok())
+        .and_then(|major| major.xml_trim().parse::<u32>().ok())
         .is_some_and(|major| major < 5)
 }
 
@@ -456,7 +457,7 @@ fn check_html_processing_instructions(tree: &ResultTree) -> XsltResult<()> {
 /// the text a caller receives; what the serializer really has to reject is a name that denotes
 /// no encoding at all, which is what `SESU0007` is for.
 fn is_known_encoding(name: &str) -> bool {
-    let lowered = name.trim().to_ascii_lowercase();
+    let lowered = name.xml_trim().to_ascii_lowercase();
     matches!(
         lowered.as_str(),
         "utf-8"
@@ -484,12 +485,12 @@ fn is_known_encoding(name: &str) -> bool {
 
 /// Applies the `normalization-form` serialization parameter to the serialized result.
 ///
-/// [XSLT and XQuery Serialization 3.1 §3](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam-normalization-form)
+/// [XSLT and XQuery Serialization 3.1 §5.1.9](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_NORMALIZATION-FORM)
 /// names the four Unicode normalization forms plus `none`; `fully-normalized` is a documented
 /// gap and is treated as `none`.
 #[must_use]
 fn normalize(text: String, form: Option<&str>) -> String {
-    match form.map(str::trim) {
+    match form.map(crate::names::XmlText::xml_trim) {
         Some("NFC") => oxixml_unicode::norm::nfc(&text),
         Some("NFD") => oxixml_unicode::norm::nfd(&text),
         Some("NFKC") => oxixml_unicode::norm::nfkc(&text),
@@ -527,7 +528,7 @@ fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputM
                     Some(_) => OutputMethod::Xml,
                 };
             }
-            NodeKind::Text if !node.value.trim().is_empty() => return OutputMethod::Xml,
+            NodeKind::Text if !node.value.is_xml_blank() => return OutputMethod::Xml,
             _ => {}
         }
     }
@@ -701,7 +702,7 @@ impl Writer<'_> {
         }
         let has_significant_text = node.children.iter().any(|child| {
             tree.raw(*child)
-                .is_some_and(|data| data.kind == NodeKind::Text && !data.value.trim().is_empty())
+                .is_some_and(|data| data.kind == NodeKind::Text && !data.value.is_xml_blank())
         });
         if has_significant_text {
             return node.children.clone();
@@ -772,10 +773,10 @@ impl Writer<'_> {
     }
 
     /// Whether the *prefix normalization* of
-    /// [Serialization 3.1 §8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)
+    /// [Serialization 3.1 §6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)
     /// applies.
     ///
-    /// §8 states it for the `xhtml` method, and §7 states a narrower rule for `html` whose two
+    /// §6 states it for the `xhtml` method, and §7 states a narrower rule for `html` whose two
     /// clauses contradict each other — which `output-0602a` records in its own description,
     /// settling the question by requiring the `html` method to normalize prefixes exactly as
     /// `xhtml` does. Both are HTML 5 rules: before HTML 5 there was no way to spell a foreign
@@ -1098,7 +1099,7 @@ impl Writer<'_> {
                 data.name
                     .as_ref()
                     .is_some_and(|name| name.local_name().eq_ignore_ascii_case("http-equiv"))
-                    && data.value.trim().eq_ignore_ascii_case("content-type")
+                    && data.value.xml_trim().eq_ignore_ascii_case("content-type")
             })
         })
     }
@@ -1203,7 +1204,7 @@ impl Writer<'_> {
     /// Splits `text` into the runs a character map leaves alone and the replacements it
     /// substitutes.
     ///
-    /// [Serialization 3.1 §5.1.6](https://www.w3.org/TR/xslt-xquery-serialization-31/#character-maps)
+    /// [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#character-maps)
     /// makes a replacement immune to everything that follows: it is neither escaped nor
     /// Unicode-normalized. `character-map-028` pins the consequence down — with
     /// `normalization-form="NFD"` and a map from `c` to `#ç#`, the `ç` the *map* produced stays
@@ -1271,7 +1272,7 @@ impl Writer<'_> {
     /// Whether the output method insists on writing `character` as a character reference even
     /// when the encoding could carry it.
     ///
-    /// [Serialization 3.1 §7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#html-output)
+    /// [Serialization 3.1 §7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_CHARDATA)
     /// gives the C1 control range `#x7F`–`#x9F` no literal spelling under the HTML output
     /// method — HTML would read those bytes back as the Windows-1252 characters they are not —
     /// so an HTML5 serializer writes them numerically instead. `output-0195a` puts `#x9F` in a
@@ -1279,7 +1280,7 @@ impl Writer<'_> {
     /// put `#x96` in an *attribute* value and ask for `&#150;`, so the rule is the escaper's
     /// rather than the text node's.
     ///
-    /// [Serialization 3.1 §7.2](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+    /// [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
     /// asks the same of the `xml` method under `version="1.1"`, for a wider range and a different
     /// reason: XML 1.1 admits the C0 and C1 controls *only* written as character references, so a
     /// serializer that writes one literally produces a document no parser will read back.
@@ -1354,7 +1355,7 @@ fn is_uri_attribute(element: &str, attribute: &str) -> bool {
 /// Percent-encodes the characters `escape-uri-attributes` requires, leaving an existing escape
 /// sequence alone.
 ///
-/// [Serialization 3.1 §7.4](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_URI-ESCAPING)
+/// [Serialization 3.1 §7.4.12](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_ESCAPE-URI-ATTRIBUTES)
 /// defers to Appendix B.2.1 of HTML 4.0, which escapes exactly the characters a URI reference
 /// may not spell literally: everything outside the printable ASCII range `#x20`–`#x7E`. A space,
 /// a quotation mark and the delimiters `<`, `>`, `{`, `}`, `|`, `\`, `^` and `` ` `` are all

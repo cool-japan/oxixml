@@ -32,6 +32,7 @@
 //! selects `N` from some node `X` of `root(N)//.`. Where `X` need be looked for depends on the
 //! pattern ([`Domain`]).
 
+use super::focus;
 use crate::compile::{StaticEnv, collapse_xml_whitespace};
 use crate::error::XsltResult;
 use crate::pattern30::{FORWARD_AXES, Token, lexemes, outer_function_local};
@@ -66,6 +67,8 @@ pub(super) enum Domain {
     /// from any node that has an `x` child — so `X` can be anywhere in the tree. So can it when
     /// such a step also holds a relative path and carries a predicate, which sees what the rooted
     /// path selects alongside what the relative one selects from `X`.
+    ///
+    /// And so can it when a call at the head of a rooted path reads `X`, as `id(string(@ref))` does.
     ///
     /// The expression depends on `X` only through what the steps that start from `X` select
     /// ([`Text::from_x`]), so from every node where those select nothing it selects the same
@@ -137,28 +140,7 @@ pub(super) fn equivalent(source: &str, env: &StaticEnv) -> XsltResult<Option<Equ
     let xpath10 = env.version().xpath_version() == XPathVersion::XPath10;
     let closing = closing_parentheses(&lexemes);
     let write = |kinds: Kinds| -> XsltResult<Option<Writer<'_>>> {
-        let mut writer = Writer {
-            source,
-            lexemes: &lexemes,
-            closing: &closing,
-            at: 0,
-            env,
-            kinds,
-            out: String::with_capacity(source.len() * 2),
-            except: false,
-            rooted: false,
-            escapes: false,
-            dependent: false,
-            step_dependent: false,
-            widened_nodes: false,
-            topless: false,
-            contributing: true,
-            top_taken: false,
-            path_ends: HashMap::new(),
-            at_x: true,
-            from_x: BTreeMap::new(),
-            written: HashMap::new(),
-        };
+        let mut writer = Writer::new(source, &lexemes, &closing, env, kinds);
         if writer.union(World::Both)?.is_none() || writer.at != lexemes.len() {
             return Ok(None);
         }
@@ -172,7 +154,7 @@ pub(super) fn equivalent(source: &str, env: &StaticEnv) -> XsltResult<Option<Equ
     else {
         return Ok(None);
     };
-    let domain = if writer.escapes {
+    let domain = if writer.escapes || writer.head_reads_x {
         Domain::Whole
     } else if !writer.dependent {
         Domain::Anywhere
@@ -206,6 +188,79 @@ fn finish(domain: Domain, writer: Writer<'_>) -> Text {
         text: writer.out,
         from_x,
     }
+}
+
+/// The parts of an alternative that is a parenthesized union with predicates, as text.
+pub(super) struct Operands {
+    /// The union of the operands that select the same nodes from every node of the tree.
+    pub(super) constant: String,
+    /// The union of the other operands, as they select from a node that has a parent.
+    pub(super) from_x: String,
+    /// The predicates, as written.
+    pub(super) predicates: String,
+}
+
+/// Takes apart `source`, a single alternative that is one parenthesized step with predicates whose
+/// content is a union of operands of both kinds — or returns `None` when it is not.
+///
+/// # Errors
+///
+/// The errors of [`equivalent`].
+pub(super) fn operands(source: &str, env: &StaticEnv) -> XsltResult<Option<Operands>> {
+    let Some(lexemes) = lexemes(source) else {
+        return Ok(None);
+    };
+    let closing = closing_parentheses(&lexemes);
+    let is = |index: usize, text: &str| matches!(lexemes.get(index), Some((Token::Punct(punct), _)) if punct == text);
+    let Some(&close) = closing.get(&0) else {
+        return Ok(None);
+    };
+    let predicated = close + 1 < lexemes.len();
+    if !is(0, "(") || !predicated || !(close + 1..lexemes.len()).all(|index| is(index, "[]")) {
+        return Ok(None);
+    }
+    let kinds = if env.version().xpath_version() == XPathVersion::XPath10 {
+        Kinds::Neither
+    } else {
+        Kinds::Tested
+    };
+    let (mut constant, mut from_x) = (Vec::new(), Vec::new());
+    let mut at = 1;
+    loop {
+        let mut writer = Writer::new(source, &lexemes, &closing, env, kinds);
+        writer.at = at;
+        writer.topless = true;
+        if writer.intersect_except(World::Below)?.is_none() {
+            return Ok(None);
+        }
+        at = writer.at;
+        if writer.dependent || writer.escapes || !writer.from_x.is_empty() {
+            from_x.push(writer.out);
+        } else {
+            constant.push(writer.out);
+        }
+        if at == close {
+            break;
+        }
+        if !is(at, "|")
+            && !matches!(lexemes.get(at), Some((Token::Name(name), _)) if name == "union")
+        {
+            return Ok(None);
+        }
+        at += 1;
+    }
+    if constant.is_empty() || from_x.is_empty() {
+        return Ok(None);
+    }
+    let predicates = lexemes
+        .get(close + 1)
+        .and_then(|(_, range)| source.get(range.start..))
+        .unwrap_or_default();
+    Ok(Some(Operands {
+        constant: constant.join(" | "),
+        from_x: from_x.join(" | "),
+        predicates: predicates.to_owned(),
+    }))
 }
 
 /// The `)` that closes each `(` of a parenthesized step, by token index.
@@ -247,6 +302,9 @@ struct Writer<'a> {
     /// Whether a parenthesized step holds a rooted path and either follows another step of its
     /// path or carries predicates while holding a relative path as well.
     escapes: bool,
+    /// Whether a call at the head of a rooted path that starts from `X` may select differently
+    /// from two nodes `X` ([`Writer::head_reads_context`]).
+    head_reads_x: bool,
     /// Whether the innermost parenthesized step being written so far holds a path that is not
     /// rooted, and so selects from wherever the step starts.
     dependent: bool,
@@ -294,6 +352,41 @@ struct Kept {
 }
 
 type Written = XsltResult<Option<bool>>;
+
+impl<'a> Writer<'a> {
+    /// A writer at the first token, in a place where the node `X` may be parentless.
+    fn new(
+        source: &'a str,
+        lexemes: &'a [(Token, std::ops::Range<usize>)],
+        closing: &'a HashMap<usize, usize>,
+        env: &'a StaticEnv,
+        kinds: Kinds,
+    ) -> Self {
+        Self {
+            source,
+            lexemes,
+            closing,
+            at: 0,
+            env,
+            kinds,
+            out: String::with_capacity(source.len() * 2),
+            except: false,
+            rooted: false,
+            escapes: false,
+            head_reads_x: false,
+            dependent: false,
+            step_dependent: false,
+            widened_nodes: false,
+            topless: false,
+            contributing: true,
+            top_taken: false,
+            path_ends: HashMap::new(),
+            at_x: true,
+            from_x: BTreeMap::new(),
+            written: HashMap::new(),
+        }
+    }
+}
 
 impl Writer<'_> {
     fn token(&self, index: usize) -> Option<&Token> {
@@ -446,6 +539,7 @@ impl Writer<'_> {
             if self.at_x && self.head_reads_context(start) {
                 let head = self.text(start, self.at).to_owned();
                 self.from_x.insert(start, head);
+                self.head_reads_x = true;
             }
             self.topless = false;
             if self.peek_punct("//") || self.peek_punct("/") {
@@ -522,20 +616,25 @@ impl Writer<'_> {
     }
 
     /// Whether the call at token `start`, at the head of a rooted path, may select differently
-    /// from two nodes of one tree — as `id(@ref)` does. Unless each of its arguments is a literal
-    /// or a variable, one of them may read the node it is evaluated from.
+    /// from two nodes of one tree — as `id(string(@ref))` does ([`focus::reads_context`]).
     fn head_reads_context(&self, start: usize) -> bool {
         let Some(Token::Args(arguments)) = self.token(start + 1) else {
             return false;
         };
-        let Ok(compiled) = self.env.compile_expression(&format!("({arguments})")) else {
+        let Ok(compiled) = self
+            .env
+            .compile_for_pattern(&format!("({arguments})"), arguments)
+        else {
             return true;
         };
-        let settled = |argument: &Expr| matches!(argument, Expr::Literal(_) | Expr::VarRef(_));
-        match compiled.syntax_tree() {
-            Expr::Sequence(arguments) => !arguments.iter().all(settled),
-            argument => !settled(argument),
+        let root = matches!(self.token(start), Some(Token::Name(name)) if outer_function_local(name) == Some("root"));
+        if root && matches!(compiled.syntax_tree(), Expr::ContextItem) {
+            // The root of the tree is the same from every node of it.
+            return false;
         }
+        focus::reads_context(compiled.syntax_tree(), &|name, arity| {
+            self.env.calls_stylesheet_function(name, arity)
+        })
     }
 
     /// `RelativePathExprP ::= StepExprP (("/" | "//") StepExprP)*`, its first step widened when

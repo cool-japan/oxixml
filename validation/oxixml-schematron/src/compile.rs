@@ -3,9 +3,10 @@
 //! the validator only ever walks already-compiled [`oxixml_xpath::CompiledXPath`]s.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
-use oxixml_xpath::{CompiledXPath, StaticContext, XPath, XPathVersion};
+use oxixml_xpath::{CompiledXPath, DocumentResolver, StaticContext, XPath, XPathVersion};
 
 use crate::current;
 use crate::error::{SchematronError, SchematronResult};
@@ -13,9 +14,7 @@ use crate::model::{
     CheckDecl, CheckKind, LetDecl, MessagePart, PatternDecl, RawSchema, RuleDecl, RuleItem,
 };
 use crate::parse::{IncludeResolver, parse_schema};
-use crate::pattern::{
-    self, AsWrittenContext, ContextRules, RuleContext, RuleContextScope, SchemaScope,
-};
+use crate::pattern::{self, ContextRules, RuleContext, RuleContextScope};
 
 /// The entry point: compiles a Schematron schema document.
 ///
@@ -77,7 +76,9 @@ impl Schematron {
 ///
 /// The ISO default query binding, `"xslt"` (and its historical spellings `"xslt1"`), matches
 /// the XPath 1.0 semantics XSLT 1.0 evaluates `select`/`test`/`context` under. `"xslt2"` and
-/// `"xslt3"` select the corresponding XDM-sequence semantics of XPath 2.0 and XPath 3.0/3.1.
+/// `"xslt3"` select the corresponding XDM-sequence semantics of XPath 2.0 and XPath 3.1, which
+/// [XSLT 3.0 §27.7](https://www.w3.org/TR/xslt-30/#xpath31-feature) lets a processor use and `oxixml-xslt`
+/// does. `"xpath3"` is XPath 3.0, which has no maps, arrays or `=>`; `"xpath31"` is XPath 3.1.
 /// Executing an embedded XSLT sequence constructor — as opposed to compiling its query-binding
 /// expressions as XPath — is out of scope for this crate; see the crate documentation.
 ///
@@ -90,8 +91,8 @@ impl Schematron {
 pub fn query_binding_version(binding: Option<&str>) -> XPathVersion {
     match binding.map(str::trim) {
         Some("xslt2") | Some("xpath2") | Some("xpath20") => XPathVersion::XPath20,
-        Some("xslt3") | Some("xpath3") | Some("xpath30") => XPathVersion::XPath30,
-        Some("xpath31") | Some("xpath3.1") => XPathVersion::XPath31,
+        Some("xpath3") | Some("xpath30") => XPathVersion::XPath30,
+        Some("xslt3") | Some("xpath31") | Some("xpath3.1") => XPathVersion::XPath31,
         _ => XPathVersion::XPath10,
     }
 }
@@ -218,6 +219,8 @@ pub(crate) struct CompiledRule {
 #[derive(Debug, Clone)]
 pub(crate) struct CompiledPattern {
     pub(crate) id: Option<String>,
+    /// The `documents` attribute: what the IRIs of the pattern's documents are computed from.
+    pub(crate) documents: Option<CompiledXPath>,
     pub(crate) title: Option<String>,
     /// The pattern's own `sch:let` declarations, in declaration order.
     ///
@@ -262,6 +265,37 @@ pub struct Compiled {
     pub(crate) static_context: Arc<StaticContext>,
     /// The XPath version the schema's `queryBinding` selected.
     pub(crate) xpath_version: XPathVersion,
+    pub(crate) warnings: Vec<SchemaWarning>,
+    /// What supplies the documents of `fn:doc` and of the patterns' `documents` attributes.
+    pub(crate) documents: Option<Arc<dyn DocumentResolver>>,
+}
+
+/// Something in a schema that compiles but cannot be meant: a rule that never fires.
+///
+/// [`Compiled::warnings`] lists them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct SchemaWarning {
+    /// The `id` of the pattern, if it has one.
+    pub pattern_id: Option<String>,
+    /// The `id` of the rule, if it has one.
+    pub rule_id: Option<String>,
+    /// The rule's `context`, as written.
+    pub context: String,
+    /// The alternative of the `context` that matches no node, whatever the document: an
+    /// expression whose value is never a node, such as a comparison. It is the whole `context` if
+    /// that has no other alternative.
+    pub alternative: String,
+}
+
+impl fmt::Display for SchemaWarning {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "`{}` in the rule context `{}` matches no node: its value is never a node",
+            self.alternative, self.context
+        )
+    }
 }
 
 impl Compiled {
@@ -281,6 +315,54 @@ impl Compiled {
     #[must_use]
     pub fn phase(&self) -> Option<&str> {
         self.phase.as_deref()
+    }
+
+    /// The rule contexts that compile but match no node in any document, or have an alternative
+    /// that does not: `a = 'x'`, where `a[. = 'x']` may have been meant. In schema order.
+    #[must_use]
+    pub fn warnings(&self) -> &[SchemaWarning] {
+        &self.warnings
+    }
+
+    /// This schema with `resolver` as the source of documents: of those the `documents` attribute
+    /// of a pattern names, and of those its expressions ask for with `doc()`. There is none until
+    /// an application installs one, as a library does not read files or the network by itself.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use std::sync::Arc;
+    /// use oxixml_infoset::{NodeRef, Tree};
+    /// use oxixml_schematron::Schematron;
+    /// use oxixml_xpath::DocumentResolver;
+    ///
+    /// #[derive(Debug)]
+    /// struct Chapter(Tree);
+    ///
+    /// impl DocumentResolver for Chapter {
+    ///     fn document(&self, uri: &str) -> Option<NodeRef> {
+    ///         (uri == "ch1.xml").then(|| self.0.root())
+    ///     }
+    /// }
+    ///
+    /// let schema = Schematron::compile(
+    ///     r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+    ///          <pattern documents="/book/chapter/@href">
+    ///            <rule context="chapter"><assert test="title">needs a title</assert></rule>
+    ///          </pattern>
+    ///        </schema>"#,
+    ///     None,
+    /// )?
+    /// .with_document_resolver(Arc::new(Chapter(Tree::parse_str("<chapter/>")?)));
+    /// let report = schema.validate(r#"<book><chapter href="ch1.xml"/></book>"#)?;
+    /// assert_eq!(report.failed_asserts().count(), 1);
+    /// assert_eq!(report.active_patterns[0].document.as_deref(), Some("ch1.xml"));
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_document_resolver(mut self, resolver: Arc<dyn DocumentResolver>) -> Self {
+        self.documents = Some(resolver);
+        self
     }
 
     /// The ids of the patterns active in this compilation, in the order they will be validated.
@@ -309,8 +391,8 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
 
     let mut resolved_patterns: Vec<PatternDecl> = Vec::new();
     for pattern in &raw.patterns {
-        if pattern.is_a.is_some() {
-            resolved_patterns.push(instantiate_pattern(pattern, &pattern_registry)?);
+        if let Some(base) = pattern.is_a.as_deref() {
+            resolved_patterns.push(instantiate_pattern(pattern, base, &pattern_registry)?);
         } else if !pattern.is_abstract {
             resolved_patterns.push(pattern.clone());
         }
@@ -367,17 +449,18 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
         );
     }
 
-    let schema_scope = Arc::new(contexts.schema_scope(global_names));
-    let mut as_written = contexts.as_written();
+    let schema_scope = RuleContextScope::new(contexts.rule_context, global_names);
     let mut patterns = Vec::new();
+    let mut warnings = Vec::new();
     for pattern in &active_patterns_raw {
         patterns.push(compile_pattern(
             pattern,
             &rule_registry,
-            &contexts,
+            static_context,
             version,
             &schema_scope,
-            &mut as_written,
+            &contexts.context_rules,
+            &mut warnings,
         )?);
     }
 
@@ -388,92 +471,50 @@ fn compile_raw(raw: RawSchema, phase: Option<&str>) -> SchematronResult<Compiled
         diagnostics,
         globals,
         patterns,
-        static_context: Arc::new(contexts.expression),
+        static_context: contexts.expression,
         xpath_version: version,
+        warnings,
+        documents: None,
     })
 }
 
 /// The static contexts a schema's XPath expressions compile against.
 struct StaticContexts {
-    /// The plain XPath function library and the namespaces every XPath expression has: what a
-    /// part of a rule's `context` compiles against, with the schema's bindings of the prefixes
-    /// its text writes added (see [`crate::pattern`]).
-    bare: StaticContext,
-    /// `bare` with `current()` added, made once for the schema.
-    bare_with_current: StaticContext,
-    /// `bare` with the schema's namespaces, its default element namespace among them: what a
-    /// rule's `context` compiles against as written.
-    pattern: StaticContext,
-    /// `pattern` with `current()` added, sharing the function library of `bare_with_current`.
-    pattern_with_current: StaticContext,
+    /// For a rule's `context`: the schema's namespaces, its default element namespace among them,
+    /// with `current()` under the bindings that offer it there.
+    rule_context: StaticContext,
     /// For every other expression — `test`, `let`, `select`, `path`, `subject`: the schema's
     /// namespaces, with `current()` under the `xslt` query bindings (see [`crate::current`]) and
     /// any variable allowed to compile, since which `let`s are bound is only settled when the
-    /// expression is evaluated.
-    expression: StaticContext,
+    /// expression is evaluated. All of them share it.
+    expression: Arc<StaticContext>,
     /// How the schema's query binding reads a rule's `context`.
     context_rules: ContextRules,
 }
 
-impl StaticContexts {
-    /// What the rule contexts of the schema's patterns compile against, made once for the
-    /// schema: its namespaces, with and without `current()`, and `globals`, the names of the
-    /// schema's and the active phase's `let`s, which every rule's context may refer to, beside
-    /// those of its pattern ([ISO/IEC 19757-3 §5.4.5](https://www.iso.org/standard/55982.html)) —
-    /// but not a rule's own, which are evaluated with the rule's context node in focus. Every
-    /// binding lets a context refer to them (see [`context_rules`]).
-    fn schema_scope(&self, globals: Vec<String>) -> SchemaScope {
-        let (schema, bare) = self.for_contexts();
-        SchemaScope::new(schema, bare.clone(), globals)
-    }
-
-    /// What the schema's rule contexts compile against as written, lent to each compile.
-    fn as_written(&self) -> AsWrittenContext {
-        AsWrittenContext::new(self.for_contexts().0.clone())
-    }
-
-    /// The static context a rule's `context` compiles against as written under the schema's
-    /// binding — the schema's namespaces, with `current()` under the bindings that offer it — and
-    /// the same without the schema's namespaces, from which its parts' are made.
-    fn for_contexts(&self) -> (&StaticContext, &StaticContext) {
-        if self.context_rules.offers_current() {
-            (&self.pattern_with_current, &self.bare_with_current)
-        } else {
-            (&self.pattern, &self.bare)
-        }
-    }
-}
-
 fn build_static_contexts(raw: &RawSchema) -> StaticContexts {
-    let bare = StaticContext::new();
-    let bare_with_current = current::with_current(bare.clone());
-    let mut pattern = bare.clone();
-    let mut pattern_with_current = bare_with_current.clone();
+    let mut plain = StaticContext::new();
     for binding in &raw.namespaces {
-        pattern = pattern.with_namespace(binding.prefix.clone(), binding.uri.clone());
-        pattern_with_current =
-            pattern_with_current.with_namespace(binding.prefix.clone(), binding.uri.clone());
+        plain = plain.with_namespace(binding.prefix.clone(), binding.uri.clone());
     }
     let query_binding = raw.query_binding.as_deref();
-    let expression = if binding_offers_current(query_binding) {
-        pattern_with_current.clone()
-    } else {
-        pattern.clone()
-    }
-    .with_undeclared_variables();
+    let context_rules = context_rules(query_binding);
+    let with_current =
+        binding_offers_current(query_binding).then(|| current::with_current(plain.clone()));
+    let rule_context = match &with_current {
+        Some(context) if context_rules.offers_current() => context.clone(),
+        _ => plain.clone(),
+    };
     StaticContexts {
-        bare,
-        bare_with_current,
-        pattern,
-        pattern_with_current,
-        expression,
-        context_rules: context_rules(query_binding),
+        rule_context,
+        expression: Arc::new(with_current.unwrap_or(plain).with_undeclared_variables()),
+        context_rules,
     }
 }
 
 fn compile_lets(
     lets: &[LetDecl],
-    context: &StaticContext,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
 ) -> SchematronResult<Vec<CompiledLet>> {
     lets.iter()
@@ -487,18 +528,20 @@ fn compile_lets(
 /// Compiles `source`, wrapping any failure with the source text for a useful error message.
 fn compile_expression(
     source: &str,
-    context: &StaticContext,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
 ) -> SchematronResult<CompiledXPath> {
-    XPath::compile(source, version, context.clone()).map_err(|error| SchematronError::XPath {
-        expression: source.to_owned(),
-        source: Box::new(error),
+    XPath::compile_shared(source, version, Arc::clone(context)).map_err(|error| {
+        SchematronError::XPath {
+            expression: source.to_owned(),
+            source: Box::new(error),
+        }
     })
 }
 
 fn compile_message(
     parts: &[MessagePart],
-    context: &StaticContext,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
 ) -> SchematronResult<Vec<CompiledMessagePart>> {
     parts
@@ -519,20 +562,21 @@ fn compile_message(
         .collect()
 }
 
-/// `schema_scope` is what the parts of the rule contexts of every pattern of the schema compile
-/// against, and `as_written` what each rule context compiles against as written.
+/// `schema_scope` is what the rule contexts of every pattern of the schema see, and
+/// `context_rules` how its query binding reads them. Contexts that match nothing are added to
+/// `warnings`.
 fn compile_pattern(
     pattern: &PatternDecl,
     registry: &RuleRegistry<'_>,
-    contexts: &StaticContexts,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
-    schema_scope: &Arc<SchemaScope>,
-    as_written: &mut AsWrittenContext,
+    schema_scope: &RuleContextScope,
+    context_rules: &ContextRules,
+    warnings: &mut Vec<SchemaWarning>,
 ) -> SchematronResult<CompiledPattern> {
-    let context = &contexts.expression;
     let pattern_lets = compile_lets(&pattern.lets, context, version)?;
     let let_names: Vec<String> = pattern.lets.iter().map(|decl| decl.name.clone()).collect();
-    let rule_context_scope = RuleContextScope::new(Arc::clone(schema_scope), let_names.clone());
+    let rule_context_scope = schema_scope.for_pattern(let_names.clone());
 
     let mut rules = Vec::new();
     for rule in &pattern.rules {
@@ -549,10 +593,20 @@ fn compile_pattern(
         let rule_context = pattern::compile_rule_context(
             &context_source,
             &rule_context_scope,
-            as_written,
             version,
-            &contexts.context_rules,
+            context_rules,
         )?;
+        warnings.extend(
+            rule_context
+                .unmatchable()
+                .iter()
+                .map(|alternative| SchemaWarning {
+                    pattern_id: pattern.id.clone(),
+                    rule_id: rule.id.clone(),
+                    context: context_source.clone(),
+                    alternative: alternative.clone(),
+                }),
+        );
 
         // Only the rule's own `let`s (and those `extends` splices in) are bound per firing; the
         // pattern's are evaluated once per document, see `CompiledPattern::lets`.
@@ -588,6 +642,11 @@ fn compile_pattern(
         .any(|rule| rule.context.may_refer_to(&let_names));
     Ok(CompiledPattern {
         id: pattern.id.clone(),
+        documents: pattern
+            .documents
+            .as_deref()
+            .map(|documents| compile_expression(documents, context, version))
+            .transpose()?,
         title: pattern.title.clone(),
         lets: pattern_lets,
         rules,
@@ -612,7 +671,7 @@ fn flatten_rule_body(
     default_role: Option<&str>,
     default_flag: Option<&str>,
     registry: &RuleRegistry<'_>,
-    context: &StaticContext,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
     running: &mut Vec<CompiledLet>,
     checks_out: &mut Vec<CompiledCheck>,
@@ -692,7 +751,7 @@ fn compile_check(
     default_role: Option<&str>,
     default_flag: Option<&str>,
     lets: Vec<CompiledLet>,
-    context: &StaticContext,
+    context: &Arc<StaticContext>,
     version: XPathVersion,
 ) -> SchematronResult<CompiledCheck> {
     Ok(CompiledCheck {
@@ -755,20 +814,18 @@ fn compile_check(
 /// allows.
 ///
 /// The pattern is read through its syntax tree, compiled with each prefix it uses bound to a
-/// namespace of its own — those a scan of the text finds, and any the XPath parser then reports
-/// unbound — and every variable and function it calls taken as declared; each alternative is then
-/// kept only if it compiles to the part of that tree it stands for, as a schema's is — checked in
-/// one compile of the text returned, and alternative by alternative should that compile not read
-/// them — so a comment, which may stand wherever white space may, changes nothing; and a word is
-/// an operator only where the XPath parser reads one, so `/ union /*` is a path through an element
-/// named `union`. A pattern that does not compile is split at its top-level `|` and left as
-/// written.
+/// namespace of its own — those the XPath parser reports unbound — and every variable and
+/// function it calls taken as declared; each alternative is then kept only if it compiles to the
+/// part of that tree it stands for, as a schema's is — checked in one compile of the text
+/// returned, and alternative by alternative should that compile not read them — so a comment,
+/// which may stand wherever white space may, changes nothing; and a word is an operator only
+/// where the XPath parser reads one, so `/ union /*` is a path through an element named `union`.
+/// A pattern that does not compile is split at its top-level `|` and left as written.
 ///
 /// Under the other query bindings a rule's `context` is rewritten the same way, as far as their
 /// XPath goes: under those that compile to XPath 1.0 or 2.0 only `id()` and `key()` start a
-/// rooted path, and under those that compile to XPath 1.0 `union`, `intersect` and `except`
-/// are not taken apart and every alternative that is not rooted is prefixed with `//`, whose
-/// expressions that may select nodes are all paths there.
+/// rooted path, and under those that compile to XPath 1.0 there is no `union`, `intersect` or
+/// `except`.
 ///
 /// This is the same practical translation essentially every non-XSLT Schematron engine uses in
 /// place of a full XSLT match-pattern implementation — see the crate documentation for why an
@@ -778,14 +835,12 @@ pub fn context_selecting_expression(context: &str) -> String {
     pattern::standalone_selecting_expression(context)
 }
 
+/// The concrete pattern `instantiating` declares with `is-a="base_id"`.
 fn instantiate_pattern(
     instantiating: &PatternDecl,
+    base_id: &str,
     patterns: &HashMap<&str, &PatternDecl>,
 ) -> SchematronResult<PatternDecl> {
-    let base_id = instantiating
-        .is_a
-        .as_deref()
-        .expect("caller only calls this when `is_a` is `Some`");
     let base = *patterns
         .get(base_id)
         .ok_or_else(|| SchematronError::UnknownReference {
@@ -802,6 +857,11 @@ fn instantiate_pattern(
         id: instantiating.id.clone(),
         is_abstract: false,
         is_a: None,
+        documents: instantiating.documents.clone().or_else(|| {
+            base.documents
+                .as_deref()
+                .map(|documents| substitute(documents, &params))
+        }),
         title: instantiating.title.clone().or_else(|| base.title.clone()),
         lets: base
             .lets
@@ -932,7 +992,52 @@ mod tests {
         assert_eq!(query_binding_version(None), XPathVersion::XPath10);
         assert_eq!(query_binding_version(Some("xslt")), XPathVersion::XPath10);
         assert_eq!(query_binding_version(Some("xslt2")), XPathVersion::XPath20);
-        assert_eq!(query_binding_version(Some("xslt3")), XPathVersion::XPath30);
+        assert_eq!(query_binding_version(Some("xslt3")), XPathVersion::XPath31);
+        assert_eq!(query_binding_version(Some("xpath3")), XPathVersion::XPath30);
+    }
+
+    #[test]
+    fn every_expression_of_a_schema_shares_one_static_context() -> SchematronResult<()> {
+        // The namespaces of the schema are held once, not once per assertion, `let` and message.
+        let compiled = Schematron::compile(
+            r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2">
+                 <ns prefix="p" uri="urn:p"/>
+                 <let name="g" value="1"/>
+                 <pattern>
+                   <let name="v" value="p:a"/>
+                   <rule context="p:a">
+                     <let name="w" value="p:b"/>
+                     <assert test="p:b" subject="p:c"><value-of select="p:d"/><name path="p:e"/></assert>
+                     <report test="p:f">m</report>
+                   </rule>
+                 </pattern>
+               </schema>"#,
+            None,
+        )?;
+        let mut expressions: Vec<&CompiledXPath> =
+            compiled.globals.iter().map(|(_, value)| value).collect();
+        for pattern in &compiled.patterns {
+            expressions.extend(pattern.lets.iter().map(|(_, value)| value));
+            for check in pattern.rules.iter().flat_map(|rule| &rule.checks) {
+                expressions.push(&check.test);
+                expressions.extend(check.subject.as_ref());
+                expressions.extend(check.lets.iter().map(|(_, value)| value));
+                expressions.extend(check.message.iter().filter_map(|part| match part {
+                    CompiledMessagePart::ValueOf(select) => Some(select),
+                    CompiledMessagePart::Name(path) => path.as_ref(),
+                    CompiledMessagePart::Text(_) => None,
+                }));
+            }
+        }
+        assert_eq!(expressions.len(), 9);
+        for expression in expressions {
+            assert!(
+                Arc::ptr_eq(expression.static_context(), &compiled.static_context),
+                "{}",
+                expression.expression()
+            );
+        }
+        Ok(())
     }
 
     #[test]

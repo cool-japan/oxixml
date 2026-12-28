@@ -691,7 +691,7 @@ impl<'a> Content<'a> {
 
 /// A constructed node's name, together with the prefix it was *written* with.
 ///
-/// [XQuery 3.1 §3.9.4](https://www.w3.org/TR/xquery-31/#id-in-scope-namespaces) fixes up the
+/// [XQuery 3.1 §3.9.4](https://www.w3.org/TR/xquery-31/#id-ns-nodes-on-elements) fixes up the
 /// in-scope namespaces of a constructed element by looking at the prefix each of its names uses
 /// — including the empty prefix, which is what makes `<inner/>` inside a default element
 /// namespace produce `xmlns="…"` rather than an invented `xmlns:ns1="…"`. An
@@ -716,7 +716,7 @@ impl ConstructedName {
     }
 
     /// Gives an attribute name that is in a namespace but carries no prefix one, as
-    /// [XQuery 3.1 §3.9.3.2](https://www.w3.org/TR/xquery-31/#CompAttrConstructor) requires:
+    /// [XQuery 3.1 §3.9.3.2](https://www.w3.org/TR/xquery-31/#id-computedAttributes) requires:
     /// "Attributes have no default namespace. The rules that expand attribute names create an
     /// implementation-dependent prefix if an attribute name has a namespace URI but no prefix is
     /// provided." The `xml` namespace has only one legal spelling, so it is not invented.

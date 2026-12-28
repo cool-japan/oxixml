@@ -1379,11 +1379,14 @@ fn a_context_that_is_not_a_path_is_matched_as_the_definition_reads_it() -> TestR
     // `root(.)//(a => head())` selects the first `a` child of every node; what selects the same
     // nodes from every node, as `//a => head()` does, is evaluated as written.
     check_set_operator_cases(
+        &["xslt3", "xpath31"],
+        document,
+        &[("a => head()", first_a), ("//a => head()", &["/r[1]/a[1]"])],
+    )?;
+    check_set_operator_cases(
         &["xslt3", "xpath3", "xpath31"],
         document,
         &[
-            ("a => head()", first_a),
-            ("//a => head()", &["/r[1]/a[1]"]),
             ("head(//a)", &["/r[1]/a[1]"]),
             ("//a ! .", every_a),
             ("/ ! r", &["/r[1]"]),
@@ -1414,14 +1417,12 @@ fn a_context_that_is_not_a_path_is_matched_as_the_definition_reads_it() -> TestR
         document,
         &[("a treat as element()+", &[])],
     )?;
-    // A context whose value cannot hold a node is read as before: `- a` gets `//` in front of it,
-    // and `//- a` does not compile, as it never has.
+    // A context whose value cannot hold a node matches nothing.
     for binding in EVERY_BINDING {
-        let error = set_operator_firings(binding, "- a", document).expect_err("`//- a`");
         assert_eq!(
-            compile_error_code(&error),
-            Some(XPathErrorCode::Xpst0003),
-            "{binding:?}: {error}"
+            set_operator_firings(binding, "- a", "<r><b/></r>")?,
+            Vec::<String>::new(),
+            "{binding:?}"
         );
     }
     for binding in ["xpath2", "xpath3", "xpath31"] {
@@ -1456,31 +1457,18 @@ fn a_document_node_operand_of_a_set_operator_is_on_the_self_axis() -> TestResult
 }
 
 #[test]
-fn the_xpath_1_0_bindings_read_set_operators_as_before() -> TestResult {
+fn the_xpath_1_0_bindings_have_no_set_operator_keywords() -> TestResult {
     for binding in [None, Some("xslt"), Some("xslt1"), Some("xpath")] {
-        // XPath 1.0 has no `intersect` or `except`.
-        for context in ["* except b", "a intersect *[@x]"] {
+        // XPath 1.0 §3.3 has `|` alone.
+        for context in ["* except b", "a intersect *[@x]", "a union b"] {
             let error = set_operator_firings(binding, context, SET_OPERANDS)
-                .expect_err("XPath 1.0 has no `intersect` or `except`");
+                .expect_err("XPath 1.0 has no set operator keywords");
             assert_eq!(
                 compile_error_code(&error),
                 Some(XPathErrorCode::Xpst0003),
                 "{context} under {binding:?}: {error}"
             );
         }
-        // Nor a `union` keyword, which the XPath parser accepts as `|` all the same; only `|`
-        // separates alternatives here, so `a union b` is `//a union b`, whose `b` is evaluated from
-        // the document node and selects the document element only if it is a `b`, which `r` is not.
-        assert_eq!(
-            set_operator_firings(binding, "a union b", SET_OPERANDS)?,
-            [
-                "/r[1]/a[1]",
-                "/r[1]/x[1]/a[1]",
-                "/r[1]/x[1]/y[1]/a[1]",
-                "/r[1]/a[2]"
-            ],
-            "{binding:?}"
-        );
     }
     Ok(())
 }

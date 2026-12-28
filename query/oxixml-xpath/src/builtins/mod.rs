@@ -360,11 +360,16 @@ fn dispatch_converted(
         // Publishing the focus around the call is what lets such a function see the live value
         // rather than whichever one the host happened to record when evaluation began. `kind`
         // travels with it, for the host functions that must reject a dynamic call outright.
-        return crate::context::with_call_site(context.focus(), kind, || {
-            Ok(XpathValue::from(
-                function.call(context.fn_context(), &converted)?,
-            ))
-        });
+        return crate::context::with_call_site(
+            context.static_context(),
+            context.focus(),
+            kind,
+            || {
+                Ok(XpathValue::from(
+                    function.call(context.fn_context(), &converted)?,
+                ))
+            },
+        );
     }
     // A call the host bound to its fallback when the expression compiled fails now, when it is
     // evaluated — see [`crate::UnknownFunctionFallback`].

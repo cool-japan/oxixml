@@ -1,7 +1,7 @@
 //! `SequenceType`, `ItemType` and `SingleType` — the type syntax of `instance of`, `treat as`,
 //! `cast as`, `castable as` and an inline function's signature.
 
-use super::Parser;
+use super::{Parser, is_stand_in};
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::lexer::Token;
 use crate::types::{ItemType, ListType, Occurrence, SequenceType, SingleType};
@@ -147,7 +147,7 @@ impl Parser<'_> {
     /// `xs:IDREFS`, `xs:NMTOKENS` and `xs:ENTITIES` are list types rather than atomic ones, so a
     /// [`SingleType`] cannot carry them and [`Self::parse_single_type`] would report `XPST0051`.
     /// They are none the less in scope in every processor — XML Schema declares them — and
-    /// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types) defines a cast
+    /// [F&O 3.1 §19.3.6](https://www.w3.org/TR/xpath-functions-31/#casting-to-list) defines a cast
     /// to them.
     fn peek_list_member(&self) -> Option<AtomicType> {
         let named = match self.peek()? {
@@ -269,6 +269,9 @@ impl Parser<'_> {
     /// This engine has no schema, so the only named types are the built-ins of the XML Schema
     /// namespace; anything else is `XPST0051`.
     fn atomic_type(&self, name: &ExpandedName, offset: usize) -> XPathResult<AtomicType> {
+        if is_stand_in(name) {
+            return Ok(AtomicType::String);
+        }
         if name.namespace() == Some(XSD_NAMESPACE) {
             if let Some(atomic_type) = AtomicType::from_local_name(name.local_name()) {
                 return Ok(atomic_type);

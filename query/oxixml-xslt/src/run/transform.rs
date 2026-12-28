@@ -1,7 +1,7 @@
 //! [`fn:transform`](https://www.w3.org/TR/xpath-functions-31/#func-transform) — running a whole
 //! transformation from inside an expression.
 //!
-//! F&O 3.1 §16.4 defines the function in terms of a host that can *invoke* an XSLT processor.
+//! F&O 3.1 §16.3.2 defines the function in terms of a host that can *invoke* an XSLT processor.
 //! This crate is one, so the function is completed here rather than in the plain function
 //! library: the options map names a stylesheet, this module compiles it with the resolver and
 //! base URI the calling transformation is using, invokes it, and returns the result map the
@@ -15,6 +15,7 @@
 use crate::api::{CompiledStylesheet, Parameters, StaticOptions, Stylesheet};
 use crate::error::XsltError;
 use crate::message::Message;
+use crate::names::XmlText as _;
 use crate::run::current_runtime;
 use oxixml_fn::{FN_NAMESPACE, FnError, FnErrorCode, FnResult, FunctionRegistry};
 use oxixml_infoset::{
@@ -154,10 +155,11 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
             )));
         }
     }
-    // The transformation running around the call supplies the base URI and the resolver; a
-    // static expression the compiler is evaluating supplies the compilation's own instead, since
-    // there is no transformation yet (`transform-004` binds the result of `fn:transform` to a
-    // static variable).
+    // The transformation running around the call supplies the resolver; a static expression the
+    // compiler is evaluating supplies the compilation's own instead, since there is no
+    // transformation yet (`transform-004` binds the result of `fn:transform` to a static
+    // variable). A relative `stylesheet-location` is resolved against the static base URI of the
+    // call, which may be in another module than the principal one.
     let caller = current_runtime();
     let (base_uri, resolver) = match &caller {
         Some(runtime) => (runtime.base_uri.clone(), runtime.resolver.clone()),
@@ -171,6 +173,9 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
             }
         },
     };
+    let base_uri = crate::run::calling_static_context()
+        .and_then(|context| context.base_uri().map(str::to_owned))
+        .or(base_uri);
     let compiled = compile(options, base_uri.as_deref(), resolver)?;
 
     let format =
@@ -247,7 +252,7 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
         .get(&AtomicValue::string("enable-messages"))
         .and_then(Sequence::first)
         .and_then(Item::as_atomic)
-        .is_none_or(|value| !matches!(value.string_value().trim(), "false" | "0"));
+        .is_none_or(|value| !matches!(value.string_value().xml_trim(), "false" | "0"));
     let forward = |messages: &[Message]| {
         if let (true, Some(caller)) = (heard, &caller) {
             for message in messages {
@@ -331,7 +336,8 @@ fn compile(
     for (name, value) in parameter_option(options, "static-params")? {
         static_options = static_options.with_static_parameter_name(name, value);
     }
-    let declared_base = string_option(options, "stylesheet-base-uri")?;
+    let declared_base = string_option(options, "stylesheet-base-uri")?
+        .map(|declared| crate::resolve::resolve_uri(&declared, base_uri));
 
     if let Some(node) = options
         .get(&AtomicValue::string("stylesheet-node"))

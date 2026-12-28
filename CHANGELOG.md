@@ -39,6 +39,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-xslt`: the messages of a transformation that `fn:transform` runs join those of the caller,
   unless its option `enable-messages` is `false()`; they were lost. The description of an error it
   raises no longer repeats the error code.
+- `oxixml-xpath`: XPath 1.0 has only the syntax of XPath 1.0. `union`, unary plus, `(: … :)`, `()`,
+  `//(…)`, a literal or a call as a step, predicates after `.` and `..`, a doubled quote in a literal and
+  an exponent in a number are `XPST0003` there; `- a | b` is `-(a | b)`, and comparisons associate to the
+  left (§3.3 to §3.7).
+- `oxixml-xslt`: this holds for the expressions of a stylesheet, or an element, with `version="1.0"`, which
+  this processor compiles as XPath 1.0: `x/(a | b)`, `()` or `(: … :)` there is `XPST0003` where it was
+  accepted. `version="2.0"` or higher keeps them. Patterns, static expressions and text value templates
+  have the grammar of XSLT 3.0 in every stylesheet.
+- `oxixml-xpath`: the arrow operator `=>` needs XPath 3.1; it compiled as XPath 3.0 too.
+- `oxixml-schematron`: the query binding `xslt3` is XPath 3.1 (XSLT 3.0 §5.4), so that it keeps `=>`,
+  maps and arrays. The bindings `xpath3` and `xpath30` are XPath 3.0 and lose `=>`. Under the bindings
+  of XPath 1.0 the syntax above is rejected.
+- `oxixml-schematron`: `ActivePatternReport` has the new field `document`.
+- `oxixml-xslt`: a reference to a variable that is not in scope is the static error `XPST0008` (XPath 3.1
+  §3.1.2, XSLT 3.0 §9.9) in every expression and pattern. It was reported when the expression was
+  evaluated, so that a stylesheet with such a reference in a template it never used compiled.
 
 ### Added
 
@@ -75,9 +91,30 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   `dyn:evaluate` and `func:function` are not provided.
 - `oxixml-xpath`: `XPath::compile_shared` compiles against an `Arc<StaticContext>` that several
   expressions use, and `StaticContext::with_shared_functions` takes a library that several contexts use.
+- `oxixml-xpath`: `XPathError::unbound_prefixes` lists every prefix of an expression that the static
+  context does not bind; the message of `XPST0081` names them all. `XPath::compile_derived` compiles
+  text that a host has put together, against a shared static context.
+- `oxixml-schematron`: `pattern/@documents` applies a pattern to the documents it names, and
+  `Compiled::with_document_resolver` supplies them (also to `doc()`); the attribute was ignored, and the
+  pattern applied to the document being validated. SVRL has the document in `active-pattern/@documents`.
+- `oxixml-schematron`: `Compiled::warnings` lists the rule contexts, or alternatives of one, that match
+  no node in any document, such as `a = 'x'`.
+- `oxixml-xpath`: `CompiledXPath::undeclared_variables` lists the variables that an expression leaves to
+  its host.
+- `oxixml-xpath`: `VariableResolver` and `DynamicContext::with_variable_resolver` supply the values of
+  variables on demand; `DynamicContext::resolve_variable` is what a variable reference evaluates to.
+- `oxixml-xpath`: `calling_static_context` and `dynamic_call_depth` tell a host function where it was
+  called from.
 
 ### Fixed
 
+- `oxixml-schematron`: a schema keeps its namespaces once. Compiling n namespaces and n rules costs in
+  proportion to n rather than n² (4,000 of each: 1,033 ms before, 39 ms now), and an alternative that
+  writes many prefixes of one namespace is compiled once (4,000 alternatives with 20 prefixes of the XML
+  Schema namespace each: 1,822 ms before, 293 ms now).
+- `oxixml-schematron`: a rule context such as `-a | b` compiles; `a | -1` does under the bindings of
+  XPath 2.0 and later, where a sign is allowed there. They were `XPST0003`.
+- `oxixml-xpath`: wildcards with letters outside ASCII, `é:*` and `*:ü`, are read correctly.
 - `oxixml-fo`: character references, the predefined entities and entities of the internal DTD
   subset are replaced in text, and the latter in attribute values too. An entity may contain
   markup. The expansion limits of `oxixml-dtd`, a new dependency, apply.
@@ -115,6 +152,60 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-xslt`: compiling a stylesheet takes less stack for each level its elements nest: on a thread
   of 2 MiB, 33 levels fit instead of 22 in a build without optimization, and about 400 instead of 350 in
   one with it.
+- `oxixml-xslt`: only space, tab, CR and LF are white space around keywords, between names and in the text
+  nodes that `xsl:strip-space` removes; a no-break space is not. The prefixes of `xsl:namespace-alias` may
+  be padded.
+- `oxixml-xslt`: an invocation that names no initial mode starts in the `default-mode` of the principal
+  module (XSLT 3.0 §2.3.3). `#unnamed` as the initial mode asks for the unnamed mode.
+- `oxixml-xslt`: a shadow attribute that refers to a static variable declared later is `XPST0008`
+  (§9.6).
+- `oxixml-xslt`: the `as` of a static variable or parameter applies: its value is converted, or is
+  `XTTE0570`, `XTTE0590` or `XTTE0600`, and a parameter without a value whose type needs one is `XTDE0050`.
+- `oxixml-xslt`: user-defined data elements are ignored whatever they contain (§3.7.3).
+- `oxixml-xslt`: braces with nothing between them, or only white space and comments, are allowed in value
+  templates and stand for nothing (§5.6).
+- `oxixml-xslt`: an error in an expression within a pattern keeps its code in patterns with parenthesized
+  steps, `intersect` or `except`; it was `XTSE0340`. A pattern that nests too deeply says so.
+- `oxixml-xslt`: `$err:value` holds the error object of `fn:error`.
+- `oxixml-xslt`: `xsl:assert` reads its `error-code` as `xsl:message` does, fails when its test raises an
+  error, sends what it says as a message and passes it on as `$err:value` (§23.2). `xsl:message` and
+  `xsl:assert` may have both a `select` attribute and content.
+- `oxixml-xslt`: a global variable or parameter is evaluated when an expression first refers to it. An
+  unused one costs nothing and raises nothing, its messages included; a circularity met inside `xsl:try`
+  is `XTDE0640` (§9.11) and no longer `XPST0008`. A chain of 1,000 globals that each refer to one declared
+  later takes 3.3 ms instead of 11.2 s, in the order of their references 3.3 ms instead of 72 ms. A
+  chain takes no more stack for its length, also where it leads through functions and templates.
+- `oxixml-xslt`: with `version="1.0"`, static expressions (`use-when`, static variables, shadow attributes)
+  and the expressions of text value templates are XPath 3.1 without XSLT 1.0 behavior (XSLT 3.0 §9.7,
+  §3.9.1): a text value template writes all items of a sequence and not the first alone.
+- `oxixml-infoset`: an `xml:base` within an external entity holds for all of its element's content. Every
+  second level below it had the base URI of the entity.
+- `oxixml-xslt`: a function item made from `key`, `system-property` or an availability function expands a
+  prefix with the namespaces in scope where the item was made, not where it is applied (XPath 3.1 §3.1.6).
+- `oxixml-xslt`: `current-output-uri()` is empty in the body of `function() { … }` (§25.3.1).
+- `oxixml-xslt`: `fn:transform` works in `use-when`, and resolves a relative `stylesheet-location` or
+  `stylesheet-base-uri` against the static base URI of the call, not that of the principal module.
+- `oxixml-xslt`: the static base URI of an element that an external entity contributes to a stylesheet is
+  that of the entity (§5.4.3).
+- `oxixml-xslt`: a character map includes the maps of the maps it uses, in whatever order they are declared,
+  and a map of higher import precedence replaces what the one it overrides uses (§26.1).
+- `oxixml-xslt`: a computed `cdata-section-elements` or `suppress-indentation` that holds something other
+  than an EQName is `XTDE0030` (§2.2), not `SEPM0016`.
+- `oxixml-xslt`: of two `xsl:strip-space` and `xsl:preserve-space` name tests of the same precedence and
+  priority the one declared last counts (§4.4.2), not the first.
+- `oxixml-xslt`: a pattern rooted at a call whose arguments read the node it is evaluated from, such as
+  `fn:id(string(@ref))` — which this processor accepts with the prefix `fn` beyond the grammar — is
+  evaluated from every node of the tree, as §5.5.3 defines, with that node's position and the number of
+  nodes; it used to be evaluated once, from the root. An error raised from one node no longer keeps the
+  nodes selected from the others from matching.
+- `oxixml-xslt`: matching siblings against a step whose predicates count positions, such as `item[1]` or
+  `item[@k = 3][1]`, takes time linear in their number, and so does `(/list/item | x)[1]`; both were
+  quadratic.
+- `oxixml-xquery`: compiling a module takes time in proportion to what its prolog declares and refers
+  to. Finding the private functions, checking the calls to them and the variable references, and the
+  duplicate checks of a prolog each read all the declarations again for every one of them: a module
+  of 4,000 functions and as many variables compiled in 777 ms and now does in 55 ms. The expressions
+  of a module share its static context instead of copying it.
 
 ## 0.1.3 - 2026-12-08
 

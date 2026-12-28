@@ -20,7 +20,7 @@ use std::sync::Arc;
 
 /// What the element nodes built inside an element's content see of that element's namespaces.
 ///
-/// [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces) makes namespace
+/// [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content) makes namespace
 /// inheritance a property of the *instruction* that constructs an element, not of the result
 /// tree's parent-child relation, which is why there are three cases and not two.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -242,7 +242,7 @@ impl ResultBuilder {
 
     /// Opens an element, saying whether the elements built inside its content inherit its
     /// namespaces — the `inherit-namespaces` attribute of
-    /// [XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces).
+    /// [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content).
     pub(crate) fn start_element_with(
         &mut self,
         name: ExpandedName,

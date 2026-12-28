@@ -1,8 +1,9 @@
 //! `xsl:strip-space` and `xsl:preserve-space` applied to source trees
-//! ([XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stylesheet-stripping)).
+//! ([XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip)).
 
 use crate::compile::StylesheetIr;
 use crate::error::XsltResult;
+use crate::names::XmlText as _;
 use crate::tree::ResultTree;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
 
@@ -11,6 +12,8 @@ pub(crate) fn strips_whitespace(ir: &StylesheetIr, element: &NodeRef) -> bool {
     let Some(name) = element.node_name() else {
         return false;
     };
+    // §4.4.2: of equal precedence and priority, "the declaration that appears last in declaration
+    // order is used".
     let mut best: Option<(usize, f64, bool)> = None;
     for control in &ir.space_controls {
         let matched = match &control.test {
@@ -26,7 +29,7 @@ pub(crate) fn strips_whitespace(ir: &StylesheetIr, element: &NodeRef) -> bool {
         }
         let candidate = (control.import_precedence, control.priority, control.strip);
         best = match best {
-            Some(current) if (current.0, current.1) >= (candidate.0, candidate.1) => Some(current),
+            Some(current) if (current.0, current.1) > (candidate.0, candidate.1) => Some(current),
             _ => Some(candidate),
         };
     }
@@ -70,7 +73,7 @@ pub(super) fn locate_in_stripped(
         source.node_kind() == NodeKind::Element && !preserve_here && strips_whitespace(ir, source);
     let mut copies = stripped.children().into_iter();
     for child in source.children() {
-        if strip && child.node_kind() == NodeKind::Text && child.string_value().trim().is_empty() {
+        if strip && child.node_kind() == NodeKind::Text && child.string_value().is_xml_blank() {
             continue;
         }
         let copy = copies.next()?;
@@ -159,7 +162,7 @@ fn copy_stripped(
             for child in node.children() {
                 if strip
                     && child.node_kind() == NodeKind::Text
-                    && child.string_value().trim().is_empty()
+                    && child.string_value().is_xml_blank()
                 {
                     continue;
                 }

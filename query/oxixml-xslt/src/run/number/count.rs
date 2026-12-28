@@ -12,6 +12,8 @@
 //! is what §12.3 licenses in as many words: a processor may use decimal notation "if the
 //! numbering sequence does not extend far enough".
 
+use crate::names::XmlText as _;
+
 /// One value of an `xsl:number` place marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Count {
@@ -45,7 +47,7 @@ impl Count {
     /// exponent, `INF`, `NaN` — because those are values [`Count::from_f64`] settles; what is
     /// kept here is the exactness of an integer that no `f64` could carry.
     pub(crate) fn parse_integer(lexical: &str) -> Option<Self> {
-        let text = lexical.trim();
+        let text = lexical.xml_trim();
         let (negative, digits) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix('+').unwrap_or(text)),

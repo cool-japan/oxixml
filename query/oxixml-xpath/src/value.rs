@@ -135,7 +135,7 @@ impl XpathItem {
     /// The item's string value, as `fn:string` computes it.
     ///
     /// `xs:double` and `xs:float` follow the *casting* rule of
-    /// [F&O 3.1 §19.1.3](https://www.w3.org/TR/xpath-functions-31/#casting-to-string) rather
+    /// [F&O 3.1 §19.1.1](https://www.w3.org/TR/xpath-functions-31/#casting-to-string) rather
     /// than the XML Schema canonical form, because that is the rule XPath's `fn:string` and
     /// `cast as xs:string` are defined by: a magnitude in `[1e-6, 1e6)` is written without an
     /// exponent, so `2.1E3` reads as `2100` and `1.0E-5` as `0.00001`, and only values outside
@@ -205,7 +205,7 @@ pub fn atomic_string_value(value: &AtomicValue) -> String {
     }
 }
 
-/// [F&O 3.1 §19.1.3](https://www.w3.org/TR/xpath-functions-31/#casting-to-string): `xs:double`
+/// [F&O 3.1 §19.1.1](https://www.w3.org/TR/xpath-functions-31/#casting-to-string): `xs:double`
 /// to `xs:string`.
 fn format_double(value: f64) -> String {
     if value.is_nan() {

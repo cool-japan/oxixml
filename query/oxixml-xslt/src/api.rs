@@ -4,6 +4,7 @@ use crate::compile::{Compiler, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::message::{Message, MessageSink};
+use crate::names::XmlText as _;
 use crate::output::OutputProperties;
 use crate::resolve::Resolver;
 use crate::run::{Context, Emitter, Transformer, with_runtime};
@@ -451,7 +452,11 @@ impl Parameters {
         self
     }
 
-    /// Starts in a named mode rather than the unnamed one.
+    /// Starts in the mode `name`.
+    ///
+    /// Without it, or with `#default`, the initial mode is the one the `default-mode` attribute of
+    /// the principal stylesheet module names, and the unnamed mode when there is no such
+    /// attribute; `#unnamed` asks for the unnamed mode in any case.
     #[must_use]
     pub fn with_initial_mode(mut self, name: impl Into<String>) -> Self {
         self.initial_mode = Some(name.into());
@@ -743,8 +748,8 @@ impl Parameters {
     /// million calls. A depth that is set here counts those calls as well.
     ///
     /// This is a resource limit, not a language feature:
-    /// [XSLT 3.0 §2.9](https://www.w3.org/TR/xslt-30/#conformance) leaves such limits
-    /// implementation-defined. Setting it far beyond what the thread's stack can carry trades a
+    /// [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets an
+    /// implementation impose such limits. Setting it far beyond what the thread's stack can carry trades a
     /// diagnosable `XTDE0640` for an abort, so raise it only alongside a bigger stack.
     #[must_use]
     pub const fn with_recursion_limit(mut self, depth: usize) -> Self {
@@ -959,7 +964,17 @@ impl CompiledStylesheet {
             runtime.origins.get_or_init(Default::default);
         }
         let outcome = with_runtime(std::rc::Rc::clone(&runtime), || {
-            self.run(&mut transformer, source, parameters)
+            let mut outcome = self.run(&mut transformer, source, parameters);
+            transformer.release_globals(
+                outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|transformation| transformation.sequence.as_ref()),
+            );
+            if let Ok(transformation) = &mut outcome {
+                transformation.messages = Messages::new(runtime.messages.all());
+            }
+            outcome
         });
         outcome.map_err(|error| error.with_messages(runtime.messages.all()))
     }
@@ -971,8 +986,7 @@ impl CompiledStylesheet {
     /// [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip). The nearest ancestor that
     /// states `xml:space` settles the question, exactly as the stripper itself reads it.
     fn is_stripped_away(&self, node: &NodeRef) -> bool {
-        if node.node_kind() != oxixml_infoset::NodeKind::Text
-            || !node.string_value().trim().is_empty()
+        if node.node_kind() != oxixml_infoset::NodeKind::Text || !node.string_value().is_xml_blank()
         {
             return false;
         }
@@ -994,7 +1008,7 @@ impl CompiledStylesheet {
                     .map(|_| attribute.string_value())
             });
             if let Some(value) = stated {
-                if value.trim() == "preserve" {
+                if value.xml_trim() == "preserve" {
                     return false;
                 }
                 break;
@@ -1049,7 +1063,7 @@ impl CompiledStylesheet {
                 values
             }
         };
-        transformer.evaluate_globals(&values, global_item)?;
+        transformer.prime_globals(&values, global_item)?;
 
         // XSLT 3.0 §2.3.5: a transformation may be started by calling a named `xsl:function`,
         // whose result *is* the result of the transformation. It takes precedence over an initial
@@ -1080,7 +1094,16 @@ impl CompiledStylesheet {
             ));
         }
         let mode = match parameters.initial_mode.as_deref() {
-            None | Some("#default") | Some("#unnamed") | Some("") => ModeKey::Default,
+            // §2.3.3: "If no initial mode is supplied explicitly, then the initial mode is that
+            // named in the `default-mode` attribute of the (explicit or implicit) `xsl:package`
+            // element of the top-level package or in the absence of such an attribute, the
+            // unnamed mode."
+            None | Some("#default") => self.ir.default_mode.clone(),
+            Some("#unnamed" | "") => ModeKey::Default,
+            // Such a mode is eligible as it is, rules and declaration or not.
+            Some(name) if ModeKey::Named(parse_name(name)) == self.ir.default_mode => {
+                self.ir.default_mode.clone()
+            }
             Some(name) => {
                 let key = ModeKey::Named(parse_name(name));
                 // XSLT 3.0 §2.3: it is a dynamic error if the invocation names an initial mode
@@ -1125,7 +1148,7 @@ impl CompiledStylesheet {
         // item no output method can write is `SENR0001` rather than `XTDE0450`.
         //
         // Unless the method writes no tree at all: the `json` and `adaptive` methods of
-        // [Serialization 3.1 §10 and §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+        // [Serialization 3.1 §9 and §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
         // write a sequence of items, and a map is not a node and could not be put into a tree.
         // Those two collect the transformation's *raw result* and hand it to the method, exactly
         // as an `xsl:result-document` naming the same method does.
@@ -1466,7 +1489,7 @@ impl EntryParameters {
 
 /// Parses a lexical name of the form `local` or `{uri}local`.
 fn parse_name(lexical: &str) -> ExpandedName {
-    let lexical = lexical.trim();
+    let lexical = lexical.xml_trim();
     if let Some(rest) = lexical.strip_prefix('{')
         && let Some((namespace, local)) = rest.split_once('}')
     {

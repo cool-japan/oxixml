@@ -38,6 +38,7 @@ use crate::eval::program::{
 use oxixml_infoset::ExpandedName;
 use oxixml_xpath::{SequenceType, StaticContext, XPath, XPathVersion};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// The variable a type check binds its operand to.
 pub(crate) const TYPED_VALUE: &str = "_oxixml_typed";
@@ -83,8 +84,8 @@ pub(crate) struct Compiler<'a> {
     /// The module's static context with *no* namespaces and no default element namespace: the
     /// two components a direct element constructor's namespace declaration attributes change.
     base: StaticContext,
-    statik: StaticContext,
-    options: std::sync::Arc<crate::eval::RuntimeOptions>,
+    statik: Arc<StaticContext>,
+    options: Arc<crate::eval::RuntimeOptions>,
     namespaces: BTreeMap<String, String>,
     default_element_namespace: Option<String>,
     holes: usize,
@@ -96,10 +97,13 @@ impl<'a> Compiler<'a> {
         base: StaticContext,
         namespaces: BTreeMap<String, String>,
         default_element_namespace: Option<String>,
-        options: std::sync::Arc<crate::eval::RuntimeOptions>,
+        options: Arc<crate::eval::RuntimeOptions>,
     ) -> Self {
-        let statik =
-            derive_static_context(&base, &namespaces, default_element_namespace.as_deref());
+        let statik = Arc::new(derive_static_context(
+            &base,
+            &namespaces,
+            default_element_namespace.as_deref(),
+        ));
         Self {
             source,
             base,
@@ -112,14 +116,14 @@ impl<'a> Compiler<'a> {
     }
 
     fn rebuild(&mut self) {
-        self.statik = derive_static_context(
+        self.statik = Arc::new(derive_static_context(
             &self.base,
             &self.namespaces,
             self.default_element_namespace.as_deref(),
-        );
+        ));
     }
 
-    pub(crate) const fn static_context(&self) -> &StaticContext {
+    pub(crate) const fn static_context(&self) -> &Arc<StaticContext> {
         &self.statik
     }
 
@@ -129,7 +133,8 @@ impl<'a> Compiler<'a> {
 
     /// Compiles a range of query text as an XPath 3.1 expression.
     pub(crate) fn compile_xpath(&self, source: &str) -> XQueryResult<Program> {
-        let compiled = XPath::compile(source, XPathVersion::XPath31, self.statik.clone())?;
+        let compiled =
+            XPath::compile_shared(source, XPathVersion::XPath31, Arc::clone(&self.statik))?;
         Ok(Program::Xpath(Box::new(compiled)))
     }
 
@@ -151,8 +156,9 @@ impl<'a> Compiler<'a> {
     /// Compiles a type declaration into the check that applies the function conversion rules.
     pub(crate) fn compile_type_check(&self, declared: &str) -> XQueryResult<TypeCheck> {
         let source = conversion_source(declared);
-        let compiled = XPath::compile(&source, XPathVersion::XPath31, self.statik.clone())
-            .map_err(|error| type_declaration_error(declared, &error))?;
+        let compiled =
+            XPath::compile_shared(&source, XPathVersion::XPath31, Arc::clone(&self.statik))
+                .map_err(|error| type_declaration_error(declared, &error))?;
         Ok(TypeCheck {
             convert: Box::new(compiled),
         })
@@ -161,7 +167,7 @@ impl<'a> Compiler<'a> {
     /// Compiles a type declaration into the *SequenceType matching* check a variable binding
     /// applies.
     ///
-    /// [XQuery 3.1 §3.12](https://www.w3.org/TR/xquery-31/#id-variable-declarations) is explicit
+    /// [XQuery 3.1 §3.12.1](https://www.w3.org/TR/xquery-31/#id-binding-rules) is explicit
     /// that a `let`, `for`, `group by`, window, quantified or prolog variable declaration
     /// *matches* its declared type — it does not convert to it. `let $i as xs:integer :=
     /// xs:untypedAtomic("1")` is therefore the type error `XPTY0004`, not the integer 1. Only a
@@ -169,8 +175,9 @@ impl<'a> Compiler<'a> {
     /// [`Compiler::compile_type_check`].
     pub(crate) fn compile_type_match(&self, declared: &str) -> XQueryResult<TypeCheck> {
         let source = format!("${TYPED_VALUE} treat as {}", declared.trim());
-        let compiled = XPath::compile(&source, XPathVersion::XPath31, self.statik.clone())
-            .map_err(|error| type_declaration_error(declared, &error))?;
+        let compiled =
+            XPath::compile_shared(&source, XPathVersion::XPath31, Arc::clone(&self.statik))
+                .map_err(|error| type_declaration_error(declared, &error))?;
         Ok(TypeCheck {
             convert: Box::new(compiled),
         })
@@ -203,13 +210,14 @@ impl<'a> Compiler<'a> {
     /// Compiles `$v instance of T`, which is how `typeswitch` decides a case.
     fn compile_instance_of(&self, declared: &str) -> XQueryResult<oxixml_xpath::CompiledXPath> {
         let source = format!("${TYPED_VALUE} instance of {declared}");
-        let compiled = XPath::compile(&source, XPathVersion::XPath31, self.statik.clone())
-            .map_err(|error| {
-                XQueryError::new(
-                    XQueryErrorCode::Xpst0003,
-                    format!("`{declared}` is not a valid sequence type: {error}"),
-                )
-            })?;
+        let compiled =
+            XPath::compile_shared(&source, XPathVersion::XPath31, Arc::clone(&self.statik))
+                .map_err(|error| {
+                    XQueryError::new(
+                        XQueryErrorCode::Xpst0003,
+                        format!("`{declared}` is not a valid sequence type: {error}"),
+                    )
+                })?;
         Ok(compiled)
     }
 
@@ -331,9 +339,9 @@ impl<'a> Compiler<'a> {
                         .collect::<Vec<_>>(),
                     inline.result_type.as_deref(),
                 );
-                Ok(Program::Inline(std::sync::Arc::new(UserFunction {
+                Ok(Program::Inline(Arc::new(UserFunction {
                     name: None,
-                    options: std::sync::Arc::clone(&self.options),
+                    options: Arc::clone(&self.options),
                     parameters,
                     parameter_types: checks,
                     result_type: result,
@@ -487,7 +495,8 @@ impl<'a> Compiler<'a> {
             holes.push((ExpandedName::new(None::<&str>, name), compiled));
         }
         template.push_str(self.source.get(cursor..node.end).unwrap_or_default());
-        let compiled = XPath::compile(&template, XPathVersion::XPath31, self.statik.clone())?;
+        let compiled =
+            XPath::compile_shared(&template, XPathVersion::XPath31, Arc::clone(&self.statik))?;
         Ok(Program::Spliced {
             template: Box::new(compiled),
             holes,
@@ -1101,7 +1110,7 @@ fn split_arguments(text: &str) -> Vec<String> {
 
 /// Builds the XPath expression that applies *function coercion* for `declared`.
 ///
-/// [XQuery 3.1 §3.1.5.2](https://www.w3.org/TR/xquery-31/#id-function-coercion) makes function
+/// [XQuery 3.1 §3.1.5.3](https://www.w3.org/TR/xquery-31/#id-function-coercion) makes function
 /// coercion part of the function conversion rules: when the expected type is a function type and
 /// the supplied value is a function item of the same arity that does not already match, the
 /// supplied function is *wrapped* in one that has the expected signature and applies the
@@ -1205,7 +1214,7 @@ fn valid_ncname(text: &str) -> bool {
 pub(crate) const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
 
 /// The rule a *prolog* namespace declaration, module import or schema import obeys:
-/// [§4.2](https://www.w3.org/TR/xquery-31/#id-namespace-declaration) forbids the prefixes `xml`
+/// [§4.13](https://www.w3.org/TR/xquery-31/#id-namespace-declaration) forbids the prefixes `xml`
 /// and `xmlns` outright, and forbids either reserved namespace URI whatever prefix it is given.
 pub(crate) fn is_reserved_prolog_binding(prefix: &str, namespace: &str) -> bool {
     prefix == "xml"

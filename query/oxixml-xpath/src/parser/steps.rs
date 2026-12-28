@@ -4,7 +4,7 @@
 //! by `c` is its position within the merged, document-ordered result of `a/b`, not within the
 //! result of `b` for one `a`. The tree this module builds preserves that grouping exactly.
 
-use super::Parser;
+use super::{Parser, is_stand_in};
 use crate::ast::{AxisStep, Expr, NodeTest};
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::lexer::{Token, is_ncname};
@@ -49,7 +49,7 @@ impl Parser<'_> {
                 Expr::Root => return Ok(Expr::Root),
                 left => left,
             },
-            _ => self.parse_step_expr()?,
+            _ => self.parse_first_step()?,
         };
         if !matches!(self.peek(), Some(Token::Slash | Token::DoubleSlash)) {
             return Ok(left);
@@ -117,12 +117,34 @@ impl Parser<'_> {
         )
     }
 
-    /// `StepExpr ::= PostfixExpr | AxisStep`
-    fn parse_step_expr(&mut self) -> XPathResult<Expr> {
+    /// The first step of a path that starts with no slash. In XPath 1.0 that is a step or the
+    /// `FilterExpr` a path may start with, which `(a | b)/c` and `$x/c` do.
+    fn parse_first_step(&mut self) -> XPathResult<Expr> {
         if self.starts_axis_step() {
             return self.parse_axis_step();
         }
+        if self.has_only_location_steps() && self.eat(&Token::Dot) {
+            return Ok(Expr::ContextItem);
+        }
         self.parse_postfix()
+    }
+
+    /// `StepExpr ::= PostfixExpr | AxisStep`
+    ///
+    /// A step behind `/` or `//` is less in XPath 1.0: an axis, a node test and predicates, or
+    /// one of `.` and `..`, which take no predicate
+    /// ([§2.1](https://www.w3.org/TR/1999/REC-xpath-19991116/#NT-Step)).
+    fn parse_step_expr(&mut self) -> XPathResult<Expr> {
+        if self.starts_axis_step() || !self.has_only_location_steps() {
+            return self.parse_first_step();
+        }
+        if self.eat(&Token::Dot) {
+            return Ok(Expr::ContextItem);
+        }
+        Err(self.unexpected(
+            "a location step (a parenthesized expression, a literal, a variable or a call as a \
+             step was introduced in XPath 2.0, but this expression is compiled as XPath 1.0)",
+        ))
     }
 
     fn starts_axis_step(&self) -> bool {
@@ -148,9 +170,11 @@ impl Parser<'_> {
 
     /// `AxisStep ::= (ReverseStep | ForwardStep) PredicateList`
     fn parse_axis_step(&mut self) -> XPathResult<Expr> {
+        let parent = self.peek() == Some(&Token::DotDot);
         let (axis, node_test) = self.parse_axis_and_test()?;
         let mut predicates = Vec::new();
-        while self.eat(&Token::LeftBracket) {
+        let bare = parent && self.has_only_location_steps();
+        while !bare && self.eat(&Token::LeftBracket) {
             predicates.push(self.parse_expr()?);
             self.expect(&Token::RightBracket)?;
         }
@@ -277,14 +301,12 @@ impl Parser<'_> {
                     self.advance();
                     self.advance();
                     self.advance();
-                    let Some(uri) = self.context.namespace(&lexical) else {
-                        return Err(XPathError::new(
-                            crate::error::XPathErrorCode::Xpst0081,
-                            format!("the namespace prefix `{lexical}` is not bound"),
-                        )
-                        .at(offset));
-                    };
-                    return Ok(NameTest::InNamespace(uri.to_owned()));
+                    let name = format!("{lexical}:*");
+                    let resolved = self.context.resolve_unqualified_name(&name);
+                    let resolved = self.or_stand_in(resolved, &name, offset)?;
+                    return Ok(NameTest::InNamespace(
+                        resolved.namespace().unwrap_or_default().to_owned(),
+                    ));
                 }
                 let name = if element_like {
                     self.parse_element_name()?
@@ -480,12 +502,13 @@ impl Parser<'_> {
 /// definitions are exactly the built-in types of XML Schema, so anything else — a user type, a
 /// misspelled `xs:` name, a name in another namespace — is out of scope.
 fn require_known_type(name: &ExpandedName) -> XPathResult<()> {
-    let known = name.namespace() == Some(XSD_NAMESPACE)
-        && (AtomicType::from_local_name(name.local_name()).is_some()
-            || matches!(
-                name.local_name(),
-                "untyped" | "anyType" | "anySimpleType" | "anyAtomicType"
-            ));
+    let known = is_stand_in(name)
+        || name.namespace() == Some(XSD_NAMESPACE)
+            && (AtomicType::from_local_name(name.local_name()).is_some()
+                || matches!(
+                    name.local_name(),
+                    "untyped" | "anyType" | "anySimpleType" | "anyAtomicType"
+                ));
     if known {
         return Ok(());
     }

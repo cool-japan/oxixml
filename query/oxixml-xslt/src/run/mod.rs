@@ -30,6 +30,8 @@ use crate::output::OutputProperties;
 use crate::resolve::{DocumentStripper, Resolver, XPathResolver};
 use crate::run::exec::Flow;
 use crate::tree::ResultTree;
+use globals::Globals;
+pub(crate) use globals::global_failure;
 use messages::Messages;
 use oxixml_fn::FnContext;
 use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, Sequence, XdmNode};
@@ -40,7 +42,7 @@ use oxixml_xpath::{
 use oxixml_xsd::TimezoneOffset;
 use simple::simple_content;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 use strip::locate_in_stripped;
@@ -93,12 +95,30 @@ pub(crate) fn current_origins() -> Option<Rc<Origins>> {
 
 /// The static context of the expression the function now running was called from: the one the
 /// running transformation published for the expression it is evaluating, or that of the static
-/// expression the compiler is evaluating — whichever is innermost.
+/// expression the compiler is evaluating — whichever is innermost. A function item keeps the one
+/// of the expression it was made in, which the evaluator knows.
 pub(crate) fn calling_static_context() -> Option<Arc<oxixml_xpath::StaticContext>> {
+    if let Some(context) = oxixml_xpath::calling_static_context() {
+        return Some(context);
+    }
     ACTIVE.with(|stack| match stack.borrow().last() {
         Some(Frame::Runtime(runtime)) => runtime.calling_static_context(),
         Some(Frame::StaticExpression(context)) => Some(Arc::clone(context)),
         None => None,
+    })
+}
+
+/// The transformation, among those in progress on this thread, that `globals` belong to.
+fn runtime_of(globals: &Globals) -> Option<Rc<Runtime>> {
+    ACTIVE.with(|stack| {
+        stack.borrow().iter().rev().find_map(|frame| match frame {
+            Frame::Runtime(runtime)
+                if std::ptr::eq(Arc::as_ptr(&runtime.globals.borrow()), globals) =>
+            {
+                Some(Rc::clone(runtime))
+            }
+            _ => None,
+        })
     })
 }
 
@@ -371,31 +391,34 @@ pub(crate) struct Runtime {
     /// The stripped counterpart of every tree an initial match selection reached into, so that
     /// a selection of many nodes from one document strips that document once.
     pub(crate) stripped_selections: RefCell<Vec<(NodeRef, NodeRef)>>,
-    pub(crate) globals: RefCell<Vec<(ExpandedName, XpathValue)>>,
-    /// How many times [`Runtime::globals`] has changed, against which [`Runtime::globals_context`]
-    /// is judged stale.
-    ///
-    /// The list is filled by a fixpoint over the declarations, so it grows — and, where a
-    /// supplied parameter is replaced by a declaration of the same name, changes — while
-    /// expressions are already being evaluated against it.
-    pub(crate) globals_generation: std::cell::Cell<u64>,
-    /// A dynamic context with one binding per global variable, built once per generation and
-    /// shared by every expression and every pattern.
-    ///
-    /// Binding the globals afresh for each evaluation is the obvious reading and is what this
-    /// used to do — but a global's value is an ordinary sequence, and a stylesheet that reads a
-    /// file into one holds tens of thousands of items in it, every one of which was then copied
-    /// per expression. The binding chain is immutable and shared, so one copy serves the whole
-    /// transformation; each site retargets the copy at its own static context and XPath version,
-    /// both of which are properties of the expression rather than of the bindings.
-    pub(crate) globals_context: RefCell<Option<(u64, DynamicContext)>>,
-    /// The dynamic context the patterns written under one static context are matched in, built
-    /// at most once per generation of [`Runtime::globals`] and keyed by the address of that
-    /// static context — which the entry holds, so the address cannot be reused while the entry
-    /// exists. See [`Runtime::pattern_base_context`].
-    pub(crate) pattern_contexts: RefCell<HashMap<usize, (u64, DynamicContext)>>,
+    /// The global variables and parameters, each evaluated when it is first referred to.
+    globals: RefCell<Arc<Globals>>,
+    /// The globals being evaluated, one within the other: a reference to one of them is circular.
+    pub(crate) globals_in_progress: RefCell<HashSet<ExpandedName>>,
+    /// The global context item, which every global is evaluated with.
+    pub(crate) global_item: RefCell<Option<Item>>,
+    /// The error the last reference to a global raised, until something has caught it. A pattern
+    /// tells by it that an error is that of a global rather than of the item it is matched with.
+    pub(crate) global_failure: RefCell<Option<XsltError>>,
+    /// Whether the globals that one of them refers to are being evaluated ahead of it, in the
+    /// order of their references.
+    pub(crate) settling_in_order: std::cell::Cell<bool>,
+    /// How many times something came to a circle of globals or to the end of what recursion may
+    /// take, whether or not the error was caught.
+    pub(crate) dead_ends: std::cell::Cell<usize>,
+    /// The dynamic context every expression and every pattern starts from, which resolves
+    /// variables in [`Runtime::globals`]. Each site puts its own static context and XPath version
+    /// over it, both of which are properties of the expression.
+    globals_context: RefCell<Option<DynamicContext>>,
+    /// The dynamic context the patterns written under one static context are matched in, keyed by
+    /// the address of that static context — which the entry holds, so the address cannot be
+    /// reused while the entry exists. See [`Runtime::pattern_base_context`].
+    pub(crate) pattern_contexts: RefCell<HashMap<usize, DynamicContext>>,
     /// What the patterns matched as expressions select from each tree — see `pattern::selections`.
     pub(crate) pattern_selections: RefCell<crate::pattern::Selections>,
+    /// How far the counts have come that the predicates of pattern steps ask for, by step and
+    /// context node.
+    pub(crate) pattern_positions: RefCell<crate::pattern::Positions>,
     pub(crate) current: RefCell<Vec<Option<Item>>>,
     /// The static context of every expression being evaluated, innermost last.
     ///
@@ -472,6 +495,8 @@ pub(crate) struct Runtime {
     /// `XTDE1480` are decided by that state rather than by this. Keeping the two counts apart is
     /// what keeps each rule readable at its own site.
     pub(crate) output_uri_cleared: std::cell::Cell<usize>,
+    /// How many calls of function items were running when the transformation started.
+    dynamic_calls_around: usize,
     /// Instructions executed so far, against [`Runtime::step_limit`].
     pub(crate) steps: std::cell::Cell<u64>,
     /// The budget a caller set, or `None` for an unlimited transformation.
@@ -556,26 +581,30 @@ impl Runtime {
             .and_then(|groups| groups.get(index).cloned())
     }
 
-    /// A dynamic context holding one binding per global variable, and nothing else.
+    /// The global variables and parameters.
+    pub(crate) fn globals(&self) -> Arc<Globals> {
+        Arc::clone(&self.globals.borrow())
+    }
+
+    /// Installs the global variables and parameters.
+    pub(crate) fn set_globals(&self, globals: Arc<Globals>) {
+        *self.globals.borrow_mut() = globals;
+        *self.globals_context.borrow_mut() = None;
+        self.pattern_contexts.borrow_mut().clear();
+    }
+
+    /// A dynamic context that resolves the global variables, and nothing else.
     ///
-    /// It is built at most once per generation of [`Runtime::globals`] and handed out by value;
-    /// a [`DynamicContext`] is a handful of reference-counted handles, so the copy is free where
-    /// rebuilding the chain was not. See [`Runtime::globals_context`].
+    /// It is built once and handed out by value: a [`DynamicContext`] is a handful of
+    /// reference-counted handles. See [`Runtime::globals_context`].
     pub(crate) fn globals_bound_context(&self) -> DynamicContext {
-        let generation = self.globals_generation.get();
-        if let Some((built, context)) = self.globals_context.borrow().as_ref()
-            && *built == generation
-        {
-            return context.clone();
-        }
-        let mut context = DynamicContext::new(Arc::clone(&self.pattern_static));
-        for (name, value) in self.globals.borrow().iter() {
-            #[cfg(test)]
-            cost_tests::note_items_bound(value.len());
-            context = context.with_variable_name(name.clone(), value.clone());
-        }
-        *self.globals_context.borrow_mut() = Some((generation, context.clone()));
-        context
+        self.globals_context
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                DynamicContext::new(Arc::clone(&self.pattern_static))
+                    .with_variable_resolver(self.globals())
+            })
+            .clone()
     }
 
     /// The function context an expression compiled under `static_context` is evaluated with.
@@ -636,11 +665,8 @@ impl Runtime {
         static_context: Option<&Arc<oxixml_xpath::StaticContext>>,
     ) -> DynamicContext {
         let static_context = static_context.unwrap_or(&self.pattern_static);
-        let generation = self.globals_generation.get();
         let key = Arc::as_ptr(static_context) as usize;
-        if let Some((built, context)) = self.pattern_contexts.borrow().get(&key)
-            && *built == generation
-        {
+        if let Some(context) = self.pattern_contexts.borrow().get(&key) {
             return context.clone();
         }
         let mut context = self
@@ -652,14 +678,8 @@ impl Runtime {
         }
         self.pattern_contexts
             .borrow_mut()
-            .insert(key, (generation, context.clone()));
+            .insert(key, context.clone());
         context
-    }
-
-    /// Records that [`Runtime::globals`] has changed, so that the shared context is rebuilt.
-    pub(crate) fn note_globals_changed(&self) {
-        self.globals_generation
-            .set(self.globals_generation.get().wrapping_add(1));
     }
 
     /// Declares the base output URI — see [`crate::Parameters::with_base_output_uri`].
@@ -687,7 +707,12 @@ impl Runtime {
     /// a rule may be selected by whether the transformation has one — see
     /// [`Runtime::output_uri_cleared`].
     pub(crate) fn current_output_uri(&self) -> Option<String> {
-        if self.temporary_output.get() > 0 || self.output_uri_cleared.get() > 0 {
+        // "The current output URI is cleared … while evaluating … dynamic function calls": those
+        // of this transformation, which `fn:transform` may have started within another.
+        if self.temporary_output.get() > 0
+            || self.output_uri_cleared.get() > 0
+            || oxixml_xpath::dynamic_call_depth() > self.dynamic_calls_around
+        {
             return None;
         }
         match self.open_result_document_uris.borrow().last() {
@@ -836,6 +861,13 @@ pub(crate) struct Transformer {
     pub(crate) runtime: Rc<Runtime>,
 }
 
+impl Runtime {
+    /// Counts one more of [`Runtime::dead_ends`].
+    pub(crate) fn note_dead_end(&self) {
+        self.dead_ends.set(self.dead_ends.get() + 1);
+    }
+}
+
 impl Transformer {
     pub(crate) fn new(
         ir: Arc<StylesheetIr>,
@@ -926,11 +958,16 @@ impl Transformer {
                 base_output_uri: RefCell::new(None),
                 global_root: RefCell::new(None),
                 stripped_selections: RefCell::new(Vec::new()),
-                globals: RefCell::new(Vec::new()),
-                globals_generation: std::cell::Cell::new(0),
+                globals: RefCell::default(),
+                globals_in_progress: RefCell::default(),
+                global_item: RefCell::new(None),
+                global_failure: RefCell::new(None),
+                settling_in_order: std::cell::Cell::new(false),
+                dead_ends: std::cell::Cell::new(0),
                 globals_context: RefCell::new(None),
                 pattern_contexts: RefCell::new(HashMap::new()),
                 pattern_selections: RefCell::default(),
+                pattern_positions: RefCell::default(),
                 current: RefCell::new(Vec::new()),
                 static_contexts: RefCell::new(Vec::new()),
                 groups: RefCell::new(Vec::new()),
@@ -950,6 +987,7 @@ impl Transformer {
                 recursion: RefCell::new(0),
                 temporary_output: std::cell::Cell::new(0),
                 output_uri_cleared: std::cell::Cell::new(0),
+                dynamic_calls_around: oxixml_xpath::dynamic_call_depth(),
                 steps: std::cell::Cell::new(0),
                 step_limit,
                 recursion_limit: recursion_limit.unwrap_or(MAX_RECURSION),
@@ -973,7 +1011,7 @@ impl Transformer {
         compiled: &CompiledXPath,
         context: &Context,
     ) -> DynamicContext {
-        // The globals are already bound, in declaration order, on the context the runtime shares;
+        // The globals are already resolved by the context the runtime shares;
         // the static context and the XPath version are the expression's own, so they are put back
         // over it. See [`Runtime::globals_context`].
         let mut dynamic = self
@@ -1142,6 +1180,33 @@ impl Transformer {
         template: &crate::compile::Avt,
         context: &Context,
     ) -> XsltResult<String> {
+        Self::expand(template, |compiled| {
+            self.evaluate_string(compiled, context, " ")
+        })
+    }
+
+    /// Evaluates a text value template, which XSLT 1.0 behavior does not reach
+    /// ([XSLT 3.0 §3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0)): every item counts, and
+    /// not the first alone.
+    ///
+    /// # Errors
+    ///
+    /// Any dynamic error an embedded expression raises.
+    pub(crate) fn evaluate_text_template(
+        &self,
+        template: &crate::compile::Avt,
+        context: &Context,
+    ) -> XsltResult<String> {
+        Self::expand(template, |compiled| {
+            simple_content(self.evaluate(compiled, context)?.iter(), " ")
+        })
+    }
+
+    /// The text of `template`, with what `value` gives for each of its expressions.
+    fn expand(
+        template: &crate::compile::Avt,
+        value: impl Fn(&CompiledXPath) -> XsltResult<String>,
+    ) -> XsltResult<String> {
         if let Some(constant) = template.constant() {
             return Ok(constant.to_owned());
         }
@@ -1149,9 +1214,7 @@ impl Transformer {
         for part in template.parts() {
             match part {
                 crate::compile::AvtPart::Literal(text) => out.push_str(text),
-                crate::compile::AvtPart::Expression(compiled) => {
-                    out.push_str(&self.evaluate_string(compiled, context, " ")?);
-                }
+                crate::compile::AvtPart::Expression(compiled) => out.push_str(&value(compiled)?),
             }
         }
         Ok(out)
@@ -1396,6 +1459,7 @@ impl Transformer {
         *depth += 1;
         if *depth > self.runtime.recursion_limit {
             *depth -= 1;
+            self.runtime.note_dead_end();
             return Err(XsltError::dynamic(
                 "XTDE0640",
                 "template instantiation nested too deeply; the stylesheet is probably recursive",
@@ -1404,6 +1468,7 @@ impl Transformer {
         let used = self.runtime.stack_base.abs_diff(stack_mark());
         if used > self.runtime.stack_budget {
             *depth -= 1;
+            self.runtime.note_dead_end();
             return Err(XsltError::dynamic(
                 "XTDE0640",
                 format!(
@@ -1422,8 +1487,9 @@ impl Transformer {
     /// # Errors
     ///
     /// `OXIXML0001` when the budget a caller set is exhausted. The code is not one the
-    /// specification defines: a step limit is an implementation-defined resource limit, which
-    /// [XSLT 3.0 §2.9](https://www.w3.org/TR/xslt-30/#conformance) explicitly permits.
+    /// specification defines: a step limit is a resource limit, which
+    /// [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets an
+    /// implementation impose.
     pub(crate) fn charge(&self) -> XsltResult<()> {
         // A caller-supplied deadline stops the transformation between instructions, which is the
         // only place a running transformation can be stopped without leaving a half-built result
@@ -1504,7 +1570,7 @@ impl Transformer {
 
 /// Whether the processor recognizes `uri` as a collation.
 ///
-/// [XSLT 3.0 §5.4.4](https://www.w3.org/TR/xslt-30/#collations) makes an unrecognized
+/// [XSLT 3.0 §3.7.1](https://www.w3.org/TR/xslt-30/#default-collation-attribute) makes an unrecognized
 /// collation URI a static error wherever a collation is named, so the compiler asks the
 /// function library — the one authority on which URIs resolve — before accepting one.
 pub(crate) fn is_recognized_collation(uri: &str) -> bool {

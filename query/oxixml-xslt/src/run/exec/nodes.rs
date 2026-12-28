@@ -6,14 +6,12 @@
 
 use super::super::{Context, Emitter, Transformer};
 use super::Flow;
-use super::instruction::{
-    check_namespace_instruction, default_error_code, resolve_computed_name, sequence_text,
-    space_out_hyphens,
-};
+use super::instruction::{check_namespace_instruction, resolve_computed_name, space_out_hyphens};
 use crate::compile::{Avt, DeferredOutput, ErrorCode, Instruction, SortKey, WithParam};
 use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::message::Message;
+use crate::names::XmlText as _;
 use crate::output::OutputProperties;
 use oxixml_infoset::{ExpandedName, Item};
 use oxixml_xpath::CompiledXPath;
@@ -29,7 +27,7 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
-        let text = self.evaluate_avt(template, context)?;
+        let text = self.evaluate_text_template(template, context)?;
         out.text(&text, disable_escaping && self.escaping_may_be_disabled());
         Ok(Flow::Normal)
     }
@@ -271,7 +269,7 @@ impl Transformer {
         // any white space immediately following it" — so leading whitespace could not
         // survive a serialization and could not be read back. `construct-node-021` and
         // `seqtor-037a`/`-037c`/`-037d` assert exactly that.
-        out.processing_instruction(&target, text.trim_start())?;
+        out.processing_instruction(&target, text.xml_trim_start())?;
         Ok(Flow::Normal)
     }
 
@@ -321,7 +319,7 @@ impl Transformer {
         // XSLT 3.0 §3.7: an attribute written as an attribute value template must
         // still produce one of the values the attribute permits; anything else is
         // `XTDE0030`.
-        let terminate = terminate.and_then(|value| match value.trim() {
+        let terminate = terminate.and_then(|value| match value.xml_trim() {
             "yes" | "true" | "1" => Ok(true),
             "no" | "false" | "0" => Ok(false),
             other => Err(XsltError::dynamic(
@@ -340,14 +338,8 @@ impl Transformer {
             return Ok(Flow::Normal);
         }
         // [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message): a
-        // terminating message raises `XTMM9000` unless `error-code` names another error
-        // — and falls back to `XTMM9000` too when `error-code` cannot be resolved at
-        // all, for the same "must not abort" reason as above.
-        let (namespace, local) = match error_code {
-            Some(code) => self.resolve_error_code(code, context),
-            None => Ok(default_error_code()),
-        }
-        .unwrap_or_else(|_| default_error_code());
+        // terminating message raises `XTMM9000` unless `error-code` names another error.
+        let (namespace, local) = self.error_name(error_code, "XTMM9000", context);
         Err(XsltError::named(namespace, local, text).with_value(value))
     }
 
@@ -490,6 +482,13 @@ impl Transformer {
     }
 
     /// `xsl:assert`.
+    ///
+    /// [XSLT 3.0 §23.2](https://www.w3.org/TR/xslt-30/#element-assert): the assertion fails if the
+    /// test is false "or if a dynamic error occurs during evaluation of the expression", and then
+    /// "the effect of the instruction is governed by the rules for evaluation of an `xsl:message`
+    /// instruction with the same `select` attribute, `error-code` attribute, and contained
+    /// sequence constructor, and with the value `terminate="yes"`", but for the default error
+    /// code, `XTMM9001`. An assertion that says nothing sends no message.
     #[inline(never)]
     pub(super) fn assert_instruction(
         &mut self,
@@ -498,35 +497,33 @@ impl Transformer {
         content: &[Instruction],
         error_code: Option<&ErrorCode>,
         context: &Context,
+        location: Option<&Location>,
     ) -> XsltResult<Flow> {
-        if self
-            .evaluate(test, context)?
-            .into_sequence()?
-            .effective_boolean_value()?
-        {
-            return Ok(Flow::Normal);
+        match self.evaluate_boolean(test, context) {
+            Ok(true) => return Ok(Flow::Normal),
+            Ok(false) => {}
+            // A circularity and a limit of this processor say nothing about the assertion.
+            Err(error) if !crate::pattern::is_error_of_the_item(&error) => return Err(error),
+            Err(_) => {
+                self.runtime.global_failure.take();
+            }
         }
-        let (namespace, local) = match error_code {
-            Some(code) => self.resolve_error_code(code, context)?,
-            // [XSLT 3.0 §23.2](https://www.w3.org/TR/xslt-30/#element-assert) makes
-            // `XTMM9001` the default code of a failed assertion.
-            None => (
-                Some(crate::error::ERROR_NAMESPACE.to_owned()),
-                "XTMM9001".to_owned(),
-            ),
+        let (text, value) = if select.is_none() && content.is_empty() {
+            (
+                "an xsl:assert test was not satisfied".to_owned(),
+                oxixml_infoset::Sequence::empty(),
+            )
+        } else {
+            let (text, value) = self
+                .message_content(select, content, context)
+                .unwrap_or_default();
+            self.runtime
+                .messages
+                .say(Message::new(text.clone(), true, location.cloned()));
+            (text, value)
         };
-        let description = match (select, content.is_empty()) {
-            (Some(select), _) => {
-                let value = self.evaluate(select, context)?.into_sequence()?;
-                sequence_text(&value)?
-            }
-            (None, false) => {
-                let (_, items) = self.run_to_sequence(content, None, context)?;
-                sequence_text(&items)?
-            }
-            (None, true) => "an xsl:assert test was not satisfied".to_owned(),
-        };
-        Err(XsltError::named(namespace, local, description))
+        let (namespace, local) = self.error_name(error_code, "XTMM9001", context);
+        Err(XsltError::named(namespace, local, text).with_value(value))
     }
 
     /// `xsl:next-iteration`.

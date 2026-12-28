@@ -77,6 +77,13 @@ pub enum SchematronError {
         /// variant would otherwise dominate `SchematronError`'s size.
         source: Box<XPathError>,
     },
+    /// A document that the `documents` attribute of a pattern names cannot be read.
+    Document {
+        /// The IRI, resolved against the base URI of the document being validated.
+        uri: String,
+        /// Why there is no document.
+        reason: String,
+    },
     /// Evaluating a compiled expression against a document failed at run time. Boxed for the
     /// same reason as [`SchematronError::XPath`].
     Evaluation(Box<XPathError>),
@@ -122,6 +129,12 @@ impl fmt::Display for SchematronError {
             }
             Self::XPath { expression, source } => {
                 write!(f, "`{expression}` failed to compile: {source}")
+            }
+            Self::Document { uri, reason } => {
+                write!(
+                    f,
+                    "the document `{uri}` of a pattern cannot be read: {reason}"
+                )
             }
             Self::Evaluation(source) => write!(f, "evaluation failed: {source}"),
         }

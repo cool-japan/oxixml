@@ -12,12 +12,12 @@
 //! ([XSLT 3.0 §5.5.2](https://www.w3.org/TR/xslt-30/#pattern-syntax)), so every reading of the
 //! text here takes a comment, `(: … :)`, for white space, whatever it contains.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
 use oxixml_fn::FN_NAMESPACE;
 use oxixml_infoset::{Axis, ExpandedName};
 use oxixml_xpath::ast::{AxisStep, BinaryOp, Expr, KeySpecifier, NodeTest};
-use oxixml_xpath::{ItemType, KindTest, NameTest, SequenceType, XPathVersion, XSD_NAMESPACE};
+use oxixml_xpath::{KindTest, XPathVersion};
 
 /// The deepest syntax tree the matchers compare with another, or take apart.
 ///
@@ -140,131 +140,6 @@ pub(super) fn free_variables(tree: &Expr) -> Vec<&ExpandedName> {
         for binding in bindings.iter().rev() {
             pending.push(Task::Bind(&binding.name));
             pending.push(Task::Visit(&binding.value));
-        }
-    }
-}
-
-/// Adds to `into` the namespace of every name the tree holds that a prefix may have written: the
-/// names its node tests, kind tests and types test for, the names of the functions it calls or
-/// refers to and of the variables it refers to or binds — and the XML Schema namespace for every
-/// atomic type it names, which the tree holds as the type rather than by its name.
-///
-/// A name in the tree carries the namespace its prefix was bound to, not the prefix, so these are
-/// the namespaces whose prefixes the text of the same expression needs bound, as they were bound
-/// when it was compiled, to compile to the same tree.
-pub(super) fn namespaces_in(tree: &Expr, into: &mut BTreeSet<String>) {
-    let mut pending = vec![tree];
-    while let Some(expression) = pending.pop() {
-        match expression {
-            Expr::Step(step) => node_test_namespaces(&step.node_test, into),
-            Expr::VarRef(name)
-            | Expr::FunctionCall { name, .. }
-            | Expr::PartialCall { name, .. }
-            | Expr::NamedFunctionRef { name, .. } => add_namespace(name, into),
-            Expr::For { bindings, .. }
-            | Expr::Let { bindings, .. }
-            | Expr::Quantified { bindings, .. } => {
-                for binding in bindings {
-                    add_namespace(&binding.name, into);
-                }
-            }
-            Expr::InlineFunction(function) => {
-                for (name, declared) in &function.parameters {
-                    add_namespace(name, into);
-                    if let Some(declared) = declared {
-                        sequence_type_namespaces(declared, into);
-                    }
-                }
-                if let Some(result) = &function.result {
-                    sequence_type_namespaces(result, into);
-                }
-            }
-            Expr::InstanceOf(_, declared) | Expr::TreatAs(_, declared) => {
-                sequence_type_namespaces(declared, into);
-            }
-            Expr::Cast(..) | Expr::Castable(..) | Expr::CastList(..) | Expr::CastableList(..) => {
-                add_uri(XSD_NAMESPACE, into);
-            }
-            _ => {}
-        }
-        for_each_child(expression, |child| pending.push(child));
-    }
-}
-
-/// [`namespaces_in`] for an axis step held on its own: its node test and its predicates.
-pub(super) fn namespaces_in_step(step: &AxisStep, into: &mut BTreeSet<String>) {
-    node_test_namespaces(&step.node_test, into);
-    for predicate in &step.predicates {
-        namespaces_in(predicate, into);
-    }
-}
-
-fn add_uri(uri: &str, into: &mut BTreeSet<String>) {
-    if !into.contains(uri) {
-        into.insert(uri.to_owned());
-    }
-}
-
-fn add_namespace(name: &ExpandedName, into: &mut BTreeSet<String>) {
-    if let Some(uri) = name.namespace() {
-        add_uri(uri, into);
-    }
-}
-
-fn node_test_namespaces(test: &NodeTest, into: &mut BTreeSet<String>) {
-    match test {
-        NodeTest::Name(NameTest::Name(name)) => add_namespace(name, into),
-        // The empty namespace of `e:*` with `e` bound to no namespace — or of `Q{}*`.
-        NodeTest::Name(NameTest::InNamespace(uri)) => add_uri(uri, into),
-        NodeTest::Name(_) => {}
-        NodeTest::Kind(test) => kind_test_namespaces(test, into),
-    }
-}
-
-fn kind_test_namespaces(test: &KindTest, into: &mut BTreeSet<String>) {
-    let mut test = test;
-    loop {
-        match test {
-            KindTest::Element {
-                name, type_name, ..
-            }
-            | KindTest::Attribute {
-                name, type_name, ..
-            } => {
-                for name in name.iter().chain(type_name.iter()) {
-                    add_namespace(name, into);
-                }
-                return;
-            }
-            KindTest::SchemaElement(name) | KindTest::SchemaAttribute(name) => {
-                add_namespace(name, into);
-                return;
-            }
-            KindTest::Document(Some(inner)) => test = inner,
-            _ => return,
-        }
-    }
-}
-
-fn sequence_type_namespaces(declared: &SequenceType, into: &mut BTreeSet<String>) {
-    let mut pending: Vec<&SequenceType> = vec![declared];
-    while let Some(next) = pending.pop() {
-        let SequenceType::Items { item_type, .. } = next else {
-            continue;
-        };
-        match item_type {
-            ItemType::Atomic(_) | ItemType::Numeric => add_uri(XSD_NAMESPACE, into),
-            ItemType::Kind(test) => kind_test_namespaces(test, into),
-            ItemType::TypedFunction { parameters, result } => {
-                pending.extend(parameters);
-                pending.push(result);
-            }
-            ItemType::TypedMap { value, .. } => {
-                add_uri(XSD_NAMESPACE, into);
-                pending.push(value);
-            }
-            ItemType::TypedArray(member) => pending.push(member),
-            ItemType::Item | ItemType::AnyFunction | ItemType::AnyMap | ItemType::AnyArray => {}
         }
     }
 }
@@ -995,61 +870,6 @@ pub(super) fn first_token(text: &str) -> Option<usize> {
     first
 }
 
-/// What looks like a namespace prefix written before a name in `text` — `x` in `x:item`,
-/// `child::x:item`, `x:*` or `x:f()` — outside string literals, comments and braced URIs, in order
-/// and possibly repeated. This is a reading of the text, not of the grammar: it proposes the
-/// prefixes a pattern compiled with no schema is to have bound, and the XPath parser then reports
-/// any it missed ([`prefix_at`]). Text that does not [`scan`] may list fewer.
-pub(super) fn prefixes(text: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    // The name characters just read: where they start, and where they end.
-    let mut name: Option<(usize, usize)> = None;
-    let _ = scan(text, |offset, piece, _| match piece {
-        Piece::Char(':') => {
-            if let Some((start, end)) = name.take() {
-                // Not the local part of a name, after a single `:`, nor an axis, before `::`.
-                let after_prefix = text[..start].ends_with(':') && !text[..start].ends_with("::");
-                let is_prefix =
-                    end == offset && !after_prefix && !text[offset + 1..].starts_with(':');
-                if is_prefix {
-                    found.push(&text[start..end]);
-                }
-            }
-        }
-        Piece::Char(character) if is_name_character(character) => {
-            let end = offset + character.len_utf8();
-            name = match name {
-                Some((start, previous_end)) if previous_end == offset => Some((start, end)),
-                // A name starts only with a character that may start one, so `-x:a` writes the
-                // prefix `x`, while `1` and `.5` write none.
-                _ if is_name_start(character) => Some((offset, end)),
-                _ => None,
-            };
-        }
-        Piece::Char(_) | Piece::Atom => name = None,
-    });
-    found
-}
-
-/// The namespace prefix of the lexical `QName` that starts at byte offset `offset` of `text`: `p`
-/// for `p:a` or `p:*` there. The XPath parser reports an unbound prefix at the offset of the name
-/// it was written in, so this reads the prefix it failed on — for the public rewriting, which has
-/// no schema to take bindings from (a schema's rule contexts never read a prefix off their text).
-/// `None` when no prefixed name starts there.
-pub(super) fn prefix_at(text: &str, offset: usize) -> Option<&str> {
-    let rest = text.get(offset..)?;
-    let mut characters = rest.char_indices();
-    let (_, first) = characters.next()?;
-    if !is_name_start(first) {
-        return None;
-    }
-    let end = characters
-        .find(|&(_, character)| !is_name_character(character))
-        .map_or(rest.len(), |(end, _)| end);
-    let after = &rest[end..];
-    (after.starts_with(':') && !after.starts_with("::")).then(|| &rest[..end])
-}
-
 /// Splits a pattern at each top-level `|`: one outside every bracket, parenthesis, brace, string
 /// literal, comment and braced URI, that is not half of the string concatenation operator `||`.
 ///
@@ -1181,8 +1001,6 @@ pub(super) struct SetOperands<'a> {
     pub(super) operands: Vec<&'a str>,
     /// The operator between each operand and the next: `|` is [`BinaryOp::Union`].
     pub(super) operators: Vec<BinaryOp>,
-    /// Whether each operator is written `|`.
-    pub(super) bars: Vec<bool>,
 }
 
 /// What [`split_set_operators`] reads a pattern alternative's top-level text as.
@@ -1217,7 +1035,6 @@ pub(super) fn split_set_operators(text: &str) -> Option<SetOperands<'_>> {
     let tokens = top_level_tokens(text)?;
     let mut operands = Vec::new();
     let mut operators = Vec::new();
-    let mut bars = Vec::new();
     let mut operand_start = 0usize;
     let mut after_operand = false;
     for token in tokens {
@@ -1225,7 +1042,6 @@ pub(super) fn split_set_operators(text: &str) -> Option<SetOperands<'_>> {
             SetToken::Bar(offset) => {
                 operands.push(text[operand_start..offset].trim());
                 operators.push(BinaryOp::Union);
-                bars.push(true);
                 operand_start = offset + 1;
                 after_operand = false;
             }
@@ -1240,7 +1056,6 @@ pub(super) fn split_set_operators(text: &str) -> Option<SetOperands<'_>> {
                     Some(operator) if after_operand => {
                         operands.push(text[operand_start..start].trim());
                         operators.push(operator);
-                        bars.push(false);
                         operand_start = end;
                         after_operand = false;
                     }
@@ -1258,7 +1073,6 @@ pub(super) fn split_set_operators(text: &str) -> Option<SetOperands<'_>> {
     Some(SetOperands {
         operands,
         operators,
-        bars,
     })
 }
 

@@ -10,6 +10,7 @@ use super::instr::*;
 use super::ir::*;
 use crate::error::XsltResult;
 use oxixml_infoset::NodeRef;
+use oxixml_xpath::CompiledXPath;
 use std::sync::Arc;
 
 /// `xsl:value-of`.
@@ -70,6 +71,14 @@ pub(super) fn apply_templates(
             .referenced_modes
             .push(super::ir::ModeKey::Named(name.clone()));
     }
+    // `#current` is a mode by way of which the instruction was reached.
+    if let Some(mode) = match &mode {
+        ModeRef::Default => Some(super::ir::ModeKey::Default),
+        ModeRef::Named(name) => Some(super::ir::ModeKey::Named(name.clone())),
+        ModeRef::Current => None,
+    } {
+        env.variables().refer_to(super::Referent::Mode(mode));
+    }
     Ok(Instruction::ApplyTemplates {
         select,
         mode,
@@ -97,6 +106,8 @@ pub(super) fn call_template(
         .filter(|param| !param.tunnel)
         .map(|param| param.name.clone())
         .collect();
+    env.variables()
+        .refer_to(super::Referent::Template(name.clone()));
     compiler.template_calls.push(super::TemplateCall {
         template: name.clone(),
         supplied,
@@ -265,15 +276,41 @@ pub(super) fn message(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<Instruction> {
+    let (select, content) = message_content(compiler, element, env)?;
     Ok(Instruction::Message {
-        select: optional_expression(element, "select", env)?,
-        content: sequence_constructor(compiler, element, env)?,
+        select,
+        content,
         terminate: match optional_avt(element, "terminate", env)? {
             Some(avt) => avt,
             None => Avt::literal("no"),
         },
         error_code: error_code(element, env)?,
     })
+}
+
+/// The `select` attribute and the content of an `xsl:message` or `xsl:assert`.
+///
+/// They may have both: the effect is then "the same as if a single `xsl:copy-of` instruction with
+/// this `select` attribute were added to the start of the sequence constructor"
+/// ([XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message)).
+fn message_content(
+    compiler: &mut Compiler,
+    element: &NodeRef,
+    env: &StaticEnv,
+) -> XsltResult<(Option<CompiledXPath>, Vec<Instruction>)> {
+    let select = optional_expression(element, "select", env)?;
+    let mut content = sequence_constructor(compiler, element, env)?;
+    if select.is_none() || content.is_empty() {
+        return Ok((select, content));
+    }
+    content.insert(
+        0,
+        Instruction::Sequence {
+            select,
+            content: Vec::new(),
+        },
+    );
+    Ok((None, content))
 }
 
 /// `xsl:perform-sort`.
@@ -297,10 +334,12 @@ pub(super) fn assert_instruction(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<Instruction> {
+    let test = required_expression(element, "test", env)?;
+    let (select, content) = message_content(compiler, element, env)?;
     Ok(Instruction::Assert {
-        test: required_expression(element, "test", env)?,
-        select: optional_expression(element, "select", env)?,
-        content: sequence_constructor(compiler, element, env)?,
+        test,
+        select,
+        content,
         error_code: error_code(element, env)?,
     })
 }

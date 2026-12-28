@@ -7,7 +7,7 @@ use crate::eval;
 use crate::parser;
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
-use oxixml_infoset::{NodeRef, Sequence};
+use oxixml_infoset::{ExpandedName, NodeRef, Sequence};
 use std::sync::Arc;
 
 /// The compiler.
@@ -77,12 +77,52 @@ impl XPath {
         version: XPathVersion,
         static_context: Arc<StaticContext>,
     ) -> XPathResult<CompiledXPath> {
-        let parsed = parser::parse(expression, version, &static_context)?;
+        let parsed = parser::parse_source(expression, version, &static_context)?;
         Ok(CompiledXPath {
             source: expression.to_owned(),
             version,
             static_context,
-            expression: parsed,
+            expression: parsed.expression,
+            undeclared: parsed.undeclared.into(),
+        })
+    }
+
+    /// Compiles `expression`, which a host derived from one of `version` that a user wrote.
+    ///
+    /// XSLT and Schematron define what a pattern matches by an expression that holds the pattern:
+    /// `(a | b)` is matched by evaluating `//(a | b)`. XPath 1.0 has the meaning of that
+    /// expression and no way to write it. Here, and with that version alone, a step behind `/` or
+    /// `//` may be a parenthesized expression, `.` and `..` may have predicates, `()` is the
+    /// empty node-set, and a literal may double the quotation mark that delimits it. What a user
+    /// writes is for [`XPath::compile_shared`], where each of those is `XPST0003`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+    /// use std::sync::Arc;
+    ///
+    /// let scope = Arc::new(StaticContext::new());
+    /// let text = "//(a | b)";
+    /// assert!(XPath::compile_shared(text, XPathVersion::XPath10, Arc::clone(&scope)).is_err());
+    /// assert!(XPath::compile_derived(text, XPathVersion::XPath10, scope).is_ok());
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`XPath::compile`].
+    pub fn compile_derived(
+        expression: &str,
+        version: XPathVersion,
+        static_context: Arc<StaticContext>,
+    ) -> XPathResult<CompiledXPath> {
+        let parsed = parser::parse_derived(expression, version, &static_context)?;
+        Ok(CompiledXPath {
+            source: expression.to_owned(),
+            version,
+            static_context,
+            expression: parsed.expression,
+            undeclared: parsed.undeclared.into(),
         })
     }
 
@@ -135,6 +175,7 @@ pub struct CompiledXPath {
     version: XPathVersion,
     static_context: Arc<StaticContext>,
     expression: Expr,
+    undeclared: Arc<[ExpandedName]>,
 }
 
 impl CompiledXPath {
@@ -142,6 +183,36 @@ impl CompiledXPath {
     #[must_use]
     pub fn expression(&self) -> &str {
         &self.source
+    }
+
+    /// The variables the expression refers to that neither it nor its static context declares,
+    /// each once, in the order of their first use.
+    ///
+    /// There are some only if the static context was built
+    /// [with undeclared variables](StaticContext::with_undeclared_variables). A host that knows
+    /// what is in scope for the expression reports the others here, before any evaluation does.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+    ///
+    /// let compiled = XPath::compile(
+    ///     "for $a in 1 to $b return $a + $c + $b",
+    ///     XPathVersion::XPath31,
+    ///     StaticContext::new().with_variable("c").with_undeclared_variables(),
+    /// )?;
+    /// let names: Vec<_> = compiled
+    ///     .undeclared_variables()
+    ///     .iter()
+    ///     .map(|name| name.local_name())
+    ///     .collect();
+    /// assert_eq!(names, ["b"]);
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    #[must_use]
+    pub fn undeclared_variables(&self) -> &[ExpandedName] {
+        &self.undeclared
     }
 
     /// The version the expression was compiled under.

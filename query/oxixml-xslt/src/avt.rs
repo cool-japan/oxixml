@@ -5,6 +5,7 @@
 //! the expression runs to the matching `}`, with braces inside a string literal ignored. A
 //! stray `}` outside an expression is a static error.
 
+use crate::compile::is_xml_whitespace_char;
 use crate::error::{XsltError, XsltResult};
 
 /// One piece of a parsed attribute value template.
@@ -43,12 +44,15 @@ pub(crate) fn parse(value: &str) -> XsltResult<Vec<AvtPiece>> {
                 ));
             }
             '{' => {
+                let (expression, next) = scan_expression(&characters, index + 1)?;
+                index = next;
+                let Some(expression) = expression else {
+                    continue;
+                };
                 if !literal.is_empty() {
                     pieces.push(AvtPiece::Literal(std::mem::take(&mut literal)));
                 }
-                let (expression, next) = scan_expression(&characters, index + 1)?;
                 pieces.push(AvtPiece::Expression(expression));
-                index = next;
             }
             other => {
                 literal.push(other);
@@ -72,13 +76,18 @@ pub(crate) fn parse(value: &str) -> XsltResult<Vec<AvtPiece>> {
 /// a string literal, `cvt-022` a map constructor, and `cvt-023`
 /// `{(:implausible } :) 'Rings'}` — a `}` inside a comment, which used to end the expression and
 /// leave the real terminator looking like the stray `}` of `XTSE0370`.
-fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usize)> {
+///
+/// There is no expression, `None`, between braces that hold nothing but white space and comments:
+/// [§5.6](https://www.w3.org/TR/xslt-30/#value-templates) makes the effective value of such a
+/// variable part a zero-length string.
+fn scan_expression(characters: &[char], start: usize) -> XsltResult<(Option<String>, usize)> {
     let mut depth = 1_usize;
     let mut index = start;
     let mut expression = String::new();
     let mut quote: Option<char> = None;
     // Nesting depth of `(:`…`:)`; zero outside a comment.
     let mut comment = 0_usize;
+    let mut blank = true;
     while index < characters.len() {
         let character = characters[index];
         if comment > 0 {
@@ -98,6 +107,10 @@ fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usi
             index += 1;
             continue;
         }
+        let opens_comment =
+            quote.is_none() && character == '(' && characters.get(index + 1) == Some(&':');
+        blank &=
+            opens_comment || depth == 1 && character == '}' || is_xml_whitespace_char(character);
         match quote {
             Some(open) => {
                 expression.push(character);
@@ -112,7 +125,7 @@ fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usi
                 }
             }
             None => match character {
-                '(' if characters.get(index + 1) == Some(&':') => {
+                '(' if opens_comment => {
                     comment = 1;
                     expression.push('(');
                     expression.push(':');
@@ -130,7 +143,7 @@ fn scan_expression(characters: &[char], start: usize) -> XsltResult<(String, usi
                 '}' => {
                     depth -= 1;
                     if depth == 0 {
-                        return Ok((expression, index + 1));
+                        return Ok(((!blank).then_some(expression), index + 1));
                     }
                     expression.push(character);
                 }
@@ -233,6 +246,32 @@ mod tests {
         assert_eq!(
             parse("{'(:'}")?,
             vec![AvtPiece::Expression("'(:'".to_owned())]
+        );
+        Ok(())
+    }
+
+    /// XSLT 3.0 §5.6: "the string contained between the curly brackets may be zero-length, may
+    /// comprise whitespace only, or may contain XPath comments. The effective value in this case
+    /// is a zero-length string."
+    #[test]
+    fn braces_around_nothing_are_nothing() -> XsltResult<()> {
+        for nothing in ["{}", "{ \n\t }", "{(: a (: } :) :)}", "{ (::) (:b:) }"] {
+            assert_eq!(
+                parse(&format!("x{nothing}y"))?,
+                vec![AvtPiece::Literal("xy".to_owned())],
+                "{nothing}"
+            );
+            assert_eq!(parse(nothing)?, vec![], "{nothing}");
+        }
+        // A no-break space is no white space of an expression.
+        assert_eq!(
+            parse("{\u{A0}}")?,
+            vec![AvtPiece::Expression("\u{A0}".to_owned())]
+        );
+        assert_eq!(parse("{").expect_err("unclosed").code(), Some("XTSE0350"));
+        assert_eq!(
+            parse("{(:}").expect_err("unclosed").code(),
+            Some("XTSE0350")
         );
         Ok(())
     }

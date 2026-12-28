@@ -21,18 +21,14 @@ fn names(names: &[&str]) -> HashSet<String> {
 }
 
 /// What the contexts of a pattern see under `rules` in a schema with no namespaces whose `let`s are
-/// named `names`: the pattern's scope, and the static context they compile against as written.
-fn pattern_scope(names: &[String], rules: &ContextRules) -> (RuleContextScope, AsWrittenContext) {
+/// named `names`.
+fn pattern_scope(names: &[String], rules: &ContextRules) -> RuleContextScope {
     let bare = if rules.offers_current() {
         current::with_current(StaticContext::new())
     } else {
         StaticContext::new()
     };
-    let schema = SchemaScope::new(&bare, bare.clone(), names.iter().cloned());
-    (
-        RuleContextScope::new(Arc::new(schema), []),
-        AsWrittenContext::new(bare),
-    )
+    RuleContextScope::new(bare, names.iter().cloned())
 }
 
 /// `source` compiled as a rule's `context` under `rules` and `version`, in a schema with no
@@ -43,13 +39,12 @@ fn compile_under(
     version: XPathVersion,
     scope: &[String],
 ) -> SchematronResult<RuleContext> {
-    let (scope, mut as_written) = pattern_scope(scope, rules);
-    compile_rule_context(source, &scope, &mut as_written, version, rules)
+    compile_rule_context(source, &pattern_scope(scope, rules), version, rules)
 }
 
 /// `source` under `xslt3`, with no variables in scope.
 fn compile(source: &str) -> SchematronResult<RuleContext> {
-    compile_under(source, &ContextRules::Xslt3, XPathVersion::XPath30, &[])
+    compile_under(source, &ContextRules::Xslt3, XPathVersion::XPath31, &[])
 }
 
 /// The context a validation matches in: the root in focus, and each of `bindings` — a name and
@@ -279,7 +274,7 @@ fn step_and_definition_matching_agree() -> TestResult {
         let chosen = compile_under(
             pattern,
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &variables,
         )?;
         for document in documents {
@@ -344,7 +339,7 @@ fn the_steps_to_fall_back_on_match_what_the_single_evaluation_selects() -> TestR
         let context = compile_under(
             pattern,
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &variables,
         )?;
         for document in documents {
@@ -510,7 +505,7 @@ fn a_static_error_is_reported_where_an_error_means_no_match() -> TestResult {
         let context = compile_under(
             source,
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &scope(&["v"]),
         )?;
         let result = context.matched_nodes(&tree.root(), &base(&tree, &[])?, &HashMap::new());
@@ -530,7 +525,7 @@ fn a_path_from_the_root_needs_a_tree_rooted_at_a_document_node() -> TestResult {
     builder.end_element()?;
     let tree = builder.build()?;
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::Xslt2, XPathVersion::XPath20),
         (ContextRules::XPath, XPathVersion::XPath31),
         (
@@ -555,7 +550,7 @@ fn a_path_from_the_root_needs_a_tree_rooted_at_a_document_node() -> TestResult {
     let context = compile_under(
         "$all",
         &ContextRules::Xslt3,
-        XPathVersion::XPath30,
+        XPathVersion::XPath31,
         &scope(&["all"]),
     )?;
     assert_eq!(
@@ -654,7 +649,7 @@ fn variables_reach_every_way_of_matching() -> TestResult {
         let context = compile_under(
             source,
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &variables,
         )?;
         assert_eq!(kinds(&context), [kind], "{source}");
@@ -706,7 +701,7 @@ fn a_variable_not_in_scope_is_explained() -> TestResult {
         message(compile_under(
             "*[local-name() = $name and . is current()]",
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &scope(&["other"]),
         )),
     ] {
@@ -718,7 +713,7 @@ fn a_variable_not_in_scope_is_explained() -> TestResult {
     let type_name = message(compile_under(
         "item[. instance of schema-element(x)]",
         &ContextRules::Xslt3,
-        XPathVersion::XPath30,
+        XPathVersion::XPath31,
         &[],
     ));
     assert!(!type_name.contains("rule context"), "{type_name}");
@@ -730,7 +725,7 @@ fn a_variable_not_in_scope_is_explained() -> TestResult {
 fn selecting_text(source: &str, version: XPathVersion) -> Result<String, Box<dyn Error>> {
     let names = scope(&["v"]);
     compile_under(source, &ContextRules::XPath, version, &names)?;
-    let (scope, _) = pattern_scope(&names, &ContextRules::XPath);
+    let scope = pattern_scope(&names, &ContextRules::XPath);
     let compiler = PatternCompiler {
         scope: &scope,
         version,
@@ -826,7 +821,7 @@ fn a_set_operation_is_rewritten_to_apply_to_its_operands_from_every_node() -> Te
         ("Q{urn:x}union union b", "//Q{urn:x}union | //b"),
     ] {
         assert_eq!(
-            selecting_text(source, XPathVersion::XPath30)?,
+            selecting_text(source, XPathVersion::XPath31)?,
             selecting,
             "{source}"
         );
@@ -834,22 +829,25 @@ fn a_set_operation_is_rewritten_to_apply_to_its_operands_from_every_node() -> Te
     // Operands too deep to compare are split as the text says.
     let deep = format!("{}x except b", "x/".repeat(syntax::MAX_DEPTH + 1));
     assert_eq!(
-        selecting_text(&deep, XPathVersion::XPath30)?,
+        selecting_text(&deep, XPathVersion::XPath31)?,
         format!("//({deep})")
     );
     // A long chain is split at every operator.
     let names: Vec<String> = (0..3000).map(|index| format!("a{index}")).collect();
     for operator in [" union ", " | "] {
         let chain = names.join(operator);
-        let selecting = selecting_text(&chain, XPathVersion::XPath30)?;
+        let selecting = selecting_text(&chain, XPathVersion::XPath31)?;
         assert_eq!(selecting.matches(" | ").count(), 2999, "{operator}");
         assert!(selecting.starts_with("//a0 | //a1 | "), "{operator}");
     }
-    // XPath 1.0 has no `intersect` or `except`, and only `|` separates alternatives there.
-    assert_eq!(
-        selecting_text("a union b", XPathVersion::XPath10)?,
-        "//a union b"
-    );
+    // XPath 1.0 §3.3 has `|` alone, and no keyword for it.
+    for source in ["a union b", "a intersect b", "a except b"] {
+        let context = compile_under(source, &ContextRules::XPath, XPathVersion::XPath10, &[]);
+        assert!(
+            matches!(&context, Err(SchematronError::XPath { source, .. }) if source.code() == Some(XPathErrorCode::Xpst0003)),
+            "{source}: {context:?}"
+        );
+    }
     Ok(())
 }
 
@@ -895,21 +893,16 @@ fn a_word_is_an_operator_only_where_the_xpath_parser_reads_one() -> TestResult {
     let context = compile_under(
         "current[current]",
         &ContextRules::Xslt3,
-        XPathVersion::XPath30,
+        XPathVersion::XPath31,
         &[],
     )?;
     assert_eq!(kinds(&context), ["selecting, else steps"]);
-    // `-union` is `-` and a name, read as before: `//-union` does not compile, as `//-union union
-    // b` never did.
-    let negated = compile_under(
-        "-union union b",
-        &ContextRules::XPath,
-        XPathVersion::XPath30,
-        &[],
-    );
-    assert!(
-        matches!(&negated, Err(SchematronError::XPath { source, .. }) if source.code() == Some(XPathErrorCode::Xpst0003)),
-        "{negated:?}"
+    // `-union` is `-` and a name: `(-union) union b` in XPath 2.0 and later, whose first operand
+    // has no node to give. `//-union` is no expression, so it is read as the definition has it,
+    // from every node.
+    assert_eq!(
+        selecting_text("-union union b", XPathVersion::XPath30)?,
+        "//(-union) | //b"
     );
     Ok(())
 }
@@ -956,7 +949,7 @@ fn an_alternative_that_is_not_a_path_is_read_as_the_definition_reads_it() -> Tes
         ("/a | /b = /c", "/a | /b = /c"),
     ] {
         assert_eq!(
-            selecting_text(source, XPathVersion::XPath30)?,
+            selecting_text(source, XPathVersion::XPath31)?,
             selecting,
             "{source}"
         );
@@ -978,16 +971,42 @@ fn an_alternative_that_is_not_a_path_is_read_as_the_definition_reads_it() -> Tes
             "{source}"
         );
     }
-    // A sign before a path is no path: `//` goes in front of it, which does not compile, as
-    // it never has.
-    for source in ["-/list", "+/list", "-.", "- /list/a"] {
-        for version in [XPathVersion::XPath10, XPathVersion::XPath30] {
-            let context = compile_under(source, &ContextRules::XPath, version, &[]);
-            assert!(
-                matches!(&context, Err(SchematronError::XPath { source, .. }) if source.code() == Some(XPathErrorCode::Xpst0003)),
-                "{source} under {version:?}: {context:?}"
+    // A sign before a path cannot have `//` in front of it, so it is read as the definition has
+    // it, from every node, and has no node to give. XPath 1.0 §3.5 has no unary plus.
+    let tree = Tree::parse_str("<r><a>1</a></r>")?;
+    for (source, selecting) in [
+        ("-/list", "//(-/list)"),
+        ("- a", "//(- a)"),
+        ("- a | b", "//(- a | b)"),
+        ("- /list/a", "//(- /list/a)"),
+    ] {
+        assert_eq!(
+            selecting_text(source, XPathVersion::XPath10)?,
+            selecting,
+            "{source}"
+        );
+        for (rules, version) in [
+            (
+                ContextRules::Xslt1("xslt".to_owned()),
+                XPathVersion::XPath10,
+            ),
+            (ContextRules::XPath, XPathVersion::XPath10),
+            (ContextRules::Xslt2, XPathVersion::XPath20),
+        ] {
+            let context = compile_under(source, &rules, version, &[])?;
+            assert_eq!(
+                paths(&matched(&context, &tree)?),
+                Vec::<String>::new(),
+                "{source} under {rules:?}"
             );
         }
+    }
+    for source in ["+/list", "a | -1", "a | - b"] {
+        let context = compile_under(source, &ContextRules::XPath, XPathVersion::XPath10, &[]);
+        assert!(
+            matches!(&context, Err(SchematronError::XPath { source, .. }) if source.code() == Some(XPathErrorCode::Xpst0003)),
+            "{source}: {context:?}"
+        );
     }
     // XPath 1.0 has no parenthesized step after `//`, so such a text is prefixed there, as it
     // always has been.
@@ -996,15 +1015,10 @@ fn an_alternative_that_is_not_a_path_is_read_as_the_definition_reads_it() -> Tes
         selecting_text("id(@ref)", XPathVersion::XPath10)?,
         "//id(@ref)"
     );
-    let unary = compile_under("- a", &ContextRules::XPath, XPathVersion::XPath10, &[]);
-    assert!(
-        matches!(&unary, Err(SchematronError::XPath { source, .. }) if source.code() == Some(XPathErrorCode::Xpst0003)),
-        "{unary:?}"
-    );
     // Matched as the definition says: the first `a` child of every node, not of the document.
     let tree = Tree::parse_str("<r><a/><a/><b/><x><a/><b/><a/></x></r>")?;
     for rules in [ContextRules::Xslt3, ContextRules::XPath] {
-        let context = compile_under("a => head()", &rules, XPathVersion::XPath30, &[])?;
+        let context = compile_under("a => head()", &rules, XPathVersion::XPath31, &[])?;
         assert_eq!(
             paths(&matched(&context, &tree)?),
             ["/r[1]/a[1]", "/r[1]/x[1]/a[1]"],
@@ -1034,7 +1048,7 @@ fn a_wrapped_set_operation_is_never_taken_apart_into_steps() -> TestResult {
         let context = compile_under(
             source,
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &scope(&["v"]),
         )?;
         assert_eq!(kinds(&context), expected, "{source}");
@@ -1136,7 +1150,7 @@ fn set_operations_match_what_the_definition_matches() -> TestResult {
     ];
     let mut cases: Vec<(ContextRules, XPathVersion, &str, &str)> = Vec::new();
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::Xslt2, XPathVersion::XPath20),
     ] {
         for (pattern, equivalent) in without_current {
@@ -1195,7 +1209,7 @@ fn a_context_of_any_depth_is_matched_as_its_shape_says() -> TestResult {
         let tree = Tree::parse_str(r#"<r><item key="x7"/><item key="y"/><item key="x299"/></r>"#)?;
         let variables = scope(&["v"]);
         for (rules, version) in [
-            (ContextRules::Xslt3, XPathVersion::XPath30),
+            (ContextRules::Xslt3, XPathVersion::XPath31),
             (ContextRules::Xslt2, XPathVersion::XPath20),
         ] {
             let context = compile_under(&deep, &rules, version, &variables)?;
@@ -1219,7 +1233,7 @@ fn a_context_of_any_depth_is_matched_as_its_shape_says() -> TestResult {
         let context = compile_under(
             &format!("item[{terms} or @key = $v]"),
             &ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             &variables,
         )?;
         assert!(context.may_refer_to(&names(&["v"])));
@@ -1234,7 +1248,7 @@ fn only_nodes_of_the_validated_tree_are_matched() -> TestResult {
     let variables = scope(&["other"]);
     let items = ["/r[1]/item[1]", "/r[1]/list[1]/item[1]"];
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
         for (source, expected) in [
@@ -1279,7 +1293,7 @@ fn every_part_evaluated_from_the_root_needs_a_tree_rooted_at_a_document_node() -
     let base = base(&tree, &[("v", "descendant-or-self::*")])?;
     let variables = scope(&["v"]);
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::Xslt2, XPathVersion::XPath20),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
@@ -1311,7 +1325,7 @@ fn every_part_evaluated_from_the_root_needs_a_tree_rooted_at_a_document_node() -
         "item => head()",
     ] {
         for (rules, version) in [
-            (ContextRules::Xslt3, XPathVersion::XPath30),
+            (ContextRules::Xslt3, XPathVersion::XPath31),
             (ContextRules::XPath, XPathVersion::XPath31),
         ] {
             let context = compile_under(source, &rules, version, &variables)?;
@@ -1327,7 +1341,7 @@ fn every_part_evaluated_from_the_root_needs_a_tree_rooted_at_a_document_node() -
     let context = compile_under(
         "$v[self::b] | $v intersect $v[@x]",
         &ContextRules::Xslt3,
-        XPathVersion::XPath30,
+        XPathVersion::XPath31,
         &variables,
     )?;
     assert_eq!(matched_with(&context, &tree, &base)?.len(), 2);
@@ -1338,7 +1352,7 @@ fn every_part_evaluated_from_the_root_needs_a_tree_rooted_at_a_document_node() -
         "$v[. treat as element(other)]",
     ] {
         for (rules, version) in [
-            (ContextRules::Xslt3, XPathVersion::XPath30),
+            (ContextRules::Xslt3, XPathVersion::XPath31),
             (ContextRules::Xslt2, XPathVersion::XPath20),
         ] {
             let context = compile_under(source, &rules, version, &variables)?;
@@ -1388,7 +1402,7 @@ fn a_path_from_a_call_a_pattern_may_start_with_is_taken_apart() -> TestResult {
         "root()/r/list[1]/item[xs:integer(@n) > 0]",
         "id($a)/item[xs:integer(@n) > 0]",
     ] {
-        cases.push((ContextRules::Xslt3, XPathVersion::XPath30, source));
+        cases.push((ContextRules::Xslt3, XPathVersion::XPath31, source));
     }
     let base = base(&tree, &[("a", "'a'")])?;
     for (rules, version, source) in cases {
@@ -1417,12 +1431,12 @@ fn a_path_from_a_call_a_pattern_may_start_with_is_taken_apart() -> TestResult {
     for (rules, version, source) in [
         (
             ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             "exactly-one(//list[1])/item[xs:integer(@n) > 0]",
         ),
         (
             ContextRules::Xslt3,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             "id(string(@ref))/item[xs:integer(@n) > 0]",
         ),
         (
@@ -1480,7 +1494,7 @@ fn a_rooted_operand_less_one_that_goes_down_is_what_remains_of_it() -> TestResul
     let variables = scope(&["v"]);
     let mut compared = 0usize;
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::Xslt2, XPathVersion::XPath20),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
@@ -1504,7 +1518,7 @@ fn a_rooted_operand_less_one_that_goes_down_is_what_remains_of_it() -> TestResul
     let tree = Tree::parse_str(r#"<r><b n="x"/><c/></r>"#)?;
     let base = base(&tree, &[("v", "//c")])?;
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
         let context = compile_under(
@@ -1624,7 +1638,7 @@ fn a_comment_changes_nothing_wherever_it_stands() -> TestResult {
     let variables = scope(&["v"]);
     let mut compared = 0usize;
     for (rules, version) in [
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::Xslt2, XPathVersion::XPath20),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
@@ -1668,8 +1682,8 @@ fn every_generated_context_matches_the_same_with_comments_anywhere() -> TestResu
     // with a comment wherever white space may stand it compiles, is matched the same way and
     // matches the same nodes as without; and, where the definition read literally applies — not
     // to `.`, which is the root here, nor to a leading `document-node()` test, which the
-    // definition adjusts, nor to `union` under XPath 1.0, which joins no alternatives there — it
-    // matches what the definition does.
+    // definition adjusts — it matches what the definition does. XPath 1.0 has no comments
+    // (XPath 1.0 §3.7), so there none of them compiles.
     let operands = [
         "a",
         "b[@x]",
@@ -1700,7 +1714,7 @@ fn every_generated_context_matches_the_same_with_comments_anywhere() -> TestResu
             ContextRules::Xslt1("xslt".to_owned()),
             XPathVersion::XPath10,
         ),
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::XPath, XPathVersion::XPath31),
     ] {
         for left in operands {
@@ -1710,7 +1724,11 @@ fn every_generated_context_matches_the_same_with_comments_anywhere() -> TestResu
                     let plain = compile_under(&pattern, &rules, version, &variables);
                     for variant in commented(&pattern, comment) {
                         let context = compile_under(&variant, &rules, version, &variables);
-                        assert_eq!(context.is_ok(), plain.is_ok(), "{variant} under {rules:?}");
+                        assert_eq!(
+                            context.is_ok(),
+                            plain.is_ok() && version >= XPathVersion::XPath20,
+                            "{variant} under {rules:?}"
+                        );
                         let (Ok(context), Ok(plain)) = (context, &plain) else {
                             continue;
                         };
@@ -1750,80 +1768,53 @@ fn every_generated_context_matches_the_same_with_comments_anywhere() -> TestResu
 }
 
 #[test]
-fn the_schemas_static_context_is_lent_to_each_compile_and_taken_back() -> TestResult {
-    // What a rule's context compiles against as written is not copied for each context: it is
-    // lent to the compile and comes back once the compile is done with, so the next context
-    // compiles against the same one.
+fn every_part_of_every_context_shares_the_schemas_static_context() -> TestResult {
+    // The namespaces of a schema are held once, however many contexts and parts compile
+    // against them, and whether or not a context before them failed to compile.
     let rules = ContextRules::Xslt2;
-    let (scope, mut as_written) = pattern_scope(&[], &rules);
-    for source in [
-        "item",
-        "a | b union c",
-        "a[. is current()]",
-        "(item | note)[@k]",
-        "a = b",
-    ] {
-        compile_rule_context(
-            source,
-            &scope,
-            &mut as_written,
-            XPathVersion::XPath20,
-            &rules,
-        )?;
-        assert!(as_written.lent.is_some(), "{source}");
+    let version = XPathVersion::XPath20;
+    let scope = pattern_scope(&[], &rules);
+    let pattern = scope.for_pattern(["v".to_owned()]);
+    assert!(Arc::ptr_eq(&scope.context, &pattern.context));
+    assert!(compile_rule_context("a[", &pattern, version, &rules).is_err());
+    let compiler = PatternCompiler {
+        scope: &pattern,
+        version,
+        rules: &rules,
+    };
+    for part in ["item", "//a[. is current()]", "$v/b"] {
+        let compiled = compiler.compile_part(part)?;
+        assert!(
+            Arc::ptr_eq(compiled.static_context(), &scope.context),
+            "{part}"
+        );
     }
-    // A context that does not compile consumes the one it was lent; the next is given a copy.
-    assert!(
-        compile_rule_context("a[", &scope, &mut as_written, XPathVersion::XPath20, &rules).is_err()
-    );
-    assert!(as_written.lent.is_none());
-    compile_rule_context(
-        "item",
-        &scope,
-        &mut as_written,
-        XPathVersion::XPath20,
-        &rules,
-    )?;
-    assert!(as_written.lent.is_some());
     Ok(())
 }
 
 #[test]
-fn a_part_whose_names_were_not_all_read_sees_every_binding_of_the_schema() -> TestResult {
-    // Every prefix a part writes is among the namespaces read off its subtree; should one not be,
-    // the part is compiled against every binding of the schema, as the pattern as written is,
-    // rather than failing where the pattern compiled. A part is compiled here with no namespace
-    // read for it at all.
+fn a_part_reads_every_name_as_the_schema_binds_it() -> TestResult {
     let rules = ContextRules::Xslt3;
-    let bare = current::with_current(StaticContext::new());
-    let schema = bare
-        .clone()
+    let schema = current::with_current(StaticContext::new())
         .with_namespace("p", "urn:p")
         .with_namespace("math", "urn:m")
         .with_namespace("", "urn:d");
-    let scope = RuleContextScope::new(Arc::new(SchemaScope::new(&schema, bare, [])), []);
-    let compiler = PatternCompiler {
-        scope: &scope,
-        version: XPathVersion::XPath30,
-        rules: &rules,
-    };
-    let compiled = compiler.compile_part("//p:a[math:b]/c", &BTreeSet::new())?;
+    let scope = RuleContextScope::new(schema, []);
+    let compiled = compile_rule_context("p:a[math:b]/c", &scope, XPathVersion::XPath31, &rules)?;
     let tree = Tree::parse_str(
         r#"<r xmlns="urn:d" xmlns:p="urn:p" xmlns:m="urn:m"><p:a><m:b/><c/></p:a><p:a><c/></p:a></r>"#,
     )?;
-    let static_context = Arc::new(schema.with_undeclared_variables());
-    let base = current::focus_on(&static_context, XPathVersion::XPath30, &tree.root());
-    let selected: Vec<String> = compiled
-        .evaluate_to_nodes_in(&base)?
-        .iter()
-        .map(location_path)
-        .collect();
+    let base = current::focus_on(&scope.context, XPathVersion::XPath31, &tree.root());
+    let selected = compiled.matched_nodes(&tree.root(), &base, &HashMap::new())?;
     assert_eq!(selected.len(), 1, "{selected:?}");
-    // A prefix the schema does not bind is still an error.
-    let unbound = compiler.compile_part("//zz:a", &BTreeSet::new());
-    assert_eq!(
-        unbound.err().and_then(|error| error.code()),
-        Some(XPathErrorCode::Xpst0081)
-    );
+    // A prefix the schema does not bind is an error.
+    let unbound = compile_rule_context("zz:a", &scope, XPathVersion::XPath31, &rules);
+    match unbound {
+        Err(SchematronError::XPath { source, .. }) => {
+            assert_eq!(source.code(), Some(XPathErrorCode::Xpst0081));
+            assert_eq!(source.unbound_prefixes(), ["zz"]);
+        }
+        other => return Err(format!("{other:?}").into()),
+    }
     Ok(())
 }

@@ -36,13 +36,18 @@ mod equivalent;
 mod focus;
 mod kind;
 mod path;
+mod positions;
 mod priority;
 mod scanner;
 mod selections;
+mod whole;
 
 use equivalent::Domain;
+pub(crate) use focus::functions_named;
+pub(crate) use positions::Positions;
 use scanner::Scanner;
 pub(crate) use selections::Selections;
+use whole::{Selecting, tree_selection};
 
 /// How one step of a pattern connects to the step on its left — or, for the first step of a
 /// path rooted at `/`, `//`, a variable or a call, to that root.
@@ -136,6 +141,9 @@ struct StepPredicate {
     /// How the predicate's outcome depends on the position of the node among those the step
     /// selects ([`focus::reading`]).
     reading: focus::Reading,
+    /// What the predicate reads besides the tree, which decides whether what it comes to for a
+    /// node can be kept from one match to the next ([`positions`]).
+    reads: focus::Reads,
 }
 
 impl StepPredicate {
@@ -143,9 +151,13 @@ impl StepPredicate {
         let reading = focus::reading(&expression, &|name, arity| {
             env.calls_stylesheet_function(name, arity)
         });
+        let reads = focus::reads(expression.syntax_tree(), &|name, arity| {
+            env.calls_stylesheet_function(name, arity)
+        });
         Self {
             expression,
             reading,
+            reads,
         }
     }
 
@@ -179,15 +191,6 @@ struct ExpressionPattern {
     /// What the expression reads besides the tree, which decides whether what it selects from
     /// a tree can be kept from one match to the next ([`selections`]).
     reads: focus::Reads,
-}
-
-/// An equivalent expression, compiled.
-#[derive(Debug)]
-struct Selecting {
-    expression: CompiledXPath,
-    /// For [`Domain::Whole`]: the union of what the steps of the expression that start from `X`
-    /// select ([`equivalent::Text::from_x`]).
-    from_x: Option<CompiledXPath>,
 }
 
 /// How an alternative is matched.
@@ -337,11 +340,20 @@ impl Pattern {
     /// local variables are in scope, so that a variable it reads may hold another value at the
     /// next match.
     pub(crate) fn in_local_scope(mut self) -> Self {
+        let unsettle = |reads: &mut focus::Reads| {
+            if *reads == focus::Reads::Variables {
+                *reads = focus::Reads::More;
+            }
+        };
         for alternative in &mut self.alternatives {
-            if let Matcher::Expression(expression) = &mut alternative.matcher
-                && expression.reads == focus::Reads::Variables
-            {
-                expression.reads = focus::Reads::More;
+            match &mut alternative.matcher {
+                Matcher::Expression(expression) => unsettle(&mut expression.reads),
+                Matcher::Path(path) => path
+                    .steps
+                    .iter_mut()
+                    .flat_map(|step| step.predicates.iter_mut())
+                    .for_each(|predicate| unsettle(&mut predicate.reads)),
+                Matcher::Predicates(_) => {}
             }
         }
         self
@@ -453,7 +465,7 @@ impl Pattern {
     /// Only a *predicate pattern* can match such an item, and the predicates are evaluated with
     /// the item itself as a singleton focus — which is as true of a map, an array or any other
     /// function item as it is of an atomic value. An error the predicates raise is judged as it
-    /// is for a node ([`is_non_match_error`]).
+    /// is for a node ([`is_error_of_the_item`]).
     fn item_alternative_matches(
         &self,
         index: usize,
@@ -566,7 +578,7 @@ impl Drop for CurrentNode {
 /// `XTDE1400` of a name whose prefix is not in scope, an error the stylesheet raises itself with
 /// `fn:error`, and the `XTMM9000` of an `xsl:message` with `terminate="yes"` or the `XTMM9001` of
 /// a failed `xsl:assert` in a function the pattern calls.
-fn is_non_match_error(error: &XsltError) -> bool {
+pub(crate) fn is_error_of_the_item(error: &XsltError) -> bool {
     let Some(code) = error.code() else {
         return false;
     };
@@ -582,11 +594,17 @@ fn is_non_match_error(error: &XsltError) -> bool {
     !static_error && !matches!(code, "XTDE0640" | "XPDY0130" | "OXIXML0001")
 }
 
-/// Turns an error that [`is_non_match_error`] admits into a non-match, and passes any other
-/// outcome through.
+/// Turns an error that [`is_error_of_the_item`] admits into a non-match, and passes any other
+/// outcome through. An error that the pattern met in evaluating a global variable is none of the
+/// item's: the variable fails whichever item is matched, and whether a pattern or something else
+/// refers to it first.
 fn non_match_on_error(outcome: XsltResult<bool>) -> XsltResult<bool> {
     match outcome {
-        Err(error) if is_non_match_error(&error) => Ok(false),
+        Err(error) => match crate::run::global_failure(&error) {
+            Some(failure) => Err(failure),
+            None if is_error_of_the_item(&error) => Ok(false),
+            None => Err(error),
+        },
         other => other,
     }
 }
@@ -653,27 +671,24 @@ fn expression_matches(
     }
     .unwrap_or(&pattern.expression);
     let Domain::AncestorsOrSelf { outside } = pattern.domain else {
+        // From where the pattern is evaluated says nothing of the node being matched, so an error
+        // raised from one node of the tree leaves the others to select it.
         let runtime = crate::run::current_runtime().filter(|_| pattern.reads != focus::Reads::More);
         let Some(runtime) = runtime else {
             return Ok(tree_selection(selecting, &root, context)?.contains(node));
         };
         let alternative = std::ptr::from_ref(pattern) as usize;
-        let generation = runtime.globals_generation.get();
-        let kept = runtime
-            .pattern_selections
-            .borrow()
-            .get(alternative, &root, generation);
+        let kept = runtime.pattern_selections.borrow().get(alternative, &root);
         if let Some(nodes) = kept {
             return Ok(nodes.contains(&node.id()));
         }
         // Nothing is borrowed while the expression is evaluated: a function it calls may apply
         // templates, and so match this very pattern.
         let selected = tree_selection(selecting, &root, context)?;
-        let nodes =
-            runtime
-                .pattern_selections
-                .borrow_mut()
-                .keep(alternative, &root, generation, &selected);
+        let nodes = runtime
+            .pattern_selections
+            .borrow_mut()
+            .keep(alternative, &root, &selected);
         return Ok(nodes.contains(&node.id()));
     };
     let expression = &selecting.expression;
@@ -681,7 +696,7 @@ fn expression_matches(
     while let Some(candidate) = anchor {
         if !path::is_parented_attribute_or_namespace(&candidate) {
             let focus = context.clone().with_context_item(candidate.clone());
-            if selection_contains(expression, node, &focus)? {
+            if non_match_on_error(selection_contains(expression, node, &focus))? {
                 return Ok(true);
             }
         }
@@ -695,43 +710,6 @@ fn expression_matches(
         ),
         None => Ok(false),
     }
-}
-
-/// What an expression matched over the whole tree rooted at `root` selects from the nodes of
-/// `root//.`: from the root alone when it selects the same nodes from every one of them
-/// ([`Domain::Anywhere`], or a [`Domain::Whole`] expression no step of which starts from `X`);
-/// otherwise from each node where one of the steps that start from `X` selects something, and
-/// from the first node where none does, which stands for every other such node
-/// ([`Domain::Whole`]). The steps are tested once per node, and the expression — which reads the
-/// whole tree through its rooted paths — is evaluated from the few nodes they leave.
-fn tree_selection(
-    selecting: &Selecting,
-    root: &NodeRef,
-    context: &DynamicContext,
-) -> XsltResult<Vec<NodeRef>> {
-    #[cfg(test)]
-    cost_tests::note(cost_tests::Counted::Evaluation);
-    let from = |node: &NodeRef| context.clone().with_context_item(node.clone());
-    let Some(from_x) = &selecting.from_x else {
-        #[cfg(test)]
-        cost_tests::note(cost_tests::Counted::Start);
-        return Ok(selecting.expression.evaluate_to_nodes_in(&from(root))?);
-    };
-    let mut selected = Vec::new();
-    let mut stood_for = false;
-    let mut pending = vec![root.clone()];
-    while let Some(start) = pending.pop() {
-        let focus = from(&start);
-        let selects = !from_x.evaluate_to_nodes_in(&focus)?.is_empty();
-        if selects || !stood_for {
-            #[cfg(test)]
-            cost_tests::note(cost_tests::Counted::Start);
-            selected.extend(selecting.expression.evaluate_to_nodes_in(&focus)?);
-            stood_for |= !selects;
-        }
-        pending.extend(start.children().into_iter().rev());
-    }
-    Ok(selected)
 }
 
 /// A node of `root(node)//.` that is not an ancestor-or-self of `node`, when the tree has one:
@@ -795,14 +773,17 @@ fn compile_alternative(source: &str, env: &StaticEnv) -> XsltResult<Alternative>
     match compile_path(source, env) {
         Ok(alternative) => Ok(alternative),
         // The path grammar has no branch for `intersect`, `except` or a parenthesized step, so
-        // the alternative is retried as its equivalent expression. The original diagnosis
-        // stands if that fails too.
-        Err(error) if error.is("XTSE0340") || error.is("XTSE0280") => {
-            match compile_expression_alternative(source, env) {
-                Ok(Some(alternative)) => Ok(alternative),
-                Ok(None) | Err(_) => Err(error),
-            }
+        // the alternative is retried as its equivalent expression. The text is known to match
+        // the Pattern production by now, which is all `XTSE0340` is about (XSLT 3.0 §5.5.2), so
+        // that whatever is wrong with an expression inside it is reported as itself.
+        Err(error) if error.is("XTSE0340") => {
+            compile_expression_alternative(source, env)?.ok_or(error)
         }
+        // A prefix that is not bound is as unbound in the expression.
+        Err(error) if error.is("XTSE0280") => match compile_expression_alternative(source, env) {
+            Ok(Some(alternative)) => Ok(alternative),
+            Ok(None) | Err(_) => Err(error),
+        },
         Err(error) => Err(error),
     }
 }
@@ -886,7 +867,18 @@ fn compile_path(source: &str, env: &StaticEnv) -> XsltResult<Alternative> {
             });
         }
     } else if let Some(call) = scanner.rooted_expression() {
-        let compiled = env.compile_expression(&call)?;
+        let compiled = env.compile_for_pattern(&call, source)?;
+        // A call whose arguments read the node it is evaluated from selects different nodes from
+        // each: the right-to-left matcher evaluates it once, so the alternative is left to its
+        // equivalent expression.
+        if focus::reads_context(compiled.syntax_tree(), &|name, arity| {
+            env.calls_stylesheet_function(name, arity)
+        }) {
+            return Err(XsltError::stat1c(
+                "XTSE0340",
+                format!("`{source}` is not a path of steps"),
+            ));
+        }
         anchor = Anchor::Selection(Box::new(compiled));
         scanner.skip_whitespace();
         if scanner.at_end() {
@@ -969,8 +961,7 @@ fn compile_path(source: &str, env: &StaticEnv) -> XsltResult<Alternative> {
 ///
 /// # Errors
 ///
-/// Whatever compiling the equivalent expression raises; the caller reports its own diagnosis of
-/// the pattern instead.
+/// Whatever compiling the equivalent expression raises.
 fn compile_expression_alternative(
     source: &str,
     env: &StaticEnv,
@@ -978,17 +969,11 @@ fn compile_expression_alternative(
     let Some(equivalent) = equivalent::equivalent(source, env)? else {
         return Ok(None);
     };
-    let compile = |text: &equivalent::Text| -> XsltResult<Selecting> {
-        Ok(Selecting {
-            expression: env.compile_expression(&text.text)?,
-            from_x: text
-                .from_x
-                .as_ref()
-                .map(|from_x| env.compile_expression(from_x))
-                .transpose()?,
-        })
-    };
-    let expression = compile(&equivalent.text)?;
+    let compile = |text: &equivalent::Text| Selecting::compile(text, source, env);
+    let mut expression = compile(&equivalent.text)?;
+    if equivalent.domain == Domain::Whole {
+        expression.divided = whole::Divided::compile(source, env)?;
+    }
     let reads = focus::reads(expression.expression.syntax_tree(), &|name, arity| {
         env.calls_stylesheet_function(name, arity)
     });

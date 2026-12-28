@@ -51,9 +51,11 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::sync::Arc;
 
-use oxixml_infoset::{NodeRef, Tree};
-use oxixml_xpath::{DynamicContext, XpathValue};
+use oxixml_fn::strings::resolve_uri_against;
+use oxixml_infoset::{NodeRef, Tree, XdmNode};
+use oxixml_xpath::{CompiledXPath, DynamicContext, XpathValue};
 
 use crate::compile::{Compiled, CompiledCheck, CompiledLet, CompiledPattern, CompiledRule};
 use crate::current;
@@ -63,6 +65,15 @@ use crate::message::render_message;
 use crate::model::CheckKind;
 use crate::report::{ActivePatternReport, CheckOutcome, CheckResult, FiredRule, SchematronReport};
 
+/// What every pattern of a validation run sees.
+struct Scope {
+    /// A context with the document resolver, but no variable and no node in focus.
+    unfocused: DynamicContext,
+    /// The values of the schema's and the phase's `let`s, and the context they were evaluated in,
+    /// with them bound.
+    globals: (Vec<(String, XpathValue)>, DynamicContext),
+}
+
 impl Compiled {
     /// Parses `document` and validates it.
     ///
@@ -71,7 +82,9 @@ impl Compiled {
     /// [`SchematronError::Xml`] if `document` is not well-formed, or
     /// [`SchematronError::Evaluation`] if a context, test, `let`, `subject`, `value-of` or
     /// `name` expression fails at run time (an XPath dynamic error, not a validation failure —
-    /// those are reported through [`SchematronReport`], never as an `Err`).
+    /// those are reported through [`SchematronReport`], never as an `Err`), or
+    /// [`SchematronError::Document`] if a document that a pattern's `documents` attribute names
+    /// cannot be had (see [`Compiled::with_document_resolver`]).
     pub fn validate(&self, document: &str) -> SchematronResult<SchematronReport> {
         let tree = Tree::parse_str(document)?;
         self.validate_tree(&tree)
@@ -85,20 +98,79 @@ impl Compiled {
     /// As [`Compiled::validate`], minus [`SchematronError::Xml`].
     pub fn validate_tree(&self, document: &Tree) -> SchematronResult<SchematronReport> {
         let root = document.root();
-        let (globals, globals_context) = self.evaluate_lets(
-            &self.globals,
-            current::focus_on(&self.static_context, self.xpath_version, &root),
-        )?;
-        let active_patterns = self
-            .patterns
-            .iter()
-            .map(|pattern| self.validate_pattern(pattern, &root, &globals, &globals_context))
-            .collect::<SchematronResult<Vec<_>>>()?;
+        let mut unfocused =
+            DynamicContext::new(Arc::clone(&self.static_context)).with_version(self.xpath_version);
+        if let Some(resolver) = &self.documents {
+            unfocused = unfocused.with_document_resolver(Arc::clone(resolver));
+        }
+        let scope = Scope {
+            globals: self
+                .evaluate_lets(&self.globals, current::refocus(&unfocused, &root, &root))?,
+            unfocused,
+        };
+        let mut active_patterns = Vec::with_capacity(self.patterns.len());
+        for pattern in &self.patterns {
+            match &pattern.documents {
+                None => active_patterns.push(self.validate_pattern(pattern, None, &root, &scope)?),
+                Some(documents) => {
+                    for (uri, document) in self.documents_of(documents, &root, &scope)? {
+                        active_patterns.push(self.validate_pattern(
+                            pattern,
+                            Some(uri),
+                            &document,
+                            &scope,
+                        )?);
+                    }
+                }
+            }
+        }
         Ok(SchematronReport {
             title: self.title.clone(),
             phase: self.phase.clone(),
             active_patterns,
         })
+    }
+
+    /// The documents that `expression`, the `documents` attribute of a pattern, names, each with its
+    /// IRI: the string value of each item of its value, resolved against the base URI of `root`, the
+    /// document being validated, if that has one.
+    fn documents_of(
+        &self,
+        expression: &CompiledXPath,
+        root: &NodeRef,
+        scope: &Scope,
+    ) -> SchematronResult<Vec<(String, NodeRef)>> {
+        let failed = |error| SchematronError::Evaluation(Box::new(error));
+        let value = expression
+            .evaluate_value_in(&scope.globals.1)
+            .map_err(failed)?;
+        let base = root.document_uri().or_else(|| root.base_uri());
+        value
+            .iter()
+            .map(|item| {
+                let written = item.string_value().map_err(failed)?;
+                let written = written.trim_matches([' ', '\t', '\r', '\n']);
+                let uri = match &base {
+                    Some(base) => resolve_uri_against(written, base).map_err(|error| {
+                        SchematronError::Document {
+                            uri: written.to_owned(),
+                            reason: error.to_string(),
+                        }
+                    })?,
+                    None => written.to_owned(),
+                };
+                let found = match &self.documents {
+                    Some(resolver) => resolver
+                        .document_result(&uri)
+                        .map_err(|error| error.to_string()),
+                    None => Err("the schema has no document resolver".to_owned()),
+                };
+                match found {
+                    Ok(document) => Ok((uri, document)),
+                    Err(reason) => Err(SchematronError::Document { uri, reason }),
+                }
+            })
+            .collect()
     }
 
     /// Evaluates `lets` in declaration order in `context` — the document root in focus and as
@@ -125,15 +197,16 @@ impl Compiled {
         Ok((values, context))
     }
 
-    /// `globals` are the values of the schema's and the phase's `let`s, and `globals_context` the
-    /// context they were evaluated in, with them bound.
+    /// Applies `pattern` to the document whose root is `root`, which is named `document` where a
+    /// `documents` attribute gives it.
     fn validate_pattern(
         &self,
         pattern: &CompiledPattern,
+        document: Option<String>,
         root: &NodeRef,
-        globals: &[(String, XpathValue)],
-        globals_context: &DynamicContext,
+        scope: &Scope,
     ) -> SchematronResult<ActivePatternReport> {
+        let (globals, globals_context) = &scope.globals;
         // The pattern's own `let`s are evaluated once, on the document root: before its rules are
         // matched when a rule's context names one of them, and otherwise only for a pattern that
         // fires — one whose rules match nothing never needs them. The rules are matched in the
@@ -144,6 +217,12 @@ impl Compiled {
             (Some(values), context)
         } else {
             (None, globals_context.clone())
+        };
+        // The variables are those of the document being validated, whichever document is matched.
+        let base = if document.is_some() {
+            current::refocus(&base, root, root)
+        } else {
+            base
         };
         let mut claimed: HashMap<NodeRef, usize> = HashMap::new();
         for (rule_index, rule) in pattern.rules.iter().enumerate() {
@@ -168,41 +247,48 @@ impl Compiled {
             };
             // The variables the rules of the pattern see on top of their own: the schema's and
             // the phase's, then the pattern's.
-            let scope: Cow<'_, [(String, XpathValue)]> = if lets.is_empty() {
+            let variables: Cow<'_, [(String, XpathValue)]> = if lets.is_empty() {
                 Cow::Borrowed(globals)
             } else {
                 Cow::Owned(globals.iter().cloned().chain(lets).collect())
             };
             firings
                 .into_iter()
-                .map(|(node, rule_index)| self.fire_rule(&pattern.rules[rule_index], &node, &scope))
+                .map(|(node, rule_index)| {
+                    self.fire_rule(
+                        &pattern.rules[rule_index],
+                        &node,
+                        &variables,
+                        &scope.unfocused,
+                    )
+                })
                 .collect::<SchematronResult<Vec<_>>>()?
         };
 
         Ok(ActivePatternReport {
             pattern_id: pattern.id.clone(),
             title: pattern.title.clone(),
+            document,
             fired_rules,
         })
     }
 
     /// `scope` holds the variables bound outside the rule: the schema's, the phase's and the
-    /// rule's pattern's, in that order.
+    /// rule's pattern's, in that order; `unfocused` is the context of the validation run with no
+    /// variable and no node in focus.
     fn fire_rule(
         &self,
         rule: &CompiledRule,
         node: &NodeRef,
         scope: &[(String, XpathValue)],
+        unfocused: &DynamicContext,
     ) -> SchematronResult<FiredRule> {
         // Everything this firing evaluates — each test, rule-level `let`, `subject`, `value-of`,
         // `name` path and diagnostic — has the matched node as its context item and as
         // `current()`, and sees the same outer variables, so the context is made once.
         // Seeding the variables first lets a rule's own `let` shadow a pattern's, a phase's or
         // a schema's of the same name (§5.4.5).
-        let focus = bind(
-            current::focus_on(&self.static_context, self.xpath_version, node),
-            scope,
-        );
+        let focus = bind(current::refocus(unfocused, node, node), scope);
         let checks = rule
             .checks
             .iter()

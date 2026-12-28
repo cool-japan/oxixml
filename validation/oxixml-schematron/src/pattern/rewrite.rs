@@ -28,10 +28,11 @@
 //!   `root(.)` in place of a leading `.`.
 //! * An alternative whose value cannot hold a node ([`syntax::can_select_nodes`]) — a comparison,
 //!   arithmetic, a boolean, a cast or a literal — matches no node whichever way it is read, and is
-//!   read as 0.1.2 read every alternative ([`as_before`]): as written if it starts with `/` or `.`,
-//!   with `//` in front of it otherwise. A whole pattern whose value cannot hold a node is read
-//!   as 0.1.2 read it, split at every top-level `|` ([`as_before_whole`]). Whether it compiles,
-//!   and the errors it can raise, stay what they were.
+//!   read as 0.1.2 read every alternative ([`PatternCompiler::as_before`]): as written if it
+//!   starts with `/` or `.`, with `//` in front of it otherwise. A whole pattern whose value
+//!   cannot hold a node is read as 0.1.2 read it, split at every top-level `|`
+//!   ([`PatternCompiler::as_before_whole`]). So the errors it can raise stay what they were. Where
+//!   that text is no expression, it is evaluated from every node.
 //! * Operands joined by `intersect` and `except` are evaluated from every node, apart from those
 //!   that can be evaluated once ([`PatternCompiler::push_run`]).
 //!
@@ -43,8 +44,6 @@
 //! does not have that shape was split where the grammar does not split it, and the pattern is then
 //! matched whole, from every node, as the definition does (see
 //! [`super::PatternCompiler::alternatives`]).
-
-use std::collections::BTreeSet;
 
 use oxixml_fn::FN_NAMESPACE;
 use oxixml_infoset::Axis;
@@ -76,10 +75,10 @@ pub(super) struct Part<'w> {
 pub(super) enum Evaluation<'w> {
     /// [`Part::text`] itself, once, from the root; it compiles to `Shape`.
     Once(Shape<'w>),
-    /// [`Part::text`] itself, once, from the root, read as 0.1.2 read it ([`as_before`]): it may
-    /// not compile, and the error is then the pattern's, as it always was. It compiles to the
-    /// shape given, which names the subtrees its names are in, when the `bool` says the reading
-    /// keeps to them; a whole pattern split at every `|` ([`as_before_whole`]) does not.
+    /// [`Part::text`] itself, once, from the root, read as 0.1.2 read it
+    /// ([`PatternCompiler::as_before`]). It compiles to the shape given when the `bool` says the
+    /// reading keeps to it; a whole pattern split at every `|`
+    /// ([`PatternCompiler::as_before_whole`]) does not.
     AsBefore(Shape<'w>, bool),
     /// From every node of the tree: see [`EveryNode`].
     EveryNode(EveryNode<'w>),
@@ -182,18 +181,6 @@ impl Shape<'_> {
                     node = left;
                 }
                 rest.len() == operators.len() && first.conforms(node)
-            }
-        }
-    }
-
-    /// Adds to `into` the namespaces of the names the subtrees of the shape hold (see
-    /// [`syntax::namespaces_in`]): what compiling the part's text needs bound.
-    pub(super) fn namespaces(&self, into: &mut BTreeSet<String>) {
-        let mut pending = vec![self];
-        while let Some(shape) = pending.pop() {
-            match shape {
-                Shape::Edited(tree, _) => syntax::namespaces_in(tree, into),
-                Shape::Joined(shapes, _) => pending.extend(shapes),
             }
         }
     }
@@ -407,47 +394,43 @@ impl PatternCompiler<'_> {
     ///
     /// The text is split at its top-level `|` and — under the bindings whose XPath has them —
     /// `union`, `intersect` and `except`, and the subtree of each piece is read off `whole`
-    /// ([`Self::union_operands`]); under the bindings that compile to XPath 1.0, where a `union`
-    /// separates no alternatives, the operands between two `|` make one alternative, which
-    /// starts as its first operand does. A pattern whose pieces cannot be read off its tree is one
+    /// ([`Self::union_operands`]). A pattern whose pieces cannot be read off its tree is one
     /// alternative.
     pub(super) fn selecting_parts<'w>(&self, source: &str, whole: &'w Expr) -> Vec<Part<'w>> {
         if !syntax::can_select_nodes(whole) {
-            return vec![as_before_whole(source, whole)];
+            return vec![self.as_before_whole(source, whole)];
         }
-        let later = self.version >= XPathVersion::XPath20;
         let mut parts = Vec::new();
         match self.union_operands(source, whole) {
             None => parts.push(self.whole_part(source, whole)),
-            Some(operands) if later => {
-                for (operand, _) in operands {
-                    self.push_operand(operand, &mut parts);
-                }
-            }
             Some(operands) => {
-                let mut group: Vec<Operand<'_, 'w>> = Vec::new();
-                for (operand, after_bar) in operands {
-                    if after_bar {
-                        if let Some((first, rest)) = group.split_first() {
-                            parts.push(self.union_alternative(source, *first, rest));
-                        }
-                        group.clear();
-                    }
-                    group.push(operand);
-                }
-                if let Some((first, rest)) = group.split_first() {
-                    parts.push(self.union_alternative(source, *first, rest));
+                for operand in operands {
+                    self.push_operand(operand, &mut parts);
                 }
             }
         }
         parts
     }
 
-    /// The operands of `source`'s top-level union operators, each with its subtree and whether a
-    /// `|` stands before it, if the split of the text reads off `whole`, its syntax tree: the
-    /// unions down the left side of the tree, one per operator, give the subtrees right to left,
-    /// and the subtree left over is the first operand's. An operand that is itself a union, which
-    /// only a parenthesized one can be, must be parenthesized in the text.
+    /// The alternatives of the pattern `source`, whose syntax tree is `whole`, whose value cannot
+    /// hold a node, as written.
+    pub(super) fn unmatchable(&self, source: &str, whole: &Expr) -> Vec<String> {
+        if !syntax::can_select_nodes(whole) {
+            return vec![source.trim().to_owned()];
+        }
+        self.union_operands(source, whole)
+            .into_iter()
+            .flatten()
+            .filter(|operand| !syntax::can_select_nodes(operand.tree))
+            .map(|operand| operand.text.to_owned())
+            .collect()
+    }
+
+    /// The operands of `source`'s top-level union operators, each with its subtree, if the split
+    /// of the text reads off `whole`, its syntax tree: the unions down the left side of the tree,
+    /// one per operator, give the subtrees right to left, and the subtree left over is the first
+    /// operand's. An operand that is itself a union, which only a parenthesized one can be, must
+    /// be parenthesized in the text.
     ///
     /// Under the bindings whose XPath has `intersect` and `except`, the operands of a top-level
     /// union are themselves split at those, which bind more tightly than `union`, by
@@ -456,20 +439,18 @@ impl PatternCompiler<'_> {
         &self,
         source: &'t str,
         whole: &'w Expr,
-    ) -> Option<Vec<(Operand<'t, 'w>, bool)>> {
+    ) -> Option<Vec<Operand<'t, 'w>>> {
         let split = syntax::split_set_operators(source)?;
         // The operands of the union operators: runs of operands joined by the other operators.
-        let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+        let mut runs: Vec<(usize, usize)> = Vec::new();
         let mut start = 0usize;
-        let mut after_bar = false;
-        for (index, (&operator, &bar)) in split.operators.iter().zip(&split.bars).enumerate() {
+        for (index, &operator) in split.operators.iter().enumerate() {
             if operator == BinaryOp::Union {
-                runs.push((start, index, after_bar));
+                runs.push((start, index));
                 start = index + 1;
-                after_bar = bar;
             }
         }
-        runs.push((start, split.operands.len() - 1, after_bar));
+        runs.push((start, split.operands.len() - 1));
         let mut trees: Vec<&'w Expr> = Vec::with_capacity(runs.len());
         let mut node = whole;
         for _ in 1..runs.len() {
@@ -487,12 +468,12 @@ impl PatternCompiler<'_> {
         trees.push(node);
         trees.reverse();
         let mut operands = Vec::with_capacity(runs.len());
-        for ((first, last, after_bar), tree) in runs.into_iter().zip(trees) {
+        for ((first, last), tree) in runs.into_iter().zip(trees) {
             let text = text_between(source, split.operands[first], split.operands[last]);
             if is_union(tree) && !syntax::is_parenthesized(text) {
                 return None;
             }
-            operands.push((Operand { text, tree }, after_bar));
+            operands.push(Operand { text, tree });
         }
         Some(operands)
     }
@@ -583,59 +564,13 @@ impl PatternCompiler<'_> {
         Some((operands, split.operators))
     }
 
-    /// The part for `first` and `rest`, the operands of the pattern's top-level union between two
-    /// `|` under the bindings that compile to XPath 1.0, where a `union` separates no
-    /// alternatives: as always, the prefix stands before the first operand alone, so the
-    /// alternative starts as that operand does. A group of one operand is any other alternative.
-    fn union_alternative<'w>(
-        &self,
-        source: &str,
-        first: Operand<'_, 'w>,
-        rest: &[Operand<'_, 'w>],
-    ) -> Part<'w> {
-        let Some(last) = rest.last() else {
-            return self.alternative_part(first.text, first.tree);
-        };
-        let text = text_between(source, first.text, last.text);
-        let needs_document_root = std::iter::once(&first)
-            .chain(rest)
-            .any(|operand| syntax::starts_from_root(operand.tree));
-        let shape = |edit: Edit| {
-            let mut shapes = vec![Shape::Edited(first.tree, edit)];
-            shapes.extend(
-                rest.iter()
-                    .map(|operand| Shape::Edited(operand.tree, Edit::AsWritten)),
-            );
-            Shape::Joined(shapes, vec![BinaryOp::Union; rest.len()])
-        };
-        if !syntax::can_select_nodes(first.tree) {
-            return match syntax::first_character(text) {
-                Some('/' | '.') => Part {
-                    text: text.to_owned(),
-                    evaluation: Evaluation::AsBefore(shape(Edit::AsWritten), true),
-                    needs_document_root,
-                },
-                _ => Part {
-                    text: format!("//{text}"),
-                    evaluation: Evaluation::AsBefore(shape(Edit::Prefix), true),
-                    needs_document_root: true,
-                },
-            };
-        }
-        if syntax::is_rooted(first.text, first.tree, self.version) {
-            once(text.to_owned(), shape(Edit::AsWritten), needs_document_root)
-        } else {
-            once(format!("//{text}"), shape(Edit::Prefix), true)
-        }
-    }
-
     /// The part for `text`, an alternative or an operand whose syntax tree is `tree`, taken
     /// whole: read as before if its value cannot hold a node, evaluated as written if it is
     /// rooted, and otherwise evaluated from every node — with `//` in front of it where that
     /// applies to the whole of it ([`Self::takes_prefix`]).
     fn alternative_part<'w>(&self, text: &str, tree: &'w Expr) -> Part<'w> {
         if !syntax::can_select_nodes(tree) {
-            return as_before(text, tree);
+            return self.as_before(text, tree);
         }
         if syntax::is_rooted(text, tree, self.version) {
             return once(
@@ -919,62 +854,84 @@ fn with_self_axis(text: &str, offset: usize) -> String {
     format!("{}self::{}", &text[..offset], &text[offset..])
 }
 
-/// The part for `text`, an alternative or a `union` operand whose syntax tree is `tree` and whose
-/// value cannot hold a node, read as 0.1.2 read every alternative: as written if its first
-/// character, white space and comments aside, is `/` or `.`, and with `//` in front of it
-/// otherwise — which applies to its first operand alone, as it always has. It matches no node
-/// either way; reading it as before keeps whether it compiles, as `-/list`, which `//` makes
-/// `//-/list`, does not, and the errors evaluating it can raise.
-fn as_before<'w>(text: &str, tree: &'w Expr) -> Part<'w> {
-    let text = text.trim();
-    let (text, edit, needs_document_root) = match syntax::first_character(text) {
-        Some('/') => (text.to_owned(), Edit::AsWritten, true),
-        Some('.') => (
-            text.to_owned(),
-            Edit::AsWritten,
-            syntax::starts_from_root(tree),
-        ),
-        _ => (format!("//{text}"), Edit::Prefix, true),
-    };
-    Part {
-        text,
-        evaluation: Evaluation::AsBefore(Shape::Edited(tree, edit), true),
-        needs_document_root,
+impl PatternCompiler<'_> {
+    /// The part for `text`, an alternative or a `union` operand whose syntax tree is `tree` and
+    /// whose value cannot hold a node. It matches no node, and is read as 0.1.2 read every
+    /// alternative, which keeps the errors evaluating it can raise: as written if its first
+    /// character, white space and comments aside, is `/` or `.`, and with `//` in front of it
+    /// otherwise — which applies to its first operand alone, as it always has. Where that is no
+    /// expression, as `//- a` is none, the part is evaluated from every node, as the definition
+    /// has it.
+    fn as_before<'w>(&self, text: &str, tree: &'w Expr) -> Part<'w> {
+        let text = text.trim();
+        let (written, edit, needs_document_root) = match syntax::first_character(text) {
+            Some('/') => (text.to_owned(), Edit::AsWritten, true),
+            Some('.') => (
+                text.to_owned(),
+                Edit::AsWritten,
+                syntax::starts_from_root(tree),
+            ),
+            _ => (format!("//{text}"), Edit::Prefix, true),
+        };
+        if edit == Edit::Prefix && self.compile_part(&written).is_err() {
+            return self.read_from_every_node(text, tree);
+        }
+        Part {
+            text: written,
+            evaluation: Evaluation::AsBefore(Shape::Edited(tree, edit), true),
+            needs_document_root,
+        }
     }
-}
 
-/// The part for `source`, a whole pattern whose syntax tree is `whole` and whose value cannot
-/// hold a node, read as 0.1.2 read every pattern: split at every top-level `|`, each piece as
-/// written if it starts with `/` or `.` and with `//` in front of it otherwise. So `a | b = 1`,
-/// which is `(a | b) = 1`, is read `//a | //b = 1`, which compares every `b` with `1`, as it always
-/// has been. A pattern with no top-level `|` is read as [`as_before`] reads it.
-fn as_before_whole<'w>(source: &str, whole: &'w Expr) -> Part<'w> {
-    let pieces = syntax::split_alternatives(source).unwrap_or_else(|| vec![source]);
-    if pieces.len() < 2 {
-        return as_before(source, whole);
+    /// The part for `text`, whose syntax tree is `tree`, evaluated from every node.
+    fn read_from_every_node<'w>(&self, text: &str, tree: &'w Expr) -> Part<'w> {
+        EveryNode {
+            left: None,
+            body: (text.to_owned(), Shape::Edited(tree, Edit::AsWritten)),
+            right: Vec::new(),
+        }
+        .into_part()
     }
-    let mut needs_document_root = false;
-    let texts: Vec<String> = pieces
-        .iter()
-        .map(|piece| {
-            let piece = piece.trim();
-            match syntax::first_character(piece) {
-                Some('.') => piece.to_owned(),
-                Some('/') => {
-                    needs_document_root = true;
-                    piece.to_owned()
+
+    /// The part for `source`, a whole pattern whose syntax tree is `whole` and whose value cannot
+    /// hold a node, read as 0.1.2 read every pattern: split at every top-level `|`, each piece as
+    /// written if it starts with `/` or `.` and with `//` in front of it otherwise. So
+    /// `a | b = 1`, which is `(a | b) = 1`, is read `//a | //b = 1`, which compares every `b` with
+    /// `1`, as it always has been. A pattern with no top-level `|` is read as
+    /// [`Self::as_before`] reads it, and so is one that is no expression when it is split:
+    /// `- a | b`, which is `-(a | b)` in XPath 1.0.
+    fn as_before_whole<'w>(&self, source: &str, whole: &'w Expr) -> Part<'w> {
+        let pieces = syntax::split_alternatives(source).unwrap_or_else(|| vec![source]);
+        if pieces.len() < 2 {
+            return self.as_before(source, whole);
+        }
+        let mut needs_document_root = false;
+        let texts: Vec<String> = pieces
+            .iter()
+            .map(|piece| {
+                let piece = piece.trim();
+                match syntax::first_character(piece) {
+                    Some('.') => piece.to_owned(),
+                    Some('/') => {
+                        needs_document_root = true;
+                        piece.to_owned()
+                    }
+                    _ => {
+                        needs_document_root = true;
+                        format!("//{piece}")
+                    }
                 }
-                _ => {
-                    needs_document_root = true;
-                    format!("//{piece}")
-                }
-            }
-        })
-        .collect();
-    Part {
-        text: texts.join(" | "),
-        evaluation: Evaluation::AsBefore(Shape::Edited(whole, Edit::AsWritten), false),
-        needs_document_root,
+            })
+            .collect();
+        let text = texts.join(" | ");
+        if self.compile_part(&text).is_err() {
+            return self.read_from_every_node(source.trim(), whole);
+        }
+        Part {
+            text,
+            evaluation: Evaluation::AsBefore(Shape::Edited(whole, Edit::AsWritten), false),
+            needs_document_root,
+        }
     }
 }
 

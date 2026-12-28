@@ -1,6 +1,6 @@
 //! Module resolution: the callback `import module` consults, and an in-memory implementation.
 //!
-//! [XQuery 3.1 §4.11](https://www.w3.org/TR/xquery-31/#id-module-import) leaves the mapping from
+//! [XQuery 3.1 §4.12](https://www.w3.org/TR/xquery-31/#id-module-import) leaves the mapping from
 //! a target namespace and a list of location hints to actual module source entirely to the
 //! implementation. A Pure-Rust library has no business reading the filesystem or the network
 //! behind its caller's back, so nothing is importable until an application installs a

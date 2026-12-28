@@ -421,22 +421,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    differs.",
     },
     ExpectedFailure {
-        id: "current-output-uri/current-output-uri-017",
-        class: FailureClass::EngineGap,
-        evidence: "XSLT 3.0 §24.3 clears the current output URI for the evaluation of a dynamic \
-                   function call, and this case makes the call through an anonymous function body \
-                   — function() { current-output-uri() } — where the two other cases of the rule \
-                   name the function directly and now pass. The signal is missing rather than \
-                   ignored: oxixml-xpath builds an inline function as a native function item, and \
-                   the native arm of Function::call publishes no call site, so the inner call's \
-                   own static invocation frame is the innermost one and the host function cannot \
-                   tell it is inside a function-item invocation. Needs either a dynamic call site \
-                   on that arm plus an any-frame predicate (not a change to \
-                   invoked_through_function_item, which fn:current, fn:current-group and \
-                   fn:current-grouping-key depend on being innermost-only), or a public reader of \
-                   the open-call depth.",
-    },
-    ExpectedFailure {
         id: "higher-order-functions/higher-order-functions-066",
         class: FailureClass::EngineGap,
         evidence: "An XTTE0780-versus-XPTY0004 disagreement over an xsl:function result type: the \
@@ -605,18 +589,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
         class: FailureClass::EngineGap,
         evidence: "A consistency judgement across import groups: the engine reports XTSE3450 for \
                    static declarations the case holds to be consistent.",
-    },
-    ExpectedFailure {
-        id: "use-when/use-when-0136",
-        class: FailureClass::EngineGap,
-        evidence: "The module's internal-subset external general entity is retrieved and spliced \
-                   in, and the spliced element carries the entity's own base URI (XML 1.0 §4.2.2) \
-                   — the case now fails one step further on, with XTDE0040. What is left is the \
-                   static base URI: XSLT 3.0 §5.4.3 makes the static base URI of an element the \
-                   base URI of that element, and the compiler consults a node's own base URI only \
-                   when the module has none, so the module URI shadows the entity's and \
-                   static-base-uri() inside the entity's content answers the wrong one, excluding \
-                   the template the case names.",
     },
     ExpectedFailure {
         id: "xml-version/xml-version-021",

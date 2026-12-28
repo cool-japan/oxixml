@@ -1,7 +1,7 @@
 //! Required types: the `as` attribute of `xsl:variable`, `xsl:param`, `xsl:template`,
 //! `xsl:function` and friends, checked at run time.
 //!
-//! [XSLT 3.0 §5.4.2](https://www.w3.org/TR/xslt-30/#sequence-type-matching) says the value a
+//! [XSLT 3.0 §5.7](https://www.w3.org/TR/xslt-30/#sequence-constructors) says the value a
 //! declaration produces is *converted to the required type using the function conversion
 //! rules*, and that a failure is a type error whose code depends on where the `as` was
 //! written — `XTTE0570` for a variable, `XTTE0590` for a parameter, `XTTE0505` for the body of
@@ -13,6 +13,7 @@
 
 use crate::compile::StaticEnv;
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use oxixml_infoset::{AtomicType, AtomicValue};
 use oxixml_xpath::ast::Expr;
 use oxixml_xpath::{ItemType, Occurrence, SequenceType, XpathValue};
@@ -192,13 +193,13 @@ fn cast(value: &AtomicValue, target: AtomicType) -> XsltResult<AtomicValue> {
 ///
 /// Text the parser rejects — `as="xs:integer((("`, `as="as as as"`, a type naming a prefix
 /// nothing binds — is not a `SequenceType`, and [XSLT 3.0
-/// §5.4.1](https://www.w3.org/TR/xslt-30/#sequence-types) makes that a static error at the
+/// §2.2](https://www.w3.org/TR/xslt-30/#notation) makes that a static error at the
 /// declaration: leaving it unchecked would silently discard exactly the check the author asked
 /// for. The one place it stays soft is forwards-compatible processing, where a module states a
 /// later version than this processor implements and §3.9 requires a construct it has never heard
 /// of to be tolerated rather than rejected.
 fn parse(env: &StaticEnv, text: &str) -> XsltResult<Option<SequenceType>> {
-    let trimmed = text.trim();
+    let trimmed = text.xml_trim();
     if trimmed.is_empty() && env.forwards_compatible() {
         return Ok(None);
     }

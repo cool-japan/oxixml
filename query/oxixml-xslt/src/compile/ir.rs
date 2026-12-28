@@ -6,6 +6,7 @@
 //! to re-inspect the source tree.
 
 use crate::compile::env::{Avt, XsltVersion};
+use crate::compile::scope::Referent;
 use crate::location::Location;
 use crate::output::OutputProperties;
 use crate::pattern::Pattern;
@@ -559,6 +560,8 @@ pub(crate) struct Template {
     pub(crate) content: Arc<Vec<Instruction>>,
     /// Where it is written, which an error in it is reported at.
     pub(crate) location: Option<Location>,
+    /// What its declaration refers to, its match pattern included.
+    pub(crate) references: Arc<Vec<Referent>>,
 }
 
 /// What the compiler publishes about one `xsl:function` before any expression is compiled.
@@ -614,6 +617,8 @@ pub(crate) struct UserFunction {
     pub(crate) overrides_extension: bool,
     /// Where it is written, which an error in it is reported at.
     pub(crate) location: Option<Location>,
+    /// What its declaration refers to.
+    pub(crate) references: Vec<Referent>,
 }
 
 impl UserFunction {
@@ -677,6 +682,8 @@ pub(crate) struct GlobalVariable {
     pub(crate) base_uri: Option<Arc<str>>,
     /// Where it is written, which an error in it is reported at.
     pub(crate) location: Option<Location>,
+    /// What its declaration refers to.
+    pub(crate) references: Vec<Referent>,
 }
 
 impl GlobalVariable {
@@ -811,6 +818,9 @@ pub(crate) struct StylesheetIr {
     pub(crate) decimal_formats: HashMap<Option<ExpandedName>, oxixml_fn::numeric::DecimalFormat>,
     pub(crate) namespace_aliases: super::Examined<(String, String, usize)>,
     pub(crate) strips_any_space: bool,
+    /// The mode the principal module's `default-mode` names, which is the initial mode of an
+    /// invocation that names none ([XSLT 3.0 §2.3.3](https://www.w3.org/TR/xslt-30/#invoking-initial-mode)).
+    pub(crate) default_mode: ModeKey,
     pub(crate) default_collation: Option<String>,
     /// The `xsl:global-context-item` declaration, which constrains the item the global
     /// variables and parameters are evaluated with.
@@ -836,9 +846,10 @@ pub(crate) struct StylesheetIr {
 }
 
 /// The key a mode is looked up under.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ModeKey {
     /// The unnamed mode.
+    #[default]
     Default,
     /// A named mode.
     Named(ExpandedName),

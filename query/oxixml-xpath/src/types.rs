@@ -943,7 +943,7 @@ impl fmt::Display for SingleType {
 
 /// One of the three built-in *list* types, as the target of `cast as` and `castable as`.
 ///
-/// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types) casts to a list
+/// [F&O 3.1 §19.3.6](https://www.w3.org/TR/xpath-functions-31/#casting-to-list) casts to a list
 /// type by taking the input's string value, splitting it on white space, and casting each token
 /// to the list's *item* type — so the result is a sequence rather than a single value, which is
 /// why it cannot be carried by a [`SingleType`]. `xs:IDREFS`, `xs:NMTOKENS` and `xs:ENTITIES` are

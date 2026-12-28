@@ -300,7 +300,7 @@ impl From<XPathError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.message().to_owned(),
             phase,
-            value: None,
+            value: error.error_object().cloned(),
             context: None,
         }
     }
@@ -313,7 +313,7 @@ impl From<FnError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.description().to_owned(),
             phase: ErrorPhase::Dynamic,
-            value: None,
+            value: error.error_object().cloned(),
             context: None,
         }
     }

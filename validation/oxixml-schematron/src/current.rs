@@ -51,7 +51,7 @@ use std::sync::Arc;
 
 use oxixml_fn::{ERROR_NAMESPACE, FN_NAMESPACE, FnContext, FnError, FunctionRegistry};
 use oxixml_infoset::{ExpandedName, Item, NodeRef, Sequence};
-use oxixml_xpath::{DynamicContext, StaticContext, XPathVersion};
+use oxixml_xpath::{DynamicContext, StaticContext};
 
 /// The node `current()` reports, carried in the host state of an evaluation's [`FnContext`].
 #[derive(Debug)]
@@ -59,7 +59,7 @@ struct CurrentNode(NodeRef);
 
 /// `static_context`, with `fn:current#0` in scope.
 ///
-/// A context made by [`focus_on`] or [`refocus`] answers it; any other dynamic context over the
+/// A context made by [`refocus`] answers it; any other dynamic context over the
 /// result reports the XSLT error for a missing context item.
 pub(crate) fn with_current(static_context: StaticContext) -> StaticContext {
     let mut functions: FunctionRegistry = static_context.functions().clone();
@@ -92,9 +92,10 @@ pub(crate) fn with_current(static_context: StaticContext) -> StaticContext {
 ///
 /// When `static_context` offers `current()`, `node` is also what it reports, whatever the focus
 /// has become by the time it is called.
+#[cfg(test)]
 pub(crate) fn focus_on(
     static_context: &Arc<StaticContext>,
-    version: XPathVersion,
+    version: oxixml_xpath::XPathVersion,
     node: &NodeRef,
 ) -> DynamicContext {
     let unfocused = DynamicContext::new(Arc::clone(static_context)).with_version(version);
@@ -126,7 +127,7 @@ pub(crate) fn refocus(base: &DynamicContext, focus: &NodeRef, current: &NodeRef)
 mod tests {
     use super::*;
     use oxixml_infoset::{Tree, XdmNode};
-    use oxixml_xpath::XPath;
+    use oxixml_xpath::{XPath, XPathVersion};
 
     #[test]
     fn only_a_call_by_name_reaches_the_current_node() -> Result<(), Box<dyn std::error::Error>> {

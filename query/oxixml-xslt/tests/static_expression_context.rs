@@ -195,3 +195,39 @@ fn run_time_calls_of_the_inner_stylesheet_are_unchanged() {
     );
     check_everywhere("run-time calls", &calls, &["3.0"], "[true true true 3.0]");
 }
+
+/// XSLT 3.0 §9.7 gives a static expression "the core functions defined in Functions and
+/// Operators", of which `fn:transform` is one, also in a `use-when` attribute. F&O 3.1 §16.3.2
+/// resolves a relative `stylesheet-location` "against the static base URI of the `fn:transform`
+/// function call", which here is that of an included module — at run time as well.
+#[test]
+fn a_use_when_may_run_a_transformation() {
+    let stylesheet = |body: &str| {
+        format!(
+            r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="text"/>{body}</xsl:stylesheet>"#
+        )
+    };
+    let call = "string(transform(map{'stylesheet-location': 'inner.xsl', 'delivery-format': 'serialized'})?output)";
+    let inner = |answer: &str| {
+        stylesheet(&format!(
+            r#"<xsl:template name="xsl:initial-template">{answer}</xsl:template>"#
+        ))
+    };
+    let part = stylesheet(&format!(
+        r#"<xsl:template match="/"><xsl:text use-when="{call} = 'part'">included </xsl:text><xsl:text use-when="{call} = 'main'">excluded </xsl:text><xsl:value-of select="{call}"/></xsl:template>"#
+    ));
+    let resolver = oxixml_xslt::MemoryResolver::new()
+        .with_document("http://example.org/inner.xsl", &inner("main"))
+        .with_document("http://example.org/sub/inner.xsl", &inner("part"))
+        .with_document("http://example.org/sub/part.xsl", &part);
+    let compiled = Stylesheet::compile_str_with(
+        &stylesheet(r#"<xsl:include href="sub/part.xsl"/>"#),
+        oxixml_xslt::StaticOptions::new()
+            .with_resolver(std::sync::Arc::new(resolver))
+            .with_base_uri("http://example.org/main.xsl"),
+    )
+    .expect("compiles");
+    let source = Tree::parse_str("<r/>").expect("well-formed");
+    let result = compiled.transform(&source.root()).expect("runs");
+    assert_eq!(result.as_str(), "included part");
+}

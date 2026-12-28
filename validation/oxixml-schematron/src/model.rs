@@ -145,6 +145,9 @@ pub struct PatternDecl {
     pub is_abstract: bool,
     /// `is-a="id"`: instantiate the named abstract pattern, substituting [`PatternDecl::params`].
     pub is_a: Option<String>,
+    /// `documents`, if present: a query expression whose value is the IRIs of the documents the
+    /// pattern applies to instead of the one being validated.
+    pub documents: Option<String>,
     /// `sch:title`, if present.
     pub title: Option<String>,
     /// The pattern's own `sch:let` declarations, in scope for every rule in it.

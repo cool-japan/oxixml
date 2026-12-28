@@ -211,7 +211,11 @@ is skipped under `not-implemented:transform`.
   cases the catalogue itself gates on.
 - [ ] `xsl:evaluate` (10) and the `parameter-document` serialization parameter (7).
 
-### R2 — the 35 named engine gaps, by what closes them
+### R2 — the named engine gaps, by what closes them
+
+The last measured run named 35. `current-output-uri-017` and `use-when-0136` have been fixed since,
+and are out of the ledger, on the evidence of tests written for the rules; no run over the suite has
+confirmed them yet.
 
 | what it needs | ids |
 |---|---|
@@ -221,22 +225,7 @@ is skipped under `not-implemented:transform`.
 | the XML parser rather than the XSLT engine (R5) | `catalog-004`, `catalog-012` |
 | the compile-time construct backlog itself, which these two cases *measure* | `catalog-006`, `catalog-006b` |
 | a code disagreement where the reference processor raises what this one raises | `static-012`, `static-013`, `static-013c` |
-| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `current-output-uri-017`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `shadow-001`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134`, `use-when-0136`, `xml-version-041` |
-
-Two have been narrowed to one named relation each and are the cheapest to close:
-
-- [ ] `use-when-0136` — `element_env` in the XSLT compiler consults a node's own base URI only
-  when the module has none, so a module URI shadows the base URI of content contributed by an
-  external general entity and `static-base-uri()` inside it answers the wrong one
-  (XSLT 3.0 §5.4.3 over XML 1.0 §4.2.2). The module already compiles; the case now fails one step
-  later.
-- [ ] `current-output-uri-017` — the last of XSLT 3.0 §24.3's three ids. `oxixml-xpath` builds an
-  inline function as a native function item, and that arm of `Function::call` publishes no call
-  site, so a host function cannot tell it is inside a function-item invocation. Needs either that
-  arm to publish a dynamic call site *plus* a new any-frame predicate — **not** a change to
-  `invoked_through_function_item()`, which `fn:current`, `fn:current-group` and
-  `fn:current-grouping-key` depend on being innermost-only — or a public reader of the open-call
-  depth.
+| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `shadow-001`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134`, `xml-version-041` |
 
 ### R3 — `cost:unicode-90`: 1460 declined cases, and the decline needs re-measuring
 
@@ -264,17 +253,19 @@ whole-catalogue run. Naming the set lifts the decline with no code change —
 
 ### R4 — XML 1.1 and whitespace-only text nodes
 
-- [ ] Preserve whitespace-only source text nodes (XSLT 3.0 §4.4) unless `xsl:strip-space` says
-  otherwise. Closes `id-016` (ten runs of three spaces missing from the result and nothing else)
-  and `xml-version-021` (one text node whose content is a LINE SEPARATOR between two spaces — XML
-  1.1 normalizes U+2028 to a line feed, after which the node is whitespace-only and is dropped).
-  Both resemble the suite's whitespace-defect cluster and are **not** suite defects: the reference
-  processor records a plain `result="pass"` for each with no normalization comment. This touches
-  the code path 7000+ passing cases run through, which is why it wants a change of its own rather
-  than a corner of another one.
+- [ ] Find out why `id-016` (ten runs of three spaces missing from the result and nothing else) and
+  `xml-version-021` (one text node whose content is a LINE SEPARATOR between two spaces — XML 1.1
+  normalizes U+2028 to a line feed) lose whitespace-only text. The engine itself keeps every
+  whitespace-only source node that no `xsl:strip-space` names (XSLT 3.0 §4.4): checked by hand for
+  `xsl:copy-of`, `xsl:apply-templates`, `shallow-copy` and XML 1.1 line ends, on a document given as
+  a tree. The two cases have to be looked at with the suite at hand; one rule they may have hit is
+  fixed since (of two equal declarations the last one counts, §4.4.2). Both resemble the suite's
+  whitespace-defect cluster and are **not** suite defects: the reference processor records a plain
+  `result="pass"` for each with no normalization comment.
 - [ ] `xml-version-041` — undeclaring a prefixed namespace binding with an empty URI requires
-  Namespaces in XML 1.1. The diagnosis is right and the code is wrong: `XTSE0165` is raised where
-  `XTSE0020` is expected, on a stylesheet the parser is entitled to reject.
+  Namespaces in XML 1.1. The suite expects `XTSE0020`; this processor raises `XTSE0165`, which is what
+  §3.11.1 has for a module that is not well-formed, and says nothing of `XTSE0020`. To be decided with
+  the case at hand: whether the suite means the caller's own parse of the module.
 
 ### R5 — two ids away from the XML parser (`oxixml-infoset`)
 
@@ -322,16 +313,6 @@ change.
 Measured or observed while 0.1.3 was prepared and not closed in it. Each item says whether 0.1.2
 already behaved this way or whether it is the known cost of a 0.1.3 change.
 
-**`oxixml-xpath`**
-
-- [ ] The XPath 1.0 parser accepts the `union` keyword, `//(…)`, unary plus, `(: … :)` comments
-  and a literal as a step, and reads `- a | b` as `(-a) | b`. Present in 0.1.2.
-- [ ] The arrow operator `=>`, an XPath 3.1 operator, compiles under XPath 3.0. Present in 0.1.2.
-- [ ] `oxixml-xquery` and `oxixml-schematron` still copy their static context for every compiled
-  expression; `XPath::compile_shared` would let them share it, as `oxixml-xslt` does.
-- [ ] XPST0081 names the unbound prefix only in its message text; a structured report of every
-  unbound prefix is wanted (Schematron item (c) below). Present in 0.1.2.
-
 **`oxixml-xslt`**
 
 - [ ] With `version="1.0"`, `xsl:value-of` and `string()` write a number from a million on with an
@@ -345,80 +326,48 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
   2 MiB in a debug build and 1,900 in a release build. Present in 0.1.3.
 - [ ] `FileResolver::with_external_entities` leaves external *parameter* entities unexpanded, as
   the parser never asks the resolver for them.
-- [ ] Keyword-valued attributes are trimmed of Unicode rather than XML white space;
-  namespace-alias prefixes are not trimmed at all. Present in 0.1.2.
-- [ ] The initial mode ignores `default-mode`. Present in 0.1.2.
-- [ ] A shadow attribute may refer to a static variable declared later. Present in 0.1.2.
 - [ ] `xsl:package` is rejected up front. Present in 0.1.2.
-- [ ] Top-level user data elements are validated. Present in 0.1.2.
-- [ ] Static parameters are not checked against their `as` type. Present in 0.1.2.
-- [ ] An undeclared variable in a pattern raises XPST0008 only when the pattern is first matched.
-  Present in 0.1.2.
-- [ ] An empty AVT expression is XPST0003. Present in 0.1.2.
-- [ ] An error inside an expression-matched pattern alternative surfaces as XTSE0340. Present in
-  0.1.2.
-- [ ] Computed `error-code` values differ between `xsl:message` and `xsl:assert`. Present in
-  0.1.2.
-- [ ] A circularity caught by `xsl:try` inside a global variable surfaces as XPST0008. Present in
-  0.1.2.
-- [ ] `fn:transform` in `use-when` raises FOXT0004. Present in 0.1.2.
-- [ ] A computed `cdata-section-elements` raises SEPM0016 where XTDE0030 is due. Present in 0.1.2.
-- [ ] Global variables are evaluated eagerly. Present in 0.1.2.
-- [ ] Function items that close over the availability functions or `key()` answer with the static
-  context of the call. Present in 0.1.2.
-- [ ] A rooted head call with context-dependent arguments (`fn:id(string(@ref))`) standing alone
-  in a pattern is evaluated once from the root, not from each node. Present in 0.1.2.
-- [ ] In a `(fn:id(string(.)))[1]`-shaped head, an error at any node makes the whole selection a
-  non-match. Present in 0.1.2.
-- [ ] `(fn:id(concat('p', position())) | x)[1]` is evaluated with position and size 1, giving
-  0.1.2's answer, which is wrong by the definition. Present in 0.1.2.
-- [ ] `item[@k = 3][1]` is quadratic in the sibling count: 963 M instructions at 3,000 siblings.
-  Present in 0.1.2 (106,619 M there).
-- [ ] `(/list/item | x)[1]` is quadratic when `x` selects at most nodes: 119 M → 39,113 M
-  instructions at 4,000 items with an `x` child each. Known cost of the 0.1.3 whole-tree matching.
-- [ ] A predicated parenthesized step takes two levels of the XPath nesting ceiling: 60 nest as
-  first steps, 30 after `/` (63 in 0.1.2). Known cost of a 0.1.3 change.
-- [ ] Past that ceiling the error reads "a pattern step must have a node test" rather than naming
-  the nesting. Known cost of a 0.1.3 change.
-- [ ] The equivalent expression of a predicated chain after `/` grows with the square of its depth
-  (2,603 characters at 12 levels, 10,109 at 30). Known cost of a 0.1.3 change.
-- [ ] Under `xml:space="preserve"`, white space before an excluded `xsl:param` is kept in the
-  output. Present in 0.1.2.
-- [ ] The crate's W3C XSLT 3.0 driver cannot evaluate a nested `assert-message` (`error-1260d`).
-  Present in 0.1.2.
-- [ ] About 180 spec citations in comments (here and in `oxixml-xpath`) have mismatched section and
-  URL fragment; unambiguous ones are fixed in 0.1.3, the rest await checking. Present in 0.1.2.
+- [ ] A sequence constructor that binds n local variables and refers to each of them takes time in
+  proportion to n³ or so: 8 ms at 100, 123 ms at 400, 1.0 s at 800, 45 s at 3,000. The same before
+  0.1.4.
+- [ ] Whether the first item alone of a sequence counts, as with XSLT 1.0 behavior, is read from the
+  `version` of the principal module (`Transformer::simple_content_of`) and not from that of the
+  element (XSLT 3.0 §3.9).
+- [ ] `(/list/item | x)[position() = 1]` — a union of rooted and relative paths whose first positional
+  predicate is neither a number nor `last()` — is evaluated from every node where `x` selects
+  something, reading `/list/item` each time.
+- [ ] A predicated parenthesized step after `/` takes two levels of the XPath nesting ceiling, so 30
+  of them nest where 60 do as first steps (63 in 0.1.2), and the equivalent expression grows with
+  the square of that depth, to some 10,000 characters at the ceiling. Both follow from §5.5.3: the
+  step counts a parentless node apart from the nodes below it, and the union of the two needs
+  parentheses of its own within a path. Only a higher ceiling (`MAX_NESTING_DEPTH`) would change
+  it, and that guards the native stack.
+- [ ] The crate's own W3C XSLT 3.0 driver (`tests/conformance.rs`) evaluates `assert` without a context
+  item, so `/out = 'x'` is skipped; the catalogue means the result document, as `oxixml-testsuite`
+  has it. Supplying it decides more cases and moves the driver's floors, which takes the suite.
+- [ ] About 50 linked spec citations in `oxixml-fn` name one section and link to another. Those of
+  the XPath, XQuery, XSLT, Schematron and test suite crates agree since 0.1.4, except that links to
+  XML 1.0, XML Schema, XInclude and similar documents were not compared. Present in 0.1.2.
 
 **`oxixml-testsuite`**
 
 - [ ] `catalog-003` and `catalog-007` run close to the 30-second per-case budget and time out
-  under heavy machine load, failing the XSLT 3.0 gate; alone they pass. Present in 0.1.2.
+  under heavy machine load, failing the XSLT 3.0 gate; alone they pass. Present in 0.1.2. Intended
+  as it stands (`xslt30::ledger`), and `OXIXML_QT3_CASE_BUDGET_SECS` raises the budget; what is left
+  is to profile the two cases, which needs the suite.
+
+**`oxixml-schema`**
+
+- [ ] The test `an_assertion_over_a_document_nested_past_the_maximum_depth_is_reported_not_fatal`
+  (`tests/validation.rs`) overflows the 2 MiB stack of its thread in a debug build and aborts the test
+  binary. Seen with rustc 1.95.0 on x86-64 Linux, and at the start of 0.1.4 as well.
 
 **`oxixml-schematron`**
 
-Rule contexts compile in time proportional to the schema on every measured shape except these:
-
-- [ ] (a) n namespaces and n rules with an assertion each cost in proportion to n²: assertions,
-  `let`s and messages compile against the whole static context. As in 0.1.2.
-- [ ] (b) Prefixes bound to the XML Schema namespace, or written in a function reference, are
-  found one parser report at a time: k of them cost k compiles of the alternative's text.
-- [ ] (b, cost) That is linear in the schema but about 14 times the 0.1.2 cost for 20 such
-  prefixes per alternative. Known cost of a 0.1.3 change.
-- [ ] (b, limit) One alternative casting through thousands of such prefixes, after the schema's
-  copy budget is spent, costs more than in proportion to its text. Known cost of a 0.1.3 change.
-- [ ] (c) The prefix is read from the wording of the XPST0081 message; a structured report from
-  `oxixml-xpath` would remove (b) and (c). Known limit of a 0.1.3 change.
-- [ ] `a intersect item[@key='x0' or …]` (4,000 operands) validated on 0.1.2 and now overflows a
-  small stack: the predicate is evaluated from every node. Known cost of a 0.1.3 change.
 - [ ] Open question: whether to isolate an error to the alternative that raises it. Raised by the
   0.1.3 rule-context compilation.
 - [ ] Open question: how `(document-node() | a)/b` should compile. Raised by the 0.1.3
   rule-context compilation.
-- [ ] A rule context that selects no node compiles without a diagnostic. Known limit of the 0.1.3
-  rule-context compilation.
-- [ ] `pattern/@documents` is not supported. Present in 0.1.2.
-- [ ] `instantiate_pattern` still holds an `.expect`. Present in 0.1.2.
-- [ ] `-a | b` and `a | -1` raise XPST0003. Present in 0.1.2.
 
 **`oxixml-xml`**
 
@@ -500,13 +449,11 @@ Rule contexts compile in time proportional to the schema on every measured shape
   field passes). Limit of a 0.1.3 addition.
 - [ ] Per-attribute `get`/`get_mut` lookups are linear scans. Present in 0.1.2.
 
-**`oxixml-xquery`**
-
-- [ ] The counted guards hold only through the counting wrappers; `units`, the `functions` map and
-  per-module prolog lists are not counted. Limit of a 0.1.3 addition.
-
 **`oxixml-cli`**
 
+- [ ] `validate --schematron` installs no document resolver, so a schema with `pattern/@documents`
+  (supported by `oxixml-schematron` since 0.1.4) is an error there, and it does not print
+  `Compiled::warnings`.
 - [ ] `validate --dtd` silently ignores `--xinclude`, `--catalog` and `--base`. Present in 0.1.2.
 - [ ] Under `validate --dtd` the root element type constraint cannot fail: the DOCTYPE is renamed
   to the root element. Present in 0.1.2.

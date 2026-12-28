@@ -1,7 +1,7 @@
 //! `fn:doc`, `fn:collection` and `fn:unparsed-text` — the functions that reach outside the
 //! query.
 //!
-//! [F&O 3.1 §14.5](https://www.w3.org/TR/xpath-functions-31/#func-doc) makes the set of
+//! [F&O 3.1 §14.6.1](https://www.w3.org/TR/xpath-functions-31/#func-doc) makes the set of
 //! *available documents* implementation-defined, and a library has no business reading the
 //! filesystem or the network on its caller's behalf. Nothing is available until the application
 //! installs a [`DocumentResolver`](crate::DocumentResolver) on the dynamic context; until then
@@ -250,7 +250,7 @@ fn retrieve_json(context: &DynamicContext, uri: &str) -> Result<String, TextRetr
     resolver.json_text_result(uri).map(|text| strip_bom(&text))
 }
 
-/// Applies [F&O 3.1 §14.8.1](https://www.w3.org/TR/xpath-functions-31/#func-unparsed-text)'s
+/// Applies [F&O 3.1 §14.6.5](https://www.w3.org/TR/xpath-functions-31/#func-unparsed-text)'s
 /// rule that the characters a text resource decodes to must be permitted in XML.
 ///
 /// The check belongs to `fn:unparsed-text` and not to the resolver: `fn:json-doc` retrieves

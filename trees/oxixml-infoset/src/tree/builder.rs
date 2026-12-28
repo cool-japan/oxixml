@@ -447,13 +447,19 @@ impl TreeBuilder {
             self.positions.insert(index, position);
         }
         // The node begins spliced content when its parent does not already stand in the same
-        // external entity — which is exactly the case the base URI has to be recorded for.
-        let begins_entity = match self.entity_base.as_deref() {
-            Some(base) if self.entity_bases.get(&parent).map(String::as_str) != Some(base) => {
-                Some(base.to_owned())
-            }
-            _ => None,
-        };
+        // external entity — which is exactly the case the base URI has to be recorded for. The
+        // innermost open element that began spliced content tells which entity that is.
+        let begins_entity = self
+            .entity_base
+            .as_deref()
+            .filter(|base| {
+                self.open
+                    .iter()
+                    .rev()
+                    .find_map(|open| self.entity_bases.get(open))
+                    .is_none_or(|within| within != base)
+            })
+            .map(str::to_owned);
         if let Some(base) = begins_entity {
             self.entity_bases.insert(index, base);
         }

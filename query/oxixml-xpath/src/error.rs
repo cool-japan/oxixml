@@ -222,10 +222,15 @@ impl fmt::Display for XPathErrorCode {
 pub struct XPathError {
     code: Option<XPathErrorCode>,
     name: ExpandedName,
-    message: String,
+    message: Box<str>,
     offset: Option<usize>,
     error_object: Option<Sequence>,
+    /// Behind one thin pointer, as this type is the `Err` of nearly every function of the crate.
+    unbound_prefixes: Option<Box<UnboundPrefixes>>,
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct UnboundPrefixes(Vec<String>);
 
 impl XPathError {
     /// Builds an error with one of the known codes.
@@ -233,9 +238,10 @@ impl XPathError {
         Self {
             code: Some(code),
             name: code.expanded_name(),
-            message: message.into(),
+            message: message.into().into_boxed_str(),
             offset: None,
             error_object: None,
+            unbound_prefixes: None,
         }
     }
 
@@ -248,9 +254,10 @@ impl XPathError {
         Self {
             code,
             name,
-            message: message.into(),
+            message: message.into().into_boxed_str(),
             offset: None,
             error_object: None,
+            unbound_prefixes: None,
         }
     }
 
@@ -296,6 +303,39 @@ impl XPathError {
     #[must_use]
     pub const fn error_object(&self) -> Option<&Sequence> {
         self.error_object.as_ref()
+    }
+
+    /// The namespace prefixes this `XPST0081` is about, in the order the expression uses them.
+    ///
+    /// The error of a compilation names every prefix of the expression that the static context
+    /// does not bind, each once — or, if the expression has another static error too, those up to
+    /// that one. The message and the offset are about the first. Any other error has none.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+    ///
+    /// let error = XPath::compile(
+    ///     "p:a/@q:b[. instance of r:c] | p:f(.)",
+    ///     XPathVersion::XPath31,
+    ///     StaticContext::new(),
+    /// )
+    /// .expect_err("three prefixes are not bound");
+    /// assert_eq!(error.unbound_prefixes(), ["p", "q", "r"]);
+    /// ```
+    #[must_use]
+    pub fn unbound_prefixes(&self) -> &[String] {
+        self.unbound_prefixes
+            .as_ref()
+            .map_or(&[], |prefixes| prefixes.0.as_slice())
+    }
+
+    /// Says which prefixes an `XPST0081` is about.
+    #[must_use]
+    pub(crate) fn with_unbound_prefixes(mut self, prefixes: Vec<String>) -> Self {
+        self.unbound_prefixes = Some(Box::new(UnboundPrefixes(prefixes)));
+        self
     }
 
     /// Whether this error carries `code`.

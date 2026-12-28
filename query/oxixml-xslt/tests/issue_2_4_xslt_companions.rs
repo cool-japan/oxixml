@@ -657,10 +657,16 @@ fn issue_4_a_pi_test_takes_a_single_literal() -> Result<(), XsltError> {
         }
     }
     // `'p''i'` is the one literal `p'i`: with XSLT 1.0 behavior a target no processing
-    // instruction has, and in a 2.0 or 3.0 stylesheet not an `NCName` at all.
+    // instruction has, and in a 2.0 or 3.0 stylesheet not an `NCName` at all. A pattern has the
+    // grammar of XSLT 3.0 in every stylesheet; an expression with XSLT 1.0 behavior has that of
+    // XPath 1.0, whose `Literal ::= "'" [^']* "'"` (§3.7) cannot hold its own delimiter.
     let doubled = "processing-instruction('p''i')";
     assert_eq!(kind_matches("1.0", doubled)?, "", "1.0: {doubled}");
-    assert_eq!(select_value("1.0", &format!("count(//{doubled})"))?, "0");
+    assert_static_error(
+        compile_select("1.0", &format!("count(//{doubled})")),
+        "XPST0003",
+        "1.0: a doubled quotation mark",
+    );
     for version in ["2.0", "3.0"] {
         assert_static_error(
             compile_pattern(version, doubled),

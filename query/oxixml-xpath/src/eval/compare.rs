@@ -105,7 +105,7 @@ fn duration_kind(value: &AtomicValue) -> Option<DurationKind> {
 
 /// Whether the pair supports only `eq` and `ne`.
 ///
-/// [F&O §8.3](https://www.w3.org/TR/xpath-functions-31/#comp.duration) defines `op:duration-equal`
+/// [F&O §8.2](https://www.w3.org/TR/xpath-functions-31/#comp.duration) defines `op:duration-equal`
 /// for every pair of durations, but `lt`/`le`/`gt`/`ge` only within `xs:yearMonthDuration` and
 /// within `xs:dayTimeDuration`. Ordering an `xs:duration`, or two different subtypes, is
 /// `XPTY0004`.

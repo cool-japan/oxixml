@@ -14,6 +14,7 @@ use super::{
     tokens, trim_xml_whitespace, xslt_local_name,
 };
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use crate::names::{XSLT_NAMESPACE, is_available_instruction};
 use crate::pattern::Pattern;
 use crate::typing::RequiredType;
@@ -58,6 +59,7 @@ pub(crate) fn sequence_constructor(
     let body_start = body_start(&children);
     let mut out = Vec::new();
     let mut pending = String::new();
+    let mut scope = LocalScope::of(env);
     for (position, child) in children.iter().enumerate() {
         match child.node_kind() {
             // A run of text nodes that only comments and processing instructions separate is
@@ -69,21 +71,68 @@ pub(crate) fn sequence_constructor(
                 flush_text(
                     &mut out,
                     &mut pending,
-                    env,
+                    scope.env(),
                     preserve && !strips_space_before(child),
                 )?;
                 if super::exclusion::is_excluded(child) {
                     continue;
                 }
-                if let Some(instruction) = compile_element(compiler, child, env)? {
+                if let Some(instruction) = scope.compile(compiler, child)? {
                     out.push(instruction);
                 }
             }
             _ => {}
         }
     }
-    flush_text(&mut out, &mut pending, env, preserve)?;
+    flush_text(&mut out, &mut pending, scope.env(), preserve)?;
     Ok(out)
+}
+
+/// The environment of a sequence constructor as its variables are bound one after the other.
+///
+/// [XSLT 3.0 §9.9](https://www.w3.org/TR/xslt-30/#scope-of-variables): "A local variable binding
+/// element is visible for all following siblings and their descendants", except "within the
+/// subtree rooted at an `xsl:fallback` instruction that is a sibling" or at such an `xsl:catch`.
+struct LocalScope<'env> {
+    outer: &'env StaticEnv,
+    /// `outer` with the variables bound so far, once there are any.
+    inner: Option<StaticEnv>,
+}
+
+impl<'env> LocalScope<'env> {
+    /// The scope of the first child of an element with the environment `outer`.
+    const fn of(outer: &'env StaticEnv) -> Self {
+        Self { outer, inner: None }
+    }
+
+    /// The environment of the next child.
+    fn env(&self) -> &StaticEnv {
+        self.inner.as_ref().unwrap_or(self.outer)
+    }
+
+    /// Adds a parameter or variable that the children compiled from now on see.
+    fn bind(&mut self, name: &ExpandedName) {
+        match &mut self.inner {
+            Some(inner) => inner.variables_mut().bind(name.clone()),
+            None => self.inner = Some(self.outer.with_local(name.clone())),
+        }
+    }
+
+    /// Compiles the next child, and adds the variable it declares.
+    fn compile(
+        &mut self,
+        compiler: &mut Compiler,
+        child: &NodeRef,
+    ) -> XsltResult<Option<Instruction>> {
+        if xslt_local_name(child) == Some("fallback") {
+            return compile_element(compiler, child, self.outer);
+        }
+        let instruction = compile_element(compiler, child, self.env())?;
+        if let Some(Instruction::Variable(declared)) = &instruction {
+            self.bind(&declared.name);
+        }
+        Ok(instruction)
+    }
 }
 
 /// Where the sequence constructor begins among `children`.
@@ -156,7 +205,7 @@ fn text_instruction(
             disable_escaping,
         });
     }
-    let template = env.compile_avt(text)?;
+    let template = env.without_xslt10_behavior().compile_avt(text)?;
     match template.constant() {
         Some(constant) => Ok(Instruction::Text {
             text: constant.to_owned(),
@@ -851,9 +900,11 @@ fn try_catch(
 ) -> XsltResult<Instruction> {
     let mut content = Vec::new();
     let mut catches = Vec::new();
+    let mut scope = LocalScope::of(env);
     for child in super::exclusion::children(element) {
         if child.node_kind() == NodeKind::Element && xslt_local_name(&child) == Some("catch") {
-            let child_env = crate::compile::element_env(&child, env)?;
+            let mut child_env = crate::compile::element_env(&child, env)?;
+            child_env.variables_mut().bind_catch_variables();
             let errors = match env.shadowed_attribute(&child, "errors")? {
                 Some(list) => catch_tests(&list, &child_env)?,
                 None => vec![CatchTest::Any],
@@ -879,11 +930,11 @@ fn try_catch(
             NodeKind::Text => {
                 let text = child.string_value();
                 if !is_xml_whitespace(&text) || preserves_space(element) {
-                    content.push(text_instruction(&text, env, false)?);
+                    content.push(text_instruction(&text, scope.env(), false)?);
                 }
             }
             NodeKind::Element => {
-                if let Some(instruction) = compile_element(compiler, &child, env)? {
+                if let Some(instruction) = scope.compile(compiler, &child)? {
                     content.push(instruction);
                 }
             }
@@ -984,28 +1035,34 @@ fn iterate(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltR
     let mut params = Vec::new();
     let mut on_completion = Vec::new();
     let mut content = Vec::new();
+    // `xsl:on-completion` follows the parameters, which it sees, and precedes the body, whose
+    // variables it does not (§7.2).
+    let mut scope = LocalScope::of(env);
     for child in super::exclusion::children(element) {
         match child.node_kind() {
             NodeKind::Text => {
                 let text = child.string_value();
                 if !is_xml_whitespace(&text) {
-                    content.push(text_instruction(&text, env, false)?);
+                    content.push(text_instruction(&text, scope.env(), false)?);
                 }
             }
-            NodeKind::Element => {
-                let child_env = element_env(&child, env)?;
-                match xslt_local_name(&child) {
-                    Some("param") => params.push(parameter(compiler, &child, &child_env)?),
-                    Some("on-completion") => {
-                        on_completion = on_completion_body(compiler, element, &child, &child_env)?;
-                    }
-                    _ => {
-                        if let Some(instruction) = compile_element(compiler, &child, env)? {
-                            content.push(instruction);
-                        }
+            NodeKind::Element => match xslt_local_name(&child) {
+                Some("param") => {
+                    let child_env = element_env(&child, scope.env())?;
+                    let declared = parameter(compiler, &child, &child_env)?;
+                    scope.bind(&declared.name);
+                    params.push(declared);
+                }
+                Some("on-completion") => {
+                    let child_env = element_env(&child, scope.env())?;
+                    on_completion = on_completion_body(compiler, &child, &child_env)?;
+                }
+                _ => {
+                    if let Some(instruction) = scope.compile(compiler, &child)? {
+                        content.push(instruction);
                     }
                 }
-            }
+            },
             _ => {}
         }
     }
@@ -1038,128 +1095,16 @@ fn iterate(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltR
 /// every static error the expression or the sequence constructor raises.
 fn on_completion_body(
     compiler: &mut Compiler,
-    iterate: &NodeRef,
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<Vec<Instruction>> {
     let Some(text) = env.shadowed_attribute(element, "select")? else {
         return sequence_constructor(compiler, element, env);
     };
-    let select = match completion_scope(compiler, iterate, env) {
-        Some(declared) => env.compile_expression_in_scope(&text, &declared)?,
-        None => env.compile_expression(&text)?,
-    };
     Ok(vec![Instruction::Sequence {
-        select: Some(select),
+        select: Some(env.compile_expression(&text)?),
         content: Vec::new(),
     }])
-}
-
-/// The variables an `xsl:on-completion` inside `iterate` may refer to, or `None` when the
-/// ordinary permissive scope is good enough.
-///
-/// Only the names the body of the `xsl:iterate` declares and nothing else does need excluding,
-/// so the strict scope is built only when there is at least one of them: every other name the
-/// stylesheet declares stays in scope, which keeps this from rejecting a reference the compiler
-/// simply cannot see the declaration of.
-fn completion_scope(
-    compiler: &Compiler,
-    iterate: &NodeRef,
-    env: &StaticEnv,
-) -> Option<Vec<ExpandedName>> {
-    let mut body = Vec::new();
-    for child in super::exclusion::children(iterate) {
-        if xslt_local_name(&child) == Some("variable")
-            && let Some(name) = declared_name(&child, env)
-        {
-            body.push(name);
-        }
-    }
-    if body.is_empty() {
-        return None;
-    }
-    let outer = outer_scope(iterate, env)?;
-    body.retain(|name| !outer.contains(name));
-    if body.is_empty() {
-        return None;
-    }
-    let mut declared = declared_names(iterate, env)?;
-    declared.extend(compiler.ir.globals.iter().map(|global| global.name.clone()));
-    declared.retain(|name| !body.contains(name));
-    Some(declared)
-}
-
-/// The name a variable-binding element declares, or `None` when its prefix does not resolve
-/// here.
-fn declared_name(element: &NodeRef, env: &StaticEnv) -> Option<ExpandedName> {
-    let name = env.shadowed_attribute(element, "name").ok()??;
-    env.resolve_attribute_name(&name).ok()
-}
-
-/// Every variable name that is in scope where `element` is written, walking outwards.
-///
-/// A variable is in scope for the following siblings of its declaration and their descendants;
-/// a parameter is in scope throughout the body of the element that declares it; and every
-/// top-level declaration is a global, in scope everywhere. `None` means a name did not resolve,
-/// in which case the caller falls back to the permissive scope rather than risk rejecting a
-/// legal reference.
-fn outer_scope(element: &NodeRef, env: &StaticEnv) -> Option<Vec<ExpandedName>> {
-    let mut names = Vec::new();
-    for child in super::exclusion::children(element) {
-        if xslt_local_name(&child) == Some("param") {
-            names.push(declared_name(&child, env)?);
-        }
-    }
-    let mut node = element.clone();
-    while let Some(parent) = node.parent() {
-        let global = crate::compile::is_stylesheet_element(&parent);
-        let children = super::exclusion::children(&parent);
-        for child in &children {
-            let local = xslt_local_name(child);
-            let declares = match local {
-                Some("param") => true,
-                Some("variable") => global || precedes(&children, child, &node),
-                _ => false,
-            };
-            if declares {
-                names.push(declared_name(child, env)?);
-            }
-        }
-        node = parent;
-    }
-    Some(names)
-}
-
-/// Whether `earlier` comes before `later` among `children`.
-fn precedes(children: &[NodeRef], earlier: &NodeRef, later: &NodeRef) -> bool {
-    let position = |wanted: &NodeRef| children.iter().position(|child| child.is_same_node(wanted));
-    match (position(earlier), position(later)) {
-        (Some(first), Some(second)) => first < second,
-        _ => false,
-    }
-}
-
-/// Every variable name declared anywhere in the stylesheet module `element` belongs to.
-///
-/// `None` when one of them does not resolve here, which makes the caller fall back to the
-/// permissive scope.
-fn declared_names(element: &NodeRef, env: &StaticEnv) -> Option<Vec<ExpandedName>> {
-    let mut names = Vec::new();
-    let mut stack = vec![element.root()];
-    while let Some(node) = stack.pop() {
-        if matches!(
-            xslt_local_name(&node),
-            Some("variable" | "param" | "with-param")
-        ) {
-            names.push(declared_name(&node, env)?);
-        }
-        for child in super::exclusion::children(&node) {
-            if child.node_kind() == NodeKind::Element {
-                stack.push(child);
-            }
-        }
-    }
-    Some(names)
 }
 
 pub(super) fn grouping(element: &NodeRef, env: &StaticEnv) -> XsltResult<Grouping> {
@@ -1191,10 +1136,8 @@ fn number(element: &NodeRef, env: &StaticEnv) -> XsltResult<NumberSpec> {
     // curly brackets, anything else is the static error `XTSE0020`.
     if let Some(value) = env.shadowed_attribute(element, "start-at")?
         && !value.contains('{')
-        && (value.split_whitespace().next().is_none()
-            || value
-                .split_whitespace()
-                .any(|token| token.parse::<i64>().is_err()))
+        && (value.xml_words().next().is_none()
+            || value.xml_words().any(|token| token.parse::<i64>().is_err()))
     {
         return Err(XsltError::stat1c(
             "XTSE0020",
@@ -1249,7 +1192,7 @@ fn check_literal_language(element: &NodeRef, env: &StaticEnv) -> XsltResult<()> 
     let Some(value) = env.shadowed_attribute(element, "lang")? else {
         return Ok(());
     };
-    if value.contains('{') || crate::names::is_language(value.trim()) {
+    if value.contains('{') || crate::names::is_language(value.xml_trim()) {
         return Ok(());
     }
     Err(XsltError::stat1c(
@@ -1299,7 +1242,10 @@ pub(crate) fn sort_keys(
         // is only known at run time and is left alone.
         if let Some(value) = env.shadowed_attribute(&child, "stable")?
             && !value.contains('{')
-            && !matches!(value.trim(), "yes" | "no" | "true" | "false" | "1" | "0")
+            && !matches!(
+                value.xml_trim(),
+                "yes" | "no" | "true" | "false" | "1" | "0"
+            )
         {
             return Err(XsltError::stat1c(
                 "XTSE0020",
@@ -1386,6 +1332,7 @@ pub(crate) fn params_and_body(
 ) -> XsltResult<(Vec<ParamDecl>, Vec<Instruction>)> {
     let mut params = Vec::new();
     let mut body = Vec::new();
+    let mut scope = LocalScope::of(env);
     // Read as written, an excluded element included, as in `sequence_constructor`: whitespace in
     // front of an excluded `xsl:param` was stripped before the parameter was excluded.
     let children = element.children();
@@ -1405,16 +1352,16 @@ pub(crate) fn params_and_body(
                 {
                     continue;
                 }
-                body.push(text_instruction(&text, env, false)?);
+                body.push(text_instruction(&text, scope.env(), false)?);
             }
             NodeKind::Element if super::exclusion::is_excluded(child) => {}
             NodeKind::Element => {
-                let child_env = element_env(child, env)?;
                 if xslt_local_name(child) == Some("param") && body.is_empty() {
-                    params.push(
-                        parameter(compiler, child, &child_env)
-                            .map_err(|error| error.at_node(child))?,
-                    );
+                    let child_env = element_env(child, scope.env())?;
+                    let declared = parameter(compiler, child, &child_env)
+                        .map_err(|error| error.at_node(child))?;
+                    scope.bind(&declared.name);
+                    params.push(declared);
                     continue;
                 }
                 // `xsl:context-item` is a declaration about the template's focus, not an
@@ -1429,7 +1376,7 @@ pub(crate) fn params_and_body(
                 {
                     continue;
                 }
-                if let Some(instruction) = compile_element(compiler, child, env)? {
+                if let Some(instruction) = scope.compile(compiler, child)? {
                     body.push(instruction);
                 }
             }
@@ -1524,14 +1471,14 @@ pub(super) fn used_attribute_sets(
 
 pub(crate) fn yes(value: &Option<String>) -> bool {
     matches!(
-        value.as_deref().map(str::trim),
+        value.as_deref().map(crate::names::XmlText::xml_trim),
         Some("yes") | Some("true") | Some("1")
     )
 }
 
 pub(crate) fn no(value: &Option<String>) -> bool {
     matches!(
-        value.as_deref().map(str::trim),
+        value.as_deref().map(crate::names::XmlText::xml_trim),
         Some("no") | Some("false") | Some("0")
     )
 }
@@ -1581,8 +1528,8 @@ pub(crate) fn optional_avt(
 /// The `collation` attribute of a collation-sensitive instruction, falling back on the default
 /// collation in force where the instruction is written.
 ///
-/// [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#sorting) and §14.6 both say that with the
-/// attribute absent "the default collation is used", and §5.4.4 makes that a *static* property:
+/// [XSLT 3.0 §14.1](https://www.w3.org/TR/xslt-30/#xsl-for-each-group) says that with the
+/// attribute absent "the default collation is used", and §3.7.1 makes that a *static* property:
 /// the nearest `[xsl:]default-collation` ancestor decides it, not the stylesheet element alone.
 /// Binding it here rather than at run time is what keeps the two in step.
 ///

@@ -13,6 +13,7 @@
 
 use crate::compile::xslt_local_name;
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use crate::names::{XSLT_NAMESPACE, xslt_element};
 use oxixml_infoset::{NodeKind, NodeRef, XdmNode};
 
@@ -276,7 +277,7 @@ fn located_items(children: Vec<NodeRef>) -> Vec<(NodeRef, Item)> {
                 }
                 _ => Item::Other(child.clone()),
             },
-            NodeKind::Text if !child.string_value().trim().is_empty() => Item::Text,
+            NodeKind::Text if !child.string_value().is_xml_blank() => Item::Text,
             _ => continue,
         };
         out.push((child, item));
@@ -297,7 +298,7 @@ fn forwards_compatible(element: &NodeRef) -> bool {
             && name.local_name() == "version"
             && attribute
                 .string_value()
-                .trim()
+                .xml_trim()
                 .parse::<f64>()
                 .is_ok_and(|stated| stated > 3.0)
     })
@@ -785,7 +786,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 attribute
                     .node_name()
                     .is_some_and(|name| name.namespace().is_none() && name.local_name() == "tunnel")
-                    && matches!(attribute.string_value().trim(), "yes" | "true" | "1")
+                    && matches!(attribute.string_value().xml_trim(), "yes" | "true" | "1")
             }) =>
         {
             Err(XsltError::stat1c(
@@ -805,7 +806,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 // Only a required type that excludes the empty sequence makes the parameter
                 // implicitly mandatory: otherwise the empty sequence is its first value.
                 let mandatory = attribute_value(&child, "as")
-                    .is_some_and(|as_type| !as_type.trim_end().ends_with(['?', '*']));
+                    .is_some_and(|as_type| !as_type.xml_trim().ends_with(['?', '*']));
                 if mandatory && !has_attribute(&child, "select") && items(&child).is_empty() {
                     return Err(XsltError::stat1c(
                         "XTSE3520",
@@ -1115,12 +1116,12 @@ pub(crate) fn check_schema_awareness(element: &NodeRef, xslt_owned: bool) -> Xsl
             }
             "validation" | "default-validation" => {
                 let value = attribute.string_value();
-                if !matches!(value.trim(), "strip" | "preserve" | "lax") {
+                if !matches!(value.xml_trim(), "strip" | "preserve" | "lax") {
                     return Err(XsltError::stat1c(
                         "XTSE1660",
                         format!(
                             "`validation=\"{}\"` needs a schema-aware processor",
-                            value.trim()
+                            value.xml_trim()
                         ),
                     ));
                 }
@@ -1159,7 +1160,7 @@ fn child_names(element: &NodeRef, local: &str) -> Vec<String> {
             child.attributes().into_iter().find_map(|attribute| {
                 let name = attribute.node_name()?;
                 (name.namespace().is_none() && name.local_name() == "name")
-                    .then(|| attribute.string_value().trim().to_owned())
+                    .then(|| attribute.string_value().xml_trim().to_owned())
             })
         })
         .collect()

@@ -272,7 +272,7 @@ fn the_messages_of_a_transformation_that_fails_are_kept() {
     );
     // One that fails for another reason, after a message in a global variable.
     let error = transform(
-        "<xsl:variable name=\"g\"><xsl:message>global</xsl:message></xsl:variable><xsl:template match=\"/\"><xsl:value-of select=\"1 div 0\"/></xsl:template>",
+        "<xsl:variable name=\"g\"><xsl:message>global</xsl:message></xsl:variable><xsl:template match=\"/\"><xsl:value-of select=\"$g, 1 div 0\"/></xsl:template>",
     )
     .expect_err("division by zero");
     assert_eq!(error.messages().len(), 1);
@@ -319,13 +319,13 @@ fn a_sink_hears_content_that_is_evaluated_twice_once() {
 fn a_global_that_waits_for_another_says_everything_once() {
     let globals = |later: &str| {
         format!(
-            "<xsl:variable name=\"a\"><xsl:message>a</xsl:message><xsl:value-of select=\"$b\"/></xsl:variable><xsl:variable name=\"b\" select=\"{later}\"/><xsl:template match=\"/\"/>"
+            "<xsl:variable name=\"a\"><xsl:message>a</xsl:message><xsl:value-of select=\"$b\"/></xsl:variable><xsl:variable name=\"b\" select=\"{later}\"/><xsl:template match=\"/\"><xsl:value-of select=\"$a, $b, $a\"/></xsl:template>"
         )
     };
     let (told, outcome) = heard(&globals("1"));
     assert_eq!(told, ["a"]);
     assert_eq!(outcome.expect("succeeds"), ["a"]);
-    let failing = "<xsl:variable name=\"b\"><xsl:message>b</xsl:message><xsl:value-of select=\"1 div 0\"/></xsl:variable><xsl:template match=\"/\"/>";
+    let failing = "<xsl:variable name=\"b\"><xsl:message>b</xsl:message><xsl:value-of select=\"1 div 0\"/></xsl:variable><xsl:template match=\"/\"><xsl:value-of select=\"$b\"/></xsl:template>";
     let (told, outcome) = heard(failing);
     assert_eq!(told, ["b"]);
     assert_eq!(outcome.expect_err("division by zero").messages().len(), 1);

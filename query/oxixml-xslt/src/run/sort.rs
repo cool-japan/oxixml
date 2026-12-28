@@ -8,6 +8,7 @@
 use super::{Context, Transformer};
 use crate::compile::SortKey;
 use crate::error::XsltResult;
+use crate::names::XmlText as _;
 use oxixml_infoset::{AtomicValue, Item, Sequence, compare_atomic_in_context};
 use oxixml_xpath::XpathValue;
 use oxixml_xsd::TimezoneOffset;
@@ -182,9 +183,9 @@ impl Transformer {
                 Some(avt) => Some(self.evaluate_avt(avt, context)?),
                 None => None,
             };
-            let data_type = data_type.as_deref().map(str::trim);
+            let data_type = data_type.as_deref().map(crate::names::XmlText::xml_trim);
             let case_order = match &key.case_order {
-                Some(avt) => Some(self.evaluate_avt(avt, context)?.trim() == "lower-first"),
+                Some(avt) => Some(self.evaluate_avt(avt, context)?.xml_trim() == "lower-first"),
                 None => None,
             };
             let mut explicit = false;
@@ -198,7 +199,7 @@ impl Transformer {
                 // language's URI; otherwise the default collation stands.
                 (None, Some(avt)) => {
                     let language = self.evaluate_avt(avt, context)?;
-                    if !crate::names::is_language(language.trim()) {
+                    if !crate::names::is_language(language.xml_trim()) {
                         return Err(crate::error::XsltError::dynamic(
                             "XTDE0030",
                             format!("`{language}` is not a value for the `lang` attribute"),
@@ -249,7 +250,7 @@ impl Transformer {
                 }
             };
             specs.push(KeySpec {
-                descending: order.trim() == "descending",
+                descending: order.xml_trim() == "descending",
                 numeric: data_type == Some("number"),
                 // XSLT 3.0 §13.1.2 keeps `data-type` "for backwards compatibility with XSLT
                 // 1.0", where every sort key was a string: written out, `text` means the key is
@@ -386,7 +387,7 @@ fn check_comparable_refs(values: &[&KeyValue]) -> XsltResult<()> {
 
 /// Whether F&O 3.1 gives `type` a `lt` operator.
 ///
-/// [F&O 3.1 §8.3](https://www.w3.org/TR/xpath-functions-31/#comparison-ops-on-durations) orders
+/// [F&O 3.1 §8.2](https://www.w3.org/TR/xpath-functions-31/#comp.duration) orders
 /// `xs:yearMonthDuration` and `xs:dayTimeDuration` but not their common ancestor `xs:duration`,
 /// and [§9.4](https://www.w3.org/TR/xpath-functions-31/#comp.datetime) leaves the Gregorian
 /// types, the binary types and `xs:QName` with equality alone. Sorting on such a key is
@@ -409,7 +410,7 @@ fn is_ordered(atomic_type: oxixml_infoset::AtomicType) -> bool {
 }
 
 fn parse_number(text: &str) -> f64 {
-    text.trim().parse::<f64>().unwrap_or(f64::NAN)
+    text.xml_trim().parse::<f64>().unwrap_or(f64::NAN)
 }
 
 fn compare_keys(left: &[KeyValue], right: &[KeyValue], specs: &[KeySpec]) -> Ordering {

@@ -537,7 +537,7 @@ fn leaf(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> 
     match expression {
         Expr::Literal(value) => Ok(XpathValue::from(value.clone())),
         Expr::Deferred { code, message } => Err(XPathError::new(*code, message.clone())),
-        Expr::VarRef(name) => Ok(context.require_variable(name)?.clone()),
+        Expr::VarRef(name) => context.resolve_variable(name),
         _ => Ok(XpathValue::singleton(context.context_item()?.clone())),
     }
 }

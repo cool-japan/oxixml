@@ -105,7 +105,7 @@ const SUPPORTED_FEATURES: &[&str] = &[
 /// The HTML version this processor's `html` and `xhtml` output methods serialize as by default —
 /// the answer a `<default_html_version>` dependency asks for.
 ///
-/// Serialization 3.1 [§7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)
+/// Serialization 3.1 [§7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_CHARDATA)
 /// rules out a character in the `#x7F`–`#x9F` range for HTML 4 (`SERE0014`) and admits it for
 /// HTML 5, and the catalogue pairs the two expectations over one stylesheet: `output-0195` and
 /// `output-0195a` both serialize `output-0195.xsl`'s `<doc>&#x9f;</doc>` under a bare
@@ -378,7 +378,7 @@ struct Environment {
     /// The `select` a `<source role=".">` may carry, naming the **initial context node** inside
     /// the document rather than the document node itself.
     ///
-    /// XSLT 3.0 [§2.3.2](https://www.w3.org/TR/xslt-30/#initiating-transformation) makes the
+    /// XSLT 3.0 [§2.3.2](https://www.w3.org/TR/xslt-30/#priming-stylesheet) makes the
     /// global context item an arbitrary item, not necessarily a document node, and four catalogue
     /// entries exercise that: `mode-1105` starts at `/doc` so that a rule matching `doc` in the
     /// initial mode is the first to fire, and `strip-space-023` starts at a whitespace text node
@@ -396,7 +396,7 @@ struct Environment {
     /// stylesheet than the case describes.
     stylesheet: Option<String>,
     /// A `<source defines-stylesheet="true">` names a source document that *contains* the
-    /// stylesheet (XSLT 3.0 [§3.11](https://www.w3.org/TR/xslt-30/#embedded)), reached through an
+    /// stylesheet (XSLT 3.0 [§3.12](https://www.w3.org/TR/xslt-30/#embedded)), reached through an
     /// `xml-stylesheet` processing instruction rather than compiled from a file of its own.
     defines_stylesheet: bool,
     /// The documents the environment registers besides the principal source: a
@@ -1025,7 +1025,7 @@ fn check_case(
         // itself is that, and it is the only way to keep the serializer's own method-specific
         // rewriting out of the comparison — the `html`/`xhtml` methods insert a
         // `<meta http-equiv="Content-Type">` (Serialization 3.1
-        // [§11.2](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)) that the
+        // [§6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)) that the
         // result tree does not contain, so `bug-1901` would otherwise be judged against a
         // document the transformation never built. A result the case asked for as a raw sequence
         // has no tree to walk, and keeps the serialized comparison.
@@ -1337,7 +1337,7 @@ fn unsupported_dependency(dependencies: &NodeRef) -> Option<String> {
             // Streamability analysis, asked as a capability of its own rather than as the
             // `streaming` feature: a `<posture-and-sweep>` case gives the processor an XPath
             // expression and a context posture and asks what posture and sweep XSLT 3.0
-            // [§19.8](https://www.w3.org/TR/xslt-30/#streamability-analysis) assigns the result.
+            // [§19.8](https://www.w3.org/TR/xslt-30/#classifying-constructs) assigns the result.
             // This processor performs no streamability analysis at all — `xsl:supports-streaming`
             // answers `no` — so it has no answer to give, in either direction.
             "sweep_and_posture" => return Some(format!("{kind}:{value}")),
@@ -1510,7 +1510,7 @@ enum Module {
     /// A stylesheet module in a file beside the test set — the usual case.
     File(PathBuf),
     /// A module embedded in the principal source document, named by an `xml-stylesheet`
-    /// processing instruction (XSLT 3.0 [§3.11](https://www.w3.org/TR/xslt-30/#embedded)).
+    /// processing instruction (XSLT 3.0 [§3.12](https://www.w3.org/TR/xslt-30/#embedded)).
     Embedded,
 }
 
@@ -1706,7 +1706,7 @@ fn entry_point_arguments(entry: &NodeRef, directory: &Path) -> Vec<XpathValue> {
 /// The base output URI a `<test>` names, resolved against the test set's own directory, or `None`
 /// when the case declares that the transformation has none.
 ///
-/// XSLT 3.0 [§2.3.1](https://www.w3.org/TR/xslt-30/#invoking-initial-mode) leaves the base output
+/// XSLT 3.0 [§2.3.6.2](https://www.w3.org/TR/xslt-30/#result-serialization) leaves the base output
 /// URI to the invocation, and the catalogue supplies it as `<output file="results/…"/>`: the file
 /// the principal result would be written to, which is what `fn:current-output-uri` answers and
 /// what an `xsl:result-document/@href` is resolved against.

@@ -1,7 +1,7 @@
 //! The *embedded* stylesheet a `<source defines-stylesheet="true">` puts inside the source
 //! document, and how the catalogue points at it.
 //!
-//! XSLT 3.0 [§3.11](https://www.w3.org/TR/xslt-30/#embedded) describes a stylesheet module that
+//! XSLT 3.0 [§3.12](https://www.w3.org/TR/xslt-30/#embedded) describes a stylesheet module that
 //! is not a document of its own: it is an `xsl:stylesheet` element somewhere inside another XML
 //! document, and the document says which element that is with an
 //! [`xml-stylesheet`](https://www.w3.org/TR/xml-stylesheet/) processing instruction whose `href`

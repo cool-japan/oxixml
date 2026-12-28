@@ -103,7 +103,7 @@ impl Parser<'_> {
 
     /// Whether an `import` at the cursor opens an `Import` rather than a name test.
     ///
-    /// XQuery reserves no words ([§2.1](https://www.w3.org/TR/xquery-31/#id-terminal-delimitation)),
+    /// XQuery reserves no words ([§2](https://www.w3.org/TR/xquery-31/#id-basics)),
     /// so `import` is also a perfectly good element name and `import ne import` is a comparison
     /// of two name tests, not a malformed prolog. `Import ::= SchemaImport | ModuleImport` and
     /// both continue with a keyword, so one token of lookahead decides.
@@ -591,7 +591,7 @@ fn collapse(uri: &str) -> String {
 }
 
 /// Rejects a default element or function namespace that names one of the two namespaces
-/// [XQuery 3.1 §4.2](https://www.w3.org/TR/xquery-31/#id-namespace-declaration) reserves.
+/// [XQuery 3.1 §4.13](https://www.w3.org/TR/xquery-31/#id-namespace-declaration) reserves.
 fn check_default_namespace(uri: &str) -> XQueryResult<()> {
     if uri == oxixml_qname::XML_NAMESPACE || uri == crate::compile::XMLNS_NAMESPACE {
         return Err(XQueryError::new(

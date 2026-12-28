@@ -625,3 +625,51 @@ fn an_element_declaration_beside_the_entity_does_not_get_in_the_way() -> Result<
     let _ = std::fs::remove_file(dir.join("foo.entity"));
     Ok(())
 }
+
+/// An `xml:base` within an external entity holds for everything below its element (XML Base §3),
+/// however deep that is in the content of the entity, and in an entity within the entity until
+/// that one says otherwise.
+#[test]
+fn an_xml_base_within_an_entity_holds_below_its_element() -> Result<(), XdmError> {
+    let tree = with_entities(
+        r#"<!DOCTYPE a [<!ENTITY e SYSTEM "e.ent"><!ENTITY f SYSTEM "f.ent">]><a>&e;</a>"#,
+        Some("http://example.com/a/doc.xml"),
+        &[
+            (
+                "e.ent",
+                r#"<b xml:base="deeper/"><c><d>&f;<g/></d></c></b>"#,
+            ),
+            ("f.ent", "<f><h/></f>"),
+        ],
+    )?;
+    let mut bases = Vec::new();
+    let mut stack = vec![tree.root()];
+    while let Some(node) = stack.pop() {
+        if let Some(name) = node.node_name() {
+            bases.push((
+                name.local_name().to_owned(),
+                node.base_uri().unwrap_or_default(),
+            ));
+        }
+        stack.extend(node.children().into_iter().rev());
+    }
+    let deeper = "http://example.com/a/deeper/";
+    let entity = "http://example.com/a/f.ent";
+    let expected = [
+        ("a", "http://example.com/a/doc.xml"),
+        ("b", deeper),
+        ("c", deeper),
+        ("d", deeper),
+        ("f", entity),
+        ("h", entity),
+        ("g", deeper),
+    ];
+    assert_eq!(
+        bases
+            .iter()
+            .map(|(name, base)| (name.as_str(), base.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
+    Ok(())
+}

@@ -44,7 +44,7 @@ pub(crate) struct Emitter {
     /// The `item-separator` serialization parameter, when the destination declares one, with a
     /// count of the top-level items written so far.
     ///
-    /// [Serialization 3.1 §2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam)
+    /// [Serialization 3.1 §2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serdm)
     /// makes the parameter part of *sequence normalization*: with it declared, every adjacent
     /// pair of items in the sequence being serialized is separated by it, not only the adjacent
     /// atomic values that §5.7.1 would otherwise join with a space.
@@ -174,7 +174,7 @@ impl Emitter {
 
     /// Opens a constructed element, saying whether the elements built inside its content
     /// inherit its namespaces — `inherit-namespaces`
-    /// ([XSLT 3.0 §11.7.1](https://www.w3.org/TR/xslt-30/#copy-namespaces)).
+    /// ([XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content)).
     pub(crate) fn start_element_with(
         &mut self,
         name: ExpandedName,

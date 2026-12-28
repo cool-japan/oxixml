@@ -11,31 +11,40 @@ use crate::compile::{Instruction, LiteralElement};
 use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::names::XSLT_NAMESPACE;
+use crate::names::XmlText as _;
 use crate::output::OutputProperties;
 use oxixml_infoset::{ExpandedName, Item, NodeKind, Sequence, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, XMLNS_NAMESPACE, is_ncname};
 use std::sync::Arc;
 
-/// The error a terminating `xsl:message` raises when its `error-code` is absent, cannot be
-/// resolved, or does not even lexically look like a `QName` —
-/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message)'s default `err:XTMM9000`.
-pub(super) fn default_error_code() -> (Option<String>, String) {
-    (
-        Some(crate::error::ERROR_NAMESPACE.to_owned()),
-        "XTMM9000".to_owned(),
-    )
-}
-
-/// The string value of a sequence, as `xsl:assert` and `xsl:message` form their description.
-pub(super) fn sequence_text(sequence: &Sequence) -> XsltResult<String> {
-    let mut out = String::new();
-    for item in sequence.iter() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&item.string_value()?);
+/// The namespace and the local part of the error `lexical` names, `None` when it is no `EQName` or
+/// its prefix is not among `namespaces`.
+fn expand_error_code(
+    lexical: &str,
+    namespaces: &[(String, String)],
+) -> Option<(Option<String>, String)> {
+    let name = crate::compile::trim_xml_whitespace(lexical);
+    if !crate::compile::is_eqname(name) {
+        return None;
     }
-    Ok(out)
+    if let Some((uri, local)) = name
+        .strip_prefix("Q{")
+        .and_then(|rest| rest.split_once('}'))
+    {
+        let uri = crate::compile::collapse_xml_whitespace(uri);
+        return Some(((!uri.is_empty()).then_some(uri), local.to_owned()));
+    }
+    let Some((prefix, local)) = name.split_once(':') else {
+        return Some((None, name.to_owned()));
+    };
+    let uri = match prefix {
+        "xml" => oxixml_qname::XML_NAMESPACE,
+        _ => namespaces
+            .iter()
+            .find(|(bound, _)| bound == prefix)
+            .map(|(_, uri)| uri.as_str())?,
+    };
+    Some((Some(uri.to_owned()), local.to_owned()))
 }
 
 impl Transformer {
@@ -305,6 +314,7 @@ impl Transformer {
                 content,
                 error_code.as_ref(),
                 context,
+                location,
             ),
             Instruction::Iterate {
                 select,
@@ -538,6 +548,7 @@ impl Transformer {
         }
         let namespace = error.namespace().map(str::to_owned);
         let local = error.code().unwrap_or_default().to_owned();
+        self.runtime.global_failure.take();
         for clause in catches {
             if !clause
                 .errors
@@ -644,47 +655,28 @@ impl Transformer {
     /// is `t` in `urn:p`; a prefix is resolved against the namespaces in scope where the
     /// attribute was written, and an unprefixed name is in no namespace.
     ///
-    /// # Errors
-    ///
-    /// `XTDE0030` when a prefix is not bound.
-    pub(super) fn resolve_error_code(
+    /// A name that cannot be had at all, because the value template raises an error or a prefix is
+    /// not bound, is no valid `EQName` either: a message "must not" make the transformation fail
+    /// in a way of its own.
+    pub(super) fn error_name(
         &self,
-        code: &crate::compile::ErrorCode,
+        code: Option<&crate::compile::ErrorCode>,
+        absent: &str,
         context: &Context,
-    ) -> XsltResult<(Option<String>, String)> {
-        let lexical = self.evaluate_avt(&code.template, context)?;
-        let trimmed = crate::compile::trim_xml_whitespace(&lexical);
-        if !crate::compile::is_eqname(trimmed) {
-            return Ok(default_error_code());
-        }
-        if let Some(rest) = trimmed.strip_prefix("Q{")
-            && let Some((uri, local)) = rest.split_once('}')
-        {
-            let uri = crate::compile::collapse_xml_whitespace(uri);
-            return Ok(((!uri.is_empty()).then_some(uri), local.to_owned()));
-        }
-        match trimmed.split_once(':') {
-            None => Ok((None, trimmed.to_owned())),
-            Some((prefix, local)) => {
-                if prefix == "xml" {
-                    return Ok((
-                        Some(oxixml_qname::XML_NAMESPACE.to_owned()),
-                        local.to_owned(),
-                    ));
-                }
-                match code
-                    .namespaces
-                    .iter()
-                    .find(|(bound, _)| bound == prefix)
-                    .map(|(_, uri)| uri.clone())
-                {
-                    Some(uri) => Ok((Some(uri), local.to_owned())),
-                    None => Err(XsltError::dynamic(
-                        "XTDE0030",
-                        format!("the prefix `{prefix}` of an error code is not bound"),
-                    )),
-                }
-            }
+    ) -> (Option<String>, String) {
+        let specification = |local: &str| {
+            (
+                Some(crate::error::ERROR_NAMESPACE.to_owned()),
+                local.to_owned(),
+            )
+        };
+        match code {
+            None => specification(absent),
+            Some(code) => self
+                .evaluate_avt(&code.template, context)
+                .ok()
+                .and_then(|lexical| expand_error_code(&lexical, &code.namespaces))
+                .unwrap_or_else(|| specification("XTMM9000")),
         }
     }
 
@@ -1012,7 +1004,7 @@ pub(super) fn check_namespace_instruction(prefix: &str, uri: &str) -> XsltResult
     // good `xs:anyURI` (`snapshot-0103` binds a namespace to `http://www.example.com/"` and
     // expects it to be accepted). Asking the atomic type settles it the same way every cast to
     // `xs:anyURI` in this workspace does, rather than a second, stricter rule written here.
-    let candidate = uri.trim();
+    let candidate = uri.xml_trim();
     if uri == "http://www.w3.org/2000/xmlns/"
         || (!candidate.is_empty()
             && oxixml_infoset::AtomicValue::parse(oxixml_infoset::AtomicType::AnyUri, candidate)

@@ -2,6 +2,10 @@
 //! public API only.
 
 use std::collections::HashMap;
+use std::sync::Arc;
+
+use oxixml_infoset::{NodeRef, Tree};
+use oxixml_xpath::DocumentResolver;
 
 use oxixml_schematron::parse::IncludeResolver;
 use oxixml_schematron::{Schematron, SchematronError};
@@ -1014,5 +1018,175 @@ fn issue_6_pattern_level_let_is_evaluated_only_for_a_pattern_that_fires() -> Tes
         None,
     )?;
     assert!(compiled.validate("<list><item/></list>")?.is_valid());
+    Ok(())
+}
+
+/// Documents by IRI.
+#[derive(Debug)]
+struct Library(HashMap<&'static str, Tree>);
+
+impl DocumentResolver for Library {
+    fn document(&self, uri: &str) -> Option<NodeRef> {
+        self.0.get(uri).map(Tree::root)
+    }
+}
+
+fn library(documents: &[(&'static str, &str)]) -> Result<Arc<Library>, Box<dyn std::error::Error>> {
+    documents
+        .iter()
+        .map(|&(uri, text)| Ok((uri, Tree::parse_str(text)?)))
+        .collect::<Result<_, Box<dyn std::error::Error>>>()
+        .map(|documents| Arc::new(Library(documents)))
+}
+
+/// ISO/IEC 19757-3:2016: the `documents` attribute of a pattern gives the IRIs of the documents
+/// its rules apply to.
+#[test]
+fn a_pattern_with_documents_applies_to_each_of_them() -> Result<(), Box<dyn std::error::Error>> {
+    let schema = |binding: &str| {
+        format!(
+            r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="{binding}">
+                 <let name="limit" value="/book/@limit"/>
+                 <pattern id="chapters" documents="/book/chapter/@href">
+                   <let name="parts" value="count(/book/chapter)"/>
+                   <rule context="para[@n &gt; $limit]">
+                     <report test="true()">para <value-of select="@n"/> of <value-of select="/*/@name"/>, <value-of select="$parts"/> chapters</report>
+                   </rule>
+                 </pattern>
+                 <pattern id="book"><rule context="para"><report test="true()">in the book</report></rule></pattern>
+               </schema>"#
+        )
+    };
+    let documents = library(&[
+        ("one.xml", r#"<c name="one"><para n="1"/><para n="3"/></c>"#),
+        ("two.xml", r#"<c name="two"><para n="4"/></c>"#),
+    ])?;
+    let book =
+        r#"<book limit="2"><chapter href="two.xml"/><chapter href="one.xml"/><para n="9"/></book>"#;
+    for binding in ["xslt", "xslt2", "xslt3", "xpath", "xpath31"] {
+        let compiled = Schematron::compile(&schema(binding), None)?
+            .with_document_resolver(Arc::clone(&documents) as Arc<dyn DocumentResolver>);
+        let report = compiled.validate(book)?;
+        let found: Vec<(Option<&str>, &str, &str)> = report
+            .active_patterns
+            .iter()
+            .flat_map(|pattern| {
+                pattern
+                    .fired_rules
+                    .iter()
+                    .flat_map(|rule| &rule.checks)
+                    .map(|check| {
+                        (
+                            pattern.document.as_deref(),
+                            check.location.as_str(),
+                            check.message.as_str(),
+                        )
+                    })
+            })
+            .collect();
+        assert_eq!(
+            found,
+            [
+                (
+                    Some("two.xml"),
+                    "/c[1]/para[1]",
+                    "para 4 of two, 2 chapters"
+                ),
+                (
+                    Some("one.xml"),
+                    "/c[1]/para[2]",
+                    "para 3 of one, 2 chapters"
+                ),
+                (None, "/book[1]/para[1]", "in the book"),
+            ],
+            "{binding}"
+        );
+        let svrl = report.to_svrl();
+        assert!(
+            svrl.contains(r#"<svrl:active-pattern id="chapters" documents="two.xml">"#),
+            "{svrl}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn the_documents_of_an_abstract_pattern_take_its_parameters()
+-> Result<(), Box<dyn std::error::Error>> {
+    let compiled = Schematron::compile(
+        r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern id="base" abstract="true" documents="$where">
+               <rule context="a"><assert test="b">no b</assert></rule>
+             </pattern>
+             <pattern id="p" is-a="base"><param name="where" value="//link"/></pattern>
+           </schema>"#,
+        None,
+    )?
+    .with_document_resolver(library(&[("urn:x:a", "<a/>")])?);
+    let report = compiled.validate("<r><link>urn:x:a</link></r>")?;
+    assert_eq!(report.failed_asserts().count(), 1);
+    assert_eq!(report.active_patterns.len(), 1);
+    // No document is named, so there is nothing to apply the pattern to.
+    let report = compiled.validate("<r/>")?;
+    assert!(report.active_patterns.is_empty());
+    Ok(())
+}
+
+#[test]
+fn a_document_of_a_pattern_that_cannot_be_had_is_an_error() -> Result<(), Box<dyn std::error::Error>>
+{
+    let schema = r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron">
+             <pattern documents="'missing.xml'"><rule context="a"><assert test="b">m</assert></rule></pattern>
+           </schema>"#;
+    let without = Schematron::compile(schema, None)?;
+    let with = without.clone().with_document_resolver(library(&[])?);
+    for compiled in [without, with] {
+        match compiled.validate("<a/>") {
+            Err(SchematronError::Document { uri, .. }) => assert_eq!(uri, "missing.xml"),
+            other => return Err(format!("{other:?}").into()),
+        }
+    }
+    Ok(())
+}
+
+/// A comparison, arithmetic or a literal is never a node, so a context or an alternative that is
+/// one matches nothing in any document.
+#[test]
+fn a_context_that_can_match_no_node_is_a_warning() -> Result<(), Box<dyn std::error::Error>> {
+    let rule = |id: &str, context: &str| {
+        format!(r#"<rule id="{id}" context="{context}"><assert test="true()">m</assert></rule>"#)
+    };
+    let compiled = Schematron::compile(
+        &format!(
+            r#"<schema xmlns="http://purl.oclc.org/dsdl/schematron" queryBinding="xslt2"><pattern id="p">{}{}{}{}{}</pattern></schema>"#,
+            rule("r1", "a = 'x'"),
+            rule("r2", "a[. = 'x'] | b"),
+            rule("r3", "a | 'b' | c | -1"),
+            rule("r4", "a | b = 1"),
+            rule("r5", "$v | ."),
+        )
+        .replace("<pattern", r#"<let name="v" value="/a"/><pattern"#),
+        None,
+    )?;
+    let found: Vec<(Option<&str>, &str)> = compiled
+        .warnings()
+        .iter()
+        .map(|warning| (warning.rule_id.as_deref(), warning.alternative.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            (Some("r1"), "a = 'x'"),
+            (Some("r3"), "'b'"),
+            (Some("r3"), "-1"),
+            (Some("r4"), "a | b = 1"),
+        ]
+    );
+    let first = &compiled.warnings()[0];
+    assert_eq!(first.pattern_id.as_deref(), Some("p"));
+    assert_eq!(
+        first.to_string(),
+        "`a = 'x'` in the rule context `a = 'x'` matches no node: its value is never a node"
+    );
     Ok(())
 }
