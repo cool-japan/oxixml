@@ -3,7 +3,7 @@
 use std::io::Read;
 use std::vec;
 
-use oxixml_dom::{Document, build};
+use oxixml_dom::{BuilderOptions, Document, build};
 use oxixml_iri::Iri;
 use oxixml_model::Triple;
 
@@ -192,7 +192,9 @@ impl RdfaParser {
         if self.host == HostLanguage::Html5 {
             return Ok(oxixml_html::parse_document(data).into_document());
         }
-        build::parse_str(data).map_err(|error| RdfaSyntaxError::msg(error.to_string()).into())
+        let options = BuilderOptions::new().with_well_formedness_checks(true);
+        build::parse_str_with(data, &options)
+            .map_err(|error| RdfaSyntaxError::msg(error.to_string()).into())
     }
 }
 

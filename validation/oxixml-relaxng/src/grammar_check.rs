@@ -109,7 +109,7 @@ fn check_pattern_element(element: &Element) -> Result<(), SchemaError> {
                 return Err(grammar(format!(
                     "the type attribute of a value element must be an NCName, found `{value}`"
                 ))
-                .at_element(element));
+                .at_attribute(element, "type"));
             }
             require_children(element, children.len(), 0, Some(0))
         }
@@ -151,7 +151,7 @@ fn check_named_or_name_class(
                     "the name attribute of an {} element must be a QName, found `{name}`",
                     element.name
                 ))
-                .at_element(element));
+                .at_attribute(element, "name"));
             }
             children
         }
@@ -314,7 +314,7 @@ fn check_combine(element: &Element) -> Result<(), SchemaError> {
         Some(other) => Err(grammar(format!(
             "the combine attribute must be `choice` or `interleave`, found `{other}`"
         ))
-        .at_element(element)),
+        .at_attribute(element, "combine")),
     }
 }
 
@@ -328,7 +328,7 @@ fn check_common_attributes(element: &Element) -> Result<(), SchemaError> {
                 "an attribute in the RELAX NG namespace is not allowed (`{}` on `{}`)",
                 attribute.local, element.name
             ))
-            .at_element(element));
+            .located_at(attribute.position, element.resource.as_deref()));
         }
     }
     if let Some(value) = element.attribute("datatypeLibrary") {
@@ -346,19 +346,19 @@ fn check_datatype_library(element: &Element, value: &str) -> Result<(), SchemaEr
         return Err(grammar(format!(
             "the datatypeLibrary attribute must be a URI reference, found `{value}`"
         ))
-        .at_element(element));
+        .at_attribute(element, "datatypeLibrary"));
     };
     if info.has_fragment {
         return Err(grammar(format!(
             "the datatypeLibrary attribute must not have a fragment identifier, found `{value}`"
         ))
-        .at_element(element));
+        .at_attribute(element, "datatypeLibrary"));
     }
     if !info.absolute {
         return Err(grammar(format!(
             "the datatypeLibrary attribute must not be relative, found `{value}`"
         ))
-        .at_element(element));
+        .at_attribute(element, "datatypeLibrary"));
     }
     Ok(())
 }
@@ -377,7 +377,7 @@ fn allow_attributes(element: &Element, allowed: &[&str]) -> Result<(), SchemaErr
             "the `{}` element must not have a `{}` attribute",
             element.name, attribute.local
         ))
-        .at_element(element));
+        .located_at(attribute.position, element.resource.as_deref()));
     }
     Ok(())
 }
@@ -395,7 +395,7 @@ fn require_ncname_attribute(element: &Element, name: &str) -> Result<(), SchemaE
             "the {name} attribute of a `{}` element must be an NCName, found `{value}`",
             element.name
         ))
-        .at_element(element));
+        .at_attribute(element, name));
     }
     Ok(())
 }
@@ -413,7 +413,7 @@ fn require_uri_attribute(element: &Element, name: &str) -> Result<(), SchemaErro
             "the {name} attribute of a `{}` element must be a URI reference, found `{value}`",
             element.name
         ))
-        .at_element(element));
+        .at_attribute(element, name));
     }
     Ok(())
 }

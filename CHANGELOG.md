@@ -132,6 +132,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-support`: `fs::read_within` reads a regular file of bounded size from below one directory.
 - `oxixml-dtd`: `ValidationOptions::namespace_valid` reports a colon in a value of type `ID`, `IDREF(S)`, `ENTITY`,
   `ENTITIES` or `NOTATION` (Namespaces in XML 1.0 §7) as `ValidityErrorKind::ColonInValue`. Off by default.
+- `oxixml-xml`: `Reader::byte_order_mark_len`, what to add to the positions of a reader to get an offset into
+  the input as given. `Reader::error_position` of an error in the grammar of the XML or document type
+  declaration is where the grammar is broken; it was the end of the declaration.
+- `oxixml-rdfxml`: `rdf-12` feature, forwarded from `oxixml-io`, the facade and the CLI: `its:dir`,
+  `rdf:parseType="Triple"`, `rdf:annotation`, `rdf:annotationNodeID` and `rdf:version` are read, and triple
+  terms and directional language-tagged strings written, after the RDF/XML 1.2 Working Draft of
+  10 December 2026. A build with it no longer refuses to write either term.
+- `oxixml-relaxng`: `RelaxNg::validate_reader` reads UTF-16 and every other encoding of
+  `oxixml-encoding`, as the byte order mark or the encoding declaration of the document says.
+- `oxixml-schema`: `SchemaError::position` and `SchemaError::document_uri`, and
+  `ValidationError::position`: the line and column of the element of the schema document, or of the
+  element or attribute of the instance, that breaks a rule. Every error about a component now also has
+  a `location`. `Display` names the place, and `oxixml validate --xsd` prints it.
+- `oxixml-turtle`: with `rdf-12`, the N3 parser reads triple terms, `<<( s p o )>>`, wherever an
+  expression may stand, by the production `tripleTerm` of RDF 1.2 Turtle (Working Draft of 18 December
+  2026); N3 itself does not define them. A variable, a formula or a collection inside is an error.
+- `oxixml-rdfxml`, `oxixml-trix`: a document that declares another version 1.x of XML is read as one of 1.0
+  (XML 1.0 §2.8); it was refused. `oxixml-fo` reads such a document as before.
+- `oxixml-rdfxml`: a `lenient` parser limits the text the references to entities stand for to ten times the
+  input read, or 10 MiB if that is more; 5 MB could ask for any amount. Without `lenient` nothing changes.
+- `oxixml-turtle`: with `rdf-12`, a triple term nested more than 128 deep is an error in every format, as in
+  the term parser of `oxixml-model`; 200,000 levels overflowed the stack (Turtle, TriG, N-Triples, N-Quads).
+- `oxixml-cli`: `validate --dtd-root <DIR>` reads the files of `--dtd` from below a directory that holds the
+  DTD, so that both the DTD and the instance may refer to files beside their own directory (W3C
+  `sun/valid/ext02`).
 
 ### Fixed
 
@@ -289,6 +314,68 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   attributes no longer takes quadratic time (2,000 attributes on 20 elements: 124 to 14 ms).
 - `oxixml-support`: `LineColTracker::advance` takes 22 to 38 % less time on chunks of 1 to 4 bytes, and
   SAX parsing of bare elements 7 % less.
+- `oxixml-catalog`, `oxixml-svg` and `oxixml-xinclude` refuse every document that is not well-formed or
+  breaks a constraint of Namespaces in XML, such as a duplicate attribute, `]]>` in text, an undeclared
+  entity or prefix, or content after the root element. `oxixml-svg` takes the reader's checks from
+  `SvgOptions`; options given with `with_builder_options` decide for themselves.
+- `oxixml-sparql-results`: the XML reader refuses every document that is not well-formed, and reads the
+  document of a boolean result to its end. The constraints of Namespaces in XML stay unchecked, as before.
+- `oxixml-sparql-results`: the well-formedness checks make the XML reader slower. A result with one short
+  IRI takes about 1.0 µs (0.55 µs in 0.1.3), and one of 20,000 namespace declarations on one element
+  230 ns (190 ns in 0.1.3, 19 ns in 0.1.2). Without the checks a declaration takes 74 ns.
+- `oxixml-fo`: the replacement text of an entity is held to the constraints of the document: an undeclared
+  prefix or a duplicate attribute in it was accepted.
+- `oxixml-fo`: an error inside the XML or document type declaration is reported where it is, and offsets
+  count a byte order mark, so that they index the text given to `FoDocument::parse`.
+- `oxixml-trix`: an error inside a declaration is reported where it is, and offsets count a byte order
+  mark, so that they index the input as given.
+- `oxixml-rdfxml`: the parser refuses every document that is not well-formed or breaks a constraint of
+  Namespaces in XML, also inside `rdf:parseType="Literal"`. `RdfXmlParser::lenient` skips these checks.
+- `oxixml-rdfxml`: an XML literal is well-formed: it declared a prefix twice, copied references to entities
+  of the document type declaration, and kept `"` in a value it put between `"`.
+- `oxixml-rdfxml`: `&` in a namespace name is read; it was an error or lost a level of escaping. A
+  namespace name that the encoding of the document cannot spell is read as written.
+- `oxixml-rdfxml`: entity declarations between `'`, external ones, comments in the internal subset and
+  `&#38;#38;` are read as XML 1.0 has them, the first declaration of an entity is binding, and the
+  texts of all entities take at most 10 MiB; ten nested declarations could take all memory.
+- `oxixml-rdfxml`: `buffer_position` counts a byte order mark.
+- `oxixml-rdfxml`: the serializer no longer declares `xmlns:its` in every document. It declares the
+  prefix when it is given with `with_prefix`, and only for its own namespace.
+- `oxixml-rdfxml`: the serializer refuses the predicates `rdf:aboutEach`, `rdf:aboutEachPrefix` and
+  `rdf:bagID`, which the parser rejects; writes a type whose IRI does not end in an XML name as an
+  `rdf:type` property, not as an element `<oxprefix:>`; names no element with the prefix `xmlns`; and
+  ignores a prefix that Namespaces in XML does not let it declare.
+- `oxixml-rdfxml`: the refusal of a character that XML does not allow says whether it is in an IRI, a
+  blank node label, a language tag or a literal value.
+- `oxixml-relaxng`: a schema error about an attribute that is not allowed or has a bad value is located
+  at the attribute, no longer at its element; one about a datatype at its name, its parameter or the
+  declaration of its library, also in the compact syntax, where it was at the end of the pattern.
+- `oxixml-schema`: an assertion over a deeply nested instance no longer overflows the stack of a thread
+  in a debug build.
+- `oxixml-turtle`: with `rdf-12`, the object of a triple term or a reified triple may be a long string,
+  `"""…"""`, in Turtle and TriG.
+- `oxixml-cli`: every command reads an XML document, stylesheet, schema or catalog in the encoding it
+  declares; `fmt`, `canon`, `query`, `transform` and `svg` read UTF-8 only. `fmt` writes UTF-8 and changes
+  the declaration to say so. A document in an unknown encoding (`UTF-32`, `UTF-7`, …) is refused, no
+  longer read as UTF-8.
+- `oxixml-cli`: `lint` accepts a reference, in an attribute value, to an entity that only the unread
+  external DTD can declare (XML 1.0 §4.1, WFC: Entity Declared; W3C `sun/valid/not-sa03`), as it does in
+  content. `lint`, `validate --dtd` and `validate --schematron` reject two attributes whose namespaces are
+  equal once normalized by the types the internal subset declares (W3C `rmt-ns10-012`). `lint` now names
+  the class of a problem (`ill-formed document: …`), as `validate` does.
+- `oxixml-cli`: with `rdf-12`, `sparql --parse` reads SPARQL 1.2 (Working Draft of 22 December 2026), triple
+  terms and directional literals included; it read SPARQL 1.1.
+- `oxixml-cli`: `validate --dtd` honours `--catalog`, `--base` and `--xinclude`, and `validate --schematron`
+  honours `--xinclude`; they were ignored without a word. The document XInclude processing makes has no
+  lines of its own, so problems in it are reported without a position.
+  A file the catalog gives for a system identifier is not read when its path has a `..`: an entry that
+  rewrites a prefix keeps the rest of the identifier, which the document chose.
+- `oxixml-cli`: `validate --dtd` keeps the name in the instance's document type declaration, so that an
+  instance whose document element is another one is not valid (XML 1.0 §2.8, VC: Root Element Type); it
+  was `valid`.
+- `oxixml-schema`, `oxixml-rdfa`: a schema document, an instance and an RDFa document in XML must be
+  well-formed: a reference to an undeclared entity, `]]>` in text and characters XML does not allow
+  were accepted (XML 1.0 §1.2). RDFa in HTML is not affected.
 
 ## 0.1.3 - 2026-12-08
 

@@ -5,17 +5,20 @@
 //! differ in how they obtain those events (buffered reader vs. borrowed slice).
 
 use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
+use crate::parser::entities::EntityRegistry;
 use crate::parser::state::{
-    EntityRegistry, NodeOrText, RDF_ABOUT, RDF_BAG_ID, RDF_DATATYPE, RDF_DESCRIPTION, RDF_ID,
-    RDF_LI, RDF_NODE_ID, RDF_PARSE_TYPE, RDF_RDF, RDF_RESOURCE, RESERVED_RDF_ATTRIBUTES,
-    RESERVED_RDF_ELEMENTS, RdfXmlState, is_object_defined, is_utf8, is_whitespace,
+    NodeOrText, RDF_ABOUT, RDF_BAG_ID, RDF_DATATYPE, RDF_DESCRIPTION, RDF_ID, RDF_LI, RDF_NODE_ID,
+    RDF_PARSE_TYPE, RDF_RDF, RDF_RESOURCE, RESERVED_RDF_ATTRIBUTES, RESERVED_RDF_ELEMENTS,
+    RdfXmlState, StatementNames, is_object_defined, is_utf8, is_whitespace,
 };
+use crate::rdf_12::{self, Scope};
 use crate::utils::is_nc_name;
 use oxixml_iri::{Iri, IriRef};
 use oxixml_langtag::LanguageTag;
 use oxixml_model::vocab::rdf;
 use oxixml_model::{BlankNode, Literal, NamedNode, NamedOrBlankNode, OxString, Term, Triple};
-use oxixml_xml::escape::{EscapeError, unescape_with};
+use oxixml_xml::errors::IllFormedError;
+use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::attributes::Attribute;
 use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use oxixml_xml::name::{LocalName, Namespace, PrefixDeclaration, ResolveResult};
@@ -26,12 +29,20 @@ use std::collections::HashSet;
 /// Maximum depth of nested entity expansions, guarding against billion-laughs style inputs.
 const MAX_ENTITY_NESTING: usize = 1024;
 
+/// Maximum depth of nested triple terms, that of the N-Triples term parser of `oxixml-model`:
+/// comparing and dropping a term recurses into it.
+const MAX_TRIPLE_TERM_NESTING: usize = 128;
+
 /// The streaming RDF/XML state machine.
 pub(crate) struct InternalRdfXmlParser<R> {
     /// The namespace-aware XML pull reader.
     pub(crate) reader: NsReader<R>,
     /// The stack of currently open RDF/XML productions.
     pub(crate) state: Vec<RdfXmlState>,
+    /// The RDF/XML 1.2 accessors of each open production.
+    pub(crate) scopes: Vec<Scope>,
+    /// How many of the open productions are triple terms, whose triples are not asserted.
+    pub(crate) triple_term_depth: usize,
     /// The `<!ENTITY …>` declarations of the internal DTD subset.
     pub(crate) custom_entities: EntityRegistry,
     /// How deep we currently are inside a captured `rdf:parseType="Literal"` subtree.
@@ -60,6 +71,8 @@ enum RdfXmlParseType {
     Literal,
     /// `rdf:parseType="Resource"`.
     Resource,
+    /// `rdf:parseType="Triple"`, with the `rdf-12` feature.
+    Triple,
 }
 
 /// Which production the grammar allows as the next child element.
@@ -97,6 +110,36 @@ struct ParsedAttributes {
     parse_type: RdfXmlParseType,
     /// The IRI `rdf:type` resolves to.
     type_attr: Option<NamedNode>,
+    /// The reifier `rdf:annotation` or `rdf:annotationNodeID` denotes.
+    reifier: Option<NamedOrBlankNode>,
+    /// The RDF/XML 1.2 accessors of the element.
+    scope: Scope,
+}
+
+/// Whether an element may not be named `name`.
+fn is_reserved_element(name: &str) -> bool {
+    RESERVED_RDF_ELEMENTS.contains(&name) || rdf_12::is_added_syntax_term(name)
+}
+
+/// `value` as the value of an attribute between double quotes, escaped as [Canonical XML 1.1
+/// §1.1](https://www.w3.org/TR/xml-c14n11/#Example-Chars) has it.
+fn escape_attribute_value(value: &str) -> Cow<'_, str> {
+    if !value.contains(['&', '<', '"', '\t', '\n', '\r']) {
+        return Cow::Borrowed(value);
+    }
+    let mut escaped = String::with_capacity(value.len() + 16);
+    for character in value.chars() {
+        match character {
+            '&' => escaped.push_str("&amp;"),
+            '<' => escaped.push_str("&lt;"),
+            '"' => escaped.push_str("&quot;"),
+            '\t' => escaped.push_str("&#x9;"),
+            '\n' => escaped.push_str("&#xA;"),
+            '\r' => escaped.push_str("&#xD;"),
+            _ => escaped.push(character),
+        }
+    }
+    Cow::Owned(escaped)
 }
 
 impl<R> InternalRdfXmlParser<R> {
@@ -110,13 +153,17 @@ impl<R> InternalRdfXmlParser<R> {
             Event::Start(event) => {
                 // We make sure we always run both, even if one fails, for better error recovery.
                 let text_error = self.flush_text_buffer();
-                let start_error = self.parse_start_event(&event, results);
+                let start_error = self.derive(results, |parser, results| {
+                    parser.parse_start_event(&event, results)
+                });
                 text_error.and(start_error)
             }
             Event::End(event) => {
                 // We make sure we always run both, even if one fails, for better error recovery.
                 let text_error = self.flush_text_buffer();
-                let end_error = self.parse_end_event(&event, results);
+                let end_error = self.derive(results, |parser, results| {
+                    parser.parse_end_event(&event, results)
+                });
                 text_error.and(end_error)
             }
             Event::Empty(_) => Err(RdfXmlSyntaxError::msg(
@@ -139,13 +186,18 @@ impl<R> InternalRdfXmlParser<R> {
             }
             Event::Comment(_) | Event::PI(_) => Ok(()),
             Event::Decl(event) => {
-                self.xml_version = event.xml_version()?;
+                // XML 1.0 §2.8: a processor of XML 1.0 reads a document of any other version 1.x as one of
+                // version 1.0. The well-formedness check refuses what is no such number
+                // unless the parser is lenient.
+                self.xml_version = match event.xml_version() {
+                    Err(Error::IllFormed(IllFormedError::UnknownVersion)) => {
+                        XmlVersion::Explicit1_0
+                    }
+                    version => version?,
+                };
                 if let Some(encoding) = event.encoding() {
                     if !is_utf8(&encoding?) {
-                        return Err(RdfXmlSyntaxError::msg(
-                            "Only UTF-8 is supported by the RDF/XML parser",
-                        )
-                        .into());
+                        return Err(RdfXmlSyntaxError::unsupported_encoding().into());
                     }
                 }
                 Ok(())
@@ -156,6 +208,29 @@ impl<R> InternalRdfXmlParser<R> {
                 self.flush_text_buffer()
             }
         }
+    }
+
+    /// Runs `action`, whose triples go to the graph the current production describes: the document
+    /// one, `results`, or that of the innermost open triple term.
+    ///
+    /// The tags of a triple term itself fit in: its start tag derives nothing, and the production
+    /// is closed when its end tag derives the statement around it.
+    fn derive(
+        &mut self,
+        results: &mut Vec<Triple>,
+        action: impl FnOnce(&mut Self, &mut Vec<Triple>) -> Result<(), RdfXmlParseError>,
+    ) -> Result<(), RdfXmlParseError> {
+        if self.triple_term_depth == 0 {
+            return action(self, results);
+        }
+        let mut derived = Vec::new();
+        let result = action(self, &mut derived);
+        let innermost = self.state.iter_mut().rev().find_map(|state| match state {
+            RdfXmlState::ParseTypeTriplePropertyElt { graph, .. } => Some(graph),
+            _ => None,
+        });
+        innermost.unwrap_or(results).append(&mut derived);
+        result
     }
 
     /// Hands the accumulated character data to the current production, if any.
@@ -170,34 +245,7 @@ impl<R> InternalRdfXmlParser<R> {
 
     /// Extracts the `<!ENTITY …>` declarations of an internal DTD subset.
     fn parse_doctype(&mut self, dt: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
-        for input in dt.xml_content(self.xml_version)?.split('<').skip(1) {
-            if let Some(input) = input.strip_prefix("!ENTITY") {
-                let input = input.trim_start().strip_prefix('%').unwrap_or(input);
-                let (entity_name, input) = input.trim_start().split_once(|c: char| c.is_ascii_whitespace()).ok_or_else(|| {
-                    RdfXmlSyntaxError::msg(
-                        "<!ENTITY declarations should contain both an entity name and an entity value",
-                    )
-                })?;
-                let input = input.trim_start().strip_prefix('\"').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg("<!ENTITY values should be enclosed in double quotes")
-                })?;
-                let (entity_value, input) = input.split_once('"').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg(
-                        "<!ENTITY declarations values should be enclosed in double quotes",
-                    )
-                })?;
-                input.trim_start().strip_prefix('>').ok_or_else(|| {
-                    RdfXmlSyntaxError::msg("<!ENTITY declarations values should end with >")
-                })?;
-
-                // Resolves custom entities within the current entity definition.
-                let entity_value = unescape_with(entity_value, |e| self.custom_entities.resolve(e))
-                    .map_err(Error::from)?;
-                self.custom_entities
-                    .0
-                    .insert(entity_name.to_owned(), entity_value.to_string());
-            }
-        }
+        self.custom_entities = EntityRegistry::from_doctype(&dt.xml_content(self.xml_version)?)?;
         Ok(())
     }
 
@@ -230,6 +278,8 @@ impl<R> InternalRdfXmlParser<R> {
             datatype_attr,
             parse_type,
             type_attr,
+            reifier,
+            scope,
         } = self.read_attributes(event)?;
 
         let expected_production = match self.state.last() {
@@ -237,7 +287,8 @@ impl<R> InternalRdfXmlParser<R> {
             Some(
                 RdfXmlState::Rdf { .. }
                 | RdfXmlState::PropertyElt { .. }
-                | RdfXmlState::ParseTypeCollectionPropertyElt { .. },
+                | RdfXmlState::ParseTypeCollectionPropertyElt { .. }
+                | RdfXmlState::ParseTypeTriplePropertyElt { .. },
             ) => RdfXmlNextProduction::NodeElt,
             Some(RdfXmlState::NodeElt { subject, .. }) => RdfXmlNextProduction::PropertyElt {
                 subject: subject.clone(),
@@ -260,7 +311,7 @@ impl<R> InternalRdfXmlParser<R> {
             RdfXmlNextProduction::Rdf => {
                 if *tag_name == *RDF_RDF {
                     RdfXmlState::Rdf { base_iri, language }
-                } else if RESERVED_RDF_ELEMENTS.contains(&&*tag_name) {
+                } else if is_reserved_element(&tag_name) {
                     return Err(RdfXmlSyntaxError::msg(format!(
                         "Invalid node element tag name: {tag_name}"
                     ))
@@ -275,12 +326,14 @@ impl<R> InternalRdfXmlParser<R> {
                         about_attr,
                         type_attr,
                         property_attrs,
+                        reifier,
+                        scope,
                         results,
                     )?
                 }
             }
             RdfXmlNextProduction::NodeElt => {
-                if RESERVED_RDF_ELEMENTS.contains(&&*tag_name) {
+                if is_reserved_element(&tag_name) {
                     return Err(RdfXmlSyntaxError::msg(format!(
                         "Invalid node element tag name: {tag_name}"
                     ))
@@ -295,6 +348,8 @@ impl<R> InternalRdfXmlParser<R> {
                     about_attr,
                     type_attr,
                     property_attrs,
+                    reifier,
+                    scope,
                     results,
                 )?
             }
@@ -311,9 +366,7 @@ impl<R> InternalRdfXmlParser<R> {
                     NamedNode::new_unchecked(OxString::new_owned(&format!(
                         "http://www.w3.org/1999/02/22-rdf-syntax-ns#_{li_counter}"
                     )))
-                } else if RESERVED_RDF_ELEMENTS.contains(&&*tag_name)
-                    || *tag_name == *RDF_DESCRIPTION
-                {
+                } else if is_reserved_element(&tag_name) || *tag_name == *RDF_DESCRIPTION {
                     return Err(RdfXmlSyntaxError::msg(format!(
                         "Invalid property element tag name: {tag_name}"
                     ))
@@ -338,6 +391,10 @@ impl<R> InternalRdfXmlParser<R> {
                     )
                     .into());
                 }
+                let names = StatementNames {
+                    id: id_attr,
+                    reifier,
+                };
                 match parse_type {
                     RdfXmlParseType::Default => {
                         if resource_attr.is_some()
@@ -361,6 +418,7 @@ impl<R> InternalRdfXmlParser<R> {
                                 &object,
                                 property_attrs,
                                 language.as_ref(),
+                                scope,
                                 results,
                             );
                             if let Some(type_attr) = type_attr {
@@ -372,7 +430,7 @@ impl<R> InternalRdfXmlParser<R> {
                                 language,
                                 subject,
                                 object: Some(NodeOrText::Node(object)),
-                                id_attr,
+                                names,
                                 datatype_attr,
                             }
                         } else {
@@ -382,21 +440,44 @@ impl<R> InternalRdfXmlParser<R> {
                                 language,
                                 subject,
                                 object: None,
-                                id_attr,
+                                names,
                                 datatype_attr,
                             }
                         }
                     }
-                    RdfXmlParseType::Literal => RdfXmlState::ParseTypeLiteralPropertyElt {
-                        iri,
-                        base_iri,
-                        language,
-                        subject,
-                        writer: Writer::new(Vec::new()),
-                        id_attr,
-                    },
+                    RdfXmlParseType::Triple if scope.announces_rdf_12 => {
+                        if self.triple_term_depth == MAX_TRIPLE_TERM_NESTING {
+                            return Err(RdfXmlSyntaxError::msg(format!(
+                                "Triple terms are nested more than {MAX_TRIPLE_TERM_NESTING} deep"
+                            ))
+                            .into());
+                        }
+                        self.triple_term_depth += 1;
+                        RdfXmlState::ParseTypeTriplePropertyElt {
+                            iri,
+                            base_iri,
+                            language,
+                            subject,
+                            graph: Vec::new(),
+                            has_node: false,
+                            names,
+                        }
+                    }
+                    RdfXmlParseType::Literal | RdfXmlParseType::Triple => {
+                        RdfXmlState::ParseTypeLiteralPropertyElt {
+                            iri,
+                            base_iri,
+                            language,
+                            subject,
+                            writer: Writer::new(Vec::new()),
+                            names,
+                            // RDF/XML 1.2 §3.1: a feature of RDF 1.2 requires that the version is
+                            // announced. The W3C test rdf12-xml-tt-01 expects no triple without.
+                            emit: parse_type == RdfXmlParseType::Literal,
+                        }
+                    }
                     RdfXmlParseType::Resource => self.build_parse_type_resource_property_elt(
-                        iri, base_iri, language, subject, id_attr, results,
+                        iri, base_iri, language, subject, names, results,
                     ),
                     RdfXmlParseType::Collection => RdfXmlState::ParseTypeCollectionPropertyElt {
                         iri,
@@ -404,12 +485,13 @@ impl<R> InternalRdfXmlParser<R> {
                         language,
                         subject,
                         objects: Vec::new(),
-                        id_attr,
+                        names,
                     },
                 }
             }
         };
         self.state.push(new_state);
+        self.scopes.push(scope);
         Ok(())
     }
 
@@ -428,11 +510,27 @@ impl<R> InternalRdfXmlParser<R> {
                 .to_string(),
         );
         for attr in event.attributes() {
-            clean_event.push_attribute(attr.map_err(Error::InvalidAttr)?);
+            let attr = attr.map_err(Error::InvalidAttr)?;
+            if self.in_literal_depth == 0 && attr.key.as_namespace_binding().is_some() {
+                continue; // Declared below, with the other bindings in scope.
+            }
+            // The literal is read without the document type declaration, and between double quotes.
+            let refers = !self.custom_entities.is_empty() && attr.value.contains(&b'&');
+            if refers || attr.value.contains(&b'"') {
+                let value = self.convert_attribute(&attr)?;
+                let value = escape_attribute_value(&value);
+                clean_event.push_attribute((attr.key.as_ref(), value.as_bytes()));
+            } else {
+                clean_event.push_attribute(attr);
+            }
         }
         if self.in_literal_depth == 0 {
             for (prefix, namespace) in self.reader.resolver().bindings() {
-                let namespace = self.reader.decoder().decode(namespace.into_inner())?;
+                let namespace = self.custom_entities.namespace_name(
+                    self.reader
+                        .resolver()
+                        .decode_namespace(namespace, self.reader.decoder())?,
+                );
                 if let Err(error) = Iri::parse(namespace.as_ref()) {
                     return Err(RdfXmlSyntaxError::invalid_iri(
                         OxString::new_owned(&namespace),
@@ -440,6 +538,7 @@ impl<R> InternalRdfXmlParser<R> {
                     )
                     .into());
                 }
+                let namespace = escape_attribute_value(&namespace);
                 match prefix {
                     PrefixDeclaration::Default => {
                         clean_event.push_attribute(("xmlns".as_bytes(), namespace.as_bytes()));
@@ -478,6 +577,12 @@ impl<R> InternalRdfXmlParser<R> {
         let mut datatype_attr = None;
         let mut parse_type = RdfXmlParseType::Default;
         let mut type_attr = None;
+        let mut annotation_attr = None;
+        let mut annotation_node_id_attr = None;
+        let mut scope = self.scopes.last().copied().unwrap_or_default();
+        if let Some(version) = self.read_version(event)? {
+            scope.announces_rdf_12 = rdf_12::announces_rdf_12(&version);
+        }
 
         for attribute in event.attributes() {
             let attribute = attribute.map_err(Error::InvalidAttr)?;
@@ -514,6 +619,15 @@ impl<R> InternalRdfXmlParser<R> {
                 }
             } else if attribute.key.as_ref().starts_with(b"xml") {
                 // We ignore other xml attributes
+            } else if scope.announces_rdf_12
+                && attribute_namespace
+                    == ResolveResult::Bound(Namespace(rdf_12::ITS_NAMESPACE.as_bytes()))
+                && matches!(attribute_local_name.as_ref(), b"dir" | b"version")
+            {
+                if attribute_local_name.as_ref() == b"dir" {
+                    scope.direction =
+                        rdf_12::parse_direction(&self.convert_attribute(&attribute)?)?;
+                }
             } else {
                 let attribute_url =
                     self.resolve_ns_name(attribute_namespace.clone(), attribute_local_name)?;
@@ -544,6 +658,20 @@ impl<R> InternalRdfXmlParser<R> {
                         .into());
                     }
                     node_id_attr = Some(BlankNode::new_unchecked(OxString::new_owned(&id)));
+                } else if rdf_12::ENABLED && *attribute_url == *rdf_12::RDF_ANNOTATION_NODE_ID {
+                    let id = self.convert_attribute(&attribute)?;
+                    if !is_nc_name(&id) {
+                        return Err(RdfXmlSyntaxError::msg(format!(
+                            "{id} is not a valid rdf:annotationNodeID value"
+                        ))
+                        .into());
+                    }
+                    annotation_node_id_attr =
+                        Some(BlankNode::new_unchecked(OxString::new_owned(&id)));
+                } else if rdf_12::ENABLED && *attribute_url == *rdf_12::RDF_ANNOTATION {
+                    annotation_attr = Some(attribute);
+                } else if rdf_12::ENABLED && *attribute_url == *rdf_12::RDF_VERSION {
+                    // Read before the other attributes.
                 } else if *attribute_url == *RDF_ABOUT {
                     about_attr = Some(attribute);
                 } else if *attribute_url == *RDF_RESOURCE {
@@ -555,6 +683,7 @@ impl<R> InternalRdfXmlParser<R> {
                         "Collection" => RdfXmlParseType::Collection,
                         "Literal" => RdfXmlParseType::Literal,
                         "Resource" => RdfXmlParseType::Resource,
+                        "Triple" if rdf_12::ENABLED => RdfXmlParseType::Triple,
                         // RDF/XML 1.1 sec. 7.2.20 (parseTypeOtherPropertyElt): "All
                         // rdf:parseType attribute values other than the strings "Resource",
                         // "Literal" or "Collection" are treated as if the value was "Literal"".
@@ -614,6 +743,19 @@ impl<R> InternalRdfXmlParser<R> {
         } else {
             None
         };
+        let reifier = match (annotation_attr, annotation_node_id_attr) {
+            (Some(attr), None) => {
+                Some(self.convert_iri_attribute(base_iri.as_ref(), &attr)?.into())
+            }
+            (None, Some(node)) => Some(node.into()),
+            (None, None) => None,
+            (Some(_), Some(_)) => {
+                return Err(RdfXmlSyntaxError::msg(
+                    "Not both rdf:annotation and rdf:annotationNodeID could be set at the same time",
+                )
+                .into());
+            }
+        };
 
         Ok(ParsedAttributes {
             language,
@@ -626,7 +768,29 @@ impl<R> InternalRdfXmlParser<R> {
             datatype_attr,
             parse_type,
             type_attr,
+            reifier,
+            scope,
         })
+    }
+
+    /// The value of the `rdf:version` attribute, which the reading of the others depends on.
+    fn read_version(&self, event: &BytesStart<'_>) -> Result<Option<OxString>, RdfXmlParseError> {
+        if !rdf_12::ENABLED {
+            return Ok(None);
+        }
+        for attribute in event.attributes() {
+            let attribute = attribute.map_err(Error::InvalidAttr)?;
+            let (namespace, local_name) = self.reader.resolver().resolve_attribute(attribute.key);
+            if local_name.as_ref() == b"version"
+                && matches!(namespace, ResolveResult::Bound(_))
+                && *self.resolve_ns_name(namespace, local_name)? == *rdf_12::RDF_VERSION
+            {
+                return Ok(Some(OxString::new_owned(
+                    &self.convert_attribute(&attribute)?,
+                )));
+            }
+        }
+        Ok(None)
     }
 
     /// Handles a closing tag, popping and finalizing the matching production.
@@ -656,7 +820,8 @@ impl<R> InternalRdfXmlParser<R> {
         }
 
         if let Some(current_state) = self.state.pop() {
-            self.end_state(current_state, results)?;
+            let scope = self.scopes.pop().unwrap_or_default();
+            self.end_state(current_state, scope, results)?;
         }
         Ok(())
     }
@@ -701,15 +866,13 @@ impl<R> InternalRdfXmlParser<R> {
     ) -> Result<OxString, RdfXmlParseError> {
         match namespace {
             ResolveResult::Bound(ns) => {
-                let mut value = Vec::with_capacity(ns.as_ref().len() + local_name.as_ref().len());
-                value.extend_from_slice(ns.as_ref());
-                value.extend_from_slice(local_name.as_ref());
-                Ok(OxString::new_owned(
-                    &unescape_with(&self.reader.decoder().decode(&value)?, |e| {
-                        self.custom_entities.resolve(e)
-                    })
-                    .map_err(Error::from)?,
-                ))
+                // The resolver knows how the namespace name is bound: one that the encoding of the
+                // document cannot spell is not in that encoding.
+                let decoder = self.reader.decoder();
+                let namespace = self.reader.resolver().decode_namespace(ns, decoder)?;
+                let mut value = self.custom_entities.namespace_name(namespace).into_owned();
+                value.push_str(&decoder.decode(local_name.as_ref())?);
+                Ok(OxString::new_owned(&value))
             }
             ResolveResult::Unbound => {
                 Err(RdfXmlSyntaxError::msg("XML namespaces are required in RDF/XML").into())
@@ -734,8 +897,25 @@ impl<R> InternalRdfXmlParser<R> {
         about_attr: Option<NamedNode>,
         type_attr: Option<NamedNode>,
         property_attrs: Vec<(NamedNode, OxString)>,
+        reifier: Option<NamedOrBlankNode>,
+        scope: Scope,
         results: &mut Vec<Triple>,
     ) -> Result<RdfXmlState, RdfXmlSyntaxError> {
+        if reifier.is_some() {
+            return Err(RdfXmlSyntaxError::msg(
+                "rdf:annotation and rdf:annotationNodeID are not valid attributes of a node element",
+            ));
+        }
+        if let Some(RdfXmlState::ParseTypeTriplePropertyElt { has_node, .. }) =
+            self.state.last_mut()
+        {
+            if *has_node {
+                return Err(RdfXmlSyntaxError::msg(
+                    "An rdf:parseType=\"Triple\" property element must hold a single node element",
+                ));
+            }
+            *has_node = true;
+        }
         let subject = match (id_attr, node_id_attr, about_attr) {
             (Some(id_attr), None, None) => NamedOrBlankNode::from(id_attr),
             (None, Some(node_id_attr), None) => node_id_attr.into(),
@@ -758,7 +938,7 @@ impl<R> InternalRdfXmlParser<R> {
             }
         };
 
-        self.emit_property_attrs(&subject, property_attrs, language.as_ref(), results);
+        self.emit_property_attrs(&subject, property_attrs, language.as_ref(), scope, results);
 
         if let Some(type_attr) = type_attr {
             results.push(Triple::new(subject.clone(), rdf::TYPE, type_attr));
@@ -782,12 +962,12 @@ impl<R> InternalRdfXmlParser<R> {
         base_iri: Option<Iri<OxString>>,
         language: Option<OxString>,
         subject: NamedOrBlankNode,
-        id_attr: Option<NamedNode>,
+        names: StatementNames,
         results: &mut Vec<Triple>,
     ) -> RdfXmlState {
         let object = BlankNode::default();
         let triple = Triple::new(subject, iri, object.clone());
-        Self::reify(&triple, id_attr, results);
+        Self::reify(&triple, names, results);
         results.push(triple);
         RdfXmlState::NodeElt {
             base_iri,
@@ -801,6 +981,7 @@ impl<R> InternalRdfXmlParser<R> {
     fn end_state(
         &mut self,
         state: RdfXmlState,
+        scope: Scope,
         results: &mut Vec<Triple>,
     ) -> Result<(), RdfXmlSyntaxError> {
         match state {
@@ -808,28 +989,28 @@ impl<R> InternalRdfXmlParser<R> {
                 iri,
                 language,
                 subject,
-                id_attr,
+                names,
                 datatype_attr,
                 object,
                 ..
             } => {
                 let object = match object {
                     Some(NodeOrText::Node(node)) => Term::from(node),
-                    Some(NodeOrText::Text(text)) => {
-                        self.new_literal(text, language, datatype_attr).into()
-                    }
+                    Some(NodeOrText::Text(text)) => self
+                        .new_literal(text, language, datatype_attr, scope)
+                        .into(),
                     None => self
-                        .new_literal(OxString::new(""), language, datatype_attr)
+                        .new_literal(OxString::new(""), language, datatype_attr, scope)
                         .into(),
                 };
                 let triple = Triple::new(subject, iri, object);
-                Self::reify(&triple, id_attr, results);
+                Self::reify(&triple, names, results);
                 results.push(triple);
             }
             RdfXmlState::ParseTypeCollectionPropertyElt {
                 iri,
                 subject,
-                id_attr,
+                names,
                 objects,
                 ..
             } => {
@@ -841,16 +1022,20 @@ impl<R> InternalRdfXmlParser<R> {
                     current_node = subject;
                 }
                 let triple = Triple::new(subject, iri, current_node);
-                Self::reify(&triple, id_attr, results);
+                Self::reify(&triple, names, results);
                 results.push(triple);
             }
             RdfXmlState::ParseTypeLiteralPropertyElt {
                 iri,
                 subject,
-                id_attr,
+                names,
                 writer,
+                emit,
                 ..
             } => {
+                if !emit {
+                    return Ok(());
+                }
                 // An empty XML literal is legal: the grammar allows a `parseTypeLiteralPropertyElt`
                 // with no content at all, and the W3C suite's `rdfms-empty-property-elements`
                 // test003 expects `""^^rdf:XMLLiteral` for `<p rdf:parseType="Literal"/>`.
@@ -865,7 +1050,19 @@ impl<R> InternalRdfXmlParser<R> {
                         rdf::XML_LITERAL,
                     ),
                 );
-                Self::reify(&triple, id_attr, results);
+                Self::reify(&triple, names, results);
+                results.push(triple);
+            }
+            RdfXmlState::ParseTypeTriplePropertyElt {
+                iri,
+                subject,
+                graph,
+                names,
+                ..
+            } => {
+                self.triple_term_depth -= 1;
+                let triple = Triple::new(subject, iri, rdf_12::triple_term(graph)?);
+                Self::reify(&triple, names, results);
                 results.push(triple);
             }
             RdfXmlState::NodeElt { subject, .. } => match self.state.last_mut() {
@@ -887,19 +1084,18 @@ impl<R> InternalRdfXmlParser<R> {
         Ok(())
     }
 
-    /// Builds a literal, applying the in-scope language when no datatype is given.
+    /// Builds a literal, applying the in-scope language and direction when no datatype is given.
     fn new_literal(
         &self,
         value: OxString,
         language: Option<OxString>,
         datatype: Option<NamedNode>,
+        scope: Scope,
     ) -> Literal {
         if let Some(datatype) = datatype {
             Literal::new_typed_literal(value, datatype)
-        } else if let Some(language) = self.effective_language(language.as_ref()) {
-            Literal::new_language_tagged_literal_unchecked(value, language)
         } else {
-            Literal::new_simple_literal(value)
+            scope.literal(value, self.effective_language(language.as_ref()))
         }
     }
 
@@ -914,8 +1110,16 @@ impl<R> InternalRdfXmlParser<R> {
         }
     }
 
-    /// Emits the four reification triples requested by an `rdf:ID` on a property element.
-    fn reify(triple: &Triple, statement_id: Option<NamedNode>, results: &mut Vec<Triple>) {
+    /// Emits the triples requested by the names a property element gives its statement: the four of
+    /// RDF 1.1 reification for `rdf:ID`, and the one of RDF 1.2 for an annotation.
+    fn reify(triple: &Triple, names: StatementNames, results: &mut Vec<Triple>) {
+        if let Some(reifier) = names.reifier {
+            if let Ok(term) = rdf_12::triple_term(vec![triple.clone()]) {
+                let reifies = NamedNode::new_unchecked(OxString::new(rdf_12::RDF_REIFIES));
+                results.push(Triple::new(reifier, reifies, term));
+            }
+        }
+        let statement_id = names.id;
         let Some(statement_id) = statement_id else {
             return;
         };
@@ -943,17 +1147,19 @@ impl<R> InternalRdfXmlParser<R> {
         subject: &NamedOrBlankNode,
         literal_attributes: Vec<(NamedNode, OxString)>,
         language: Option<&OxString>,
+        scope: Scope,
         results: &mut Vec<Triple>,
     ) {
         let language = self.effective_language(language);
         for (literal_predicate, literal_value) in literal_attributes {
-            let object = if let Some(language) = &language {
-                Literal::new_language_tagged_literal_unchecked(literal_value, language.clone())
-            } else {
-                Literal::new_simple_literal(literal_value)
-            };
+            let object = scope.literal(literal_value, language.clone());
             results.push(Triple::new(subject.clone(), literal_predicate, object));
         }
+    }
+
+    /// How many bytes of the input have been read, for a lenient parser.
+    fn leniently_read(&self) -> Option<u64> {
+        self.lenient.then(|| self.reader.buffer_position())
     }
 
     /// Decodes and normalizes an attribute value, expanding custom entities.
@@ -961,12 +1167,24 @@ impl<R> InternalRdfXmlParser<R> {
         &self,
         attribute: &Attribute<'a>,
     ) -> Result<Cow<'a, str>, RdfXmlParseError> {
-        Ok(attribute.decoded_and_normalized_value_with(
+        let read = self.leniently_read();
+        let mut too_large = None;
+        let value = attribute.decoded_and_normalized_value_with(
             self.xml_version,
             self.reader.decoder(),
             MAX_ENTITY_NESTING,
-            |e| self.custom_entities.resolve(e),
-        )?)
+            |entity| match self.custom_entities.expand(entity, read) {
+                Ok(text) => text,
+                Err(error) => {
+                    too_large = Some(error);
+                    None
+                }
+            },
+        );
+        match too_large {
+            Some(error) => Err(error.into()),
+            None => Ok(value?),
+        }
     }
 
     /// Decodes an attribute value and resolves it against the in-scope base IRI.
@@ -1046,7 +1264,8 @@ impl<R> InternalRdfXmlParser<R> {
                 | RdfXmlState::NodeElt { language, .. }
                 | RdfXmlState::PropertyElt { language, .. }
                 | RdfXmlState::ParseTypeCollectionPropertyElt { language, .. }
-                | RdfXmlState::ParseTypeLiteralPropertyElt { language, .. } => {
+                | RdfXmlState::ParseTypeLiteralPropertyElt { language, .. }
+                | RdfXmlState::ParseTypeTriplePropertyElt { language, .. } => {
                     if let Some(language) = language {
                         return if language.is_empty() {
                             None
@@ -1069,7 +1288,8 @@ impl<R> InternalRdfXmlParser<R> {
                 | RdfXmlState::NodeElt { base_iri, .. }
                 | RdfXmlState::PropertyElt { base_iri, .. }
                 | RdfXmlState::ParseTypeCollectionPropertyElt { base_iri, .. }
-                | RdfXmlState::ParseTypeLiteralPropertyElt { base_iri, .. } => {
+                | RdfXmlState::ParseTypeLiteralPropertyElt { base_iri, .. }
+                | RdfXmlState::ParseTypeTriplePropertyElt { base_iri, .. } => {
                     if let Some(base_iri) = base_iri {
                         return Some(base_iri);
                     }
@@ -1080,13 +1300,22 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     /// Expands a character or general entity reference into the text buffer.
-    fn decode_xml_entity(&mut self, event: &BytesRef<'_>) -> Result<(), Error> {
+    fn decode_xml_entity(&mut self, event: &BytesRef<'_>) -> Result<(), RdfXmlParseError> {
         if let Some(char_ref) = event.resolve_char_ref()? {
             self.text_buffer.push(char_ref);
             return Ok(());
         }
         let reference = event.xml_content(self.xml_version)?;
-        let Some(value) = self.custom_entities.resolve(&reference) else {
+        let Some(value) = self
+            .custom_entities
+            .expand(&reference, self.leniently_read())?
+        else {
+            if self.custom_entities.is_markup(&reference) {
+                return Err(RdfXmlSyntaxError::msg(format!(
+                    "The entity `{reference}` holds markup, which is not supported"
+                ))
+                .into());
+            }
             return Err(EscapeError::UnrecognizedEntity(0..event.len(), reference.into()).into());
         };
         self.text_buffer.push_str(value);

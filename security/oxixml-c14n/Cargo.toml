@@ -21,7 +21,7 @@ oxixml-dom = { workspace = true }
 oxixml-qname = { workspace = true }
 
 [dev-dependencies]
-oxixml-xml = { path = "../../xml/oxixml-xml" }
+oxixml-xml = { workspace = true }
 
 [lints]
 workspace = true

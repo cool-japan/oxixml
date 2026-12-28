@@ -311,6 +311,7 @@ macro_rules! read_event_impl {
                     // feature enabled path
                     #[cfg(feature = "encoding")]
                     if let Some(encoding) = $self.$sniff() $(.$await)? ? {
+                        $self.state.byte_order_mark_len = encoding.bom_len() as u8;
                         if $self.state.encoding.can_be_refined() {
                             $self.state.encoding =
                                 crate::reader::EncodingRef::from_signature(encoding);
@@ -319,7 +320,9 @@ macro_rules! read_event_impl {
 
                     // Removes UTF-8 BOM if it is present
                     #[cfg(not(feature = "encoding"))]
-                    $self.$sniff() $(.$await)? ?;
+                    if let Some(encoding) = $self.$sniff() $(.$await)? ? {
+                        $self.state.byte_order_mark_len = encoding.bom_len() as u8;
+                    }
 
                     $self.state.state = ParseState::InsideText;
                     continue;
@@ -1018,6 +1021,9 @@ impl<R> Reader<R> {
     /// (` `, `\t`, `\r`, and `\n`) if [`Config::trim_text_end`] is set this is position
     /// before trim, not the position of the last byte of the
     /// [`Event::Text`](crate::events::Event::Text) content.
+    ///
+    /// A byte order mark at the start of the input is not counted: see
+    /// [`byte_order_mark_len()`](Self::byte_order_mark_len).
     pub const fn buffer_position(&self) -> u64 {
         self.state.offset
     }
@@ -1032,9 +1038,31 @@ impl<R> Reader<R> {
     /// to the last byte of input which is not very useful. `error_position()` will
     /// point to the start of corresponding markup element (i. e. to the `<` character).
     ///
+    /// An error that [`Config::check_well_formedness`] finds in the grammar of the XML
+    /// declaration or of the document type declaration is reported where the grammar is
+    /// broken, inside the declaration.
+    ///
     /// This position is always `<= buffer_position()`.
     pub const fn error_position(&self) -> u64 {
         self.state.last_error_offset
+    }
+
+    /// The number of bytes of the byte order mark at the start of the input, `0` when it has
+    /// none or when nothing has been read yet.
+    ///
+    /// The mark is not part of the document, so [`buffer_position()`](Self::buffer_position)
+    /// and [`error_position()`](Self::error_position) do not count it; adding this number
+    /// makes either an offset into the input as it was given.
+    ///
+    /// ```
+    /// use oxixml_xml::reader::Reader;
+    ///
+    /// let mut reader = Reader::from_str("\u{feff}<a>");
+    /// reader.read_event().expect("start");
+    /// assert_eq!((reader.buffer_position(), reader.byte_order_mark_len()), (3, 3));
+    /// ```
+    pub const fn byte_order_mark_len(&self) -> u64 {
+        self.state.byte_order_mark_len as u64
     }
 
     /// Get the decoder, used to decode bytes, read by this reader, to the strings.

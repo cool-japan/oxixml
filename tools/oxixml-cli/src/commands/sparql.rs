@@ -24,6 +24,9 @@ OPTIONS:
 The query's algebra is printed to stdout in the SSE (s-expression) notation, e.g.
 `(project (?s ?p ?o) (bgp (triple ?s ?p ?o)))`.
 
+The language is SPARQL 1.1, or SPARQL 1.2 (Working Draft of 22 December 2026) in a build with the
+`rdf-12` feature.
+
 EXIT STATUS:
     0    the query parsed successfully.
     1    the command line was invalid.

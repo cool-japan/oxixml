@@ -10,16 +10,15 @@ pub type Result<T> = core::result::Result<T, FoError>;
 
 /// Position of an error inside the source document, as a byte offset.
 ///
-/// The offset is the one the underlying [`oxixml_xml`] reader reported just
-/// before it read the event that was being processed, so it points at the first
-/// byte of the offending markup, or of the offending character data, rather
-/// than at its end. Like every offset that reader reports, it leaves a leading
-/// byte order mark out: in a document that begins with one, the same markup is
-/// three bytes further into the text than the offset says.
+/// It points at the first byte of the offending markup, or of the offending
+/// character data, rather than at its end. An error in the grammar of the XML
+/// declaration or of the document type declaration is placed inside it, where the
+/// grammar is broken. The offset is one in the text as it was given: a leading
+/// byte order mark counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SourcePosition {
-    /// Byte offset from the beginning of the document, as the [`oxixml_xml`]
-    /// reader counts it: a leading byte order mark is not counted.
+    /// Byte offset from the beginning of the text the document was given as, a
+    /// leading byte order mark included.
     pub offset: usize,
 }
 

@@ -22,7 +22,12 @@ default = []
 # grammar defines them (Turtle/TriG/N-Triples/N-Quads/N3); JSON-LD writes directional strings with
 # `@direction`. The RDF/XML and TriX backends report an error for both terms, and JSON-LD for a
 # triple term, since those syntaxes cannot express them.
-rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12", "oxixml-jsonld/rdf-12"]
+rdf-12 = [
+    "oxixml-model/rdf-12",
+    "oxixml-turtle/rdf-12",
+    "oxixml-jsonld/rdf-12",
+    "oxixml-rdfxml/rdf-12",
+]
 
 ## Enables asynchronous parsing and serialization on top of `tokio`'s
 ## `AsyncRead` / `AsyncWrite`, mirroring `oxrdfio`'s `async-tokio` feature:

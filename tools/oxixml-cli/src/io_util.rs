@@ -42,14 +42,56 @@ pub fn read_string(path: &str, stdin: &mut dyn Read) -> io::Result<String> {
 /// A declaration that contradicts the encoding the bytes are in is refused (XML 1.0 §4.3.3): one
 /// naming UTF-16 in a document read one byte per character, which an entity in UTF-16, beginning
 /// with its byte order mark, never is; and one naming another encoding than the byte order mark
-/// of the document.
+/// of the document. So is an encoding this program does not know, which §4.3.3 makes a fatal error
+/// too.
 ///
 /// # Errors
 ///
 /// Any [`io::Error`] the underlying read raises, and [`io::ErrorKind::InvalidData`] when the
-/// bytes do not decode in the document's encoding or do not match its declaration.
+/// document's encoding is not known, when the bytes do not decode in it, or when they do not
+/// match its declaration.
 pub fn read_xml_text(path: &str, stdin: &mut dyn Read) -> io::Result<String> {
     xml_text(read_bytes(path, stdin)?)
+}
+
+/// The text of a file that is not XML: in the encoding of its byte order mark, which is left out, or
+/// in the one named `label`, or in UTF-8.
+///
+/// # Errors
+///
+/// [`io::ErrorKind::InvalidData`] when no encoding is named `label`, or the bytes do not decode.
+pub fn plain_text(bytes: &[u8], label: Option<&str>) -> io::Result<String> {
+    use oxixml_encoding::Encoding;
+    use oxixml_xml::encoding::{DetectedEncoding, decode, detect_encoding};
+
+    let (encoding, bom_len) = match (detect_encoding(bytes), label) {
+        (
+            Some(
+                found @ (DetectedEncoding::Utf8Bom
+                | DetectedEncoding::Utf16LeBom
+                | DetectedEncoding::Utf16BeBom),
+            ),
+            _,
+        ) => (found.encoding(), found.bom_len()),
+        (_, Some(label)) => (Encoding::for_label(label).ok_or_else(|| unknown(label))?, 0),
+        (_, None) => (Encoding::Utf8, 0),
+    };
+    decode(bytes.get(bom_len..).unwrap_or_default(), encoding)
+        .map(std::borrow::Cow::into_owned)
+        .map_err(|error| invalid_data(error.to_string()))
+}
+
+/// `EncName ::= [A-Za-z] ([A-Za-z0-9._] | '-')*` (XML 1.0, production 81).
+fn is_enc_name(label: &str) -> bool {
+    label.starts_with(|first: char| first.is_ascii_alphabetic())
+        && label
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+/// The error for an encoding this program does not know.
+fn unknown(label: &str) -> io::Error {
+    invalid_data(format!("the encoding `{label}` is not supported"))
 }
 
 /// An [`io::ErrorKind::InvalidData`] error saying `message`.
@@ -58,9 +100,12 @@ fn invalid_data(message: impl Into<String>) -> io::Error {
 }
 
 /// The text of the XML document `bytes`; see [`read_xml_text`].
-fn xml_text(bytes: Vec<u8>) -> io::Result<String> {
+pub fn xml_text(bytes: Vec<u8>) -> io::Result<String> {
     use oxixml_xml::encoding::{DetectedEncoding, decode, detect_encoding};
 
+    if matches!(bytes.as_slice(), [0xFF, 0xFE, 0, 0, ..]) {
+        return declared_text(bytes);
+    }
     let detected = detect_encoding(&bytes);
     let text = match detected {
         Some(
@@ -108,21 +153,38 @@ fn family(name: &str) -> &str {
 
 /// The text of the XML document `bytes`, with neither a byte order mark nor UTF-16's first
 /// characters: in the encoding its XML declaration names, UTF-8 when it names none.
+///
+/// UTF-32 and EBCDIC, which are not supported, have no declaration that can be read here. They are
+/// told by their first four bytes (XML 1.0 Appendix F.1).
 fn declared_text(bytes: Vec<u8>) -> io::Result<String> {
     use oxixml_xml::events::Event;
 
+    match bytes.as_slice() {
+        [0, 0, 0xFE, 0xFF, ..]
+        | [0xFF, 0xFE, 0, 0, ..]
+        | [0, 0, 0, b'<', ..]
+        | [b'<', 0, 0, 0, ..] => return Err(unknown("UTF-32")),
+        [0x4C, 0x6F, 0xA7, 0x94, ..] => return Err(unknown("EBCDIC")),
+        _ => {}
+    }
     let mut reader = oxixml_xml::reader::Reader::from_reader(bytes.as_slice());
     let mut buffer = Vec::new();
     // Reading the first event settles the encoding: the XML declaration, if there is one. What
     // decides is the encoding its label names, not how the label is spelt: `UTF-16LE`, `ucs-2`
     // and `unicode` name UTF-16 as `UTF-16` does.
     let declared_utf16 = match reader.read_event_into(&mut buffer) {
-        Ok(Event::Decl(declaration)) => declaration
-            .encoder()
-            .filter(|encoding| family(encoding.name()) == "UTF-16")
-            .and_then(|_| declaration.encoding())
-            .and_then(Result::ok)
-            .map(|label| String::from_utf8_lossy(&label).into_owned()),
+        Ok(Event::Decl(declaration)) => {
+            let label = declaration
+                .encoding()
+                .and_then(Result::ok)
+                .map(|label| String::from_utf8_lossy(&label).into_owned());
+            match (label, declaration.encoder()) {
+                // What is not the name of an encoding is a syntax error, which the parser reports.
+                (Some(label), None) if is_enc_name(&label) => return Err(unknown(&label)),
+                (label, Some(encoding)) if family(encoding.name()) == "UTF-16" => label,
+                _ => None,
+            }
+        }
         _ => None,
     };
     let decoder = reader.decoder();
@@ -240,6 +302,24 @@ mod tests {
         let bytes = read_bytes(path.to_str().expect("utf8 path"), &mut input).expect("reads");
         assert_eq!(bytes, b"disk");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn plain_text_is_decoded_by_its_mark_then_by_its_label() {
+        for (bytes, label, expected) in [
+            (&b"\xE9"[..], Some("ISO-8859-1"), Some("\u{e9}")),
+            (b"\xC3\xA9", None, Some("\u{e9}")),
+            (b"\xEF\xBB\xBF\xC3\xA9", Some("ISO-8859-1"), Some("\u{e9}")),
+            (b"\xFE\xFF\x00\xE9", None, Some("\u{e9}")),
+            (b"\xE9", None, None),
+            (b"a", Some("nope"), None),
+        ] {
+            assert_eq!(
+                plain_text(bytes, label).ok().as_deref(),
+                expected,
+                "{bytes:?}"
+            );
+        }
     }
 
     #[test]

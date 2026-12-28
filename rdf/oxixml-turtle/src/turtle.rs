@@ -1075,4 +1075,34 @@ mod tests {
             );
         }
     }
+
+    /// `ttObject ::= iri | BlankNode | literal | tripleTerm`, `rtObject` likewise, and a `literal`
+    /// may be a `STRING_LITERAL_LONG_QUOTE` or a `STRING_LITERAL_LONG_SINGLE_QUOTE`, as in RDF 1.2
+    /// Turtle, Working Draft of 18 December 2026, §6.5.
+    #[cfg(feature = "rdf-12")]
+    #[test]
+    fn a_triple_term_may_hold_a_long_string() -> Result<(), Box<dyn std::error::Error>> {
+        use oxixml_model::Term;
+
+        let quoted = Term::from(Triple::new(
+            NamedNode::new_unchecked("http://e/a"),
+            NamedNode::new_unchecked("http://e/b"),
+            Literal::new_simple_literal("x\n\"y"),
+        ));
+        for (open, close) in [("<<(", ")>>"), ("<<", ">>")] {
+            for quote in ["\"\"\"", "'''"] {
+                let turtle = format!(
+                    "<http://e/s> <http://e/p> {open} <http://e/a> <http://e/b> {quote}x\n\"y{quote} {close} ."
+                );
+                let triples = TurtleParser::new()
+                    .for_slice(&turtle)
+                    .collect::<Result<Vec<_>, _>>()?;
+                assert!(
+                    triples.iter().any(|triple| triple.object == quoted),
+                    "{turtle}: {triples:?}"
+                );
+            }
+        }
+        Ok(())
+    }
 }

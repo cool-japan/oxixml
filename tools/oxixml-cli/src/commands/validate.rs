@@ -2,14 +2,9 @@
 //! schema (XML or compact syntax) or a Schematron schema.
 
 use std::io::{Read, Write};
-use std::path::Path;
 
 use oxixml_catalog::Catalog;
-use oxixml_dom::Document;
-use oxixml_dtd::{
-    DocumentValidator, EntityResolver, ExternalKind, FilesystemResolver, ResolveRequest,
-    ResolvedEntity, ResolverError,
-};
+use oxixml_dom::{BuilderOptions, Document};
 use oxixml_relaxng::{RelaxNg, RelaxNgBuilder};
 use oxixml_schema::SchemaSet;
 use oxixml_schematron::Schematron;
@@ -22,13 +17,14 @@ use crate::io_util;
 use crate::report;
 
 use super::doc;
+use super::validate_dtd::{self, DtdRun};
 
 const HELP: &str = "\
 oxixml validate — validate an XML document against a schema
 
 USAGE:
     oxixml validate --xsd <SCHEMA>... [OPTIONS] <INPUT>
-    oxixml validate --dtd <DTD> [OPTIONS] <INPUT>
+    oxixml validate --dtd <DTD> [--dtd-root <DIR>] [OPTIONS] <INPUT>
     oxixml validate --rng <SCHEMA> [OPTIONS] <INPUT>
     oxixml validate --rnc <SCHEMA> [OPTIONS] <INPUT>
     oxixml validate --schematron <SCHEMA> [--phase <NAME>] [OPTIONS] <INPUT>
@@ -41,11 +37,16 @@ OPTIONS:
                             assemble a schema from several documents.
     --dtd <DTD>            Validate against a DTD, which takes the place of the external
                             subset the instance's DOCTYPE names; the internal subset the
-                            instance declares is kept. Files are read from below the
+                            instance declares is kept, and so is the name in the DOCTYPE,
+                            which must be that of the document element. Files are read from below the
                             directory of the DTD for the DTD, and from below that of the
                             instance for its internal subset; an instance read from stdin
                             has no directory, and the files its internal subset names are
-                            not read.
+                            not read. --base gives the instance another directory, and
+                            --catalog names files anywhere.
+    --dtd-root <DIR>       Read the files of --dtd from below this directory, which holds the
+                            DTD, instead: for references such as `../common.ent`. An instance
+                            that is not below it keeps its own directory.
     --rng <SCHEMA>         Validate against a RELAX NG schema in the XML syntax.
     --rnc <SCHEMA>         Validate against a RELAX NG schema in the compact syntax.
     --schematron <SCHEMA>  Validate against a Schematron schema.
@@ -62,6 +63,10 @@ is reported on stderr instead: at `<path>:<line>:<col>` when the problem is in i
 a problem found inside an entity it refers to, and one in a DTD or schema, are reported with
 the line and column where they were found, when known, and without the path.
 
+With --xinclude, --dtd and --schematron validate the document XInclude processing makes, which has
+no lines of its own: a problem is reported without a position. The attributes xml:base and
+xml:lang that XInclude adds must be declared in the DTD.
+
 EXIT STATUS:
     0    the document is valid.
     1    the command line was invalid.
@@ -76,6 +81,7 @@ fn flags() -> Vec<FlagSpec> {
     let mut specs = vec![
         FlagSpec::value("xsd"),
         FlagSpec::value("dtd"),
+        FlagSpec::value("dtd-root"),
         FlagSpec::value("rng"),
         FlagSpec::value("rnc"),
         FlagSpec::value("schematron"),
@@ -121,6 +127,9 @@ pub fn run(
                 "only one of --xsd, --dtd, --rng, --rnc, --schematron may be given",
             );
         }
+    }
+    if parsed.has("dtd-root") && !parsed.has("dtd") {
+        return report::usage_error(stderr, SUBCOMMAND, "--dtd-root may only be used with --dtd");
     }
     if parsed.has("phase") && !parsed.has("schematron") {
         return report::usage_error(
@@ -191,13 +200,20 @@ fn execute(
         // the well-formedness constraints the other schema languages check, Namespaces in XML
         // included, and located in the file as given.
         doc::check_well_formed(input, &text)?;
-        return validate_dtd(dtd_path, input, &text, &label);
+        let text = with_inclusions(text, input, globals, catalog.as_ref())?;
+        return validate_dtd::validate(DtdRun {
+            dtd: dtd_path,
+            input,
+            text: &text,
+            included: globals.xinclude,
+            root: parsed.value("dtd-root"),
+            base: globals.base.as_deref(),
+            catalog,
+        });
     }
 
     if parsed.has("xsd") {
-        // The diagnostics of XML Schema validation name a path rather than a line and column,
-        // so positions are recorded only to locate input that is not well-formed.
-        let document = doc::load_document_locating_errors(input, globals, catalog.as_ref(), stdin)?;
+        let document = doc::load_located_document(input, globals, catalog.as_ref(), stdin)?;
         return validate_xsd(
             &parsed.all_values("xsd"),
             &document,
@@ -237,10 +253,26 @@ fn execute(
         // Schematron parses the instance itself, without every constraint of Namespaces in XML
         // and without saying where a problem is, so it is checked here first, as for --dtd.
         doc::check_well_formed(input, &text)?;
+        let text = with_inclusions(text, input, globals, catalog.as_ref())?;
         return validate_schematron(schema_path, parsed.value("phase"), &text, &label, stdin);
     }
 
     unreachable!("run() already checked that exactly one schema kind flag was given")
+}
+
+/// The text of the instance to validate: `text`, or what XInclude processing makes of it when that is
+/// asked for.
+fn with_inclusions(
+    text: String,
+    input: &str,
+    globals: &global::Options,
+    catalog: Option<&Catalog>,
+) -> Result<String, String> {
+    if !globals.xinclude {
+        return Ok(text);
+    }
+    let options = BuilderOptions::new().with_well_formedness_checks(true);
+    doc::parse(&text, input, globals, catalog, &options).map(|document| document.to_xml())
 }
 
 // --- XML Schema ----------------------------------------------------------------------------
@@ -257,7 +289,7 @@ fn validate_xsd(
     ));
     for schema_path in schema_paths {
         if *schema_path == io_util::STDIN {
-            let text = io_util::read_string(schema_path, stdin)
+            let text = io_util::read_xml_text(schema_path, stdin)
                 .map_err(|error| format!("cannot read schema: {error}"))?;
             set.add_document(None, &text)
                 .map_err(|error| format!("schema error: {error}"))?;
@@ -274,287 +306,20 @@ fn validate_xsd(
         .errors
         .iter()
         .map(|error| {
-            Diagnostic::error(label, format!("{}: {}", error.path(), error.message()))
-                .with_code(error.code())
-        })
-        .collect())
-}
-
-// --- DTD -------------------------------------------------------------------------------------
-
-fn validate_dtd(
-    dtd_path: &str,
-    input: &str,
-    instance_text: &str,
-    label: &str,
-) -> Result<Vec<Diagnostic>, String> {
-    if dtd_path == io_util::STDIN {
-        return Err("--dtd cannot be `-`: the external DTD must be a real file".to_owned());
-    }
-    let dtd_path = Path::new(dtd_path);
-    if !dtd_path.is_file() {
-        return Err(format!("cannot read `{}`: not a file", dtd_path.display()));
-    }
-    let directory = dtd_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let file_name = dtd_path
-        .file_name()
-        .ok_or_else(|| format!("`{}` has no file name", dtd_path.display()))?
-        .to_string_lossy()
-        .into_owned();
-    if file_name.contains('"') {
-        return Err(format!(
-            "`{}` cannot be used as a SYSTEM identifier (its name contains a `\"`)",
-            dtd_path.display()
-        ));
-    }
-
-    // The entities the instance's internal subset declares are read from the instance's
-    // directory, against which their relative system identifiers resolve. An instance read from
-    // stdin has no directory: what its internal subset names is not read.
-    let instance = Path::new(input);
-    let (instance_directory, instance_name) = if input == io_util::STDIN {
-        (None, "-".to_owned())
-    } else {
-        (
-            Some(
-                instance
-                    .parent()
-                    .filter(|parent| !parent.as_os_str().is_empty())
-                    .unwrap_or_else(|| Path::new(".")),
-            ),
-            instance.file_name().map_or_else(
-                || "-".to_owned(),
-                |name| name.to_string_lossy().into_owned(),
-            ),
-        )
-    };
-
-    let root_name = document_element_name(instance_text)?;
-    let injected = inject_doctype(instance_text, &root_name, &file_name)?;
-    let resolver = DtdAndInstanceFiles {
-        dtd: FilesystemResolver::new(directory),
-        instance: instance_directory.map(FilesystemResolver::new),
-    };
-    let mut validator = DocumentValidator::new().with_resolver(Box::new(resolver));
-    let report = validator
-        .validate_str_with_base(&injected, Some(&format!("{INSTANCE_BASE}{instance_name}")))
-        .map_err(|error| format!("{error}"))?;
-    Ok(report
-        .errors()
-        .iter()
-        .map(|error| Diagnostic::error(label, error.to_string()))
-        .collect())
-}
-
-/// The beginning of the base of an entity read from the directory of the DTD given.
-const DTD_BASE: &str = "dtd:";
-
-/// The beginning of the base of the instance, and of an entity read from its directory.
-const INSTANCE_BASE: &str = "instance:";
-
-/// Reads what the DTD given refers to from below its directory, and what the instance's internal
-/// subset refers to from below the instance's, as each would be read were the DTD the instance's
-/// own external subset: a relative system identifier is resolved against the file that holds it,
-/// and nothing outside the two directories is read. The base of each entity read records which
-/// directory it came from. An instance read from stdin has no directory, and nothing its
-/// internal subset names is read.
-struct DtdAndInstanceFiles {
-    /// Reads below the directory of the DTD.
-    dtd: FilesystemResolver,
-    /// Reads below the directory of the instance, when it has one.
-    instance: Option<FilesystemResolver>,
-}
-
-impl EntityResolver for DtdAndInstanceFiles {
-    fn resolve(&mut self, request: &ResolveRequest<'_>) -> Result<ResolvedEntity, ResolverError> {
-        let (resolver, tag, base) = match request.base {
-            // The external subset the injected declaration names is the DTD given.
-            _ if request.kind == ExternalKind::Subset => (Some(&mut self.dtd), DTD_BASE, None),
-            Some(base) => match base.strip_prefix(DTD_BASE) {
-                Some(base) => (Some(&mut self.dtd), DTD_BASE, Some(base)),
-                None => (
-                    self.instance.as_mut(),
-                    INSTANCE_BASE,
-                    base.strip_prefix(INSTANCE_BASE),
+            let diagnostic =
+                Diagnostic::error(label, format!("{}: {}", error.path(), error.message()))
+                    .with_code(error.code());
+            match error.position() {
+                // The position is 0-based; a diagnostic's line and column are 1-based.
+                Some(position) => diagnostic.at(
+                    position.line.saturating_add(1),
+                    position.column.saturating_add(1),
                 ),
-            },
-            None => (self.instance.as_mut(), INSTANCE_BASE, None),
-        };
-        // The error names the entity already: the reason says why its file is not looked for.
-        let Some(resolver) = resolver else {
-            return Err(ResolverError::Unavailable(
-                "the document came from standard input, which has no directory for the files \
-                 its internal subset names"
-                    .to_owned(),
-            ));
-        };
-        let mut resolved = resolver.resolve(&ResolveRequest { base, ..*request })?;
-        resolved.base = resolved.base.map(|base| format!("{tag}{base}"));
-        Ok(resolved)
-    }
-}
-
-/// Reads just far enough into `text` to find the qualified name of the document element.
-fn document_element_name(text: &str) -> Result<String, String> {
-    use oxixml_xml::events::Event;
-    use oxixml_xml::reader::Reader;
-
-    let mut reader = Reader::from_str(text);
-    loop {
-        match reader
-            .read_event()
-            .map_err(|error| format!("cannot read the document element: {error}"))?
-        {
-            Event::Start(start) | Event::Empty(start) => {
-                return std::str::from_utf8(start.name().as_ref())
-                    .map(str::to_owned)
-                    .map_err(|error| error.to_string());
+                // Text that XInclude processing brought in.
+                None => diagnostic,
             }
-            Event::Eof => return Err("the document has no element".to_owned()),
-            _ => {}
-        }
-    }
-}
-
-/// Rewrites `text` so that the DTD named by `system_id` takes the place of its external subset:
-/// its document type declaration becomes `<!DOCTYPE root_name SYSTEM "system_id">`, holding the
-/// internal subset the document has, if any, unchanged. What the internal subset declares stays
-/// internal, so that the document's references to the entities declared there, and its
-/// `standalone` declaration, mean what they meant; only the external subset the document names,
-/// if any, is replaced. This is what lets [`DocumentValidator`] — which reads the DTD from the
-/// document's own declaration — validate against a DTD supplied on the command line.
-///
-/// The declaration takes the place of what lies between the XML declaration and the document
-/// element, comments and processing instructions included, keeping the lines of the document, so
-/// that a line the validator reports is a line of the document as given; the internal subset and
-/// the document element keep their columns too where a line break precedes them in the text
-/// replaced.
-fn inject_doctype(text: &str, root_name: &str, system_id: &str) -> Result<String, String> {
-    use oxixml_xml::events::Event;
-    use oxixml_xml::reader::Reader;
-
-    // The reader would skip a byte order mark without counting it in its offsets, so it is
-    // given the text after the mark, which its offsets then index; the mark is put back in
-    // front of the rewritten document.
-    let (mark, body) = match text.strip_prefix('\u{feff}') {
-        Some(body) => ("\u{feff}", body),
-        None => ("", text),
-    };
-    let offset = |position: u64| usize::try_from(position).unwrap_or(usize::MAX);
-    let mut reader = Reader::from_str(body);
-    let mut prolog_end = 0_usize;
-    // Where the `[` and the `]` around the internal subset are.
-    let mut subset: Option<(usize, usize)> = None;
-    loop {
-        let position_before = offset(reader.buffer_position());
-        match reader
-            .read_event()
-            .map_err(|error| format!("cannot read the document prolog: {error}"))?
-        {
-            Event::Decl(_) => prolog_end = offset(reader.buffer_position()),
-            Event::DocType(_) => {
-                let declaration = body
-                    .get(position_before..offset(reader.buffer_position()))
-                    .ok_or("cannot find the document type declaration")?;
-                subset = internal_subset(declaration)
-                    .map(|(open, close)| (position_before + open, position_before + close));
-            }
-            Event::Start(_) | Event::Empty(_) => {
-                let (Some(prefix), Some(suffix)) =
-                    (body.get(..prolog_end), body.get(position_before..))
-                else {
-                    return Err("cannot find where the document prolog ends".to_owned());
-                };
-                let mut rewritten =
-                    format!("{mark}{prefix}<!DOCTYPE {root_name} SYSTEM \"{system_id}\"");
-                let mut dropped_from = prolog_end;
-                if let Some((open, close)) = subset {
-                    let (Some(before), Some(kept)) =
-                        (body.get(prolog_end..open), body.get(open..=close))
-                    else {
-                        return Err("cannot find the internal subset".to_owned());
-                    };
-                    rewritten.push_str(&layout(before, " "));
-                    rewritten.push_str(kept);
-                    dropped_from = close + 1;
-                }
-                let after = body
-                    .get(dropped_from..position_before)
-                    .ok_or("cannot find where the document prolog ends")?;
-                rewritten.push('>');
-                rewritten.push_str(&layout(after, ""));
-                rewritten.push_str(suffix);
-                return Ok(rewritten);
-            }
-            Event::Eof => return Err("the document has no element".to_owned()),
-            _ => {}
-        }
-    }
-}
-
-/// The white space that stands for `dropped`, text taken out of the document, so that what
-/// follows it stays on its line and in its column: a line break for each of its own (`CRLF`
-/// counting as one), then as many spaces as there were characters after the last; or
-/// `same_line`, when it holds no line break.
-fn layout(dropped: &str, same_line: &str) -> String {
-    let breaks = dropped.replace("\r\n", "\n").matches(['\n', '\r']).count();
-    match dropped.rfind(['\n', '\r']) {
-        Some(last) => {
-            let column = dropped
-                .get(last + 1..)
-                .map_or(0, |line| line.chars().count());
-            format!("{}{}", "\n".repeat(breaks), " ".repeat(column))
-        }
-        None => same_line.to_owned(),
-    }
-}
-
-/// Where, in `declaration`, a whole well-formed document type declaration, the `[` and the `]`
-/// around its internal subset are, if it has one:
-///
-/// ```text
-/// doctypedecl ::= '<!DOCTYPE' S Name (S ExternalID)? S? ('[' intSubset ']' S?)? '>'
-/// ExternalID  ::= 'SYSTEM' S SystemLiteral | 'PUBLIC' S PubidLiteral S SystemLiteral
-/// ```
-fn internal_subset(declaration: &str) -> Option<(usize, usize)> {
-    let is_space = |character: char| matches!(character, ' ' | '\t' | '\r' | '\n');
-    let skip_space = |at: usize| {
-        declaration.get(at..).map_or(at, |rest| {
-            at + rest.len() - rest.trim_start_matches(is_space).len()
         })
-    };
-    // A literal, whose quotes may enclose a `[`.
-    let skip_literal = |at: usize| {
-        let rest = declaration.get(at..)?;
-        let quote = rest
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '"' | '\''))?;
-        let end = rest.get(1..)?.find(quote)?;
-        Some(at + end + 2)
-    };
-    declaration.strip_prefix("<!DOCTYPE")?;
-    let mut at = skip_space("<!DOCTYPE".len());
-    let name_length = declaration
-        .get(at..)?
-        .find(|character: char| is_space(character) || matches!(character, '[' | '>'))?;
-    at = skip_space(at + name_length);
-    let rest = declaration.get(at..)?;
-    if rest.starts_with("SYSTEM") {
-        at = skip_literal(skip_space(at + "SYSTEM".len()))?;
-    } else if rest.starts_with("PUBLIC") {
-        at = skip_literal(skip_space(at + "PUBLIC".len()))?;
-        at = skip_literal(skip_space(at))?;
-    }
-    at = skip_space(at);
-    if !declaration.get(at..)?.starts_with('[') {
-        return None;
-    }
-    let close = declaration.rfind(']').filter(|close| *close > at)?;
-    Some((at, close))
+        .collect())
 }
 
 // --- RELAX NG --------------------------------------------------------------------------------
@@ -567,7 +332,12 @@ fn validate_relaxng(
     catalog: Option<&Catalog>,
     stdin: &mut dyn Read,
 ) -> Result<Vec<Diagnostic>, String> {
-    let text = io_util::read_string(schema_path, stdin).map_err(|error| {
+    let text = if compact {
+        io_util::read_bytes(schema_path, stdin).and_then(|bytes| io_util::plain_text(&bytes, None))
+    } else {
+        io_util::read_xml_text(schema_path, stdin)
+    }
+    .map_err(|error| {
         format!(
             "cannot read schema `{}`: {error}",
             io_util::display_path(schema_path)
@@ -613,7 +383,7 @@ fn validate_schematron(
     label: &str,
     stdin: &mut dyn Read,
 ) -> Result<Vec<Diagnostic>, String> {
-    let schema_text = io_util::read_string(schema_path, stdin).map_err(|error| {
+    let schema_text = io_util::read_xml_text(schema_path, stdin).map_err(|error| {
         format!(
             "cannot read schema `{}`: {error}",
             io_util::display_path(schema_path)
@@ -635,86 +405,4 @@ fn validate_schematron(
             diagnostic
         })
         .collect())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn document_element_name_finds_a_prefixed_root() {
-        let name = document_element_name(r#"<?xml version="1.0"?><a:root xmlns:a="urn:x"/>"#)
-            .expect("finds the root");
-        assert_eq!(name, "a:root");
-    }
-
-    #[test]
-    fn inject_doctype_replaces_the_external_subset_and_keeps_the_internal_one() {
-        let injected = inject_doctype(
-            "<?xml version=\"1.0\" standalone=\"yes\"?><!DOCTYPE old SYSTEM \"old[1].dtd\" \
-             [<!ENTITY x \"]y\">]><root/>",
-            "root",
-            "external.dtd",
-        )
-        .expect("injects");
-        assert_eq!(
-            injected,
-            "<?xml version=\"1.0\" standalone=\"yes\"?><!DOCTYPE root SYSTEM \"external.dtd\" \
-             [<!ENTITY x \"]y\">]><root/>"
-        );
-        let public = inject_doctype(
-            "<!DOCTYPE r PUBLIC '-//A//B' 'r.dtd'[<!ELEMENT r ANY>] ><r/>",
-            "r",
-            "s.dtd",
-        )
-        .expect("injects");
-        assert_eq!(
-            public,
-            "<!DOCTYPE r SYSTEM \"s.dtd\" [<!ELEMENT r ANY>]><r/>"
-        );
-    }
-
-    #[test]
-    fn inject_doctype_drops_a_declaration_without_an_internal_subset() {
-        let injected = inject_doctype(
-            "<?xml version=\"1.0\"?><!DOCTYPE old SYSTEM \"old.dtd\"><root/>",
-            "root",
-            "external.dtd",
-        )
-        .expect("injects");
-        assert_eq!(
-            injected,
-            "<?xml version=\"1.0\"?><!DOCTYPE root SYSTEM \"external.dtd\"><root/>"
-        );
-    }
-
-    #[test]
-    fn inject_doctype_works_without_a_prolog() {
-        let injected = inject_doctype("<root/>", "root", "external.dtd").expect("injects");
-        assert_eq!(injected, "<!DOCTYPE root SYSTEM \"external.dtd\"><root/>");
-    }
-
-    #[test]
-    fn inject_doctype_keeps_the_lines_of_the_document() {
-        let injected = inject_doctype(
-            "<?xml version=\"1.0\"?>\r\n<!-- c -->\n<!DOCTYPE old\n  [\n<!ENTITY x \"y\">\n]\n>\n  <root>\n</root>",
-            "root",
-            "external.dtd",
-        )
-        .expect("injects");
-        assert_eq!(
-            injected,
-            "<?xml version=\"1.0\"?><!DOCTYPE root SYSTEM \"external.dtd\"\n\n\n  [\n<!ENTITY x \"y\">\n]>\n\n  <root>\n</root>"
-        );
-        let without_subset = inject_doctype(
-            "<?xml version=\"1.0\"?>\r\n<!DOCTYPE old SYSTEM 'o.dtd'>\n  <root>\n</root>",
-            "root",
-            "external.dtd",
-        )
-        .expect("injects");
-        assert_eq!(
-            without_subset,
-            "<?xml version=\"1.0\"?><!DOCTYPE root SYSTEM \"external.dtd\">\n\n  <root>\n</root>"
-        );
-    }
 }

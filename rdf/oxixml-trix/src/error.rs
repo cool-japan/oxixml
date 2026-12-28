@@ -11,7 +11,7 @@ use oxixml_model::{IriParseError, LanguageTagParseError};
 /// message: for XML that is not well-formed, the position the XML reader gives for the error,
 /// usually where the offending markup begins; for any other error, just past the markup whose
 /// reading revealed it, such as the end tag of a term whose content is not valid. Either way the
-/// offset is counted as the XML reader counts it, which leaves a leading byte order mark out.
+/// offset is one in the input as it was given, a leading byte order mark included.
 #[derive(Debug)]
 pub struct TriXSyntaxError {
     position: u64,
@@ -72,9 +72,8 @@ impl TriXSyntaxError {
         }
     }
 
-    /// The byte offset into the input at which the error was detected, as the XML reader counts
-    /// it: a leading byte order mark is not counted, so in an input that begins with one the
-    /// offset falls short of the markup it points at by the length of the mark.
+    /// The byte offset into the input at which the error was detected, a leading byte order mark
+    /// included.
     #[inline]
     #[must_use]
     pub fn position(&self) -> u64 {

@@ -19,7 +19,8 @@ use crate::parse::{
 };
 use crate::xpath::PathSet;
 
-use super::{BuildState, Compiler, DocInfo, Redefine, RedefineKind};
+use super::locate::Component;
+use super::{BuildState, Compiler, DocInfo, Redefine, RedefineKind, Source};
 
 impl Compiler {
     /// Builds the particle written at `node`, which must be one of
@@ -41,7 +42,7 @@ impl Compiler {
                 "p-props-correct.2.1",
                 format!("`minOccurs` ({min}) is greater than `maxOccurs` ({bound})"),
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let term = match xsd_name(&doc, node) {
             Some("element") => Term::Element(self.build_element_particle(info, node, redefine)?),
@@ -54,7 +55,7 @@ impl Compiler {
             Some("group") => {
                 let reference = attr(&doc, node, "ref").ok_or_else(|| {
                     SchemaError::new("src-element", "a `group` particle needs a `ref`")
-                        .at(node_path(&doc, node))
+                        .at_node(node_path(&doc, node))
                 })?;
                 let name = self.reference(info, node, reference, redefine, RedefineKind::Group)?;
                 let id = self
@@ -67,7 +68,7 @@ impl Compiler {
                             "src-resolve",
                             format!("the model group `{name}` is not defined"),
                         )
-                        .at(node_path(&doc, node))
+                        .at_node(node_path(&doc, node))
                     })?;
                 self.ensure_group(id)?;
                 let group = self.schema.groups[id.index()]
@@ -99,7 +100,7 @@ impl Compiler {
                     "src-element",
                     format!("`xs:{}` is not a particle", other.unwrap_or("?")),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
         };
         Ok(Particle {
@@ -137,12 +138,13 @@ impl Compiler {
                 "src-group",
                 "a top-level `xs:group` needs exactly one `all`, `choice` or `sequence`",
             )
-            .at(node_path(&doc, source.node)));
+            .at_node(node_path(&doc, source.node)));
         };
-        self.enter_definition("model group")?;
+        self.enter_definition("model group")
+            .map_err(|error| info.locate(error, source.node))?;
         let particle = self.build_particle(&info, *child, source.redefine.as_ref());
         self.leave_definition();
-        let particle = particle?;
+        let particle = particle.map_err(|error| info.locate(error, source.node))?;
         let group = match particle.term {
             Term::Group(group) => group,
             other => ModelGroup {
@@ -190,14 +192,15 @@ impl Compiler {
         let info = self.info(source.doc);
         let doc = Rc::clone(&info.doc);
         let children = content_children(&doc, source.node);
-        self.enter_definition("attribute group")?;
+        self.enter_definition("attribute group")
+            .map_err(|error| info.locate(error, source.node))?;
         // Record references this group makes so a cycle broken above can be
         // closed to its fixed point once every group is built.
         let outer = self.current_attr_group.replace(id);
         let built = self.build_attribute_uses(&info, &children, source.redefine.as_ref());
         self.current_attr_group = outer;
         self.leave_definition();
-        let (uses, wildcard) = built?;
+        let (uses, wildcard) = built.map_err(|error| info.locate(error, source.node))?;
         let definition = &mut self.schema.attribute_groups[id.index()];
         definition.attribute_uses = uses;
         definition.attribute_wildcard = wildcard;
@@ -292,7 +295,7 @@ impl Compiler {
                             "ct-props-correct.4",
                             format!("the attribute `{name}` is used twice"),
                         )
-                        .at(node_path(&doc, *node)));
+                        .at_node(node_path(&doc, *node)));
                     }
                     uses.push(use_);
                 }
@@ -302,7 +305,7 @@ impl Compiler {
                             "src-attribute_group",
                             "an `attributeGroup` reference needs a `ref`",
                         )
-                        .at(node_path(&doc, *node))
+                        .at_node(node_path(&doc, *node))
                     })?;
                     let name = self.reference(
                         info,
@@ -321,7 +324,7 @@ impl Compiler {
                                 "src-resolve",
                                 format!("the attribute group `{name}` is not defined"),
                             )
-                            .at(node_path(&doc, *node))
+                            .at_node(node_path(&doc, *node))
                         })?;
                     if let Some(from) = self.current_attr_group {
                         self.attr_group_edges.push((from, id));
@@ -362,7 +365,7 @@ impl Compiler {
                                      are in scope here"
                                 ),
                             )
-                            .at(node_path(&doc, *node)));
+                            .at_node(node_path(&doc, *node)));
                         }
                         uses.push(member);
                     }
@@ -418,7 +421,7 @@ impl Compiler {
                     "src-attribute",
                     format!("`{other}` is not an attribute `use`"),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
         };
         let default = attr(&doc, node, "default").map(str::to_owned);
@@ -428,14 +431,14 @@ impl Compiler {
                 "src-attribute.1",
                 "an attribute may not have both `default` and `fixed`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         if default.is_some() && !matches!(declared_use.as_deref(), None | Some("optional")) {
             return Err(SchemaError::new(
                 "src-attribute.2",
                 "an attribute with a `default` must have `use=\"optional\"`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         // XSD 1.1 §3.2.3 *src-attribute.4*: an attribute use that prohibits the
         // attribute has no value to constrain, so a `fixed` on it says nothing
@@ -449,7 +452,7 @@ impl Compiler {
                 "src-attribute.4",
                 "an attribute with `use=\"prohibited\"` may not also have a `fixed` value",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let value_constraint = match (&default, &fixed) {
             (Some(text), _) => Some(ValueConstraint::new(
@@ -472,7 +475,7 @@ impl Compiler {
                     "src-attribute.3.1",
                     "an attribute reference may not also carry a `name`",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             // §3.2.3 *src-attribute.3.2*: a reference fixes the declaration,
             // so `form`, `type`, `targetNamespace` and an inline
@@ -494,7 +497,7 @@ impl Compiler {
                     "an attribute reference may not also carry `form`, `type`, \
                      `targetNamespace` or an inline `xs:simpleType`",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             let name = self.reference(info, node, reference, redefine, RedefineKind::Type)?;
             let id = self
@@ -507,7 +510,7 @@ impl Compiler {
                         "src-resolve",
                         format!("the attribute `{name}` is not declared"),
                     )
-                    .at(node_path(&doc, node))
+                    .at_node(node_path(&doc, node))
                 })?;
             // §3.5.6 *au-props-correct.2*: when the referenced declaration
             // fixes a value, a use may only repeat that very value
@@ -530,7 +533,7 @@ impl Compiler {
                         global.lexical
                     ),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             return Ok(AttributeUse {
                 attribute: id,
@@ -545,14 +548,14 @@ impl Compiler {
                 "src-attribute.3.1",
                 "an attribute needs a `name` or a `ref`",
             )
-            .at(node_path(&doc, node))
+            .at_node(node_path(&doc, node))
         })?;
         if local == "xmlns" {
             return Err(SchemaError::new(
                 "no-xmlns",
                 "an attribute declaration may not be named `xmlns`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let qualified = match attr_token(&doc, node, "form").as_deref() {
             Some("qualified") => true,
@@ -562,7 +565,7 @@ impl Compiler {
                     "src-attribute",
                     format!("`{other}` is not a `form` value"),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             None => info.attribute_form_qualified,
         };
@@ -582,7 +585,7 @@ impl Compiler {
                     "src-attribute",
                     "an attribute may not have both a `form` and a `targetNamespace`",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             let context = local_derivation_context(&doc, node);
             if !target_namespace_override_allowed(
@@ -596,7 +599,7 @@ impl Compiler {
                      part of an `xs:restriction` narrowing a wildcard, or as a no-op restating \
                      the schema's own target namespace",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             (!explicit.is_empty()).then(|| explicit.to_owned())
         } else if qualified {
@@ -615,7 +618,7 @@ impl Compiler {
                 "no-xsi",
                 format!("`{local}` would be in the XSI namespace, which is reserved"),
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let type_id = self.attribute_type(info, node, redefine)?;
         let id = AttributeId(u32::try_from(self.schema.attributes.len()).unwrap_or(u32::MAX));
@@ -626,6 +629,7 @@ impl Compiler {
             value_constraint: value_constraint.clone(),
             inheritable,
         });
+        self.record_origin(Component::Attribute(id), info, node);
         Ok(AttributeUse {
             attribute: id,
             kind,
@@ -649,7 +653,7 @@ impl Compiler {
                 "src-attribute.4",
                 "an attribute may not have both a `type` and a `simpleType` child",
             )
-            .at(node_path(&doc, node))),
+            .at_node(node_path(&doc, node))),
             (Some(text), None) => {
                 let name = self.reference(info, node, text, redefine, RedefineKind::Type)?;
                 let id = self.type_by_name(&name, &doc, node)?;
@@ -659,7 +663,7 @@ impl Compiler {
                         "src-resolve",
                         format!("the type of an attribute must be simple, but `{name}` is complex"),
                     )
-                    .at(node_path(&doc, node)));
+                    .at_node(node_path(&doc, node)));
                 }
                 Ok(id)
             }
@@ -683,7 +687,7 @@ impl Compiler {
                     "src-element.2.1",
                     "an element reference may not also carry a `name`",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             // §3.3.3 *src-element.2.2*: when `ref` is present the only other
             // things an `<xs:element>` particle may carry are `minOccurs`,
@@ -711,7 +715,7 @@ impl Compiler {
                     "src-element.2.2",
                     format!("an element reference may not also carry `{offender}`"),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             if let Some(child) = content_children(&doc, node).first() {
                 return Err(SchemaError::new(
@@ -721,7 +725,7 @@ impl Compiler {
                         xsd_name(&doc, *child).unwrap_or("?")
                     ),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             let name = self.reference(info, node, reference, redefine, RedefineKind::Type)?;
             return self
@@ -734,12 +738,12 @@ impl Compiler {
                         "src-resolve",
                         format!("the element `{name}` is not declared"),
                     )
-                    .at(node_path(&doc, node))
+                    .at_node(node_path(&doc, node))
                 });
         }
         let local = attr_token(&doc, node, "name").ok_or_else(|| {
             SchemaError::new("src-element.2.1", "an element needs a `name` or a `ref`")
-                .at(node_path(&doc, node))
+                .at_node(node_path(&doc, node))
         })?;
         let qualified = match attr_token(&doc, node, "form").as_deref() {
             Some("qualified") => true,
@@ -749,7 +753,7 @@ impl Compiler {
                     "src-element",
                     format!("`{other}` is not a `form` value"),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             None => info.element_form_qualified,
         };
@@ -766,7 +770,7 @@ impl Compiler {
                     "src-element",
                     "an element may not have both a `form` and a `targetNamespace`",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             let context = local_derivation_context(&doc, node);
             if !target_namespace_override_allowed(
@@ -780,7 +784,7 @@ impl Compiler {
                      of an `xs:restriction` narrowing a wildcard, or as a no-op restating the \
                      schema's own target namespace",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             (!explicit.is_empty()).then(|| explicit.to_owned())
         } else if qualified {
@@ -803,7 +807,9 @@ impl Compiler {
             substitutable_by: Vec::new(),
             alternatives: Vec::new(),
         });
-        self.fill_element(info, node, id, redefine)?;
+        self.record_origin(Component::Element(id), info, node);
+        self.fill_element(info, node, id, redefine)
+            .map_err(|error| info.locate(error, node))?;
         Ok(id)
     }
 
@@ -827,7 +833,7 @@ impl Compiler {
         let info = self.info(source.doc);
         let outcome = self.fill_element(&info, source.node, id, source.redefine.as_ref());
         self.element_state.insert(id.0, BuildState::Built);
-        outcome
+        outcome.map_err(|error| info.locate(error, source.node))
     }
 
     fn fill_element(
@@ -857,7 +863,7 @@ impl Compiler {
                 "src-element.1",
                 "an element may not have both `default` and `fixed`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let value_constraint = match (&default, &fixed) {
             (Some(text), _) => Some(ValueConstraint::new(
@@ -887,7 +893,7 @@ impl Compiler {
                             "src-resolve",
                             format!("the substitution group head `{name}` is not declared"),
                         )
-                        .at(node_path(&doc, node))
+                        .at_node(node_path(&doc, node))
                     })?;
                 substitution_group.push(head);
             }
@@ -902,7 +908,7 @@ impl Compiler {
                     "src-element.3",
                     "an element may not have both a `type` and an inline type definition",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             (Some(text), None) => {
                 // Only the identifier is needed here: an element declaration may
@@ -946,7 +952,7 @@ impl Compiler {
                                 "src-identity-constraint",
                                 "`ref` on an identity constraint needs XML Schema 1.1",
                             )
-                            .at(node_path(&doc, child)));
+                            .at_node(node_path(&doc, child)));
                         }
                         // §3.11.3 (*Identity-constraint Definition
                         // Representation OK*) clause 1: "One of `ref` or
@@ -959,7 +965,7 @@ impl Compiler {
                                 "src-identity-constraint.1",
                                 "an identity constraint may have `ref` or `name`, not both",
                             )
-                            .at(node_path(&doc, child)));
+                            .at_node(node_path(&doc, child)));
                         }
                         if content_children(&doc, child)
                             .into_iter()
@@ -967,9 +973,9 @@ impl Compiler {
                         {
                             return Err(SchemaError::new(
                                 "src-identity-constraint.4",
-                                "an identity constraint written with `ref` may have no children                                  but `xs:annotation`",
+                                "an identity constraint written with `ref` may have no children but `xs:annotation`",
                             )
-                            .at(node_path(&doc, child)));
+                            .at_node(node_path(&doc, child)));
                         }
                         if let Some(element) = doc.element(child)
                             && element.attribute_ids().iter().any(|attribute| {
@@ -984,7 +990,7 @@ impl Compiler {
                                 "an identity constraint written with `ref` may carry no attribute \
                                  but `id`",
                             )
-                            .at(node_path(&doc, child)));
+                            .at_node(node_path(&doc, child)));
                         }
                         let name =
                             self.reference(info, child, text, redefine, RedefineKind::Type)?;
@@ -1023,7 +1029,7 @@ impl Compiler {
                 "src-element",
                 "only the last `xs:alternative` of an element declaration may omit its `test`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
 
         let element = &mut self.schema.elements[id.index()];
@@ -1063,7 +1069,7 @@ impl Compiler {
                     "src-type-alternative",
                     "an `xs:alternative` may not have both a `type` and an inline type definition",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             (Some(text), None) => {
                 let name = self.reference(info, node, text, redefine, RedefineKind::Type)?;
@@ -1086,7 +1092,7 @@ impl Compiler {
         });
         if let Some(test) = &test {
             crate::assertion::check_static(test, false, "src-type-alternative")
-                .map_err(|error| error.or_at(node_path(&doc, node)))?;
+                .map_err(|error| error.or_at_node(node_path(&doc, node)))?;
         }
         Ok(crate::components::TypeAlternative { test, type_id })
     }
@@ -1113,7 +1119,7 @@ impl Compiler {
                 "src-identity-constraint",
                 "an identity constraint needs a `name`",
             )
-            .at(node_path(&doc, node))
+            .at_node(node_path(&doc, node))
         })?;
         let name = ExpandedName::new(info.target_namespace.as_deref(), local);
         let category = Self::idc_category(category);
@@ -1124,7 +1130,7 @@ impl Compiler {
                 Some("selector") => {
                     let text = attr(&doc, child, "xpath").ok_or_else(|| {
                         SchemaError::new("src-identity-constraint", "a `selector` needs an `xpath`")
-                            .at(node_path(&doc, child))
+                            .at_node(node_path(&doc, child))
                     })?;
                     let default = crate::parse::xpath_default_namespace(
                         &doc,
@@ -1137,13 +1143,13 @@ impl Compiler {
                             &namespace_context(&doc, child),
                             default.as_deref(),
                         )
-                        .map_err(|error| error.or_at(node_path(&doc, child)))?,
+                        .map_err(|error| error.or_at_node(node_path(&doc, child)))?,
                     );
                 }
                 Some("field") => {
                     let text = attr(&doc, child, "xpath").ok_or_else(|| {
                         SchemaError::new("src-identity-constraint", "a `field` needs an `xpath`")
-                            .at(node_path(&doc, child))
+                            .at_node(node_path(&doc, child))
                     })?;
                     let default = crate::parse::xpath_default_namespace(
                         &doc,
@@ -1156,7 +1162,7 @@ impl Compiler {
                             &namespace_context(&doc, child),
                             default.as_deref(),
                         )
-                        .map_err(|error| error.or_at(node_path(&doc, child)))?,
+                        .map_err(|error| error.or_at_node(node_path(&doc, child)))?,
                     );
                 }
                 _ => {}
@@ -1167,14 +1173,14 @@ impl Compiler {
                 "src-identity-constraint",
                 "an identity constraint needs a `selector`",
             )
-            .at(node_path(&doc, node))
+            .at_node(node_path(&doc, node))
         })?;
         if fields.is_empty() {
             return Err(SchemaError::new(
                 "src-identity-constraint",
                 "an identity constraint needs at least one `field`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let refer_name = match attr(&doc, node, "refer") {
             Some(text) => Some(self.reference(info, node, text, None, RedefineKind::Type)?),
@@ -1183,7 +1189,7 @@ impl Compiler {
         if category == IdcCategory::KeyRef && refer_name.is_none() {
             return Err(
                 SchemaError::new("src-identity-constraint", "a `keyref` needs a `refer`")
-                    .at(node_path(&doc, node)),
+                    .at_node(node_path(&doc, node)),
             );
         }
         let id = IdcId(u32::try_from(self.schema.identity_constraints.len()).unwrap_or(u32::MAX));
@@ -1197,7 +1203,7 @@ impl Compiler {
                 "c-props-correct.1",
                 format!("the identity constraint `{name}` is defined more than once"),
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         self.schema
             .identity_constraints
@@ -1212,6 +1218,7 @@ impl Compiler {
         if let Some(refer) = refer_name {
             self.keyref_pending.push((id, refer));
         }
+        self.record_origin(Component::Constraint(id), info, node);
         Ok(id)
     }
 
@@ -1232,6 +1239,16 @@ impl Compiler {
             return Ok(());
         };
         let info = self.info(source.doc);
+        self.fill_attribute(&info, id, &source)
+            .map_err(|error| info.locate(error, source.node))
+    }
+
+    fn fill_attribute(
+        &mut self,
+        info: &DocInfo,
+        id: AttributeId,
+        source: &Source,
+    ) -> Result<(), SchemaError> {
         let doc = Rc::clone(&info.doc);
         let node = source.node;
         let default = attr(&doc, node, "default").map(str::to_owned);
@@ -1241,7 +1258,7 @@ impl Compiler {
                 "src-attribute.1",
                 "an attribute may not have both `default` and `fixed`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let value_constraint = match (&default, &fixed) {
             (Some(text), _) => Some(ValueConstraint::new(
@@ -1256,7 +1273,7 @@ impl Compiler {
             )),
             _ => None,
         };
-        let type_id = self.attribute_type(&info, node, source.redefine.as_ref())?;
+        let type_id = self.attribute_type(info, node, source.redefine.as_ref())?;
         let inheritable = bool_attr(&doc, node, "inheritable", false)?;
         let attribute = &mut self.schema.attributes[id.index()];
         attribute.type_id = type_id;

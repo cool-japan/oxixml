@@ -1,7 +1,10 @@
 //! The [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) streaming serializer.
 
-use crate::utils::{is_name_char, is_name_start_char};
+use crate::rdf_12;
+use crate::utils::{is_name_char, is_name_start_char, is_nc_name};
 use oxixml_iri::{Iri, IriParseError};
+#[cfg(feature = "rdf-12")]
+use oxixml_model::BaseDirection;
 use oxixml_model::vocab::{rdf, xsd};
 use oxixml_model::{NamedNodeRef, NamedOrBlankNode, NamedOrBlankNodeRef, TermRef, TripleRef};
 use oxixml_xml::Writer;
@@ -23,8 +26,14 @@ use tokio::io::AsyncWrite;
 ///
 /// # RDF 1.2
 ///
-/// The serializer writes the RDF/XML 1.1 grammar. When `oxixml-model` is built with its `rdf-12`
-/// feature (which any crate of the build may switch on), a triple whose object is an RDF 1.2 triple
+/// With the `rdf-12` feature of this crate, triple terms and directional language-tagged strings
+/// (`"text"@en--ltr`) are written in the syntax of the [RDF/XML 1.2 Working Draft of 10 December
+/// 2026](https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/). The `rdf:version`, `its:version` and
+/// `xmlns:its` attributes they need are on the property element itself, so a graph without them
+/// is written as RDF/XML 1.1.
+///
+/// Without it, the serializer writes the RDF/XML 1.1 grammar. When `oxixml-model` is built with its
+/// `rdf-12` feature (which any crate of the build may switch on), a triple whose object is an RDF 1.2 triple
 /// term or a directional language-tagged string (`"text"@en--ltr`) is refused with an
 /// [`io::ErrorKind::InvalidInput`] error: RDF/XML 1.1 has no syntax for either, and writing only
 /// the `xml:lang` of a directional string would silently produce a different literal. The refusal
@@ -50,7 +59,7 @@ use tokio::io::AsyncWrite;
 ///     Literal::new_language_tagged_literal_unchecked("Foo Bar", "en"),
 /// ))?;
 /// assert_eq!(
-///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t\t<schema:name xml:lang=\"en\">Foo Bar</schema:name>\n\t</schema:Person>\n</rdf:RDF>",
+///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t\t<schema:name xml:lang=\"en\">Foo Bar</schema:name>\n\t</schema:Person>\n</rdf:RDF>",
 ///     serializer.finish()?.as_slice()
 /// );
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
@@ -74,8 +83,11 @@ impl RdfXmlSerializer {
 
     /// Adds a `xmlns:` prefix declaration to the `rdf:RDF` element.
     ///
-    /// The `rdf` and `its` prefixes are reserved and always bound to their standard IRIs; so is
-    /// the internal `oxprefix` prefix, used for IRIs no declared prefix covers.
+    /// The `rdf` prefix is reserved and always bound to its standard IRI; so is the internal
+    /// `oxprefix` prefix, used for IRIs no declared prefix covers. The `its` prefix can only be
+    /// bound to `http://www.w3.org/2005/11/its`. A declaration of a reserved prefix is ignored, and
+    /// so is one that Namespaces in XML forbids: of a prefix that is not an `NCName`, of `xml` and
+    /// `xmlns`, or of the namespaces of these two.
     ///
     /// # Errors
     ///
@@ -90,8 +102,14 @@ impl RdfXmlSerializer {
         if prefix_name == "oxprefix" {
             return Ok(self); // It is reserved
         }
-        self.prefixes
-            .insert(prefix_name, Iri::parse(prefix_iri.into())?.into_inner());
+        let prefix_iri = Iri::parse(prefix_iri.into())?.into_inner();
+        let is_declarable = (prefix_name.is_empty() || is_nc_name(&prefix_name))
+            && !matches!(prefix_name.as_str(), "xml" | "xmlns")
+            && ![XML_NAMESPACE, XMLNS_NAMESPACE].contains(&prefix_iri.as_str())
+            && (prefix_name != "its" || prefix_iri == rdf_12::ITS_NAMESPACE);
+        if is_declarable {
+            self.prefixes.insert(prefix_name, prefix_iri);
+        }
         Ok(self)
     }
 
@@ -116,7 +134,7 @@ impl RdfXmlSerializer {
     ///     NamedNode::new("http://example.com#other")?,
     /// ))?;
     /// assert_eq!(
-    ///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xml:base=\"http://example.com\" xmlns:ex=\"http://example.com/ns#\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\t<ex:Person rdf:about=\"#me\">\n\t\t<ex:parent rdf:resource=\"#other\"/>\n\t</ex:Person>\n</rdf:RDF>",
+    ///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xml:base=\"http://example.com\" xmlns:ex=\"http://example.com/ns#\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\t<ex:Person rdf:about=\"#me\">\n\t\t<ex:parent rdf:resource=\"#other\"/>\n\t</ex:Person>\n</rdf:RDF>",
     ///     serializer.finish()?.as_slice()
     /// );
     /// # Result::<_,Box<dyn std::error::Error>>::Ok(())
@@ -149,7 +167,7 @@ impl RdfXmlSerializer {
     ///     NamedNode::new("http://schema.org/Person")?,
     /// ))?;
     /// assert_eq!(
-    ///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t</schema:Person>\n</rdf:RDF>",
+    ///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t</schema:Person>\n</rdf:RDF>",
     ///     serializer.finish()?.as_slice()
     /// );
     /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
@@ -178,9 +196,8 @@ impl RdfXmlSerializer {
 
     /// Normalizes the prefix map and builds the shared serialization state.
     fn inner_writer(mut self) -> InnerRdfXmlWriter {
-        // Makes sure 'rdf' and 'its' are the proper prefixes, by first removing them
+        // Makes sure 'rdf' is the proper prefix, by first removing it
         self.prefixes.remove("rdf");
-        self.prefixes.remove("its");
         let custom_default_prefix = self.prefixes.contains_key("");
         // The serializer wants to have the URL first, we swap
         let mut prefixes = self
@@ -192,7 +209,6 @@ impl RdfXmlSerializer {
             "http://www.w3.org/1999/02/22-rdf-syntax-ns#".into(),
             "rdf".into(),
         );
-        prefixes.insert("http://www.w3.org/2005/11/its".into(), "its".into());
         InnerRdfXmlWriter {
             current_subject: None,
             current_resource_tag: None,
@@ -226,7 +242,7 @@ impl RdfXmlSerializer {
 ///     Literal::new_language_tagged_literal_unchecked("Foo Bar", "en"),
 /// ))?;
 /// assert_eq!(
-///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t\t<schema:name xml:lang=\"en\">Foo Bar</schema:name>\n\t</schema:Person>\n</rdf:RDF>",
+///     b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:schema=\"http://schema.org/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\t<schema:Person rdf:about=\"http://example.com#me\">\n\t\t<schema:name xml:lang=\"en\">Foo Bar</schema:name>\n\t</schema:Person>\n</rdf:RDF>",
 ///     serializer.finish()?.as_slice()
 /// );
 /// # Result::<_, Box<dyn std::error::Error>>::Ok(())
@@ -275,8 +291,14 @@ impl<W: Write> WriterRdfXmlSerializer<W> {
     }
 }
 
-/// RDF/XML syntax terms that may not be used as a predicate nor as a typed node element.
-const RESERVED_SYNTAX_TERMS: [&str; 9] = [
+/// The namespace the `xml` prefix is bound to.
+const XML_NAMESPACE: &str = "http://www.w3.org/XML/1998/namespace";
+/// The namespace the `xmlns` prefix is bound to, which nothing else may be bound to.
+const XMLNS_NAMESPACE: &str = "http://www.w3.org/2000/xmlns/";
+
+/// The RDF/XML syntax terms that may never name a property element (RDF/XML 1.1 §7.2.7), nor be
+/// written as the name of a node element.
+const RESERVED_SYNTAX_TERMS: [&str; 12] = [
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#Description",
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#li",
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#RDF",
@@ -286,7 +308,15 @@ const RESERVED_SYNTAX_TERMS: [&str; 9] = [
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#resource",
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#nodeID",
     "http://www.w3.org/1999/02/22-rdf-syntax-ns#datatype",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#aboutEach",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#aboutEachPrefix",
+    "http://www.w3.org/1999/02/22-rdf-syntax-ns#bagID",
 ];
+
+/// Whether `iri` is a syntax term, which names no element that states something.
+fn is_reserved_syntax_term(iri: &str) -> bool {
+    RESERVED_SYNTAX_TERMS.contains(&iri) || rdf_12::is_added_syntax_term(iri)
+}
 
 /// The datatype IRI of an RDF 1.2 directional language-tagged string.
 ///
@@ -296,7 +326,7 @@ const RDF_DIR_LANG_STRING: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#di
 
 /// Refuses an RDF/XML syntax term used as a predicate.
 fn reject_reserved_predicate(predicate: NamedNodeRef<'_>) -> io::Result<()> {
-    if RESERVED_SYNTAX_TERMS.contains(&predicate.as_str()) {
+    if is_reserved_syntax_term(predicate.as_str()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "RDF/XML reserved syntax term is not allowed as a predicate",
@@ -314,20 +344,19 @@ fn reject_reserved_predicate(predicate: NamedNodeRef<'_>) -> io::Result<()> {
 /// Answers the predicate's IRI split into its namespace and its local name, which the property
 /// element is then named from.
 fn reject_unnamable_predicate(predicate: NamedNodeRef<'_>) -> io::Result<(&str, &str)> {
-    let (namespace, local_name) = split_iri(predicate.as_str());
-    if local_name.is_empty() {
-        return Err(io::Error::new(
+    split_iri(predicate.as_str()).ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
                 "RDF/XML cannot write the predicate <{}>: its IRI does not end in an XML name",
                 predicate.as_str()
             ),
-        ));
-    }
-    Ok((namespace, local_name))
+        )
+    })
 }
 
-/// Refuses the RDF 1.2 terms the RDF/XML 1.1 grammar has no production for.
+/// Refuses the RDF 1.2 terms the RDF/XML 1.1 grammar has no production for, unless the `rdf-12`
+/// feature of this crate is on.
 ///
 /// Both only exist when `oxixml-model` is built with its `rdf-12` feature, which another crate of
 /// the build may switch on through Cargo feature unification:
@@ -339,7 +368,10 @@ fn reject_rdf_12_object(object: TermRef<'_>) -> io::Result<()> {
     match object {
         TermRef::NamedNode(_) | TermRef::BlankNode(_) => Ok(()),
         TermRef::Literal(literal) => {
-            if literal.language().is_some() && literal.datatype().as_str() == RDF_DIR_LANG_STRING {
+            if !rdf_12::ENABLED
+                && literal.language().is_some()
+                && literal.datatype().as_str() == RDF_DIR_LANG_STRING
+            {
                 Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "RDF/XML 1.1 has no syntax for an RDF 1.2 directional language-tagged string",
@@ -348,6 +380,8 @@ fn reject_rdf_12_object(object: TermRef<'_>) -> io::Result<()> {
                 Ok(())
             }
         }
+        #[cfg(feature = "rdf-12")]
+        TermRef::Triple(_) => Ok(()),
         #[allow(
             unreachable_patterns,
             reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
@@ -364,31 +398,53 @@ fn reject_rdf_12_object(object: TermRef<'_>) -> io::Result<()> {
 ///
 /// Every string the serializer writes — attribute values, element text and the namespace part of
 /// an element name — is taken from the subject, the predicate or the object, so checking these
-/// whole before anything is written means that the writers below, which repeat the check, never
-/// refuse a triple half-way, after its subject has been opened.
+/// whole before anything is written means that the writers below never have to refuse a triple
+/// half-way, after its subject has been opened.
 fn reject_unwritable_chars(triple: TripleRef<'_>) -> io::Result<()> {
-    reject_illegal_xml_char(match triple.subject {
-        NamedOrBlankNodeRef::NamedNode(node) => node.as_str(),
-        NamedOrBlankNodeRef::BlankNode(node) => node.as_str(),
-    })?;
-    reject_illegal_xml_char(triple.predicate.as_str())?;
-    match triple.object {
-        TermRef::NamedNode(node) => reject_illegal_xml_char(node.as_str()),
-        TermRef::BlankNode(node) => reject_illegal_xml_char(node.as_str()),
-        TermRef::Literal(literal) => {
-            reject_illegal_xml_char(literal.value())?;
-            if let Some(language) = literal.language() {
-                reject_illegal_xml_char(language)?;
-            }
-            reject_illegal_xml_char(literal.datatype().as_str())
+    match triple.subject {
+        NamedOrBlankNodeRef::NamedNode(node) => reject_illegal_xml_char(IRI, node.as_str()),
+        NamedOrBlankNodeRef::BlankNode(node) => {
+            reject_illegal_xml_char(BLANK_NODE_LABEL, node.as_str())
         }
-        // A triple term has already been refused by [`reject_rdf_12_object`].
+    }?;
+    reject_illegal_xml_char(IRI, triple.predicate.as_str())?;
+    match triple.object {
+        TermRef::NamedNode(node) => reject_illegal_xml_char(IRI, node.as_str()),
+        TermRef::BlankNode(node) => reject_illegal_xml_char(BLANK_NODE_LABEL, node.as_str()),
+        TermRef::Literal(literal) => {
+            reject_illegal_xml_char("literal value", literal.value())?;
+            if let Some(language) = literal.language() {
+                reject_illegal_xml_char("language tag", language)?;
+            }
+            reject_illegal_xml_char(IRI, literal.datatype().as_str())
+        }
+        // The terms of a triple term are checked on their own, by [`check_triple`].
         #[allow(
             unreachable_patterns,
-            reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
+            reason = "only reachable when oxixml-model/rdf-12 is enabled somewhere in the build"
         )]
         _ => Ok(()),
     }
+}
+
+/// What [`reject_illegal_xml_char`] calls an IRI.
+const IRI: &str = "IRI";
+/// What [`reject_illegal_xml_char`] calls a blank node label.
+const BLANK_NODE_LABEL: &str = "blank node label";
+
+/// Refuses a triple that has no RDF/XML form, for any of the reasons above.
+///
+/// Answers the name of its property element: a namespace and a local name.
+fn check_triple(triple: TripleRef<'_>) -> io::Result<(&str, &str)> {
+    reject_reserved_predicate(triple.predicate)?;
+    let name = reject_unnamable_predicate(triple.predicate)?;
+    reject_rdf_12_object(triple.object)?;
+    reject_unwritable_chars(triple)?;
+    #[cfg(feature = "rdf-12")]
+    if let TermRef::Triple(term) = triple.object {
+        check_triple(term.as_ref())?;
+    }
+    Ok(name)
 }
 
 /// Writes an RDF/XML file to a [`AsyncWrite`] implementation.
@@ -478,10 +534,7 @@ impl InnerRdfXmlWriter {
         // Everything that can refuse the triple is checked before any state changes, so a refused
         // triple leaves no trace: nothing of it reaches the output and the next triple is written
         // exactly as if the refused one had never been given.
-        reject_reserved_predicate(triple.predicate)?;
-        let predicate_name = reject_unnamable_predicate(triple.predicate)?;
-        reject_rdf_12_object(triple.object)?;
-        reject_unwritable_chars(triple)?;
+        let predicate_name = check_triple(triple)?;
 
         if self.current_subject.is_none() {
             self.write_start(output);
@@ -498,38 +551,46 @@ impl InnerRdfXmlWriter {
             }
             self.current_subject = Some(triple.subject.into_owned());
 
-            let (mut description_start, with_type_tag) = if triple.predicate == rdf::TYPE {
-                if let TermRef::NamedNode(t) = triple.object {
-                    if RESERVED_SYNTAX_TERMS.contains(&t.as_str()) {
-                        (BytesStart::new("rdf:Description"), false)
-                    } else {
-                        let (prop_qname, prop_xmlns) = self.uri_to_qname_and_xmlns(t);
-                        let mut description_start = BytesStart::new(prop_qname.clone());
-                        push_optional_xmlns(&mut description_start, prop_xmlns)?;
-                        self.current_resource_tag = Some(prop_qname.into_owned());
-                        (description_start, true)
-                    }
-                } else {
-                    (BytesStart::new("rdf:Description"), false)
+            // An `rdf:type` names the element, when its object can: a syntax term says nothing about
+            // the node, and some IRIs do not end in an XML name.
+            let type_name = match triple.object {
+                TermRef::NamedNode(t)
+                    if triple.predicate == rdf::TYPE && !is_reserved_syntax_term(t.as_str()) =>
+                {
+                    split_iri(t.as_str())
                 }
+                _ => None,
+            };
+            let mut description_start = if let Some((namespace, local_name)) = type_name {
+                let (qname, xmlns) = self.qname_and_xmlns(namespace, local_name);
+                let mut description_start = BytesStart::new(qname.clone());
+                push_optional_xmlns(&mut description_start, xmlns);
+                self.current_resource_tag = Some(qname.into_owned());
+                description_start
             } else {
-                (BytesStart::new("rdf:Description"), false)
+                BytesStart::new("rdf:Description")
             };
-            let (attr_name, attr_value) = match triple.subject {
-                NamedOrBlankNodeRef::NamedNode(node) => {
-                    ("rdf:about", relative_iri(node.as_str(), &self.base_iri))
-                }
-                NamedOrBlankNodeRef::BlankNode(node) => {
-                    ("rdf:nodeID", Cow::Borrowed(node.as_str()))
-                }
-            };
-            push_escaped_attribute(&mut description_start, attr_name, &attr_value)?;
+            self.push_subject(&mut description_start, triple.subject);
             output.push(Event::Start(description_start));
-            if with_type_tag {
+            if type_name.is_some() {
                 return Ok(()); // No need for a value
             }
         }
-        self.write_predicate_object(predicate_name, triple.object, output)
+        self.write_predicate_object(predicate_name, triple.object, output);
+        Ok(())
+    }
+
+    /// Adds the attribute that says which node a node element describes.
+    fn push_subject(&self, start: &mut BytesStart<'_>, subject: NamedOrBlankNodeRef<'_>) {
+        match subject {
+            NamedOrBlankNodeRef::NamedNode(node) => {
+                let iri = relative_iri(node.as_str(), &self.base_iri);
+                push_escaped_attribute(start, "rdf:about", &iri);
+            }
+            NamedOrBlankNodeRef::BlankNode(node) => {
+                push_escaped_attribute(start, "rdf:nodeID", node.as_str());
+            }
+        }
     }
 
     /// Writes one property element, named from the predicate's namespace and local name.
@@ -537,47 +598,82 @@ impl InnerRdfXmlWriter {
     /// The predicate and the object have already been accepted by [`reject_reserved_predicate`],
     /// [`reject_unnamable_predicate`] and [`reject_rdf_12_object`].
     fn write_predicate_object<'a>(
-        &mut self,
-        (predicate_namespace, predicate_local_name): (&'a str, &'a str),
+        &self,
+        name: (&'a str, &'a str),
         object: TermRef<'a>,
         output: &mut Vec<Event<'a>>,
-    ) -> io::Result<()> {
-        let (prop_qname, prop_xmlns) =
-            self.qname_and_xmlns(predicate_namespace, predicate_local_name);
+    ) {
+        let (prop_qname, prop_xmlns) = self.qname_and_xmlns(name.0, name.1);
         let mut property_open = BytesStart::new(prop_qname.clone());
-        push_optional_xmlns(&mut property_open, prop_xmlns)?;
+        push_optional_xmlns(&mut property_open, prop_xmlns);
         match object {
             TermRef::NamedNode(node) => {
                 let resource = relative_iri(node.as_str(), &self.base_iri);
-                push_escaped_attribute(&mut property_open, "rdf:resource", &resource)?;
+                push_escaped_attribute(&mut property_open, "rdf:resource", &resource);
                 output.push(Event::Empty(property_open));
             }
             TermRef::BlankNode(node) => {
-                push_escaped_attribute(&mut property_open, "rdf:nodeID", node.as_str())?;
+                push_escaped_attribute(&mut property_open, "rdf:nodeID", node.as_str());
                 output.push(Event::Empty(property_open));
             }
             TermRef::Literal(literal) => {
                 if let Some(language) = literal.language() {
-                    push_escaped_attribute(&mut property_open, "xml:lang", language)?;
+                    push_escaped_attribute(&mut property_open, "xml:lang", language);
+                    #[cfg(feature = "rdf-12")]
+                    if let Some(direction) = literal.direction() {
+                        self.push_direction(&mut property_open, direction);
+                    }
                 } else if literal.datatype() != xsd::STRING {
                     let datatype = relative_iri(literal.datatype().as_str(), &self.base_iri);
-                    push_escaped_attribute(&mut property_open, "rdf:datatype", &datatype)?;
+                    push_escaped_attribute(&mut property_open, "rdf:datatype", &datatype);
                 }
                 output.push(Event::Start(property_open));
-                push_literal_text(output, literal.value())?;
+                push_literal_text(output, literal.value());
+                output.push(Event::End(BytesEnd::new(prop_qname)));
+            }
+            #[cfg(feature = "rdf-12")]
+            TermRef::Triple(triple) => {
+                push_escaped_attribute(&mut property_open, "rdf:version", "1.2");
+                push_escaped_attribute(&mut property_open, "rdf:parseType", "Triple");
+                output.push(Event::Start(property_open));
+                let mut node_open = BytesStart::new("rdf:Description");
+                self.push_subject(&mut node_open, triple.subject.as_ref());
+                output.push(Event::Start(node_open));
+                if let Some(name) = split_iri(triple.predicate.as_str()) {
+                    self.write_predicate_object(name, triple.object.as_ref(), output);
+                }
+                output.push(Event::End(BytesEnd::new("rdf:Description")));
                 output.push(Event::End(BytesEnd::new(prop_qname)));
             }
             // `Term::Triple` only exists when `oxixml-model` is built with its `rdf-12` feature,
-            // which another crate of the build may switch on. [`reject_rdf_12_object`] has already
-            // refused it before anything was written; the arm keeps the match exhaustive in that
-            // build and refuses the same way should it ever be reached.
+            // which another crate of the build may switch on. [`check_triple`] has already refused
+            // it; the arm keeps the match exhaustive in that build.
             #[allow(
                 unreachable_patterns,
                 reason = "only reachable when oxixml-model/rdf-12 is enabled elsewhere in the build"
             )]
-            other => return reject_rdf_12_object(other),
+            _ => (),
         }
-        Ok(())
+    }
+
+    /// Adds the attributes that give a literal its base direction (RDF/XML 1.2 §2.8). ITS 2.0 §5.3
+    /// wants its version wherever its attributes are used.
+    #[cfg(feature = "rdf-12")]
+    fn push_direction(&self, start: &mut BytesStart<'_>, direction: BaseDirection) {
+        push_escaped_attribute(start, "rdf:version", "1.2");
+        if self
+            .prefixes_by_iri
+            .get(rdf_12::ITS_NAMESPACE)
+            .is_none_or(|prefix| prefix != "its")
+        {
+            push_escaped_attribute(start, "xmlns:its", rdf_12::ITS_NAMESPACE);
+        }
+        push_escaped_attribute(start, "its:version", "2.0");
+        let direction = match direction {
+            BaseDirection::Ltr => "ltr",
+            BaseDirection::Rtl => "rtl",
+        };
+        push_escaped_attribute(start, "its:dir", direction);
     }
 
     /// Writes the XML declaration and the opening `rdf:RDF` tag.
@@ -615,15 +711,6 @@ impl InnerRdfXmlWriter {
         output.push(Event::End(BytesEnd::new("rdf:RDF")));
     }
 
-    /// Turns an IRI into a QName, adding an inline `xmlns` declaration when needed.
-    fn uri_to_qname_and_xmlns<'a>(
-        &self,
-        uri: NamedNodeRef<'a>,
-    ) -> (Cow<'a, str>, Option<(&'a str, &'a str)>) {
-        let (prop_prefix, prop_value) = split_iri(uri.as_str());
-        self.qname_and_xmlns(prop_prefix, prop_value)
-    }
-
     /// Turns an IRI already split into its namespace and its local name into a QName, adding an
     /// inline `xmlns` declaration when needed.
     fn qname_and_xmlns<'a>(
@@ -640,9 +727,7 @@ impl InnerRdfXmlWriter {
                 },
                 None,
             )
-        } else if prop_prefix == "http://www.w3.org/2000/xmlns/" {
-            (Cow::Owned(format!("xmlns:{prop_value}")), None)
-        } else if !prop_value.is_empty() && !self.custom_default_prefix {
+        } else if !self.custom_default_prefix {
             (Cow::Borrowed(prop_value), Some(("xmlns", prop_prefix)))
         } else {
             (
@@ -653,8 +738,8 @@ impl InnerRdfXmlWriter {
     }
 }
 
-/// Pushes a literal's value as element text content, escaping an embedded carriage return and
-/// rejecting any code point the XML `Char` production forbids outright.
+/// Pushes a literal's value as element text content, escaping an embedded carriage return.
+/// [`check_triple`] has refused a value with a code point the XML `Char` production forbids.
 ///
 /// # Carriage returns
 ///
@@ -675,8 +760,7 @@ impl InnerRdfXmlWriter {
 /// literal is rejected with [`io::ErrorKind::InvalidInput`].
 ///
 /// [XML 1.0 §2.11]: https://www.w3.org/TR/xml/#sec-line-ends
-fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) -> io::Result<()> {
-    reject_illegal_xml_char(value)?;
+fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) {
     let mut parts = value.split('\r');
     if let Some(first) = parts.next() {
         output.push(Event::Text(BytesText::new(first)));
@@ -685,7 +769,6 @@ fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) -> io::Res
         output.push(Event::Text(BytesText::from_escaped("&#13;")));
         output.push(Event::Text(BytesText::new(part)));
     }
-    Ok(())
 }
 
 /// Returns an error naming the first code point in `value` that the XML 1.0 `Char` production
@@ -693,12 +776,12 @@ fn push_literal_text<'a>(output: &mut Vec<Event<'a>>, value: &'a str) -> io::Res
 /// [#x10000-#x10FFFF]` ([XML 1.0 §2.2]).
 ///
 /// [XML 1.0 §2.2]: https://www.w3.org/TR/xml/#charsets
-fn reject_illegal_xml_char(value: &str) -> io::Result<()> {
+fn reject_illegal_xml_char(what: &str, value: &str) -> io::Result<()> {
     if let Some(c) = first_illegal_char(value) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!(
-                "literal value contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized as RDF/XML",
+                "{what} contains U+{:04X}, which the XML `Char` production forbids and cannot be serialized as RDF/XML",
                 c as u32
             ),
         ));
@@ -735,8 +818,8 @@ fn is_xml_char(c: char) -> bool {
         || ('\u{10000}'..='\u{10FFFF}').contains(&c)
 }
 
-/// Adds `name="value"` to `start`, escaping `value` for attribute syntax and rejecting any code
-/// point the XML `Char` production forbids outright (see [`push_literal_text`]).
+/// Adds `name="value"` to `start`, escaping `value` for attribute syntax and which
+/// [`check_triple`] has found to hold only code points that XML allows.
 ///
 /// `value` here is always an IRI, a blank node label, a language tag, or a namespace IRI pulled
 /// out of one of those for an inline `xmlns` declaration -- never itself XML-validated by
@@ -750,8 +833,7 @@ fn is_xml_char(c: char) -> bool {
 /// way it is exempt from end-of-line handling, so `value` is escaped by hand into a plain
 /// `String` and pushed through `oxixml_xml`'s raw-bytes attribute constructor (bypassing its own
 /// escaping, which would otherwise re-escape the `&` these character references start with).
-fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -> io::Result<()> {
-    reject_illegal_xml_char(value)?;
+fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) {
     let mut escaped = String::with_capacity(value.len());
     for ch in value.chars() {
         match ch {
@@ -767,38 +849,33 @@ fn push_escaped_attribute(start: &mut BytesStart<'_>, name: &str, value: &str) -
         }
     }
     start.push_attribute((name.as_bytes(), escaped.as_bytes()));
-    Ok(())
 }
 
 /// Adds the `("xmlns"` or `"xmlns:oxprefix", namespace_iri)` attribute
-/// [`uri_to_qname_and_xmlns`](InnerRdfXmlWriter::uri_to_qname_and_xmlns) returns, if any, to
+/// [`qname_and_xmlns`](InnerRdfXmlWriter::qname_and_xmlns) returns, if any, to
 /// `start` -- escaping `namespace_iri` exactly like [`push_escaped_attribute`]'s other callers.
 /// `namespace_iri` is a slice of a [`NamedNode`]'s own IRI text (the predicate's, or an
 /// `rdf:type` object's, when it is written as a typed node element name instead), so it carries
 /// exactly the same "not necessarily validated by `oxixml-model`" risk as `rdf:about`,
 /// `rdf:resource`, and the rest.
-fn push_optional_xmlns(start: &mut BytesStart<'_>, xmlns: Option<(&str, &str)>) -> io::Result<()> {
+fn push_optional_xmlns(start: &mut BytesStart<'_>, xmlns: Option<(&str, &str)>) {
     if let Some((name, namespace_iri)) = xmlns {
-        push_escaped_attribute(start, name, namespace_iri)?;
+        push_escaped_attribute(start, name, namespace_iri);
     }
-    Ok(())
 }
 
-/// Splits an IRI into the longest namespace prefix and the trailing XML `Name`.
-fn split_iri(iri: &str) -> (&str, &str) {
-    if let Some(position_base) = iri.rfind(|c| !is_name_char(c) || c == ':') {
-        if let Some(position_add) = iri[position_base..].find(|c| is_name_start_char(c) && c != ':')
-        {
-            (
-                &iri[..position_base + position_add],
-                &iri[position_base + position_add..],
-            )
-        } else {
-            (iri, "")
-        }
-    } else {
-        (iri, "")
-    }
+/// Splits an IRI into a namespace name and a local name an element can be named with: the longest
+/// `NCName` the IRI ends in. `None` when it does not end in one.
+///
+/// Nothing can be declared to be in the namespace of `xmlns` (Namespaces in XML 1.0 §3), so an IRI
+/// is split one character later rather than there.
+fn split_iri(iri: &str) -> Option<(&str, &str)> {
+    let base = iri.rfind(|c| !is_name_char(c) || c == ':')?;
+    iri[base..]
+        .char_indices()
+        .filter(|(_, c)| is_name_start_char(*c) && *c != ':')
+        .map(|(at, _)| iri.split_at(base + at))
+        .find(|(namespace, _)| *namespace != XMLNS_NAMESPACE)
 }
 
 /// Relativizes `iri` against `base_iri` when possible.
@@ -821,14 +898,19 @@ mod tests {
     fn test_split_iri() {
         assert_eq!(
             split_iri("http://schema.org/Person"),
-            ("http://schema.org/", "Person")
+            Some(("http://schema.org/", "Person"))
         );
-        assert_eq!(split_iri("http://schema.org/"), ("http://schema.org/", ""));
+        assert_eq!(split_iri("http://schema.org/"), None);
         assert_eq!(
             split_iri("http://schema.org#foo"),
-            ("http://schema.org#", "foo")
+            Some(("http://schema.org#", "foo"))
         );
-        assert_eq!(split_iri("urn:isbn:foo"), ("urn:isbn:", "foo"));
+        assert_eq!(split_iri("urn:isbn:foo"), Some(("urn:isbn:", "foo")));
+        assert_eq!(
+            split_iri("http://www.w3.org/2000/xmlns/foo"),
+            Some(("http://www.w3.org/2000/xmlns/f", "oo"))
+        );
+        assert_eq!(split_iri("http://www.w3.org/2000/xmlns/f"), None);
     }
 
     #[test]
@@ -839,7 +921,7 @@ mod tests {
             .finish()?;
         assert_eq!(
             String::from_utf8(output)?,
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n</rdf:RDF>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n</rdf:RDF>"
         );
         Ok(())
     }
@@ -862,7 +944,7 @@ mod tests {
         let output = serializer.finish()?;
         assert_eq!(
             String::from_utf8_lossy(&output),
-            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns=\"http://example.com/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\t<oxprefix:o xmlns:oxprefix=\"http://example.org/\" rdf:about=\"http://example.com/s\">\n\t\t<p rdf:resource=\"http://example.com/o2\"/>\n\t</oxprefix:o>\n</rdf:RDF>"
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns=\"http://example.com/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\t<oxprefix:o xmlns:oxprefix=\"http://example.org/\" rdf:about=\"http://example.com/s\">\n\t\t<p rdf:resource=\"http://example.com/o2\"/>\n\t</oxprefix:o>\n</rdf:RDF>"
         );
         Ok(())
     }

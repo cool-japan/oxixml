@@ -285,7 +285,7 @@ fn decimal(
             "src-cip",
             format!("`vc:{name}` must be an `xs:decimal`, not `{text}`"),
         )
-        .at(node_path(doc, node))),
+        .at_node(node_path(doc, node))),
     }
 }
 
@@ -302,7 +302,7 @@ fn qnames(
         match resolve_qname(doc, node, token) {
             Ok(name) => names.push(name),
             Err(_) if !processor.one_one => return Ok(None),
-            Err(error) => return Err(error.or_at(node_path(doc, node))),
+            Err(error) => return Err(error.or_at_node(node_path(doc, node))),
         }
     }
     Ok(Some(names))

@@ -20,7 +20,7 @@ use oxixml_regex::Regex;
 use oxixml_xsd::{Date, DateTime, Duration, GDay, GMonth, GMonthDay, GYear, GYearMonth, Time};
 
 use super::decimal::BigDecimal;
-use super::{DatatypeContext, ParamError};
+use super::{DatatypeContext, DatatypeError, ParamError};
 use crate::name::{is_name, is_ncname, is_nmtoken};
 use crate::tree::{normalize_whitespace, split_tokens};
 
@@ -365,90 +365,101 @@ impl XsdDatatype {
         name: &str,
         params: &[(String, String)],
         context: &DatatypeContext,
-    ) -> Result<Self, ParamError> {
+    ) -> Result<Self, DatatypeError> {
         let ty = XsdType::lookup(name).ok_or_else(|| ParamError::UnknownType(name.to_owned()))?;
         let mut datatype = Self::plain(ty);
-        let family = ty.family();
-        let mut seen: Vec<&str> = Vec::new();
-
-        for (param, value) in params {
-            let name = param.as_str();
-            if name != "pattern" {
-                if seen.contains(&name) {
-                    return Err(ParamError::Duplicate(name.to_owned()));
-                }
-                seen.push(name);
-            }
-            match name {
-                "pattern" => {
-                    let regex = Regex::xsd(value).map_err(|error| {
-                        ParamError::BadValue(name.to_owned(), error.to_string())
-                    })?;
-                    datatype.patterns.push(regex);
-                }
-                "whiteSpace" => {
-                    let requested = WhiteSpace::parse(value)
-                        .ok_or_else(|| ParamError::BadValue(name.to_owned(), value.clone()))?;
-                    if requested < ty.default_whitespace() {
-                        return Err(ParamError::BadValue(
-                            name.to_owned(),
-                            format!("`{value}` weakens the whiteSpace of `{}`", type_name(ty)),
-                        ));
-                    }
-                    datatype.whitespace = requested;
-                }
-                "length" | "minLength" | "maxLength" => {
-                    if !matches!(family, Family::Text | Family::List | Family::Binary) {
-                        return Err(ParamError::NotApplicable(
-                            name.to_owned(),
-                            type_name(ty).to_owned(),
-                        ));
-                    }
-                    let count = parse_count(name, value)?;
-                    match name {
-                        "length" => datatype.length = Some(count),
-                        "minLength" => datatype.min_length = Some(count),
-                        _ => datatype.max_length = Some(count),
-                    }
-                }
-                "minInclusive" | "maxInclusive" | "minExclusive" | "maxExclusive" => {
-                    if !matches!(family, Family::Numeric | Family::Ordered) {
-                        return Err(ParamError::NotApplicable(
-                            name.to_owned(),
-                            type_name(ty).to_owned(),
-                        ));
-                    }
-                    let bound = datatype
-                        .value(value, context)
-                        .ok_or_else(|| ParamError::BadValue(name.to_owned(), value.clone()))?;
-                    match name {
-                        "minInclusive" => datatype.min_inclusive = Some(bound),
-                        "maxInclusive" => datatype.max_inclusive = Some(bound),
-                        "minExclusive" => datatype.min_exclusive = Some(bound),
-                        _ => datatype.max_exclusive = Some(bound),
-                    }
-                }
-                "totalDigits" | "fractionDigits" => {
-                    if family != Family::Numeric {
-                        return Err(ParamError::NotApplicable(
-                            name.to_owned(),
-                            type_name(ty).to_owned(),
-                        ));
-                    }
-                    let count = parse_count(name, value)?;
-                    if name == "totalDigits" {
-                        if count == 0 {
-                            return Err(ParamError::BadValue(name.to_owned(), value.clone()));
-                        }
-                        datatype.total_digits = Some(count);
-                    } else {
-                        datatype.fraction_digits = Some(count);
-                    }
-                }
-                other => return Err(ParamError::UnknownParam(other.to_owned())),
-            }
+        for (index, (name, value)) in params.iter().enumerate() {
+            let result =
+                if name != "pattern" && params[..index].iter().any(|(seen, _)| seen == name) {
+                    Err(ParamError::Duplicate(name.clone()))
+                } else {
+                    datatype.constrain(ty, name, value, context)
+                };
+            result.map_err(|error| DatatypeError {
+                error,
+                param: Some(index),
+            })?;
         }
         Ok(datatype)
+    }
+
+    /// Applies the parameter `name` with `value` to the datatype, which is a `ty`.
+    fn constrain(
+        &mut self,
+        ty: XsdType,
+        name: &str,
+        value: &str,
+        context: &DatatypeContext,
+    ) -> Result<(), ParamError> {
+        let family = ty.family();
+        match name {
+            "pattern" => {
+                let regex = Regex::xsd(value)
+                    .map_err(|error| ParamError::BadValue(name.to_owned(), error.to_string()))?;
+                self.patterns.push(regex);
+            }
+            "whiteSpace" => {
+                let requested = WhiteSpace::parse(value)
+                    .ok_or_else(|| ParamError::BadValue(name.to_owned(), value.to_owned()))?;
+                if requested < ty.default_whitespace() {
+                    return Err(ParamError::BadValue(
+                        name.to_owned(),
+                        format!("`{value}` weakens the whiteSpace of `{}`", type_name(ty)),
+                    ));
+                }
+                self.whitespace = requested;
+            }
+            "length" | "minLength" | "maxLength" => {
+                if !matches!(family, Family::Text | Family::List | Family::Binary) {
+                    return Err(ParamError::NotApplicable(
+                        name.to_owned(),
+                        type_name(ty).to_owned(),
+                    ));
+                }
+                let count = parse_count(name, value)?;
+                match name {
+                    "length" => self.length = Some(count),
+                    "minLength" => self.min_length = Some(count),
+                    _ => self.max_length = Some(count),
+                }
+            }
+            "minInclusive" | "maxInclusive" | "minExclusive" | "maxExclusive" => {
+                if !matches!(family, Family::Numeric | Family::Ordered) {
+                    return Err(ParamError::NotApplicable(
+                        name.to_owned(),
+                        type_name(ty).to_owned(),
+                    ));
+                }
+                let bound = self
+                    .value(value, context)
+                    .ok_or_else(|| ParamError::BadValue(name.to_owned(), value.to_owned()))?;
+                match name {
+                    "minInclusive" => self.min_inclusive = Some(bound),
+                    "maxInclusive" => self.max_inclusive = Some(bound),
+                    "minExclusive" => self.min_exclusive = Some(bound),
+                    _ => self.max_exclusive = Some(bound),
+                }
+            }
+            "totalDigits" | "fractionDigits" => {
+                if family != Family::Numeric {
+                    return Err(ParamError::NotApplicable(
+                        name.to_owned(),
+                        type_name(ty).to_owned(),
+                    ));
+                }
+                let count = parse_count(name, value)?;
+                if name == "totalDigits" {
+                    if count == 0 {
+                        return Err(ParamError::BadValue(name.to_owned(), value.to_owned()));
+                    }
+                    self.total_digits = Some(count);
+                } else {
+                    self.fraction_digits = Some(count);
+                }
+            }
+            other => return Err(ParamError::UnknownParam(other.to_owned())),
+        }
+        Ok(())
     }
 
     /// `datatypeAllows`: is `lexical` a legal representation of this datatype?
@@ -856,7 +867,7 @@ mod tests {
     }
 
     #[test]
-    fn facets_are_applied() -> Result<(), ParamError> {
+    fn facets_are_applied() -> Result<(), DatatypeError> {
         let datatype = XsdDatatype::compile(
             "string",
             &[("minLength".to_owned(), "3".to_owned())],

@@ -23,12 +23,12 @@ mod identity;
 use std::collections::HashMap;
 use std::path::Path;
 
-use oxixml_dom::{Document, NodeId, NodeKind};
+use oxixml_dom::{Document, NodeId, NodeKind, TextPosition};
 
 use crate::components::{ContentType, ElementId, ProcessContents, TypeId, TypeKind};
 use crate::error::ValidationError;
 use crate::names::XSI_NS;
-use crate::parse::node_path;
+use crate::parse::{NodePath, node_path, parse_located};
 use crate::schema::Schema;
 use crate::simple;
 use crate::value::{NamespaceContext, Value};
@@ -219,11 +219,11 @@ pub(crate) struct Validator<'a> {
     /// it on an attribute of type `ID` or on a **child** of type `ID`.
     pub ids: HashMap<String, Vec<NodeId>>,
     /// Every `IDREF` value, with the path and the node that carries it.
-    pub idrefs: Vec<(String, String, NodeId)>,
+    pub idrefs: Vec<(String, NodePath, NodeId)>,
     /// `ID` values written on an element whose parent lies outside the
     /// validation root, so that the binding they would make is empty
     /// (§3.3.4.5 clause 1), with the path and the node that carries them.
-    pub unbound_ids: Vec<(String, String, NodeId)>,
+    pub unbound_ids: Vec<(String, NodePath, NodeId)>,
     pub idc_nodes: Vec<NodeId>,
     /// Elements ·attributed to· a `skip` wildcard. §3.10.4.1 makes an item
     /// *skipped* when it is attributed to such a wildcard **or one of its
@@ -347,9 +347,9 @@ impl Schema {
                 return Self::unreadable(format!("cannot read `{}`: {reason}", path.display()));
             }
         };
-        match oxixml_dom::build::parse_str(&text) {
+        match parse_located(&text) {
             Ok(document) => self.validate_document_at(&document, &path.to_string_lossy()),
-            Err(error) => Self::unreadable(format!("the instance is not well-formed: {error}")),
+            Err(error) => Self::not_well_formed(&error),
         }
     }
 
@@ -360,17 +360,38 @@ impl Schema {
     /// text has no location, so `xsi:schemaLocation` is left alone here too.
     #[must_use]
     pub fn validate_str(&self, text: &str) -> ValidationOutcome {
-        match oxixml_dom::build::parse_str(text) {
+        match parse_located(text) {
             Ok(document) => self.validate_document(&document),
-            Err(error) => Self::unreadable(format!("the instance is not well-formed: {error}")),
+            Err(error) => Self::not_well_formed(&error),
         }
     }
 
-    /// The outcome of an instance that could not be assessed at all.
+    /// The outcome of an instance that is not well-formed, located where the
+    /// parser found the problem.
+    fn not_well_formed(error: &oxixml_dom::BuildError) -> ValidationOutcome {
+        Self::unassessed(
+            format!(
+                "the instance is not well-formed: {}",
+                error.without_position()
+            ),
+            error.position(),
+        )
+    }
+
+    /// The outcome of an instance that could not be read.
     fn unreadable(message: String) -> ValidationOutcome {
+        Self::unassessed(message, None)
+    }
+
+    /// The outcome of an instance that could not be assessed at all.
+    fn unassessed(message: String, position: Option<TextPosition>) -> ValidationOutcome {
+        let document = NodePath {
+            position,
+            ..NodePath::document()
+        };
         ValidationOutcome {
             valid: false,
-            errors: vec![ValidationError::new("cvc-document", "/", message)],
+            errors: vec![ValidationError::at_node("cvc-document", document, message)],
             psvi: Psvi::default(),
         }
     }
@@ -383,7 +404,11 @@ impl Schema {
         let mut validator = Validator::new(self, document, hints);
         match document.document_element() {
             Some(root) => validator.assess_root(root),
-            None => validator.error("cvc-elt.1", "/", "the document has no element"),
+            None => validator.error(
+                "cvc-elt.1",
+                &NodePath::document(),
+                "the document has no element",
+            ),
         }
         validator.finish()
     }
@@ -511,12 +536,12 @@ impl<'a> Validator<'a> {
         self.skipped.extend(skipped);
     }
 
-    pub(crate) fn error(&mut self, code: &str, path: &str, message: impl Into<String>) {
+    pub(crate) fn error(&mut self, code: &str, path: &NodePath, message: impl Into<String>) {
         self.errors
-            .push(ValidationError::new(code, path, message.into()));
+            .push(ValidationError::at_node(code, path.clone(), message.into()));
     }
 
-    pub(crate) fn path(&self, node: NodeId) -> String {
+    pub(crate) fn path(&self, node: NodeId) -> NodePath {
         node_path(self.doc, node)
     }
 
@@ -935,7 +960,7 @@ impl<'a> Validator<'a> {
         &mut self,
         node: NodeId,
         type_id: TypeId,
-        path: &str,
+        path: &NodePath,
         substitute: Option<&str>,
     ) -> AssessedContent {
         match &self.schema.type_definition(type_id).kind {
@@ -993,7 +1018,7 @@ impl<'a> Validator<'a> {
         }
     }
 
-    fn reject_element_children(&mut self, node: NodeId, path: &str, code: &str) {
+    fn reject_element_children(&mut self, node: NodeId, path: &NodePath, code: &str) {
         let has_elements = self
             .doc
             .children(node)
@@ -1008,7 +1033,7 @@ impl<'a> Validator<'a> {
         node: NodeId,
         type_id: TypeId,
         text: &str,
-        path: &str,
+        path: &NodePath,
     ) -> AssessedContent {
         let context = crate::parse::namespace_context(self.doc, node);
         match simple::validate(self.schema, type_id, text, &context) {
@@ -1042,7 +1067,7 @@ impl<'a> Validator<'a> {
         node: NodeId,
         declaration: ElementId,
         type_id: TypeId,
-        path: &str,
+        path: &NodePath,
         normalized: Option<&str>,
     ) {
         let Some(constraint) = self
@@ -1162,7 +1187,7 @@ impl<'a> Validator<'a> {
         &mut self,
         node: NodeId,
         process: ProcessContents,
-        path: &str,
+        path: &NodePath,
     ) -> Option<(Option<ElementId>, bool)> {
         let (namespace, local) = match self.doc.element(node) {
             Some(element) => (

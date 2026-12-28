@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::rc::Rc;
 
 use crate::datatype::{Datatype, DatatypeContext, params_of};
-use crate::error::{SchemaError, datatype as datatype_error};
+use crate::error::SchemaError;
 use crate::flatten::{SimpleGrammar, malformed};
 use crate::pattern::{
     Arena, ContextId, DatatypeId, DefineId, EMPTY, NOT_ALLOWED, NameClass, NameClassId,
@@ -238,7 +238,7 @@ impl Compiler {
             namespaces: Rc::clone(&element.context.namespaces),
         };
         let datatype = Datatype::compile(library, name, params, &context)
-            .map_err(|error| datatype_error("6.2.8", error.to_string()).at_element(element))?;
+            .map_err(|error| error.into_schema_error("6.2.8", element))?;
         let id = u32::try_from(self.datatypes.len()).unwrap_or(u32::MAX);
         self.datatypes.push(datatype);
         Ok(id)

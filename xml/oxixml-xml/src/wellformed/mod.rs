@@ -99,6 +99,9 @@ pub(crate) struct WellFormed {
     /// The internal entities whose replacement text has been checked as content,
     /// and what each took, kept by the checker of the document entity.
     checked: Option<Box<CheckedEntities>>,
+    /// How many bytes of the event's content precede the part that is wrong, when the last error
+    /// was found inside a declaration.
+    error_offset: Option<usize>,
 }
 
 /// What checking the replacement text of an internal entity as content took, the
@@ -139,6 +142,7 @@ impl Default for WellFormed {
             fragment: false,
             namespace_aware: false,
             checked: None,
+            error_offset: None,
         }
     }
 }
@@ -177,6 +181,7 @@ impl WellFormed {
             fragment: true,
             namespace_aware: self.namespace_aware,
             checked: None,
+            error_offset: None,
         }
     }
 
@@ -201,6 +206,13 @@ impl WellFormed {
     #[inline]
     pub(crate) const fn set_namespace_aware(&mut self) {
         self.namespace_aware = true;
+    }
+
+    /// How many bytes of the content of the XML or document type declaration checked last precede
+    /// the part that its error is about; `None` for an error of the event as a whole. Asking
+    /// takes the answer.
+    pub(crate) const fn take_error_offset(&mut self) -> Option<usize> {
+        self.error_offset.take()
     }
 
     /// Rejects a name that must be an `NCName` while namespace processing is on:
@@ -236,7 +248,10 @@ impl WellFormed {
                     return Err(WellFormedError::MisplacedXmlDeclaration.into());
                 }
                 let text = decoder.decode(declaration)?;
-                let declaration = decl::validate(&text)?;
+                let declaration = decl::validate(&text).map_err(|(error, offset)| {
+                    self.error_offset = Some(input_offset(&text, offset, declaration, decoder));
+                    error
+                })?;
                 self.version = declaration.version;
                 self.standalone = declaration.standalone;
                 Ok(())
@@ -256,10 +271,14 @@ impl WellFormed {
                         self.standalone,
                         self.limits,
                     )
-                    .map_err(|error| match text {
-                        // Decoding changed nothing: the bytes of the text are those of the input.
-                        Cow::Borrowed(_) => error,
-                        Cow::Owned(_) => with_input_bytes(error, doctype, decoder),
+                    .map_err(|(error, offset)| {
+                        self.error_offset = Some(input_offset(&text, offset, doctype, decoder));
+                        match text {
+                            // Decoding changed nothing: the bytes of the text are those of the
+                            // input.
+                            Cow::Borrowed(_) => error,
+                            Cow::Owned(_) => with_input_bytes(error, doctype, decoder),
+                        }
                     })?,
                 );
                 Ok(())
@@ -801,6 +820,31 @@ impl<'a> TagCursor<'a> {
         }
         Ok(value)
     }
+}
+
+/// Where in `input`, which `decoder` decodes to `decoded`, the byte `offset` of `decoded` stands: the
+/// end of the shortest beginning of `input` that decodes to as much.
+fn input_offset(decoded: &str, offset: usize, input: &[u8], decoder: Decoder) -> usize {
+    if decoded.as_bytes() == input {
+        return offset;
+    }
+    let decodes_to = |end: usize| {
+        // A beginning that ends inside a character decodes to what precedes the character, which
+        // takes four bytes at most.
+        (0..4)
+            .find_map(|cut| decoder.decode(input.get(..end.checked_sub(cut)?)?).ok())
+            .map_or(0, |text| text.len())
+    };
+    let (mut low, mut high) = (0, input.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if decodes_to(middle) < offset {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
 }
 
 /// `error`, met in `doctype`, the text of a document type declaration that `decoder` decodes, with

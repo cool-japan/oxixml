@@ -356,12 +356,6 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
   as it stands (`xslt30::ledger`), and `OXIXML_QT3_CASE_BUDGET_SECS` raises the budget; what is left
   is to profile the two cases, which needs the suite.
 
-**`oxixml-schema`**
-
-- [ ] The test `an_assertion_over_a_document_nested_past_the_maximum_depth_is_reported_not_fatal`
-  (`tests/validation.rs`) overflows the 2 MiB stack of its thread in a debug build and aborts the test
-  binary. Seen with rustc 1.95.0 on x86-64 Linux, and at the start of 0.1.4 as well.
-
 **`oxixml-schematron`**
 
 - [ ] Open question: whether to isolate an error to the alternative that raises it. Raised by the
@@ -410,103 +404,37 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] `validate --schematron` installs no document resolver, so a schema with `pattern/@documents`
   (supported by `oxixml-schematron` since 0.1.4) is an error there, and it does not print
   `Compiled::warnings`.
-- [ ] An unknown encoding label (UTF-32, UTF-7, EBCDIC, `x-user-defined`) is read as UTF-8 with no
-  diagnostic (`io_util`; the reader reports it with the well-formedness checks). Present in 0.1.2.
-- [ ] `validate --dtd` silently ignores `--xinclude`, `--catalog` and `--base`. Present in 0.1.2.
-- [ ] Under `validate --dtd` the root element type constraint cannot fail: the DOCTYPE is renamed
-  to the root element. Present in 0.1.2.
-- [ ] No option widens the directory `validate --dtd` may read (W3C `ext02`). Present in 0.1.2.
-- [ ] `lint` cannot expand entities of an external DTD (`sun/valid/not-sa03`). Present in 0.1.2.
-- [ ] `lint` accepts attributes whose names are equal only after DTD normalization
-  (`rmt-ns10-012`). Present in 0.1.2.
-- [ ] `fmt`, `canon`, `query` and `transform` read UTF-8 only. Present in 0.1.2.
-- [ ] With `rdf-12`, `sparql --parse` still reads SPARQL 1.1 and rejects triple terms and
-  directional literals. Limit of the `rdf-12` feature, new in 0.1.3.
-
-**`oxixml-relaxng`**
-
-- [ ] Compact syntax locates a datatype error at the end of the pattern; `.rng` attribute errors
-  are located at the element. Known limit of the 0.1.3 error positions.
-- [ ] `validate_reader` reads UTF-8 only. Present in 0.1.2.
-
-**`oxixml-schema`**
-
-- [ ] `XdmView::write_element` overflows a 2 MiB debug stack at about 230 nested elements, below its
-  limit of 256, so `an_assertion_over_a_document_nested_past_the_maximum_depth_is_reported_not_fatal`
-  aborts `cargo test`; it passes with 3 MiB. Present at 4f1db97, before the changes of 0.1.4 to the
-  parser crates.
-- [ ] The library entry point reports errors without a location. Known limit of the 0.1.3 error
-  positions.
-
-**`oxixml-fo`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-- [ ] Errors inside a declaration carry no exact position, and offsets do not count a byte order
-  mark. Known limit of the 0.1.3 error positions.
-
-**`oxixml-catalog`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-
-**`oxixml-svg`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-
-**`oxixml-xinclude`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
+- [ ] `validate --dtd` reads external entities as UTF-8, or as UTF-16 with a byte order mark:
+  `FilesystemResolver` of `oxixml-dtd` ignores the encoding a text declaration names. Present in 0.1.2.
 
 **`oxixml-rdfxml`**
 
-- [ ] Accepts some input that is not well-formed inside `rdf:parseType="Literal"`. Present in
-  0.1.2.
-- [ ] RDF 1.1 syntax only: `its:dir`, `rdf:parseType="Triple"` and `rdf:version` are read as RDF
-  1.1 reads them. Present in 0.1.2.
-- [ ] The serializer declares `xmlns:its` in every build. Present in 0.1.2.
-- [ ] The serializer writes `rdf:aboutEach`, `rdf:aboutEachPrefix` and `rdf:bagID` as property
-  elements, which the parser rejects. Present in 0.1.2.
-- [ ] An `rdf:type` object IRI without a local name that opens a subject is written as
-  `<oxprefix:>`, not well-formed, with no error. Present in 0.1.2.
-- [ ] The refusal message says "literal value contains U+…" also for a character in an IRI or a
-  blank node label. Present in 0.1.2.
-- [ ] Namespace names are decoded with the document's decoder, so a name its encoding cannot
-  spell is misread. Present in 0.1.2.
-- [ ] Offsets do not count a byte order mark. Known limit of the 0.1.3 error positions.
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
-
-**`oxixml-trix`**
-
-- [ ] RDF 1.1 syntax only: RDF 1.2 constructs are read as RDF 1.1 reads them. Present in 0.1.2.
-- [ ] Errors inside a declaration carry no exact position, and offsets do not count a byte order
-  mark. Known limit of the 0.1.3 error positions.
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
-
-**`oxixml-turtle`**
-
-- [ ] The N3 parser rejects `<<( … )>>` with `rdf-12`. Present in 0.1.2.
-
-**`oxixml-jsonld`**
-
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
-
-**`oxixml-rdfa`**
-
-- [ ] Dev-dependencies `oxixml-turtle` and `oxixml-sparql-syntax` are taken by `path`, not from
-  the workspace table. Present in 0.1.2.
-
-**`oxixml-c14n`**
-
-- [ ] Dev-dependency `oxixml-xml` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
+- [ ] A reference to an entity whose replacement text holds markup is refused, not read.
+- [ ] An XML literal declares every namespace in scope on its outermost elements and leaves out comments
+  and processing instructions. RDF/XML 1.1 §7.2.17 asks for its exclusive canonical form with comments;
+  the RDF/XML 1.2 Working Draft of 10 December 2026 §6.2.17 for `fn:serialize`, which keeps the
+  declarations. The W3C tests followed the second from June 2025 to 23 July 2026 and follow the first
+  since: `xml-canon-test001` and `-test002`, and with `rdf-12` `rdf12-xml-an-13` and `-an-14`, fail with
+  the current rdf-tests. Which one to follow is a decision for the owner. Present in 0.1.2.
+- [ ] The serializer writes any blank node label as `rdf:nodeID`; one that is not an `NCName`, as
+  `_:0` of N-Triples, is rejected by the parser. Present in 0.1.2.
+- [ ] A document with more than 10,000 references to entities is refused unless the parser is `lenient`, as
+  since 0.1.3; large ontologies write `&xsd;string` more often than that. `RdfXmlParser` has no option
+  for the limits of the reader; whether to raise or to expose them is for the owner to decide.
+- [ ] A reference written out as text in a namespace name, `?a&amp;b;c`, is replaced a second time when the
+  document declares an entity of that name: the namespace resolver does not say whether it could
+  normalize the value. Present in 0.1.2.
 
 **`oxixml-sparql-results`**
 
-- [ ] The XML reader accepts some input that is not well-formed. Present in 0.1.2.
-- [ ] Each namespace declaration costs about 2,000 instructions; a document of almost only
-  declarations costs up to 6 times 0.1.2, linearly. Known cost of a 0.1.3 change.
+- [ ] The well-formedness checks of the reader about double the time for ordinary results in XML (0.55 →
+  1.0 µs for each result with one IRI), and a namespace declaration still costs 12 times 0.1.2. Known
+  cost of a 0.1.4 change; the gain has to come from the checks in `oxixml-xml`.
+
+**`oxixml-trix`**
+
+- [ ] RDF 1.1 syntax only. TriX predates RDF 1.2 and no published draft gives it a triple term or a
+  base direction, so the serializer refuses both. A syntax of our own is a decision for the owner.
 
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·

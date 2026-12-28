@@ -93,6 +93,8 @@ type Checked<T> = Result<T, WellFormedError>;
 /// When `namespace_aware` is set, the names that [Namespaces in XML] requires to
 /// be `NCName`s — entity and notation names — are checked as such.
 ///
+/// An error comes with how many bytes of `body` precede the part that breaks the grammar.
+///
 /// [Namespaces in XML]: https://www.w3.org/TR/xml-names/
 pub(crate) fn validate_doctype(
     body: &str,
@@ -100,11 +102,13 @@ pub(crate) fn validate_doctype(
     namespace_aware: bool,
     standalone: bool,
     limits: Limits,
-) -> Checked<Dtd> {
+) -> Result<Dtd, (WellFormedError, usize)> {
     let mut scanner = Scanner::new(body, version, namespace_aware, standalone, limits);
     let mut dtd = Dtd::default();
-    scanner.doctype(&mut dtd)?;
-    Ok(dtd)
+    match scanner.doctype(&mut dtd) {
+        Ok(()) => Ok(dtd),
+        Err(error) => Err((error, scanner.pos)),
+    }
 }
 
 /// A cursor over the text of a document type declaration.
@@ -175,8 +179,10 @@ impl<'a> Scanner<'a> {
     /// [Namespaces in XML 1.0 §7](https://www.w3.org/TR/xml-names/#Conformance)
     /// lets contain a colon.
     fn ncname(&mut self, what: &str) -> Checked<&'a str> {
+        let start = self.pos;
         let name = self.name(what)?;
         if self.namespace_aware && !is_ncname(name) {
+            self.pos = start;
             return Err(WellFormedError::InvalidNcName(name.to_owned()));
         }
         Ok(name)
@@ -300,13 +306,16 @@ impl<'a> Scanner<'a> {
     /// [`RestrictedChar`] production.
     ///
     /// [`RestrictedChar`]: https://www.w3.org/TR/xml11/#NT-RestrictedChar
-    fn check_characters(&self) -> Checked<()> {
+    fn check_characters(&mut self) -> Checked<()> {
         match self
             .input
-            .chars()
-            .find(|ch| !is_literal_char(*ch, self.version))
+            .char_indices()
+            .find(|(_, ch)| !is_literal_char(*ch, self.version))
         {
-            Some(ch) => Err(WellFormedError::InvalidCharacter(ch)),
+            Some((position, ch)) => {
+                self.pos = position;
+                Err(WellFormedError::InvalidCharacter(ch))
+            }
             None => Ok(()),
         }
     }
@@ -375,7 +384,11 @@ impl<'a> Scanner<'a> {
             match self.bump() {
                 Some(ch) if ch == quote => return Ok(&self.input[start..self.pos - 1]),
                 Some(_) => {}
-                None => return Err(err("the system identifier is not closed")),
+                None => {
+                    return Err(
+                        self.error_at(start - 1, err("the system identifier is not closed"))
+                    );
+                }
             }
         }
     }
@@ -394,7 +407,8 @@ impl<'a> Scanner<'a> {
             match self.bump() {
                 Some(ch) if ch == quote => return Ok(&self.input[start..self.pos - 1]),
                 Some(ch) if is_pubid_char(ch) => {}
-                Some(_) => {
+                Some(ch) => {
+                    self.pos -= ch.len_utf8();
                     let literal = self.input[start..]
                         .split(quote)
                         .next()
@@ -402,9 +416,19 @@ impl<'a> Scanner<'a> {
                         .to_owned();
                     return Err(WellFormedError::InvalidPublicId(literal));
                 }
-                None => return Err(err("the public identifier is not closed")),
+                None => {
+                    return Err(
+                        self.error_at(start - 1, err("the public identifier is not closed"))
+                    );
+                }
             }
         }
+    }
+
+    /// `error`, found at `pos`, where the scan now ends.
+    fn error_at(&mut self, pos: usize, error: WellFormedError) -> WellFormedError {
+        self.pos = pos;
+        error
     }
 
     /// `intSubset ::= (markupdecl | DeclSep)*`
@@ -479,16 +503,16 @@ impl<'a> Scanner<'a> {
     fn comment(&mut self) -> Checked<()> {
         let start = self.pos;
         let Some(end) = self.rest().find("-->") else {
-            return Err(err("a comment inside the DTD is not closed"));
+            return Err(self.error_at(start - 4, err("a comment inside the DTD is not closed")));
         };
         let body = &self.input[start..start + end];
         // The production forbids both an embedded `--` and a trailing `-`
         // (`<!----->` has the body `-`, which matches neither alternative).
-        if body.contains("--") {
-            return Err(err("`--` is not allowed inside a comment"));
+        if let Some(at) = body.find("--") {
+            return Err(self.error_at(start + at, err("`--` is not allowed inside a comment")));
         }
         if body.ends_with('-') {
-            return Err(err("a comment cannot end with `-`"));
+            return Err(self.error_at(start + end - 1, err("a comment cannot end with `-`")));
         }
         self.pos = start + end + 3;
         Ok(())
@@ -498,7 +522,8 @@ impl<'a> Scanner<'a> {
     fn processing_instruction(&mut self) -> Checked<()> {
         let target = self.ncname("as a processing instruction target")?;
         if target.eq_ignore_ascii_case("xml") {
-            return Err(WellFormedError::ReservedPiTarget(target.to_owned()));
+            let start = self.pos - target.len();
+            return Err(self.error_at(start, WellFormedError::ReservedPiTarget(target.to_owned())));
         }
         if !self.rest().starts_with("?>") {
             self.require_space("after a processing instruction target")?;
@@ -508,7 +533,13 @@ impl<'a> Scanner<'a> {
                 self.pos += end + 2;
                 Ok(())
             }
-            None => Err(err("a processing instruction inside the DTD is not closed")),
+            None => {
+                let start = self.declaration;
+                Err(self.error_at(
+                    start,
+                    err("a processing instruction inside the DTD is not closed"),
+                ))
+            }
         }
     }
 
@@ -609,11 +640,12 @@ impl<'a> Scanner<'a> {
             // Placed in the text of the document type declaration, which the reader
             // places in the declaration.
             let before = self.input.get(..self.declaration).unwrap_or_default();
-            return Err(WellFormedError::ContentModelTooDeep {
+            let error = WellFormedError::ContentModelTooDeep {
                 element: self.element.to_owned(),
                 limit: MAX_CONTENT_MODEL_DEPTH,
                 declaration: PositionInEvent::after(before),
-            });
+            };
+            return Err(self.error_at(self.declaration, error));
         }
         if !self.eat('(') {
             return Err(err(format!(
@@ -768,7 +800,10 @@ impl<'a> Scanner<'a> {
             } else {
                 let token = self.nmtoken("in an enumerated attribute type")?;
                 if !is_nmtoken(token) {
-                    return Err(WellFormedError::InvalidName(token.to_owned()));
+                    let start = self.pos - token.len();
+                    return Err(
+                        self.error_at(start, WellFormedError::InvalidName(token.to_owned()))
+                    );
                 }
             }
             self.skip_space();
@@ -795,6 +830,7 @@ impl<'a> Scanner<'a> {
         if self.eat_str("#FIXED") {
             self.require_space("after `#FIXED`")?;
         }
+        let value_start = self.pos;
         let value = self.att_value()?;
         // The `Entity Declared` constraint requires every entity referenced from
         // an attribute default to have been declared *before* the reference.
@@ -807,7 +843,8 @@ impl<'a> Scanner<'a> {
             &mut stack,
             &self.budget,
             &self.limits,
-        )?;
+        )
+        .map_err(|error| self.error_at(value_start, error))?;
         Ok(Some(value))
     }
 
@@ -830,13 +867,16 @@ impl<'a> Scanner<'a> {
             match self.bump() {
                 Some(ch) if ch == quote => return Ok(&self.input[start..self.pos - 1]),
                 Some('<') => {
-                    return Err(err("`<` is not allowed in an attribute value"));
+                    let at = self.pos - 1;
+                    return Err(self.error_at(at, err("`<` is not allowed in an attribute value")));
                 }
                 Some('&') => {
                     self.reference()?;
                 }
                 Some(_) => {}
-                None => return Err(err("an attribute value is not closed")),
+                None => {
+                    return Err(self.error_at(start - 1, err("an attribute value is not closed")));
+                }
             }
         }
     }
@@ -867,8 +907,10 @@ impl<'a> Scanner<'a> {
                 if self.skip_space() {
                     if self.eat_str("NDATA") {
                         if parameter {
-                            return Err(err(
-                                "`NDATA` is not allowed in a parameter entity declaration",
+                            let at = self.pos - "NDATA".len();
+                            return Err(self.error_at(
+                                at,
+                                err("`NDATA` is not allowed in a parameter entity declaration"),
                             ));
                         }
                         self.require_space("after `NDATA`")?;
@@ -912,13 +954,18 @@ impl<'a> Scanner<'a> {
             }
             _ => return Err(err("a quoted entity value is expected")),
         };
+        let value_start = self.pos;
         let mut replacement = String::new();
         loop {
             match self.bump() {
                 Some(ch) if ch == quote => return Ok(replacement),
                 Some('%') => {
-                    return Err(err(
-                        "a parameter entity reference cannot occur inside a markup declaration of the internal subset",
+                    let at = self.pos - 1;
+                    return Err(self.error_at(
+                        at,
+                        err(
+                            "a parameter entity reference cannot occur inside a markup declaration of the internal subset",
+                        ),
                     ));
                 }
                 Some('&') => {
@@ -931,7 +978,11 @@ impl<'a> Scanner<'a> {
                     }
                 }
                 Some(ch) => replacement.push(ch),
-                None => return Err(err("an entity value is not closed")),
+                None => {
+                    return Err(
+                        self.error_at(value_start - 1, err("an entity value is not closed"))
+                    );
+                }
             }
         }
     }
@@ -940,7 +991,16 @@ impl<'a> Scanner<'a> {
     ///
     /// Returns the denoted character for a `CharRef`, and `None` for an
     /// `EntityRef`.
+    ///
+    /// An error is found at the `&`, whatever is wrong behind it.
     fn reference(&mut self) -> Checked<Option<char>> {
+        let ampersand = self.pos - 1;
+        self.reference_after_ampersand()
+            .map_err(|error| self.error_at(ampersand, error))
+    }
+
+    /// As [`Self::reference`], leaving the scan where it ended.
+    fn reference_after_ampersand(&mut self) -> Checked<Option<char>> {
         let start = self.pos;
         if self.eat('#') {
             let radix = if self.eat('x') { 16 } else { 10 };
@@ -1155,6 +1215,7 @@ mod tests {
             false,
             Limits::default(),
         )
+        .map_err(|(error, _)| error)
     }
 
     /// Shorthand that validates a doctype body of a `standalone="yes"` document.
@@ -1166,6 +1227,7 @@ mod tests {
             true,
             Limits::default(),
         )
+        .map_err(|(error, _)| error)
     }
 
     #[test]

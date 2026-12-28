@@ -28,8 +28,8 @@ oxixml-infoset = { workspace = true }
 oxixml-xpath = { workspace = true }
 
 [dev-dependencies]
-oxixml-dom = { path = "../../trees/oxixml-dom" }
-oxixml-encoding = { path = "../../support/oxixml-encoding" }
+oxixml-dom = { workspace = true }
+oxixml-encoding = { workspace = true }
 
 [lints]
 workspace = true

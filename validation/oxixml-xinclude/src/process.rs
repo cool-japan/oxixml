@@ -1,6 +1,6 @@
 //! The processing algorithm: walking the tree, resolving `xi:include`, and grafting content.
 
-use oxixml_dom::{Document, NodeId, NodeKind, build};
+use oxixml_dom::{BuilderOptions, Document, NodeId, NodeKind, build};
 use oxixml_encoding::{Encoding, detect_bom};
 use oxixml_iri::{Iri, IriRef};
 
@@ -537,7 +537,12 @@ fn handle_xml_include(
         (extracted, target)
     } else {
         let mut parsed = match ctx.loader.load(location.as_str(), accept, accept_language) {
-            Ok(bytes) => match build::parse_reader(bytes.as_slice()) {
+            // §4.2: a resource that is not well-formed XML is a fatal error, so that the reader
+            // has to notice all that makes it one.
+            Ok(bytes) => match build::parse_reader_with(
+                bytes.as_slice(),
+                &BuilderOptions::default().with_well_formedness_checks(true),
+            ) {
                 Ok(document) => document,
                 Err(source) => {
                     return Err(XIncludeError::MalformedXml {

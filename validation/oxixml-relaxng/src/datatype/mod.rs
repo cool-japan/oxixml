@@ -90,6 +90,37 @@ impl fmt::Display for ParamError {
 
 impl std::error::Error for ParamError {}
 
+/// A [`ParamError`] and which parameter it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct DatatypeError {
+    /// What is wrong.
+    pub error: ParamError,
+    /// The index of the parameter, or `None` for a problem with the datatype itself.
+    pub param: Option<usize>,
+}
+
+impl From<ParamError> for DatatypeError {
+    fn from(error: ParamError) -> Self {
+        Self { error, param: None }
+    }
+}
+
+impl DatatypeError {
+    /// The error of the schema whose `data` or `value` element `element` uses the datatype, for
+    /// the rule in `section`: located at the attribute or the `param` element it is about.
+    pub(crate) fn into_schema_error(self, section: &'static str, element: &Element) -> SchemaError {
+        let error = datatype_error(section, self.error.to_string());
+        if let Some(param) = self.param.and_then(|index| params(element).nth(index)) {
+            return error.at_element(param);
+        }
+        let attribute = match self.error {
+            ParamError::UnknownLibrary(_) => "datatypeLibrary",
+            _ => "type",
+        };
+        error.at_attribute(element, attribute)
+    }
+}
+
 /// A datatype together with the parameters a `data` pattern applied to it.
 #[derive(Debug)]
 pub(crate) enum Datatype {
@@ -110,21 +141,24 @@ impl Datatype {
         name: &str,
         params: &[(String, String)],
         context: &DatatypeContext,
-    ) -> Result<Self, ParamError> {
+    ) -> Result<Self, DatatypeError> {
         match library {
             "" => {
                 if let Some((param, _)) = params.first() {
-                    return Err(ParamError::NotApplicable(param.clone(), name.to_owned()));
+                    return Err(DatatypeError {
+                        error: ParamError::NotApplicable(param.clone(), name.to_owned()),
+                        param: Some(0),
+                    });
                 }
                 match name {
                     "string" => Ok(Self::BuiltinString),
                     "token" => Ok(Self::BuiltinToken),
-                    other => Err(ParamError::UnknownType(other.to_owned())),
+                    other => Err(ParamError::UnknownType(other.to_owned()).into()),
                 }
             }
             XSD_LIBRARY => xsd::XsdDatatype::compile(name, params, context)
                 .map(|datatype| Self::Xsd(Box::new(datatype))),
-            other => Err(ParamError::UnknownLibrary(other.to_owned())),
+            other => Err(ParamError::UnknownLibrary(other.to_owned()).into()),
         }
     }
 
@@ -178,7 +212,7 @@ impl Libraries {
             namespaces: Rc::clone(&element.context.namespaces),
         };
         let datatype = Datatype::compile(library, name, &params, &context)
-            .map_err(|error| datatype_error("4.16", error.to_string()).at_element(element))?;
+            .map_err(|error| error.into_schema_error("4.16", element))?;
         if element.name == "value" {
             // `datatypeEqual` is required to be reflexive, which presupposes
             // `datatypeAllows`: a literal the datatype does not accept could
@@ -199,11 +233,16 @@ impl Libraries {
     }
 }
 
-/// Collects the `param` children of a `data` element as name/value pairs.
-pub(crate) fn params_of(element: &Element) -> Vec<(String, String)> {
+/// The `param` children of a `data` element.
+fn params(element: &Element) -> impl Iterator<Item = &Element> {
     element
         .child_elements()
         .filter(|child| child.name == "param")
+}
+
+/// Collects the `param` children of a `data` element as name/value pairs.
+pub(crate) fn params_of(element: &Element) -> Vec<(String, String)> {
+    params(element)
         .map(|child| {
             (
                 child.attribute("name").unwrap_or_default().to_owned(),
@@ -222,7 +261,7 @@ mod tests {
     }
 
     #[test]
-    fn the_builtin_library_has_two_datatypes() -> Result<(), ParamError> {
+    fn the_builtin_library_has_two_datatypes() -> Result<(), DatatypeError> {
         assert!(Datatype::compile("", "string", &[], &context()).is_ok());
         assert!(Datatype::compile("", "token", &[], &context()).is_ok());
         assert!(Datatype::compile("", "int", &[], &context()).is_err());
@@ -252,7 +291,7 @@ mod tests {
             .expect_err("an unsupported library");
         assert_eq!(
             error,
-            ParamError::UnknownLibrary("http://example.com/nope".to_owned())
+            ParamError::UnknownLibrary("http://example.com/nope".to_owned()).into()
         );
     }
 }

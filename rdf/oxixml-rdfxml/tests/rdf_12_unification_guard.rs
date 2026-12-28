@@ -1,8 +1,8 @@
 //! Regression tests for the Cargo feature-unification hazard.
 //!
 //! Any crate of a build may enable `oxixml-model/rdf-12`, which adds triple terms and
-//! directional language-tagged literals to the data model, while this crate implements the
-//! RDF/XML 1.1 grammar only. These tests only exist in that configuration:
+//! directional language-tagged literals to the data model, while this crate writes
+//! RDF/XML 1.1 unless its own `rdf-12` feature is on. These tests only exist in that configuration:
 //!
 //! ```text
 //! cargo test -p oxixml-rdfxml --features rdf-12-unification-guard
@@ -11,7 +11,7 @@
 //! They check that the serializer refuses both RDF 1.2 terms with an exact error, that nothing of a
 //! refused triple is written, that the serializer goes on with the next triple as if the refused
 //! one had never been given, and that RDF 1.1 output is unchanged.
-#![cfg(feature = "rdf-12-unification-guard")]
+#![cfg(all(feature = "rdf-12-unification-guard", not(feature = "rdf-12")))]
 
 use oxixml_model::{BaseDirection, BlankNode, Literal, NamedNode, Term, Triple};
 use oxixml_rdfxml::RdfXmlSerializer;
@@ -71,7 +71,7 @@ fn rdf_11_triples() -> Result<Vec<Triple>, Box<dyn Error>> {
 
 /// The bytes the serializer wrote for [`rdf_11_triples`] before RDF 1.2 terms were refused.
 const RDF_11_DOCUMENT: &str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
-<rdf:RDF xmlns:ex=\"http://example.com/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" xmlns:its=\"http://www.w3.org/2005/11/its\">\n\
+<rdf:RDF xmlns:ex=\"http://example.com/\" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n\
 \t<rdf:Description rdf:about=\"http://example.com/s\">\n\
 \t\t<ex:p xml:lang=\"en\">hello</ex:p>\n\
 \t\t<ex:p>plain</ex:p>\n\
@@ -167,8 +167,7 @@ fn a_document_of_refused_triples_is_empty() -> TestResult {
     assert_eq!(
         document,
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rdf:RDF xmlns:ex=\"http://example.com/\" \
-         xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\" \
-         xmlns:its=\"http://www.w3.org/2005/11/its\">\n</rdf:RDF>"
+         xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">\n</rdf:RDF>"
     );
     Ok(())
 }

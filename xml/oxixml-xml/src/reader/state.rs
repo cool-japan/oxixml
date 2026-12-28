@@ -33,6 +33,9 @@ pub(super) struct ReaderState {
     /// and changing `offset` is not possible, because `Error::IllFormed` errors
     /// are recoverable.
     pub last_error_offset: u64,
+    /// Number of bytes of the byte order mark that was stripped from the start of
+    /// the source, which `offset` does not count
+    pub byte_order_mark_len: u8,
     /// Defines how to process next byte
     pub state: ParseState,
     /// User-defined settings that affect parsing
@@ -624,8 +627,22 @@ impl ReaderState {
         match result {
             Ok(()) => Ok(()),
             Err(error) => {
-                let doctype_text_start = self.checks().doctype_text_start;
+                let checks = self.checks();
+                let doctype_text_start = checks.doctype_text_start;
+                let error_offset = checks.well_formed.take_error_offset();
                 self.last_error_offset = self.offset;
+                if let Some(offset) = error_offset {
+                    // The content of the declaration ends before the `>` or the `?>`.
+                    let after_offset = match event {
+                        Event::DocType(doctype) => (doctype.len() + 1).checked_sub(offset),
+                        Event::Decl(declaration) => (declaration.len() + 2).checked_sub(offset),
+                        _ => None,
+                    };
+                    let after_offset = after_offset
+                        .and_then(|bytes| u64::try_from(bytes).ok())
+                        .unwrap_or_default();
+                    self.last_error_offset = self.offset.saturating_sub(after_offset);
+                }
                 // What the checker places in the text of a document type declaration is placed
                 // in the declaration.
                 Err(match event {
@@ -658,6 +675,7 @@ impl Default for ReaderState {
         Self {
             offset: 0,
             last_error_offset: 0,
+            byte_order_mark_len: 0,
             state: ParseState::Init,
             config: Config::default(),
             opened_buffer: Vec::new(),
@@ -680,6 +698,7 @@ impl Debug for ReaderState {
 
         d.field("offset", &self.offset);
         d.field("last_error_offset", &self.last_error_offset);
+        d.field("byte_order_mark_len", &self.byte_order_mark_len);
         d.field("state", &self.state);
         d.field("config", &self.config);
         d.field("opened_buffer", &Bytes(&self.opened_buffer));

@@ -39,8 +39,8 @@ EXIT STATUS:
     0    the conversion completed and was written successfully.
     1    the command line was invalid.
     2    the input could not be read or did not parse; the data has no form in the output
-         format (`cannot convert to <FORMAT>`), such as an RDF 1.2 triple term in RDF/XML,
-         TriX or JSON-LD; or the output could not be written. Nothing is written to stdout
+         format (`cannot convert to <FORMAT>`), such as an RDF 1.2 triple term in TriX or
+         JSON-LD; or the output could not be written. Nothing is written to stdout
          then.
 ";
 

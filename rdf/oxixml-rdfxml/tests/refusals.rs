@@ -6,8 +6,8 @@
 //! parse back to exactly the accepted triples: a refusal may neither leave part of the refused
 //! triple behind nor change how the next triple is written.
 //!
-//! With the `rdf-12-unification-guard` feature, the two RDF 1.2 terms the RDF/XML 1.1 grammar
-//! cannot write are among the reasons as well.
+//! With the `rdf-12-unification-guard` feature and without `rdf-12`, the two RDF 1.2 terms the
+//! RDF/XML 1.1 grammar cannot write are among the reasons as well.
 
 use oxixml_model::vocab::rdf;
 use oxixml_model::{BlankNode, Literal, NamedNode, NamedOrBlankNode, Triple};
@@ -112,7 +112,7 @@ fn refused(subject: &NamedOrBlankNode) -> Vec<(&'static str, Triple)> {
             ),
         ),
     ];
-    #[cfg(feature = "rdf-12-unification-guard")]
+    #[cfg(all(feature = "rdf-12-unification-guard", not(feature = "rdf-12")))]
     let triples = {
         use oxixml_model::Term;
         let mut triples = triples;
@@ -254,4 +254,57 @@ fn consecutive_refusals_leave_no_trace() -> TestResult {
         .chain(refused.len() + accepted().len()..sequence.len())
         .collect();
     check("refusals around accepted triples", &sequence, &refused_at)
+}
+
+/// The message says what the character is in.
+#[test]
+fn the_refusal_of_a_character_names_its_place() {
+    let s = NamedNode::new_unchecked("http://example.com/s");
+    let literal = || Literal::new_simple_literal("x");
+    for (triple, what) in [
+        (Triple::new(ex("s\u{1}"), ex("p"), literal()), "IRI"),
+        (
+            Triple::new(BlankNode::new_unchecked("b\u{1}"), ex("p"), literal()),
+            "blank node label",
+        ),
+        (
+            Triple::new(
+                s.clone(),
+                NamedNode::new_unchecked("http://e/\u{1}/p"),
+                literal(),
+            ),
+            "IRI",
+        ),
+        (Triple::new(s.clone(), ex("p"), ex("o\u{1}")), "IRI"),
+        (
+            Triple::new(s.clone(), ex("p"), BlankNode::new_unchecked("b\u{1}")),
+            "blank node label",
+        ),
+        (
+            Triple::new(s.clone(), ex("p"), Literal::new_simple_literal("\u{1}")),
+            "literal value",
+        ),
+        (
+            Triple::new(
+                s.clone(),
+                ex("p"),
+                Literal::new_language_tagged_literal_unchecked("x", "e\u{1}"),
+            ),
+            "language tag",
+        ),
+        (
+            Triple::new(s, ex("p"), Literal::new_typed_literal("x", ex("t\u{1}"))),
+            "IRI",
+        ),
+    ] {
+        let result = RdfXmlSerializer::new()
+            .for_writer(Vec::new())
+            .serialize_triple(&triple);
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            Err(format!(
+                "{what} contains U+0001, which the XML `Char` production forbids and cannot be serialized as RDF/XML"
+            ))
+        );
+    }
 }

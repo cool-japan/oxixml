@@ -21,16 +21,26 @@ use crate::values::length::Length;
 /// let options = SvgOptions::new().with_max_element_depth(64);
 /// assert_eq!(options.builder_options().max_element_depth(), 64);
 /// ```
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SvgOptions {
     allow_any_root: bool,
     builder: BuilderOptions,
 }
 
+impl Default for SvgOptions {
+    fn default() -> Self {
+        Self {
+            allow_any_root: false,
+            builder: BuilderOptions::default().with_well_formedness_checks(true),
+        }
+    }
+}
+
 impl SvgOptions {
     /// Returns the default options: the document element must be an
     /// `{http://www.w3.org/2000/svg}svg` element, and the underlying XML
-    /// reader/tree builder uses [`BuilderOptions::default`].
+    /// reader/tree builder uses [`BuilderOptions::default`] with
+    /// [`BuilderOptions::with_well_formedness_checks`] on.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -60,7 +70,8 @@ impl SvgOptions {
     /// Replaces the DOM builder options wholesale, for callers that need to
     /// control more of the underlying parse (entity policy, comment/PI
     /// retention, …) than [`Self::with_max_element_depth`] exposes on its
-    /// own.
+    /// own. That includes the well-formedness checks, which
+    /// [`BuilderOptions::default`] leaves off.
     #[must_use]
     pub fn with_builder_options(mut self, options: BuilderOptions) -> Self {
         self.builder = options;

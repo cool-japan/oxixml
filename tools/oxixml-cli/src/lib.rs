@@ -11,7 +11,7 @@
 //! | Subcommand | What it does | Backed by |
 //! |---|---|---|
 //! | `fmt` | Pretty-print / canonically re-indent an XML document | [`oxixml_dom`] |
-//! | `lint` | Well-formedness check, `line:col` diagnostics | [`oxixml_sax`] |
+//! | `lint` | Well-formedness check, `line:col` diagnostics | [`oxixml_xml`] |
 //! | `validate` | Validate against a DTD, XSD, RELAX NG or Schematron schema | [`oxixml_dtd`], [`oxixml_schema`], [`oxixml_relaxng`], [`oxixml_schematron`] |
 //! | `transform` | Apply an XSLT stylesheet | [`oxixml_xslt`] |
 //! | `query` | Evaluate an XPath expression or an XQuery query | [`oxixml_xpath`], [`oxixml_xquery`] |
@@ -40,13 +40,14 @@
 //!
 //! * `rdf-12` (off by default): RDF 1.2 triple terms and directional language-tagged strings in
 //!   `convert`, `canon` and `hdt`. It turns on the `rdf-12` features of [`oxixml_model`],
-//!   [`oxixml_io`] (and through it the Turtle family and JSON-LD), [`oxixml_canon`] and
-//!   [`oxixml_sparql_results`], so `convert` reads and writes both terms (RDF/XML and TriX have
-//!   no syntax for either, nor JSON-LD for a triple term, so converting one to them fails with
+//!   [`oxixml_io`] (and through it the Turtle family, RDF/XML and JSON-LD), [`oxixml_canon`] and
+//!   [`oxixml_sparql_results`], so `convert` reads and writes both terms (TriX has no syntax for
+//!   either, nor JSON-LD for a triple term, so converting one to them fails with
 //!   `cannot convert to <format>`), `canon` canonicalizes datasets holding them, `hdt build` and
 //!   `hdt dump` store and print them, and `convert --results` reads and writes `its:dir` and
-//!   triple terms. It does not change `sparql --parse`, which reads SPARQL 1.1. Without the
-//!   feature, the Turtle-family and SPARQL results parsers reject both terms as syntax errors.
+//!   triple terms. `sparql --parse` reads SPARQL 1.2 (Working Draft of 22 December 2026) by the
+//!   `sparql-12` feature of [`oxixml_sparql_syntax`]. Without the feature, the Turtle-family and SPARQL results parsers reject both terms as
+//!   syntax errors, and `sparql --parse` reads SPARQL 1.1.
 //!
 //! # Structure
 //!
@@ -89,6 +90,7 @@ mod exit;
 mod global;
 mod io_util;
 mod report;
+mod well_formed;
 
 use std::io::{Read, Write};
 use std::process::ExitCode;

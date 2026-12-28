@@ -24,6 +24,7 @@ use crate::error::SchemaError;
 use crate::schema::Schema;
 
 use super::Compiler;
+use super::locate::Component;
 
 impl Compiler {
     /// Checks every complex type that derives by restriction.
@@ -36,6 +37,7 @@ impl Compiler {
             let Some(base) = self.schema.types[index].base else {
                 continue;
             };
+            let locate = |error| self.locate(error, Component::Type(id));
             if base == id || base == self.schema.any_type {
                 continue;
             }
@@ -49,7 +51,7 @@ impl Compiler {
                         self.schema.type_name(id),
                         self.schema.type_name(base)
                     );
-                    check_open_content_extension(complex, base_complex, &what)?;
+                    check_open_content_extension(complex, base_complex, &what).map_err(locate)?;
                 }
                 continue;
             }
@@ -58,11 +60,12 @@ impl Compiler {
                 self.schema.type_name(id),
                 self.schema.type_name(base)
             );
-            check_attribute_uses(&self.schema, complex, base_complex, &what)?;
+            check_attribute_uses(&self.schema, complex, base_complex, &what).map_err(locate)?;
             if self.schema.version().is_1_1() {
-                check_open_content_restriction(complex, base_complex, &what)?;
+                check_open_content_restriction(complex, base_complex, &what).map_err(locate)?;
             }
-            check_content(&self.schema, &complex.content, &base_complex.content, &what)?;
+            check_content(&self.schema, &complex.content, &base_complex.content, &what)
+                .map_err(locate)?;
         }
         Ok(())
     }
@@ -93,7 +96,11 @@ impl Compiler {
                         max_occurs: MaxOccurs::Bounded(1),
                         term: Term::Group(group),
                     };
-                    particle_restricts(&self.schema, &wrap(new_group), &wrap(old_group), &what)?;
+                    particle_restricts(&self.schema, &wrap(new_group), &wrap(old_group), &what)
+                        .map_err(|error| match self.group_source.get(&new_id.0) {
+                            Some(source) => self.docs[source.doc].locate(error, source.node),
+                            None => error,
+                        })?;
                 }
                 super::RedefineKind::AttributeGroup => {
                     let (Some(new_id), Some(old_id)) = (
@@ -107,7 +114,8 @@ impl Compiler {
                         &self.schema.attribute_groups[new_id.index()],
                         &self.schema.attribute_groups[old_id.index()],
                         &what,
-                    )?;
+                    )
+                    .map_err(|error| self.locate(error, Component::AttributeGroup(new_id)))?;
                 }
                 super::RedefineKind::Type => {}
             }

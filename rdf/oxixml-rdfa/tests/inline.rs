@@ -639,3 +639,26 @@ fn malformed_xml_surfaces_as_one_error() {
 fn a_document_with_no_rdfa_yields_nothing() {
     assert_graph(HostLanguage::Html5, &html("<p>just prose</p>"), &[]);
 }
+
+/// XML 1.0 §1.2: a violation of a well-formedness constraint is a fatal error. HTML has none.
+#[test]
+fn input_that_is_not_well_formed_is_refused_except_as_html() {
+    for body in [
+        "<p>&nope;</p>",
+        "<!-- a -- b -->",
+        "<p>a ]]> b</p>",
+        "<p>\u{1}</p>",
+    ] {
+        let markup = format!("<a xmlns='http://www.w3.org/1999/xhtml'>{body}</a>");
+        let parse = |host| {
+            RdfaParser::new()
+                .with_base_iri("http://example.com/")
+                .expect("a base")
+                .with_host_language(host)
+                .for_slice(markup.clone())
+                .collect::<Result<Vec<_>, _>>()
+        };
+        assert!(parse(HostLanguage::Xml).is_err(), "{body}");
+        assert!(parse(HostLanguage::Html5).is_ok(), "{body}");
+    }
+}

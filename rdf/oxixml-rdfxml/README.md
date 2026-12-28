@@ -11,6 +11,10 @@ and property elements, `rdf:about`/`rdf:ID`/`rdf:nodeID`/`rdf:resource`, propert
 `RdfXmlSerializer` writes striped RDF/XML, grouping consecutive same-subject triples into one
 `rdf:Description` (or a typed node element when the group starts with `rdf:type`).
 
+The off-by-default `rdf-12` feature adds RDF 1.2 in the syntax of the
+[RDF/XML 1.2 Working Draft of 10 December 2026](https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/):
+`its:dir`, `rdf:parseType="Triple"`, `rdf:annotation`, `rdf:annotationNodeID` and `rdf:version`.
+
 ## Install
 
 ```toml

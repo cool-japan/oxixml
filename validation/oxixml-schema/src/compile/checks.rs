@@ -7,11 +7,12 @@ use std::collections::HashMap;
 use oxixml_qname::ExpandedName;
 
 use crate::automaton::{ContentModel, LeafTerm};
-use crate::components::{ElementId, TypeId, TypeKind};
+use crate::components::{AttrGroupId, AttributeId, ElementId, TypeId, TypeKind};
 use crate::error::SchemaError;
 use crate::schema::Schema;
 
-use super::Compiler;
+use super::locate::Component;
+use super::{Compiler, as_id};
 
 impl Compiler {
     pub(crate) fn check_all(&mut self) -> Result<(), SchemaError> {
@@ -25,11 +26,12 @@ impl Compiler {
             let Some(model) = complex.content_model.clone() else {
                 continue;
             };
-            check_element_declarations_consistent(&self.schema, id, &model)?;
+            let locate = |error| self.locate(error, Component::Type(id));
+            check_element_declarations_consistent(&self.schema, id, &model).map_err(locate)?;
             if self.schema.version().is_1_1() {
-                check_wildcard_type_tables(&self.schema, id, &model)?;
+                check_wildcard_type_tables(&self.schema, id, &model).map_err(locate)?;
             }
-            check_unique_particle_attribution(&self.schema, id, &model)?;
+            check_unique_particle_attribution(&self.schema, id, &model).map_err(locate)?;
         }
         self.check_single_id_attribute()?;
         self.check_notation_use()?;
@@ -51,7 +53,7 @@ impl Compiler {
             return Ok(());
         }
         let error_type = self.schema.builtin("error");
-        for element in &self.schema.elements {
+        for (index, element) in self.schema.elements.iter().enumerate() {
             for alternative in &element.alternatives {
                 if Some(alternative.type_id) == error_type
                     || alternative.type_id == element.type_id
@@ -61,7 +63,7 @@ impl Compiler {
                 {
                     continue;
                 }
-                return Err(SchemaError::new(
+                let error = SchemaError::new(
                     "e-props-correct.7",
                     format!(
                         "the type `{}` of an `xs:alternative` of `{}` is not validly substitutable \
@@ -70,7 +72,8 @@ impl Compiler {
                         element.name,
                         self.schema.type_name(element.type_id)
                     ),
-                ));
+                );
+                return Err(self.locate(error, Component::Element(ElementId(as_id(index)))));
             }
         }
         Ok(())
@@ -85,15 +88,19 @@ impl Compiler {
         let Some(notation) = self.schema.builtin("NOTATION") else {
             return Ok(());
         };
-        let mut used: Vec<TypeId> = Vec::new();
-        for element in &self.schema.elements {
-            used.push(element.type_id);
+        let mut used: Vec<(TypeId, Component)> = Vec::new();
+        for (index, element) in self.schema.elements.iter().enumerate() {
+            used.push((element.type_id, Component::Element(ElementId(as_id(index)))));
         }
-        for attribute in &self.schema.attributes {
-            used.push(attribute.type_id);
+        for (index, attribute) in self.schema.attributes.iter().enumerate() {
+            used.push((
+                attribute.type_id,
+                Component::Attribute(AttributeId(as_id(index))),
+            ));
         }
-        for type_id in used {
-            self.check_notation_type(type_id, notation, 0)?;
+        for (type_id, user) in used {
+            self.check_notation_type(type_id, notation, 0)
+                .map_err(|error| self.locate(error, user))?;
         }
         Ok(())
     }
@@ -178,12 +185,12 @@ impl Compiler {
                 })
                 .count()
         };
-        for definition in &self.schema.types {
+        for (index, definition) in self.schema.types.iter().enumerate() {
             let TypeKind::Complex(complex) = &definition.kind else {
                 continue;
             };
             if count_ids(&complex.attribute_uses) > 1 {
-                return Err(SchemaError::new(
+                let error = SchemaError::new(
                     "ct-props-correct.5",
                     format!(
                         "`{}` has more than one attribute of type `xs:ID`",
@@ -192,15 +199,19 @@ impl Compiler {
                             .as_ref()
                             .map_or_else(|| "#anonymous".to_owned(), ToString::to_string)
                     ),
-                ));
+                );
+                return Err(self.locate(error, Component::Type(TypeId(as_id(index)))));
             }
         }
-        for group in &self.schema.attribute_groups {
+        for (index, group) in self.schema.attribute_groups.iter().enumerate() {
             if count_ids(&group.attribute_uses) > 1 {
-                return Err(SchemaError::new(
+                let error = SchemaError::new(
                     "ag-props-correct.3",
                     "an attribute group has more than one attribute of type `xs:ID`",
-                ));
+                );
+                return Err(
+                    self.locate(error, Component::AttributeGroup(AttrGroupId(as_id(index))))
+                );
             }
         }
         Ok(())
@@ -210,18 +221,19 @@ impl Compiler {
         // §3.3.6 *e-props-correct.6*: the `{substitution group affiliation}`
         // chain must not be circular (`msData/additional/test111869`).
         for (index, element) in self.schema.elements.iter().enumerate() {
-            let start = ElementId(u32::try_from(index).unwrap_or(u32::MAX));
+            let start = ElementId(as_id(index));
+            let locate = |error| self.locate(error, Component::Element(start));
             let mut frontier: Vec<ElementId> = element.substitution_group.clone();
             let mut seen: Vec<ElementId> = vec![start];
             while let Some(head) = frontier.pop() {
                 if head == start {
-                    return Err(SchemaError::new(
+                    return Err(locate(SchemaError::new(
                         "e-props-correct.6",
                         format!(
                             "`{}` is, through its substitution group, its own head",
                             element.name
                         ),
-                    ));
+                    )));
                 }
                 if seen.contains(&head) {
                     continue;
@@ -235,31 +247,33 @@ impl Compiler {
                 );
             }
         }
-        for element in &self.schema.elements {
+        for (index, element) in self.schema.elements.iter().enumerate() {
+            let id = ElementId(as_id(index));
+            let locate = |error| self.locate(error, Component::Element(id));
             for head in &element.substitution_group {
                 let head_declaration = self.schema.element_declaration(*head);
                 if head_declaration.final_.substitution {
-                    return Err(SchemaError::new(
+                    return Err(locate(SchemaError::new(
                         "cos-equiv-derived-ok-rec.1",
                         format!(
                             "`{}` is `final=\"substitution\"`, so `{}` may not substitute for it",
                             head_declaration.name, element.name
                         ),
-                    ));
+                    )));
                 }
                 if element.type_id != head_declaration.type_id
                     && !self
                         .schema
                         .is_derived_from(element.type_id, head_declaration.type_id)
                 {
-                    return Err(SchemaError::new(
+                    return Err(locate(SchemaError::new(
                         "cos-equiv-derived-ok-rec.2",
                         format!(
                             "the type of `{}` is not derived from the type of its substitution \
                              group head `{}`",
                             element.name, head_declaration.name
                         ),
-                    ));
+                    )));
                 }
                 if let Some(used) = self
                     .schema
@@ -269,13 +283,13 @@ impl Compiler {
                     if (used.extension && blocked.extension)
                         || (used.restriction && blocked.restriction)
                     {
-                        return Err(SchemaError::new(
+                        return Err(locate(SchemaError::new(
                             "cos-equiv-derived-ok-rec.3",
                             format!(
                                 "the derivation of `{}` from `{}` is blocked by `final`",
                                 element.name, head_declaration.name
                             ),
-                        ));
+                        )));
                     }
                 }
             }

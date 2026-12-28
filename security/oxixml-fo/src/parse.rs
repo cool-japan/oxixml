@@ -5,10 +5,10 @@ use oxixml_dtd::{
     Budget, Dtd, DtdParser, EntityResolver, ResolveRequest, ResolvedEntity, ResolverError,
 };
 use oxixml_xml::XmlVersion;
-use oxixml_xml::escape::escape;
+use oxixml_xml::errors::{Error, IllFormedError};
 use oxixml_xml::events::attributes::Attribute;
 use oxixml_xml::events::{BytesRef, BytesStart, Event};
-use oxixml_xml::name::{PrefixDeclaration, ResolveResult};
+use oxixml_xml::name::ResolveResult;
 use oxixml_xml::reader::NsReader;
 
 use crate::error::{FoError, Result, SourcePosition};
@@ -126,6 +126,10 @@ struct Builder<'a> {
     /// character data of the element, so nothing is added before the next tag.
     pending_text: String,
     pending_position: usize,
+    /// The length of the byte order mark the document starts with.
+    mark: usize,
+    /// The version the XML declaration names.
+    version: XmlVersion,
     /// The declarations of the internal DTD subset.
     dtd: Dtd,
     /// What the expansion of its entities may still cost.
@@ -155,6 +159,8 @@ impl<'a> Builder<'a> {
             element_order: Vec::new(),
             pending_text: String::new(),
             pending_position: 0,
+            mark: 0,
+            version: XmlVersion::Implicit1_0,
             dtd: Dtd::new(),
             budget: Budget::default(),
         }
@@ -187,12 +193,28 @@ impl<'a> Builder<'a> {
     fn run(&mut self, xml: &str) -> Result<()> {
         let mut reader = NsReader::from_str(xml);
         reader.config_mut().check_well_formedness = true;
+        // The reader does not count the byte order mark, which is part of the text it was given.
+        if xml.starts_with('\u{feff}') {
+            self.mark = '\u{feff}'.len_utf8();
+        }
         loop {
-            let position = reader.buffer_position() as usize;
-            let (namespace, event) = reader
-                .read_resolved_event()
-                .map_err(|error| FoError::xml(&error, position))?;
-            let namespace = bound(namespace);
+            let start = reader.buffer_position() as usize;
+            let position = start + self.mark;
+            let (namespace, event) = match reader.read_resolved_event() {
+                Ok((namespace, event)) => (bound(namespace), event),
+                Err(error) => {
+                    // An error inside a declaration has a place of its own; one of a whole tag or
+                    // of character data is reported where that begins.
+                    let inside = reader.error_position() as usize;
+                    let end = reader.buffer_position() as usize;
+                    let position = if start < inside && inside < end {
+                        inside + self.mark
+                    } else {
+                        position
+                    };
+                    return Err(FoError::xml(&error, position));
+                }
+            };
             if matches!(event, Event::Eof) {
                 return self.flush_text();
             }
@@ -229,25 +251,54 @@ impl<'a> Builder<'a> {
             }
             Event::Text(text) => {
                 let decoded = text
-                    .xml_content(XmlVersion::Explicit1_0)
+                    .xml_content(self.version)
                     .map_err(|error| xml(error.to_string()))?;
                 self.append_text(&decoded, position);
             }
             Event::CData(cdata) => {
                 let decoded = cdata
-                    .xml_content(XmlVersion::Explicit1_0)
+                    .xml_content(self.version)
                     .map_err(|error| xml(error.to_string()))?;
                 self.append_text(&decoded, position);
             }
             Event::GeneralRef(reference) => {
                 self.reference(reader, reference, position, entities)?;
             }
+            Event::Decl(declaration) => {
+                // XML 1.0 §2.8: a processor of XML 1.0 reads a document of any other version 1.x as one of
+                // version 1.0. The well-formedness check has refused what is no such number.
+                self.version = match declaration.xml_version() {
+                    Err(Error::IllFormed(IllFormedError::UnknownVersion)) => {
+                        XmlVersion::Explicit1_0
+                    }
+                    version => version.map_err(|error| FoError::xml(&error, position))?,
+                };
+            }
             Event::DocType(doctype) => {
                 let declaration = doctype.decode().map_err(|error| xml(error.to_string()))?;
-                let mut parser = DtdParser::new().with_resolver(Box::new(SkipExternal));
-                self.dtd = parser
-                    .parse_doctype(&declaration)
-                    .map_err(|error| xml(error.to_string()))?;
+                let mut parser = DtdParser::new()
+                    .with_xml_version(self.version)
+                    .with_resolver(Box::new(SkipExternal));
+                self.dtd = parser.parse_doctype(&declaration).map_err(|error| {
+                    let within = usize::try_from(error.position().offset).unwrap_or_default();
+                    let position = if within > 0 && error.entity_stack().is_empty() {
+                        // The text of the declaration ends at its `>`, behind which the reader
+                        // stands.
+                        let end = reader.buffer_position() as usize + self.mark;
+                        end.saturating_sub(declaration.len() + 1)
+                            + written_offset(&declaration, within, self.version)
+                    } else {
+                        // Of the declaration as a whole, or inside the text of an entity.
+                        position
+                    };
+                    FoError::Xml {
+                        message: match error.entity_stack() {
+                            [] => error.kind().to_string(),
+                            _ => error.to_string(),
+                        },
+                        position: SourcePosition::new(position),
+                    }
+                })?;
                 self.budget = parser.budget();
             }
             // Comments, processing instructions and the XML declaration carry
@@ -304,9 +355,8 @@ impl<'a> Builder<'a> {
 
     /// Reads replacement text that contains markup or further references.
     ///
-    /// The reader of the document has already checked that it is well-formed
-    /// content. Prefixes in it have the bindings in force at the reference,
-    /// which the wrapper element declares.
+    /// The bindings in force at the reference and the declarations of the document
+    /// apply to it (Namespaces in XML 1.0 §6), and it is checked as the document is.
     fn markup_entity<R>(
         &mut self,
         outer: &NsReader<R>,
@@ -314,47 +364,16 @@ impl<'a> Builder<'a> {
         position: usize,
         entities: usize,
     ) -> Result<()> {
-        let mut source = String::from("<entity");
-        for (prefix, namespace) in outer.prefixes() {
-            match prefix {
-                PrefixDeclaration::Default => source.push_str(" xmlns"),
-                PrefixDeclaration::Named(b"xml" | b"xmlns") => continue,
-                PrefixDeclaration::Named(name) => {
-                    source.push_str(" xmlns:");
-                    source.push_str(&String::from_utf8_lossy(name));
-                }
-            }
-            source.push_str("=\"");
-            source.push_str(&escape(String::from_utf8_lossy(namespace.as_ref())));
-            source.push('"');
-        }
-        source.push('>');
-        source.push_str(text);
-        source.push_str("</entity>");
-
-        let mut reader = NsReader::from_str(&source);
-        // The number of open elements, the wrapper included.
-        let mut depth = 0usize;
+        let mut reader = outer
+            .entity_reader(text)
+            .map_err(|error| FoError::xml(&error, position))?;
         loop {
             let (namespace, event) = reader
                 .read_resolved_event()
                 .map_err(|error| FoError::xml(&error, position))?;
             let namespace = bound(namespace);
-            match &event {
-                Event::Start(_) => {
-                    depth += 1;
-                    if depth == 1 {
-                        continue;
-                    }
-                }
-                Event::End(_) => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return Ok(());
-                    }
-                }
-                Event::Eof => return Ok(()),
-                _ => {}
+            if matches!(event, Event::Eof) {
+                return Ok(());
             }
             self.event(&reader, namespace.as_deref(), &event, position, entities)?;
         }
@@ -392,7 +411,7 @@ impl<'a> Builder<'a> {
                 .map_err(|error| xml(error.to_string()));
         }
         attribute
-            .normalized_value(XmlVersion::Explicit1_0)
+            .normalized_value(self.version)
             .map(std::borrow::Cow::into_owned)
             .map_err(|error| xml(error.to_string()))
     }
@@ -663,6 +682,27 @@ fn bound(namespace: ResolveResult<'_>) -> Option<Vec<u8>> {
         ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_vec()),
         _ => None,
     }
+}
+
+/// Where in `text` the byte `normalized` of the text with its line ends normalized (XML 1.0 and
+/// 1.1 §2.11) stands.
+fn written_offset(text: &str, normalized: usize, version: XmlVersion) -> usize {
+    let xml_11 = version == XmlVersion::Explicit1_1;
+    let mut read = 0;
+    let mut characters = text.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        if read >= normalized {
+            return offset;
+        }
+        let next = characters.peek().map(|(_, next)| *next);
+        read += match (character, next) {
+            ('\r', Some('\n')) => 0,
+            ('\r', Some('\u{85}')) if xml_11 => 0,
+            ('\u{85}' | '\u{2028}', _) if xml_11 => 1,
+            _ => character.len_utf8(),
+        };
+    }
+    text.len()
 }
 
 /// Whether `text` is white space as XML defines it. A no-break or ideographic

@@ -130,6 +130,15 @@ impl SchemaError {
         self.located_at(element.position, element.resource.as_deref())
     }
 
+    /// Locates the error at the unprefixed attribute `local` of `element`, unless it is located
+    /// already.
+    pub(crate) fn at_attribute(self, element: &Element, local: &str) -> Self {
+        self.located_at(
+            element.attribute_position(local),
+            element.resource.as_deref(),
+        )
+    }
+
     /// Locates the error at `position` in `resource` — the schema itself when
     /// that is `None` — unless it is located already.
     pub(crate) fn located_at(mut self, position: Position, resource: Option<&str>) -> Self {
@@ -170,16 +179,16 @@ impl SchemaError {
     ///
     /// The position is that of the construct the problem was detected at:
     ///
-    /// * in the XML syntax, the `<` of the start tag of the schema element —
-    ///   attributes are not located individually, so an attribute that is not
-    ///   allowed or has a bad value is reported at the start tag of its element;
+    /// * in the XML syntax, the `<` of the start tag of the schema element, or
+    ///   the name of the attribute when an attribute is not allowed or has a bad
+    ///   value;
     /// * in the compact syntax, the token where the problem was detected — for a
     ///   problem with a whole construct, the token it was built from, usually its
     ///   first.
     ///
     /// The elements simplification creates — the `div` an `include` becomes, the
     /// `name` element a `name` attribute turns into, and so on — carry the
-    /// position of the element they were made from, so a problem detected late
+    /// position of the element or attribute they were made from, so a problem detected late
     /// in the pipeline still points at the schema text it came from.
     ///
     /// A problem inside a resource that an `include` or `externalRef` brought in

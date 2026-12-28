@@ -5,12 +5,11 @@ use std::io::Read;
 
 use oxixml_catalog::Catalog;
 use oxixml_dom::{BuildError, BuilderOptions, Document, build};
-use oxixml_xml::events::Event;
-use oxixml_xml::reader::NsReader;
 
 use crate::catalog_support;
 use crate::global;
 use crate::io_util;
+use crate::well_formed::first_problem;
 
 /// Loads the OASIS XML Catalog `globals.catalog` names, if one was given.
 ///
@@ -42,8 +41,8 @@ pub fn load_document(
     stdin: &mut dyn Read,
 ) -> Result<Document, String> {
     let options = BuilderOptions::new().with_well_formedness_checks(check_well_formedness);
-    let text = read_input(input_path, stdin)?;
-    load(&text, input_path, globals, catalog, &options)
+    let text = read_document_text(input_path, stdin)?;
+    parse(&text, input_path, globals, catalog, &options)
 }
 
 /// [`load_document`] with well-formedness checks, also recording where each parsed node begins
@@ -65,35 +64,7 @@ pub fn load_located_document(
         .with_well_formedness_checks(true)
         .with_source_positions(true);
     let text = read_document_text(input_path, stdin)?;
-    load(&text, input_path, globals, catalog, &options)
-}
-
-/// [`load_document`] with well-formedness checks, for a caller that has no use for where the
-/// nodes of the tree begin: input that is not well-formed is reported exactly as
-/// [`load_located_document`] reports it, but positions are recorded only to locate that error,
-/// by parsing the input a second time, so that a document that parses costs no more than
-/// without them.
-///
-/// # Errors
-///
-/// As for [`load_located_document`].
-pub fn load_document_locating_errors(
-    input_path: &str,
-    globals: &global::Options,
-    catalog: Option<&Catalog>,
-    stdin: &mut dyn Read,
-) -> Result<Document, String> {
-    let text = read_document_text(input_path, stdin)?;
-    let options = BuilderOptions::new().with_well_formedness_checks(true);
-    let document = build::parse_str_with(&text, &options).map_err(|error| {
-        // The second parse fails the same way, now with the position of the problem.
-        let located = options.clone().with_source_positions(true);
-        let error = build::parse_str_with(&text, &located)
-            .err()
-            .unwrap_or(error);
-        describe_parse_error(input_path, &error)
-    })?;
-    process_xinclude(document, input_path, globals, catalog)
+    parse(&text, input_path, globals, catalog, &options)
 }
 
 /// Checks that `text`, read from `input_path`, is well-formed, by the constraints of XML 1.0 and
@@ -112,53 +83,25 @@ pub fn load_document_locating_errors(
 /// groups nest deeper than the parser reads
 /// ([`MAX_CONTENT_MODEL_DEPTH`](oxixml_xml::reader::MAX_CONTENT_MODEL_DEPTH)).
 pub fn check_well_formed(input_path: &str, text: &str) -> Result<(), String> {
-    let path = io_util::display_path(input_path);
-    let mut reader = NsReader::from_str(text);
-    reader.config_mut().check_well_formedness = true;
-    loop {
-        let offset = reader.buffer_position();
-        match reader.read_event() {
-            Ok(Event::Eof) => return Ok(()),
-            Ok(_) => {}
-            Err(error) => {
-                let (line, column) = line_and_column(text, offset);
-                // Where in the event the problem lies, when the parser says; it counts lines and
-                // columns from 0, and a diagnostic from 1.
-                let (line, column) = error.position_in_event().map_or((line, column), |within| {
-                    let (line, column) =
-                        within.from_event_start(line.saturating_sub(1), column.saturating_sub(1));
-                    (line.saturating_add(1), column.saturating_add(1))
-                });
-                return Err(format!("{path}:{line}:{column}: XML parse error: {error}"));
-            }
-        }
+    match first_problem(text) {
+        None => Ok(()),
+        Some(problem) => Err(format!(
+            "{}:{}:{}: XML parse error: {}",
+            io_util::display_path(input_path),
+            problem.line,
+            problem.column,
+            problem.message
+        )),
     }
 }
 
-/// The 1-based line and column of `offset`, a byte offset the parser reports into `text`: one
-/// that does not count a byte order mark at the start, which no line or column counts either.
-/// `CRLF`, `CR` and `LF` each end a line, as everywhere else positions are reported.
-fn line_and_column(text: &str, offset: u64) -> (u64, u64) {
-    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let end = usize::try_from(offset).map_or(body.len(), |offset| offset.min(body.len()));
-    let mut line = 1_u64;
-    let mut column = 1_u64;
-    let mut characters = body.get(..end).unwrap_or(body).chars().peekable();
-    while let Some(character) = characters.next() {
-        if character == '\r' && characters.peek() == Some(&'\n') {
-            continue;
-        }
-        if matches!(character, '\r' | '\n') {
-            line = line.saturating_add(1);
-            column = 1;
-        } else {
-            column = column.saturating_add(1);
-        }
-    }
-    (line, column)
-}
-
-fn load(
+/// Parses `text`, read from `input_path`, applying XInclude processing when `globals.xinclude` is
+/// set.
+///
+/// # Errors
+///
+/// As for [`load_document`].
+pub fn parse(
     text: &str,
     input_path: &str,
     globals: &global::Options,
@@ -170,20 +113,10 @@ fn load(
     process_xinclude(document, input_path, globals, catalog)
 }
 
-/// Reads the whole of `input_path`, or of `stdin` for `-`, as UTF-8.
-fn read_input(input_path: &str, stdin: &mut dyn Read) -> Result<String, String> {
-    io_util::read_string(input_path, stdin).map_err(|error| {
-        format!(
-            "cannot read `{}`: {error}",
-            io_util::display_path(input_path)
-        )
-    })
-}
-
 /// Reads the whole of `input_path`, or of `stdin` for `-`, as a document to check or validate:
-/// in the encoding it declares, as `oxixml lint` reads it. A tree built from it is not written
-/// out again, so the declaration it keeps cannot mislabel any output.
-fn read_document_text(input_path: &str, stdin: &mut dyn Read) -> Result<String, String> {
+/// in the encoding it declares, as `oxixml lint` reads it. A tree built from it keeps that
+/// declaration, which a command that writes the tree out in UTF-8 must replace.
+pub fn read_document_text(input_path: &str, stdin: &mut dyn Read) -> Result<String, String> {
     io_util::read_xml_text(input_path, stdin).map_err(|error| {
         format!(
             "cannot read `{}`: {error}",
@@ -235,15 +168,6 @@ fn process_xinclude(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lines_and_columns_are_counted_past_a_byte_order_mark_and_any_line_break() {
-        assert_eq!(line_and_column("<a>\n  <b/>", 6), (2, 3));
-        assert_eq!(line_and_column("<a>\r\n<b/>\r<c/>", 10), (3, 1));
-        // A byte order mark is not counted in the offset, and `é` is two bytes but one column.
-        assert_eq!(line_and_column("\u{feff}<a>\u{e9}<b/>", 5), (1, 5));
-        assert_eq!(line_and_column("<a/>", 99), (1, 5));
-    }
 
     #[test]
     fn a_content_model_nested_beyond_the_parser_limit_is_reported_at_its_declaration() {

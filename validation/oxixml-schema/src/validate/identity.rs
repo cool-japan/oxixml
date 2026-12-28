@@ -4,6 +4,7 @@
 use oxixml_dom::{NodeId, NodeKind};
 
 use crate::components::{ContentType, IdcCategory, TypeId};
+use crate::parse::NodePath;
 use crate::value::Value;
 use crate::xpath::{NameTest, PathSet, Step};
 
@@ -39,7 +40,7 @@ impl<'a> Validator<'a> {
         normalized: &str,
         binding: Option<NodeId>,
         carrier: NodeId,
-        path: &str,
+        path: &NodePath,
     ) {
         let mut ids = Vec::new();
         let mut references = Vec::new();
@@ -84,7 +85,7 @@ impl<'a> Validator<'a> {
                 // ·binding·, which clause 1 of §3.3.4.5 rejects unless some
                 // *other* item binds the same string.
                 self.ids.entry(value.clone()).or_default();
-                self.unbound_ids.push((value, path.to_owned(), carrier));
+                self.unbound_ids.push((value, path.clone(), carrier));
                 continue;
             };
             let owners = self.ids.entry(value.clone()).or_default();
@@ -104,7 +105,7 @@ impl<'a> Validator<'a> {
             }
         }
         for value in references {
-            self.idrefs.push((value, path.to_owned(), carrier));
+            self.idrefs.push((value, path.clone(), carrier));
         }
     }
 
@@ -205,7 +206,7 @@ impl<'a> Validator<'a> {
         // descendant of it, and *only* those, so a `keyref` can never be satisfied by a key that
         // exists solely in an unrelated sibling's subtree.
         let mut key_tables: Vec<(u32, NodeId, Vec<Vec<Value>>)> = Vec::new();
-        let mut references: Vec<(u32, NodeId, Vec<Value>, String, NodeId)> = Vec::new();
+        let mut references: Vec<(u32, NodeId, Vec<Value>, NodePath, NodeId)> = Vec::new();
 
         for node in nodes {
             let Some(declaration) = self.elements.get(&node).and_then(|psvi| psvi.declaration)

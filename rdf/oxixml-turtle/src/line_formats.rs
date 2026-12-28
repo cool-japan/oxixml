@@ -4,6 +4,8 @@ use crate::MIN_BUFFER_SIZE;
 use crate::lexer::{N3Lexer, N3LexerMode, N3LexerOptions, N3Token, to_lowercase};
 use crate::toolkit::{Lexer, Parser, RuleRecognizer, RuleRecognizerError, TokenOrLineJump};
 #[cfg(feature = "rdf-12")]
+use crate::{MAX_TRIPLE_TERM_NESTING, TRIPLE_TERM_NESTING_ERROR};
+#[cfg(feature = "rdf-12")]
 use oxixml_model::Triple;
 use oxixml_model::vocab::rdf;
 use oxixml_model::{
@@ -155,6 +157,15 @@ impl RuleRecognizer for NQuadsRecognizer {
                     }
                     #[cfg(feature = "rdf-12")]
                     N3Token::Punctuation("<<(") => {
+                        if self.stack.len() >= MAX_TRIPLE_TERM_NESTING {
+                            return self.error(
+                                context,
+                                results,
+                                errors,
+                                TokenOrLineJump::Token(token),
+                                TRIPLE_TERM_NESTING_ERROR,
+                            );
+                        }
                         self.stack.push(NQuadsState::AfterQuotedTriple);
                         self.stack.push(NQuadsState::ExpectSubject);
                         self

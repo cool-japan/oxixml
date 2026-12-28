@@ -1,4 +1,5 @@
-//! Runs the W3C [RDF 1.1 RDF/XML syntax test suite].
+//! Runs the W3C [RDF 1.1 RDF/XML syntax test suite] and, with the `rdf-12` feature, the
+//! [RDF 1.2 RDF/XML evaluation tests].
 //!
 //! The suite is not vendored: point `OXIXML_TESTSUITE_DIR` at a checkout of the oxigraph
 //! testsuite (the directory that contains `rdf-tests/`) to enable these tests. When the variable
@@ -9,6 +10,7 @@
 //! ```
 //!
 //! [RDF 1.1 RDF/XML syntax test suite]: https://w3c.github.io/rdf-tests/rdf/rdf11/rdf-xml/
+//! [RDF 1.2 RDF/XML evaluation tests]: https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-xml/eval/
 
 #![expect(clippy::print_stdout, reason = "test harness reports its own counts")]
 
@@ -20,12 +22,30 @@ use std::error::Error;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The IRI the manifest declares as `mf:assumedTestBase`; every action file is parsed as if it
-/// had been retrieved from there.
-const ASSUMED_TEST_BASE: &str = "https://w3c.github.io/rdf-tests/rdf/rdf11/rdf-xml/";
+/// A manifest of the test suite.
+#[derive(Clone, Copy)]
+struct Suite {
+    /// What the suite is called in messages.
+    name: &'static str,
+    /// The IRI the manifest declares as `mf:assumedTestBase`; every action file is parsed as if it
+    /// had been retrieved from there.
+    base: &'static str,
+    /// The path of the manifest inside the testsuite checkout.
+    manifest: &'static str,
+}
 
-/// The path of the manifest inside the testsuite checkout.
-const MANIFEST_RELATIVE_PATH: &str = "rdf-tests/rdf/rdf11/rdf-xml/manifest.ttl";
+const RDF_11: Suite = Suite {
+    name: "RDF 1.1 RDF/XML suite",
+    base: "https://w3c.github.io/rdf-tests/rdf/rdf11/rdf-xml/",
+    manifest: "rdf-tests/rdf/rdf11/rdf-xml/manifest.ttl",
+};
+
+#[cfg(feature = "rdf-12")]
+const RDF_12: Suite = Suite {
+    name: "RDF 1.2 RDF/XML suite",
+    base: "https://w3c.github.io/rdf-tests/rdf/rdf12/rdf-xml/eval/",
+    manifest: "rdf-tests/rdf/rdf12/rdf-xml/eval/manifest.ttl",
+};
 
 /// `rdf:type`.
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -54,11 +74,22 @@ struct TestCase {
 
 #[test]
 fn rdf11_rdf_xml_suite() -> Result<(), Box<dyn Error>> {
+    run_suite(RDF_11)
+}
+
+#[cfg(feature = "rdf-12")]
+#[test]
+fn rdf12_rdf_xml_suite() -> Result<(), Box<dyn Error>> {
+    run_suite(RDF_12)
+}
+
+/// Runs every case of `suite`, when the test suite is there.
+fn run_suite(suite: Suite) -> Result<(), Box<dyn Error>> {
     let Some(suite_dir) = testsuite_dir() else {
         println!("OXIXML_TESTSUITE_DIR is not set, skipping the W3C RDF/XML test suite");
         return Ok(());
     };
-    let manifest_path = suite_dir.join(MANIFEST_RELATIVE_PATH);
+    let manifest_path = suite_dir.join(suite.manifest);
     if !manifest_path.is_file() {
         println!("{} not found, skipping", manifest_path.display());
         return Ok(());
@@ -68,20 +99,21 @@ fn rdf11_rdf_xml_suite() -> Result<(), Box<dyn Error>> {
         .ok_or("the manifest should have a parent directory")?
         .to_path_buf();
 
-    let cases = load_manifest(&manifest_path)?;
+    let cases = load_manifest(&manifest_path, suite)?;
     assert!(!cases.is_empty(), "the manifest should declare test cases");
 
     let mut passed = 0_usize;
     let mut failures = Vec::new();
     for case in &cases {
-        match run_case(case, &base_dir) {
+        match run_case(case, &base_dir, suite) {
             Ok(()) => passed += 1,
             Err(error) => failures.push(format!("{}: {error}", case.name)),
         }
     }
 
     println!(
-        "RDF 1.1 RDF/XML suite: {passed}/{} passed ({} failed)",
+        "{}: {passed}/{} passed ({} failed)",
+        suite.name,
         cases.len(),
         failures.len()
     );
@@ -104,7 +136,7 @@ fn testsuite_dir() -> Option<PathBuf> {
 }
 
 /// Parses the Turtle manifest into the list of test cases it declares.
-fn load_manifest(manifest_path: &Path) -> Result<Vec<TestCase>, Box<dyn Error>> {
+fn load_manifest(manifest_path: &Path, suite: Suite) -> Result<Vec<TestCase>, Box<dyn Error>> {
     let manifest = fs::read_to_string(manifest_path)?;
     let mut types: HashMap<String, String> = HashMap::new();
     let mut actions: HashMap<String, String> = HashMap::new();
@@ -112,7 +144,7 @@ fn load_manifest(manifest_path: &Path) -> Result<Vec<TestCase>, Box<dyn Error>> 
     let mut names: HashMap<String, String> = HashMap::new();
 
     for triple in TurtleParser::new()
-        .with_base_iri(ASSUMED_TEST_BASE)?
+        .with_base_iri(suite.base)?
         .for_slice(&manifest)
     {
         let triple = triple?;
@@ -170,8 +202,8 @@ fn load_manifest(manifest_path: &Path) -> Result<Vec<TestCase>, Box<dyn Error>> 
 }
 
 /// Runs one manifest entry, returning a human-readable message on failure.
-fn run_case(case: &TestCase, base_dir: &Path) -> Result<(), String> {
-    let action_path = iri_to_path(&case.action_iri, base_dir)
+fn run_case(case: &TestCase, base_dir: &Path, suite: Suite) -> Result<(), String> {
+    let action_path = iri_to_path(&case.action_iri, base_dir, suite)
         .ok_or_else(|| format!("cannot map {} to a local file", case.action_iri))?;
     let action = fs::read(&action_path).map_err(|e| format!("{}: {e}", action_path.display()))?;
 
@@ -195,7 +227,7 @@ fn run_case(case: &TestCase, base_dir: &Path) -> Result<(), String> {
     let Some(result_iri) = &case.result_iri else {
         return Ok(()); // Nothing to compare against
     };
-    let result_path = iri_to_path(result_iri, base_dir)
+    let result_path = iri_to_path(result_iri, base_dir, suite)
         .ok_or_else(|| format!("cannot map {result_iri} to a local file"))?;
     let expected_text =
         fs::read(&result_path).map_err(|e| format!("{}: {e}", result_path.display()))?;
@@ -218,8 +250,8 @@ fn run_case(case: &TestCase, base_dir: &Path) -> Result<(), String> {
 }
 
 /// Maps a test IRI back to the local file it was loaded from.
-fn iri_to_path(iri: &str, base_dir: &Path) -> Option<PathBuf> {
-    let relative = iri.strip_prefix(ASSUMED_TEST_BASE)?;
+fn iri_to_path(iri: &str, base_dir: &Path, suite: Suite) -> Option<PathBuf> {
+    let relative = iri.strip_prefix(suite.base)?;
     Some(base_dir.join(relative))
 }
 
@@ -308,6 +340,8 @@ fn unify_object(left: &Term, right: &Term, mapping: &mut HashMap<BlankNode, Blan
         (Term::NamedNode(left), Term::NamedNode(right)) => left == right,
         (Term::Literal(left), Term::Literal(right)) => left == right,
         (Term::BlankNode(left), Term::BlankNode(right)) => unify_blank_node(left, right, mapping),
+        #[cfg(feature = "rdf-12")]
+        (Term::Triple(left), Term::Triple(right)) => unify_triple(left, right, mapping),
         _ => false,
     }
 }

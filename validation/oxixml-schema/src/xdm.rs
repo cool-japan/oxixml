@@ -72,9 +72,10 @@ pub(crate) struct XdmView<'a> {
 enum BuildFailure {
     /// The tree builder refused something the document contains.
     Xdm,
-    /// The subtree nests deeper than [`MAX_DEPTH`]. The copy is written by
-    /// recursion, so an unbounded one would consume unbounded stack; refusing
-    /// to build the view leaves the assertion unsatisfied, which is the same
+    /// The subtree nests deeper than [`MAX_DEPTH`]. An
+    /// assertion at every level copies its subtree afresh, so without a bound
+    /// the work would grow with the square of the depth; refusing to build the
+    /// view leaves the assertion unsatisfied, which is the same
     /// outcome as any other view the document does not admit.
     TooDeep,
 }
@@ -94,32 +95,71 @@ impl XdmView<'_> {
     /// rather than panicking.
     pub(crate) fn build(&self, node: NodeId, shape: Shape) -> Option<Tree> {
         let mut builder = TreeBuilder::new_element_rooted();
-        self.write_element(&mut builder, node, shape, true, 0)
-            .ok()?;
+        self.write_element(&mut builder, node, shape).ok()?;
         builder.build().ok()
     }
 
     /// Writes one element and, unless the shape forbids it, its content.
     ///
-    /// `depth` counts how many elements of the copy are already open, so the
-    /// recursion stops at [`MAX_DEPTH`] however deep the instance goes. An
-    /// assertion is evaluated at *every* level, so this bound is needed
-    /// independently of the one assessment itself observes: a deep subtree is
-    /// copied afresh for each of the assertions above it.
+    /// The elements open in the copy are kept in a list rather than on the call
+    /// stack, and there are never more than [`MAX_DEPTH`] of them, however deep
+    /// the instance goes. An assertion is evaluated at *every* level, so this
+    /// bound is needed independently of the one assessment itself observes: a
+    /// deep subtree is copied afresh for each of the assertions above it.
     fn write_element(
         &self,
         builder: &mut TreeBuilder,
         node: NodeId,
         shape: Shape,
-        root: bool,
-        depth: usize,
     ) -> Result<(), BuildFailure> {
-        if depth >= MAX_DEPTH {
-            return Err(BuildFailure::TooDeep);
+        self.start_element(builder, node, shape, true)?;
+        if shape != Shape::Assertion {
+            builder.end_element()?;
+            return Ok(());
         }
+        // The children still to be written of each element that is open.
+        let mut open = vec![self.doc.children(node)];
+        while let Some(children) = open.last_mut() {
+            let Some(child) = children.next() else {
+                builder.end_element()?;
+                open.pop();
+                continue;
+            };
+            match self.doc.kind(child) {
+                Some(NodeKind::Element) => {
+                    if open.len() >= MAX_DEPTH {
+                        return Err(BuildFailure::TooDeep);
+                    }
+                    self.start_element(builder, child, shape, false)?;
+                    open.push(self.doc.children(child));
+                }
+                Some(NodeKind::Text | NodeKind::CdataSection) => {
+                    if let Some(text) = self.doc.character_data(child) {
+                        builder.text(text)?;
+                    }
+                }
+                // §3.13.4.1 clause 1.2: "By default, comments and processing
+                // instructions are **excluded** from the partial
+                // ·post-schema-validation infoset·" — an assertion cannot see
+                // them, so `empty(.//comment())` holds even of an element that
+                // has one (`saxonData/Assert/assert023`).
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// Starts one element of the copy, with its namespaces and attributes.
+    fn start_element(
+        &self,
+        builder: &mut TreeBuilder,
+        node: NodeId,
+        shape: Shape,
+        root: bool,
+    ) -> Result<(), BuildFailure> {
         let element = match self.doc.element(node) {
             Some(element) => element,
-            None => return Ok(()),
+            None => return Err(BuildFailure::Xdm),
         };
         let name = ExpandedName::new(element.namespace_uri(), element.local_name());
         // §3.13.4.1 clause 1.1 validates `E` "except that for E itself (though
@@ -184,30 +224,6 @@ impl XdmView<'_> {
             };
             builder.annotated_attribute(attribute_name, data.value(), annotation)?;
         }
-
-        if shape == Shape::Assertion {
-            for child in self.doc.children(node) {
-                match self.doc.kind(child) {
-                    Some(NodeKind::Element) => {
-                        self.write_element(builder, child, shape, false, depth + 1)?;
-                    }
-                    Some(NodeKind::Text | NodeKind::CdataSection) => {
-                        if let Some(text) = self.doc.character_data(child) {
-                            builder.text(text)?;
-                        }
-                    }
-                    // §3.13.4.1 clause 1.2: "By default, comments and
-                    // processing instructions are **excluded** from the
-                    // partial ·post-schema-validation infoset·" — an
-                    // assertion cannot see them, so `empty(.//comment())`
-                    // holds even of an element that has one
-                    // (`saxonData/Assert/assert023`).
-                    _ => {}
-                }
-            }
-        }
-
-        builder.end_element()?;
         Ok(())
     }
 

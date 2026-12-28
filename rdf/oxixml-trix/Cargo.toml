@@ -24,7 +24,7 @@ oxixml-qname = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 
 [dev-dependencies]
-oxixml-turtle = { path = "../oxixml-turtle" }
+oxixml-turtle = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
 [features]

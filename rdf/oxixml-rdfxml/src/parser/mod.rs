@@ -1,17 +1,20 @@
 //! The [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) streaming parser.
 
+mod entities;
 mod internal;
 mod state;
 
 use crate::error::{RdfXmlParseError, RdfXmlSyntaxError};
+use crate::rdf_12::Scope;
 use crate::utils::is_nc_name;
+use entities::EntityRegistry;
 use internal::InternalRdfXmlParser;
 use oxixml_iri::{Iri, IriParseError};
 use oxixml_model::{OxString, Triple};
 use oxixml_xml::escape::unescape_with;
-use oxixml_xml::name::{NamespaceBindingsIter, PrefixDeclaration};
+use oxixml_xml::name::{NamespaceBindingsIter, NamespaceResolver, PrefixDeclaration};
 use oxixml_xml::{Decoder, NsReader, XmlVersion};
-use state::{EntityRegistry, RdfXmlState};
+use state::RdfXmlState;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufReader, Read};
@@ -68,7 +71,8 @@ impl RdfXmlParser {
     ///
     /// It will skip some validations.
     ///
-    /// Note that if the file is actually not valid, the parser might emit broken RDF.
+    /// Note that if the file is actually not valid, or not well-formed XML, the parser might emit
+    /// broken RDF.
     #[inline]
     pub fn lenient(mut self) -> Self {
         self.lenient = true;
@@ -198,12 +202,17 @@ impl RdfXmlParser {
     fn into_internal<T>(self, reader: T) -> InternalRdfXmlParser<T> {
         let mut reader = NsReader::from_reader(reader);
         reader.config_mut().expand_empty_elements = true;
+        // An RDF/XML document is an XML document (RDF/XML 1.1 §5). What `lenient` skips is what
+        // it takes to find out that a document is not one.
+        reader.config_mut().check_well_formedness = !self.lenient;
         InternalRdfXmlParser {
             reader,
             state: vec![RdfXmlState::Doc {
                 base_iri: self.base.clone(),
             }],
             custom_entities: EntityRegistry::default(),
+            scopes: vec![Scope::default()],
+            triple_term_depth: 0,
             in_literal_depth: 0,
             known_rdf_id: HashSet::new(),
             is_end: false,
@@ -328,11 +337,9 @@ impl<R: Read> ReaderRdfXmlParser<R> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data, as the XML reader counts it: a leading byte
-    /// order mark is not counted, so in an input that begins with one the position falls short
-    /// of the place in the input by the length of the mark.
+    /// The current byte position in the input data, a leading byte order mark included.
     pub fn buffer_position(&self) -> u64 {
-        self.parser.reader.buffer_position()
+        self.parser.position()
     }
 
     /// Reads one XML event and feeds it to the state machine.
@@ -388,11 +395,9 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderRdfXmlParser<R> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data, as the XML reader counts it: a leading byte
-    /// order mark is not counted, so in an input that begins with one the position falls short
-    /// of the place in the input by the length of the mark.
+    /// The current byte position in the input data, a leading byte order mark included.
     pub fn buffer_position(&self) -> u64 {
-        self.parser.reader.buffer_position()
+        self.parser.position()
     }
 
     /// Reads one XML event asynchronously and feeds it to the state machine.
@@ -521,11 +526,9 @@ impl SliceRdfXmlParser<'_> {
         Some(self.parser.current_base_iri()?.as_str())
     }
 
-    /// The current byte position in the input data, as the XML reader counts it: a leading byte
-    /// order mark is not counted, so in an input that begins with one the position falls short
-    /// of the place in the input by the length of the mark.
+    /// The current byte position in the input data, a leading byte order mark included.
     pub fn buffer_position(&self) -> u64 {
-        self.parser.reader.buffer_position()
+        self.parser.position()
     }
 
     /// Reads one XML event and feeds it to the state machine.
@@ -536,10 +539,16 @@ impl SliceRdfXmlParser<'_> {
 }
 
 impl<R> InternalRdfXmlParser<R> {
+    /// How many bytes of the input have been read, a byte order mark included.
+    fn position(&self) -> u64 {
+        self.reader.buffer_position() + self.reader.byte_order_mark_len()
+    }
+
     /// Builds the prefix iterator shared by both public parsers.
     fn prefixes(&self) -> RdfXmlPrefixesIter<'_> {
         RdfXmlPrefixesIter {
             inner: self.reader.resolver().bindings(),
+            resolver: self.reader.resolver(),
             custom_entities: &self.custom_entities,
             decoder: self.reader.decoder(),
             lenient: self.lenient,
@@ -552,6 +561,7 @@ impl<R> InternalRdfXmlParser<R> {
 /// See [`ReaderRdfXmlParser::prefixes`].
 pub struct RdfXmlPrefixesIter<'a> {
     inner: NamespaceBindingsIter<'a>,
+    resolver: &'a NamespaceResolver,
     custom_entities: &'a EntityRegistry,
     decoder: Decoder,
     lenient: bool,
@@ -583,11 +593,13 @@ impl<'a> Iterator for RdfXmlPrefixesIter<'a> {
                     }
                 },
                 {
-                    let Ok(Cow::Borrowed(value)) = self.decoder.decode(value.0) else {
+                    let Ok(Cow::Borrowed(value)) =
+                        self.resolver.decode_namespace(value, self.decoder)
+                    else {
                         continue;
                     };
-                    let Ok(Cow::Borrowed(value)) =
-                        unescape_with(value, |e| self.custom_entities.resolve(e))
+                    let Cow::Borrowed(value) =
+                        self.custom_entities.namespace_name(Cow::Borrowed(value))
                     else {
                         continue;
                     };

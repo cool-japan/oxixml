@@ -44,7 +44,7 @@ assert_eq!(String::from_utf8(stdout).expect("utf8 output"), "<a>\n  <b/>\n</a>\n
 | Subcommand | What it does | Backed by |
 |---|---|---|
 | `fmt` | Pretty-print / canonically re-indent an XML document | `oxixml-dom` |
-| `lint` | Well-formedness check, `line:col` diagnostics | `oxixml-sax` |
+| `lint` | Well-formedness check, `line:col` diagnostics | `oxixml-xml` |
 | `validate` | Validate against a DTD, XSD, RELAX NG or Schematron schema | `oxixml-dtd`, `oxixml-schema`, `oxixml-relaxng`, `oxixml-schematron` |
 | `transform` | Apply an XSLT stylesheet | `oxixml-xslt` |
 | `query` | Evaluate an XPath expression or an XQuery query | `oxixml-xpath`, `oxixml-xquery` |
@@ -58,9 +58,9 @@ assert_eq!(String::from_utf8(stdout).expect("utf8 output"), "<a>\n  <b/>\n</a>\n
 
 | Feature | Default | What it enables |
 |---|---|---|
-| `rdf-12` | off | RDF 1.2 triple terms (`<<( s p o )>>`) and directional language-tagged strings (`"text"@en--ltr`) in `convert`, `canon` and `hdt`: both terms in the Turtle family and N-Quads and, for the latter, `@direction` in JSON-LD (`convert`); canonicalization of datasets holding them (`canon`); both terms in `hdt build` and `hdt dump`; `its:dir` and triple terms in SPARQL results (`convert --results`). RDF/XML and TriX have no syntax for either term, nor JSON-LD for a triple term, so converting one to them fails with `cannot convert to <format>`. It does not change `sparql --parse`, which reads SPARQL 1.1. |
+| `rdf-12` | off | RDF 1.2 triple terms (`<<( s p o )>>`) and directional language-tagged strings (`"text"@en--ltr`) in `convert`, `canon` and `hdt`: both terms in the Turtle family, N-Quads and RDF/XML (Working Draft of 10 December 2026) and, for the latter, `@direction` in JSON-LD (`convert`); canonicalization of datasets holding them (`canon`); both terms in `hdt build` and `hdt dump`; `its:dir` and triple terms in SPARQL results (`convert --results`). TriX has no syntax for either term, nor JSON-LD for a triple term, so converting one to them fails with `cannot convert to <format>`. `sparql --parse` reads SPARQL 1.2 (Working Draft of 22 December 2026): both terms, reifiers, annotations and the functions on them. |
 
-Without `rdf-12`, the Turtle-family and SPARQL results parsers reject both terms as syntax errors.
+Without `rdf-12`, the Turtle-family and SPARQL results parsers reject both terms as syntax errors, and `sparql --parse` reads SPARQL 1.1.
 
 ```sh
 cargo install oxixml-cli --features rdf-12
@@ -79,7 +79,7 @@ For input that is not well-formed, the subcommands exit with:
 | `validate` | `2` | With every schema kind, for the instance as for an XML schema (and for a DTD that cannot be read); `3` is reserved for a well-formed instance that is not valid. |
 | `fmt`, `canon`, `query`, `transform` | `2` | Also for a stylesheet (`transform`) that is not well-formed. |
 | `svg` | `2` | In every mode; `3` is reserved for an error-severity lint finding. |
-| `convert`, `hdt build` | `2` | For RDF/XML and TriX input. The SPARQL XML results reader of `convert --results` checks only what it reads: a repeated attribute on `<head>` or `<boolean>`, an element with an undeclared prefix (read by its local name), and a mismatched end tag after a boolean result are converted with exit `0`. |
+| `convert`, `hdt build` | `2` | For RDF/XML and TriX input. The SPARQL XML results reader of `convert --results` checks the constraints of XML 1.0 but not those of Namespaces in XML: an element with an undeclared prefix is read by its local name. |
 | `sparql`, `hdt dump`, `hdt stats` | — | They read no XML. |
 
 ## What it replaces

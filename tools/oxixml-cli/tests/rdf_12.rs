@@ -83,6 +83,34 @@ mod with_rdf_12 {
         }
     }
 
+    /// SPARQL 1.2 Query Language, §4.1.2 (literals with a base direction) and §4.3 (triple terms,
+    /// and reified triples, which stand for a reifier of the triple term).
+    #[test]
+    fn sparql_parses_both_terms() {
+        for (pattern, expected) in [
+            ("?s ?p \"hello\"@en--ltr", "\"hello\"@en--ltr"),
+            (
+                "?r ?p <<( ?s <http://e/q> ?o )>>",
+                "(triple ?r ?p (triple ?s <http://e/q> ?o))",
+            ),
+            (
+                "<< ?s <http://e/q> ?o ~ ?r >> ?p ?v",
+                "(triple ?r <http://www.w3.org/1999/02/22-rdf-syntax-ns#reifies> \
+                 (triple ?s <http://e/q> ?o))",
+            ),
+        ] {
+            let query = format!("SELECT * WHERE {{ {pattern} }}");
+            for (args, input) in [
+                (["sparql", "--parse", query.as_str()], ""),
+                (["sparql", "--parse", "-"], query.as_str()),
+            ] {
+                let (status, stdout, stderr) = run(&args, input.as_bytes());
+                assert_eq!(status, 0, "{query}: {stderr}");
+                assert!(stdout.contains(expected), "{query}: {stdout}");
+            }
+        }
+    }
+
     #[test]
     fn convert_writes_a_direction_in_json_ld() {
         let (status, stdout, stderr) = run(
@@ -94,18 +122,36 @@ mod with_rdf_12 {
     }
 
     #[test]
-    fn convert_refuses_both_terms_in_rdf_xml_and_trix() {
+    fn convert_writes_and_reads_both_terms_in_rdf_xml() {
+        for (input, expected) in [
+            (DIRECTIONAL, "its:dir=\"ltr\""),
+            (TRIPLE_TERM, "rdf:parseType=\"Triple\""),
+        ] {
+            let (status, document, stderr) = run(
+                &["convert", "--from", "ntriples", "--to", "rdfxml", "-"],
+                input,
+            );
+            assert_eq!(status, 0, "{stderr}");
+            assert!(document.contains(expected), "{document}");
+            let (status, stdout, stderr) = run(
+                &["convert", "--from", "rdfxml", "--to", "ntriples", "-"],
+                document.as_bytes(),
+            );
+            assert_eq!(status, 0, "{stderr}");
+            assert_eq!(stdout.as_bytes(), input);
+        }
+    }
+
+    #[test]
+    fn convert_refuses_both_terms_in_trix() {
         for input in [DIRECTIONAL, TRIPLE_TERM] {
-            for (to, name) in [("rdfxml", "RDF/XML"), ("trix", "TriX")] {
-                let (status, stdout, stderr) =
-                    run(&["convert", "--from", "ntriples", "--to", to, "-"], input);
-                assert_eq!(status, 2, "{to}");
-                assert!(stdout.is_empty(), "{to}: {stdout}");
-                assert!(
-                    stderr.contains(&format!("cannot convert to {name}")),
-                    "{stderr}"
-                );
-            }
+            let (status, stdout, stderr) = run(
+                &["convert", "--from", "ntriples", "--to", "trix", "-"],
+                input,
+            );
+            assert_eq!(status, 2);
+            assert!(stdout.is_empty(), "{stdout}");
+            assert!(stderr.contains("cannot convert to TriX"), "{stderr}");
         }
     }
 

@@ -90,14 +90,14 @@ fn check_element(
             "src-element",
             format!("`xs:{name}` is an XML Schema 1.1 element"),
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
     let Some(rule) = rule(name, context) else {
         return Err(SchemaError::new(
             "src-element",
             format!("`xs:{name}` is not part of the schema vocabulary here"),
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     };
 
     check_attributes(doc, node, name, &rule, version, identifiers)?;
@@ -116,7 +116,7 @@ fn check_element(
             "cos-all-limited.1",
             "an `xs:all` group must have `maxOccurs=\"1\"`",
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
 
     // The content of `appinfo` and `documentation` is unconstrained.
@@ -151,7 +151,7 @@ fn check_attributes(
                         data.qualified_name()
                     ),
                 )
-                .at(node_path(doc, node)));
+                .at_node(node_path(doc, node)));
             }
             Some(_) => continue,
             None => {}
@@ -173,14 +173,14 @@ fn check_attributes(
                 "src-element",
                 format!("`xs:{name}` has no attribute `{local}`"),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         };
         if !version.is_1_1() && ONLY_1_1_ATTRIBUTES.contains(&(name, local)) {
             return Err(SchemaError::new(
                 "src-element",
                 format!("`{local}` on `xs:{name}` is an XML Schema 1.1 attribute"),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
         // XSD 1.1 §3.16.2 added `extension` to the `final` of a simple type
         // definition, which 1.0 restricted to `list`, `union` and
@@ -195,7 +195,7 @@ fn check_attributes(
                 "src-attribute-value",
                 format!("`{local}` on `xs:{name}`: {reason}"),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
         // `substitutionGroup` became a *list* of QNames only in 1.1.
         if !version.is_1_1()
@@ -206,7 +206,7 @@ fn check_attributes(
                 "src-attribute-value",
                 "`substitutionGroup` names more than one head, which needs XML Schema 1.1",
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
     }
     for required in rule.required {
@@ -215,7 +215,7 @@ fn check_attributes(
                 "src-element",
                 format!("`xs:{name}` needs a `{required}` attribute"),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
     }
     Ok(())
@@ -231,7 +231,7 @@ fn check_id(
     if let Some(reason) = values::check(AttrType::Id, raw, XsdVersion::V1_0) {
         return Err(
             SchemaError::new("src-attribute-value", format!("`id`: {reason}"))
-                .at(node_path(doc, node)),
+                .at_node(node_path(doc, node)),
         );
     }
     let value = crate::value::collapse(raw);
@@ -240,7 +240,7 @@ fn check_id(
             "src-attribute-value",
             format!("the `id` value `{value}` is used more than once in this schema document"),
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
     Ok(())
 }
@@ -269,7 +269,7 @@ fn check_children(
                 "an element from another namespace may only appear inside `xs:appinfo` or \
                  `xs:documentation`",
             )
-            .at(node_path(doc, child)));
+            .at_node(node_path(doc, child)));
         };
         if child_name == "annotation" && name != "annotation" {
             annotations += 1;
@@ -278,7 +278,7 @@ fn check_children(
                     "src-annotation",
                     "`xs:annotation` may appear only once, as the first child",
                 )
-                .at(node_path(doc, child)));
+                .at_node(node_path(doc, child)));
             }
             check_element(doc, child, Context::Local, version, identifiers)?;
             continue;
@@ -291,7 +291,7 @@ fn check_children(
                 "src-element",
                 format!("`xs:{child_name}` may appear inside `xs:all` only in XML Schema 1.1"),
             )
-            .at(node_path(doc, child)));
+            .at_node(node_path(doc, child)));
         }
         // §3.8.6 *cos-all-limited.2*: under 1.0 every member of an `xs:all`
         // occurs at most once (`msData/additional/addB095`).
@@ -306,7 +306,7 @@ fn check_children(
                 "cos-all-limited.2",
                 "a member of an `xs:all` group may occur at most once",
             )
-            .at(node_path(doc, child)));
+            .at_node(node_path(doc, child)));
         }
         // The schema for schemas types the model group inside a *named*
         // `xs:group` as `simpleExplicitGroup`, which fixes both occurrence
@@ -320,7 +320,7 @@ fn check_children(
                 "src-element",
                 "the model group of a named `xs:group` may not carry `minOccurs` or `maxOccurs`",
             )
-            .at(node_path(doc, child)));
+            .at_node(node_path(doc, child)));
         }
         check_element(doc, child, context, version, identifiers)?;
     }
@@ -329,7 +329,7 @@ fn check_children(
             "src-element",
             format!("`xs:{offender}` may not appear here inside `xs:{name}`"),
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
     Ok(())
 }

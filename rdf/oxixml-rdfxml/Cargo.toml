@@ -25,7 +25,7 @@ oxixml-qname = { workspace = true }
 tokio = { workspace = true, optional = true, features = ["io-util"] }
 
 [dev-dependencies]
-oxixml-turtle = { path = "../oxixml-turtle" }
+oxixml-turtle = { workspace = true }
 tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
 
 [features]
@@ -38,12 +38,17 @@ default = []
 ## stays third-party-free in its default configuration.
 async-tokio = ["dep:tokio", "oxixml-xml/async-tokio"]
 
-# Opt-in regression guard for the Cargo feature-unification hazard: this crate has no `rdf-12`
-# feature of its own, yet any other crate of a build may switch `oxixml-model/rdf-12` on, which
-# adds triple terms and directional language-tagged literals to the data model. Enabling the model
-# feature through this one reproduces that build: `cargo test -p oxixml-rdfxml --features
-# rdf-12-unification-guard` runs tests/rdf_12_unification_guard.rs, which feeds real RDF 1.2 terms
-# to the serializer. Not meant to be enabled by dependents.
+## RDF 1.2: triple terms, annotations and base directions, in the syntax of the RDF/XML 1.2 Working
+## Draft of 10 December 2026. Without it RDF/XML 1.1 is read and written.
+rdf-12 = ["oxixml-model/rdf-12"]
+
+# Opt-in regression guard for the Cargo feature-unification hazard: any other crate of a build may
+# switch `oxixml-model/rdf-12` on without this crate's own `rdf-12`, which adds triple terms and
+# directional language-tagged literals to the data model only. Enabling the model feature through
+# this one reproduces that build: `cargo test -p oxixml-rdfxml --features rdf-12-unification-guard`
+# runs tests/rdf_12_unification_guard.rs, which feeds real RDF 1.2 terms to the serializer. Not
+# meant to be enabled by dependents; `--all-features` enables `rdf-12` as well, so the guard tests
+# are compiled out there.
 rdf-12-unification-guard = ["oxixml-model/rdf-12"]
 
 [lints]

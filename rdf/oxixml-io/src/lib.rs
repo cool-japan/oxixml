@@ -28,14 +28,17 @@
 //!   directional language-tagged strings, and blank nodes nested inside a triple term take part in
 //!   [`rename_blank_nodes`](RdfParser::rename_blank_nodes). Also forwarded to
 //!   [`oxixml-jsonld`](oxixml_jsonld), whose serializer then writes a directional string with
-//!   `@direction`. The RDF/XML and TriX backends have no syntax for either RDF 1.2 term, nor
-//!   JSON-LD for a triple term, so they report an error instead of writing something else.
+//!   `@direction`, and to [`oxixml-rdfxml`](oxixml_rdfxml), which then reads and writes both terms
+//!   in the syntax of the RDF/XML 1.2 Working Draft of 10 December 2026. TriX has no syntax for
+//!   either term, nor JSON-LD for a triple term, so these report an error instead of writing
+//!   something else.
 //! * `rdf-12-unification-guard` — for this crate's own tests only: reproduces the build in which
 //!   another crate enables `oxixml-turtle/rdf-12` while this crate's `rdf-12` stays off. Triple
 //!   terms then pass through the parsers unchanged, except that
 //!   [`rename_blank_nodes`](RdfParser::rename_blank_nodes) reports them as an error, and N3
 //!   triple terms are rejected in every position. `oxixml-jsonld` is then built without its own
-//!   `rdf-12`, so the JSON-LD serializer refuses a directional language-tagged string.
+//!   `rdf-12`, so the JSON-LD serializer refuses a directional language-tagged string, and
+//!   `oxixml-rdfxml` without its own, so the RDF/XML serializer refuses both terms.
 //!
 //! # Parsing
 //!
