@@ -2,6 +2,8 @@
 
 use crate::compile::{Compiler, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
+use crate::location::Location;
+use crate::message::{Message, MessageSink};
 use crate::output::OutputProperties;
 use crate::resolve::Resolver;
 use crate::run::{Context, Emitter, Transformer, with_runtime};
@@ -266,6 +268,9 @@ impl StaticOptions {
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// The functions of EXSLT, which stylesheets written for other processors rely on, are ready
+    /// to be handed over: `with_functions(oxixml_fn::exslt::registry())`.
     #[must_use]
     pub fn with_functions(mut self, functions: FunctionRegistry) -> Self {
         self.functions = Some(Arc::new(functions));
@@ -316,8 +321,10 @@ fn parse_module(xml: &str, base_uri: Option<&str>) -> XsltResult<Tree> {
     if let Some(uri) = base_uri {
         parse_options = parse_options.document_uri(uri);
     }
-    Tree::parse_str_with(xml, parse_options)
-        .map_err(|error| XsltError::stat1c("XTSE0165", error.message().to_owned()))
+    Tree::parse_str_with(xml, parse_options).map_err(|error| {
+        XsltError::stat1c("XTSE0165", error.message().to_owned())
+            .at(Location::new(base_uri.map(Arc::from), error.position()))
+    })
 }
 
 impl Stylesheet {
@@ -350,7 +357,9 @@ impl Stylesheet {
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        compiler.compile(root, base_uri.clone())?;
+        compiler
+            .compile(root, base_uri.clone())
+            .map_err(|error| error.within(base_uri.as_deref()))?;
         let static_parameters = std::mem::take(&mut compiler.bound_statics);
         Ok(CompiledStylesheet {
             ir: Arc::new(compiler.ir),
@@ -416,6 +425,8 @@ pub struct Parameters {
     recursion_limit: Option<usize>,
     stack_size: Option<usize>,
     implicit_timezone: Option<TimezoneOffset>,
+    message_sink: Option<MessageSink>,
+    node_origins: bool,
 }
 
 impl Parameters {
@@ -727,6 +738,10 @@ impl Parameters {
     /// conformance harness driving stylesheets that recurse a thousand times on purpose must —
     /// can say so here.
     ///
+    /// A template that ends in `xsl:call-template` or `xsl:apply-templates` is left before the last
+    /// call is made, so recursion of that shape takes no stack, and by default it may go on for a
+    /// million calls. A depth that is set here counts those calls as well.
+    ///
     /// This is a resource limit, not a language feature:
     /// [XSLT 3.0 §2.9](https://www.w3.org/TR/xslt-30/#conformance) leaves such limits
     /// implementation-defined. Setting it far beyond what the thread's stack can carry trades a
@@ -798,6 +813,27 @@ impl Parameters {
     #[must_use]
     pub const fn implicit_timezone(&self) -> Option<TimezoneOffset> {
         self.implicit_timezone
+    }
+
+    /// Keeps, for every node of the result, which instruction made it and from which source node
+    /// — see [`NodeOrigin`](crate::NodeOrigin). Off unless asked for, since it takes memory.
+    #[must_use]
+    pub const fn with_node_origins(mut self, keep: bool) -> Self {
+        self.node_origins = keep;
+        self
+    }
+
+    /// Calls `sink` with every message, at the moment `xsl:message` produces it.
+    ///
+    /// The messages are collected as well: [`Transformation::message_records`] and
+    /// [`XsltError::messages`] have them once the transformation is over. The sink runs on the
+    /// thread of the transformation, which waits for it. A message in content that is evaluated
+    /// twice — an `xsl:where-populated` finds out that way whether there is any — reaches the
+    /// sink once, when it is certain that the content is part of the transformation.
+    #[must_use]
+    pub fn with_message_sink(mut self, sink: impl Fn(&Message) + Send + Sync + 'static) -> Self {
+        self.message_sink = Some(MessageSink::new(sink));
+        self
     }
 }
 
@@ -918,7 +954,14 @@ impl CompiledStylesheet {
             parameters.stack_size.unwrap_or(crate::DEFAULT_STACK_SIZE),
         );
         let runtime = std::rc::Rc::clone(&transformer.runtime);
-        with_runtime(runtime, || self.run(&mut transformer, source, parameters))
+        runtime.messages.set_sink(parameters.message_sink.clone());
+        if parameters.node_origins {
+            runtime.origins.get_or_init(Default::default);
+        }
+        let outcome = with_runtime(std::rc::Rc::clone(&runtime), || {
+            self.run(&mut transformer, source, parameters)
+        });
+        outcome.map_err(|error| error.with_messages(runtime.messages.all()))
     }
 
     /// Whether `xsl:strip-space` removes `node` from the tree the stylesheet is given.
@@ -1254,7 +1297,7 @@ impl CompiledStylesheet {
         Ok(Transformation {
             tree,
             text,
-            messages: transformer.messages(),
+            messages: Messages::new(transformer.runtime.messages.all()),
             secondary: transformer.result_documents(),
             properties,
             sequence: raw_result,
@@ -1358,7 +1401,7 @@ impl CompiledStylesheet {
         Ok(Transformation {
             tree,
             text,
-            messages: transformer.messages(),
+            messages: Messages::new(transformer.runtime.messages.all()),
             secondary: transformer.result_documents(),
             properties,
             sequence: Some(result),
@@ -1432,12 +1475,29 @@ fn parse_name(lexical: &str) -> ExpandedName {
     ExpandedName::new(None::<&str>, lexical)
 }
 
+/// The messages of a transformation, in the two forms [`Transformation`] lends them out in.
+#[derive(Debug, Clone)]
+struct Messages {
+    records: Vec<Message>,
+    texts: Vec<String>,
+}
+
+impl Messages {
+    fn new(records: Vec<Message>) -> Self {
+        let texts = records
+            .iter()
+            .map(|message| message.text().to_owned())
+            .collect();
+        Self { records, texts }
+    }
+}
+
 /// The result of one transformation.
 #[derive(Debug, Clone)]
 pub struct Transformation {
     tree: ResultTree,
     text: String,
-    messages: Vec<String>,
+    messages: Messages,
     secondary: Vec<(String, String)>,
     properties: OutputProperties,
     /// The raw result sequence, kept when the transformation was started by calling an initial
@@ -1475,7 +1535,14 @@ impl Transformation {
     /// The messages `xsl:message` produced, in order.
     #[must_use]
     pub fn messages(&self) -> &[String] {
-        &self.messages
+        &self.messages.texts
+    }
+
+    /// The same messages, each with where its instruction is written and whether it asked for
+    /// the transformation to end.
+    #[must_use]
+    pub fn message_records(&self) -> &[Message] {
+        &self.messages.records
     }
 
     /// The secondary results `xsl:result-document` produced, as `(href, text)` pairs.

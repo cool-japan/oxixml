@@ -508,6 +508,8 @@ struct Parser<'a> {
     /// Turns the reader's byte offsets into line and column numbers. `None` unless the caller
     /// asked for source positions, so a parse that does not want them counts no line ends.
     cursor: Option<PositionCursor>,
+    /// The byte the event now being handled begins at, which is where an error found in it is.
+    event_start: u64,
     /// Where the event now being handled began, when positions are being recorded.
     event_position: Option<SourcePosition>,
     /// Where the text accumulated in `pending_text` began — the position of its *first*
@@ -547,6 +549,7 @@ impl<'a> Parser<'a> {
             open_entities: Vec::new(),
             expander: Expander::default(),
             cursor,
+            event_start: 0,
             event_position: None,
             pending_position: None,
         }
@@ -554,6 +557,23 @@ impl<'a> Parser<'a> {
 
     fn run(mut self) -> Result<Tree, XdmError> {
         let mut reader = Reader::from_str(self.xml);
+        let parsed = self.parse(&mut reader);
+        let text = self.xml.strip_prefix('\u{feff}').unwrap_or(self.xml);
+        // An error the reader reports has a place of its own, except that it reports a reference
+        // once it is behind it; any other was found in the event that began at `event_start`,
+        // which is the end of the document once that was reached.
+        let start = usize::try_from(self.event_start).unwrap_or(usize::MAX);
+        let offset = match usize::try_from(reader.error_position()).unwrap_or(usize::MAX) {
+            0 => start,
+            _ if text.as_bytes().get(start) == Some(&b'&') => start,
+            offset => offset,
+        };
+        parsed.and_then(|()| self.builder.build()).map_err(|error| {
+            error.or_position(|| PositionCursor::default().position_at(text, offset))
+        })
+    }
+
+    fn parse(&mut self, reader: &mut Reader<&[u8]>) -> Result<(), XdmError> {
         reader.config_mut().check_well_formedness = true;
         reader.config_mut().expand_empty_elements = false;
         // The reader skips a byte order mark without counting it, so its offsets index the text
@@ -563,6 +583,7 @@ impl<'a> Parser<'a> {
             // The reader's events cover the document without gaps, so where the previous one
             // ended is where this one begins.
             let start = reader.buffer_position();
+            self.event_start = start;
             let event = reader
                 .read_event()
                 .map_err(|error| malformed(error.to_string()))?;
@@ -576,7 +597,7 @@ impl<'a> Parser<'a> {
         if self.depth != 0 {
             return Err(malformed("the document ends with unclosed elements"));
         }
-        self.builder.build()
+        Ok(())
     }
 
     /// Adds one event to the tree being built. Returns whether any event follows.

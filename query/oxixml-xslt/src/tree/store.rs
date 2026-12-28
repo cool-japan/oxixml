@@ -1,8 +1,9 @@
 //! The arena and the [`XdmStore`] implementation behind a result tree.
 
+use crate::origin::NodeOrigin;
 use oxixml_infoset::{
-    DocumentOrderKey, ExpandedName, NodeId, NodeKind, NodeRef, Notation, Sequence, UnparsedEntity,
-    XdmError, XdmStore, next_tree_id,
+    DocumentOrderKey, ExpandedName, NodeId, NodeKind, NodeRef, Notation, Sequence, SourcePosition,
+    UnparsedEntity, XdmError, XdmStore, next_tree_id,
 };
 use std::collections::BTreeMap;
 use std::fmt;
@@ -47,6 +48,10 @@ pub(crate) struct ResultNode {
     pub(crate) typed_id: bool,
     /// Set on an attribute whose source counterpart was typed as an IDREF or IDREFS.
     pub(crate) typed_idref: bool,
+    /// Where the node is written, in the stripped copy of a source document.
+    pub(crate) position: Option<SourcePosition>,
+    /// What made the node, when the transformation keeps that.
+    pub(crate) origin: Option<Arc<NodeOrigin>>,
 }
 
 impl ResultNode {
@@ -64,6 +69,8 @@ impl ResultNode {
             base_uri: None,
             typed_id: false,
             typed_idref: false,
+            position: None,
+            origin: None,
         }
     }
 }
@@ -109,6 +116,15 @@ impl ResultStore {
 
     pub(crate) fn raw(&self, index: usize) -> Option<&ResultNode> {
         self.nodes.get(index)
+    }
+
+    /// The number that tells this tree from every other one.
+    pub(crate) fn tree_id(&self) -> u64 {
+        self.tree
+    }
+
+    pub(crate) fn origin(&self, id: NodeId) -> Option<&Arc<NodeOrigin>> {
+        self.node(id)?.origin.as_ref()
     }
 
     fn get(&self, id: NodeId) -> Option<&ResultNode> {
@@ -194,6 +210,10 @@ impl XdmStore for ResultStore {
             tree: self.tree,
             position: node.0,
         }
+    }
+
+    fn source_position(&self, node: NodeId) -> Option<SourcePosition> {
+        self.get(node).and_then(|data| data.position)
     }
 
     fn is_unescaped_text(&self, node: NodeId) -> bool {
@@ -334,6 +354,20 @@ impl ResultTree {
     pub(crate) fn node_at(&self, index: usize) -> Option<NodeRef> {
         (index < self.store.len())
             .then(|| NodeRef::new(Arc::clone(&self.store) as Arc<dyn XdmStore>, to_id(index)))
+    }
+
+    /// Which instruction made `node`, a node of this tree, and from what.
+    ///
+    /// `None` unless the transformation was run
+    /// [with node origins](crate::Parameters::with_node_origins), and for the document node,
+    /// namespace nodes and the nodes of other trees.
+    #[must_use]
+    pub fn origin(&self, node: &NodeRef) -> Option<&NodeOrigin> {
+        use oxixml_infoset::XdmNode;
+        (node.document_order_key().tree == self.store.tree)
+            .then(|| self.store.origin(node.id()))
+            .flatten()
+            .map(Arc::as_ref)
     }
 
     /// The number of nodes in the tree.

@@ -152,7 +152,8 @@ impl CollectionMember {
 pub(super) struct SuiteResolver {
     /// The stylesheet modules `xsl:include`/`xsl:import` retrieve, left to the engine's own file
     /// resolver: a module is read as a stylesheet, not as a source document, and nothing about
-    /// the two rules below applies to one.
+    /// the two rules below applies to one. It is not confined to that directory: a case that
+    /// walks the catalogue retrieves modules from every other test set.
     modules: FileResolver,
     /// The test set's directory, which a relative reference is resolved against.
     directory: PathBuf,
@@ -178,7 +179,7 @@ impl SuiteResolver {
         collections: BTreeMap<String, Vec<CollectionMember>>,
     ) -> Self {
         Self {
-            modules: FileResolver::new(directory.to_path_buf()),
+            modules: FileResolver::unconfined(directory.to_path_buf()),
             directory: directory.to_path_buf(),
             documents,
             collections,

@@ -327,21 +327,24 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] The XPath 1.0 parser accepts the `union` keyword, `//(…)`, unary plus, `(: … :)` comments
   and a literal as a step, and reads `- a | b` as `(-a) | b`. Present in 0.1.2.
 - [ ] The arrow operator `=>`, an XPath 3.1 operator, compiles under XPath 3.0. Present in 0.1.2.
-- [ ] The evaluator recurses along operator chains: `a0 and … and a3485` overflows a 2 MiB
-  stack. Present in 0.1.2.
-- [ ] Bound variables are kept as a chain: about 40,000 nested `let`s overflow a 2 MiB stack.
-  Present in 0.1.2.
-- [ ] The parser needs more than 2 MiB of stack in debug builds from about 30 nesting levels.
-  Present in 0.1.2.
-- [ ] `XPath::compile` takes its static context by value, so each compiled expression keeps its
-  own namespace table and function registry. Present in 0.1.2.
+- [ ] `oxixml-xquery` and `oxixml-schematron` still copy their static context for every compiled
+  expression; `XPath::compile_shared` would let them share it, as `oxixml-xslt` does.
 - [ ] XPST0081 names the unbound prefix only in its message text; a structured report of every
   unbound prefix is wanted (Schematron item (c) below). Present in 0.1.2.
 
 **`oxixml-xslt`**
 
-- [ ] Static contexts are not shared between elements (through `XPath::compile`): about 115 KB
-  per element, about 700 MB to compile a DocBook stylesheet. Present in 0.1.2.
+- [ ] With `version="1.0"`, `xsl:value-of` and `string()` write a number from a million on with an
+  exponent (`1.0E6`) and infinity as `INF`; XPath 1.0 §4.2 has decimal digits and `Infinity`.
+  Found while working on recursion in 0.1.4.
+- [ ] Compiling a stylesheet recurses along its elements and aborts when the stack is used up: on
+  2 MiB about 33 nested elements fit in a debug build and about 400 in a release build (22 and 350
+  in 0.1.3). An error instead needs a way for a host to declare the stack of a compilation; the
+  2 MiB assumed today would refuse what compiles on a larger thread.
+- [ ] Stripping or copying a source document recurses along its depth: about 360 levels fit on
+  2 MiB in a debug build and 1,900 in a release build. Present in 0.1.3.
+- [ ] `FileResolver::with_external_entities` leaves external *parameter* entities unexpanded, as
+  the parser never asks the resolver for them.
 - [ ] Keyword-valued attributes are trimmed of Unicode rather than XML white space;
   namespace-alias prefixes are not trimmed at all. Present in 0.1.2.
 - [ ] The initial mode ignores `default-mode`. Present in 0.1.2.

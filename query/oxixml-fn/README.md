@@ -12,6 +12,8 @@ without going through a dynamic argument list. The JSON functions (`fn:parse-jso
 `fn:json-to-xml`, `fn:xml-to-json`, with the `fallback` option) live here too, since they are
 pure functions over strings and XDM values with no I/O of their own; `fn:doc`, `fn:json-doc` and
 the rest of the resource-retrieval functions stay with the evaluators that own an I/O policy.
+The extension functions of EXSLT (common, math, sets, strings, regular expressions, dates and
+times) are a registry of their own, `exslt::registry()`, for a host to opt into.
 Every failure is an `FnError` carrying the qualified error name (`err:FORG0001`, `err:FOCH0002`,
 ...) a conforming processor would raise.
 

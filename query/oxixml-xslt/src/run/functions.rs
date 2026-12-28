@@ -53,7 +53,7 @@ pub(crate) fn registry_with(
             };
             transformer
                 .call_user_function(&key, arity, arguments)
-                .map_err(convert)
+                .map_err(|error| escape(&runtime, error))
         });
     }
     if let Some(host) = host {
@@ -269,12 +269,14 @@ fn xslt_error(code: &str, description: &str) -> FnError {
     )
 }
 
-fn convert(error: XsltError) -> FnError {
+fn escape(runtime: &Runtime, error: XsltError) -> FnError {
     let name = ExpandedName::new(
         error.namespace().map(str::to_owned),
         error.code().unwrap_or("XTDE0000"),
     );
-    FnError::with_name(name, error.message().to_owned())
+    let raised = FnError::with_name(name, error.message().to_owned());
+    *runtime.escaped.borrow_mut() = Some(error);
+    raised
 }
 
 fn string_of(arguments: &[Sequence], index: usize) -> FnResult<String> {
@@ -762,7 +764,7 @@ fn register_key(registry: &mut FunctionRegistry) {
             };
             let found = transformer
                 .key_lookup(&name, &values, &origin, top.as_ref())
-                .map_err(convert)?;
+                .map_err(|error| escape(&runtime, error))?;
             Ok(nodes(found))
         });
     }
@@ -894,15 +896,15 @@ fn register_document(registry: &mut FunctionRegistry) {
                     ));
                 }
                 let uri = resolver.resolve_uri(&reference, base.as_deref());
-                let Some(node) = resolver
-                    .document(&uri)
-                    .or_else(|| resolver.document(&reference))
-                else {
-                    return Err(FnError::new(
+                let node = crate::resolve::retrieve_either(&uri, &reference, |uri| {
+                    resolver.document_result(uri)
+                })
+                .map_err(|error| {
+                    FnError::new(
                         FnErrorCode::Fodc0002,
-                        format!("the document `{reference}` could not be retrieved"),
-                    ));
-                };
+                        format!("the document `{reference}` could not be retrieved: {error}"),
+                    )
+                })?;
                 let node = runtime.stripper.apply(&uri, node);
                 if !found.contains(&node) {
                     found.push(node);

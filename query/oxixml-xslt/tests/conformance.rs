@@ -505,7 +505,7 @@ fn run_case(
         return Outcome::Skipped;
     };
 
-    let resolver = Arc::new(FileResolver::new(directory.to_path_buf()));
+    let resolver = Arc::new(FileResolver::unconfined(directory.to_path_buf()));
     let options = StaticOptions::new()
         .with_resolver(resolver)
         .with_base_uri(format!("file://{}", stylesheet_path.display()));

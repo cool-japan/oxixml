@@ -195,10 +195,15 @@ fn strip_bom(text: &str) -> String {
 }
 
 fn resolve(context: &DynamicContext, uri: &str) -> XPathResult<oxixml_infoset::NodeRef> {
-    context
-        .document_resolver()
-        .and_then(|resolver| resolver.document(uri))
-        .ok_or_else(|| unavailable(Some(uri)))
+    let Some(resolver) = context.document_resolver() else {
+        return Err(unavailable(Some(uri)));
+    };
+    resolver.document_result(uri).map_err(|error| {
+        XPathError::new(
+            XPathErrorCode::Fodc0002,
+            format!("the document `{uri}` could not be retrieved: {error}"),
+        )
+    })
 }
 
 fn optional_uri(value: &XpathValue) -> XPathResult<Option<String>> {
@@ -277,6 +282,10 @@ fn retrieval_error(uri: &str, reason: TextRetrievalError) -> XPathError {
         TextRetrievalError::InvalidOctets => XPathError::new(
             XPathErrorCode::Fout1200,
             format!("the text resource at `{uri}` cannot be decoded in its encoding"),
+        ),
+        TextRetrievalError::Refused => XPathError::new(
+            XPathErrorCode::Fout1170,
+            format!("access to the text resource at `{uri}` was refused"),
         ),
         _ => XPathError::new(
             XPathErrorCode::Fout1170,

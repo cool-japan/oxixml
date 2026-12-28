@@ -128,6 +128,7 @@ pub mod datetime;
 pub mod deep_equal;
 pub mod diagnostics;
 pub mod error;
+pub mod exslt;
 pub mod function;
 pub mod higher_order;
 pub mod json;

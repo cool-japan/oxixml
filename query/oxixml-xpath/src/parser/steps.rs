@@ -44,23 +44,38 @@ fn is_kind_test(name: &str, version: XPathVersion) -> bool {
 impl Parser<'_> {
     /// `PathExpr ::= ("/" RelativePathExpr?) | ("//" RelativePathExpr) | RelativePathExpr`
     pub(crate) fn parse_path(&mut self) -> XPathResult<Expr> {
-        let mut left = match self.peek() {
-            Some(Token::Slash) => {
-                self.advance();
-                if !self.starts_step() {
-                    return Ok(Expr::Root);
-                }
-                let step = self.parse_step_expr()?;
-                Expr::Path(Box::new(Expr::Root), Box::new(step))
-            }
-            Some(Token::DoubleSlash) => {
-                self.advance();
-                let step = self.parse_step_expr()?;
-                let base = Expr::Path(Box::new(Expr::Root), Box::new(Expr::descendant_or_self()));
-                Expr::Path(Box::new(base), Box::new(step))
-            }
+        let left = match self.peek() {
+            Some(Token::Slash | Token::DoubleSlash) => match self.parse_rooted_path()? {
+                Expr::Root => return Ok(Expr::Root),
+                left => left,
+            },
             _ => self.parse_step_expr()?,
         };
+        if !matches!(self.peek(), Some(Token::Slash | Token::DoubleSlash)) {
+            return Ok(left);
+        }
+        self.parse_path_after(left)
+    }
+
+    /// The beginning of a path that starts with a slash, up to its first step.
+    #[inline(never)]
+    fn parse_rooted_path(&mut self) -> XPathResult<Expr> {
+        if self.eat(&Token::DoubleSlash) {
+            let step = self.parse_step_expr()?;
+            let base = Expr::Path(Box::new(Expr::Root), Box::new(Expr::descendant_or_self()));
+            return Ok(Expr::Path(Box::new(base), Box::new(step)));
+        }
+        self.advance();
+        if !self.starts_step() {
+            return Ok(Expr::Root);
+        }
+        let step = self.parse_step_expr()?;
+        Ok(Expr::Path(Box::new(Expr::Root), Box::new(step)))
+    }
+
+    /// The steps behind `left`.
+    #[inline(never)]
+    fn parse_path_after(&mut self, mut left: Expr) -> XPathResult<Expr> {
         loop {
             if self.eat(&Token::Slash) {
                 let step = self.parse_step_expr()?;

@@ -31,6 +31,14 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   - `merge-property-values()` falls back to the value of the parent (§5.10.4);
   - `RefineOptions::initial_font_size` is the length of `medium`, as documented; it had no effect
     on the keyword.
+- `oxixml-xslt`: `FileResolver` serves only what is in its directory, as documented. Absolute paths,
+  `file:` URIs, `..` (also percent-encoded) and symbolic links that lead out of it name nothing for
+  `document()`, `doc()`, `unparsed-text()`, `xsl:include` and `xsl:import`; they were all read. A
+  program that relies on the old behaviour asks for `FileResolver::unconfined`, as `oxixml transform`
+  does.
+- `oxixml-xslt`: the messages of a transformation that `fn:transform` runs join those of the caller,
+  unless its option `enable-messages` is `false()`; they were lost. The description of an error it
+  raises no longer repeats the error code.
 
 ### Added
 
@@ -42,6 +50,31 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-fo`: the colour names of SVG, percentages in `rgb()`, `cmyk()`, `Color::cmyk`, and the
   profile name `#CMYK` in `rgb-icc()`.
 - `oxixml-fo`: unquoted URIs in `src` and `external-destination`.
+- `oxixml-infoset`: `XdmError::position`, the line and column of an error in a document, whether or not
+  the parse records source positions.
+- `oxixml-xpath`: `ResourceError` and `DocumentResolver::document_result` tell a document that is not
+  there from one that is refused, unreadable, or not well-formed; `TextRetrievalError::Refused`.
+- `oxixml-xslt`: `Resolver::document_result`, `stylesheet_result` and `unparsed_text_result`, with
+  default implementations on top of the existing methods, do the same for `document()`, `doc()`,
+  `unparsed-text()`, `xsl:include`, `xsl:import` and `fn:transform`. The error message gives the reason,
+  with the position of a well-formedness error.
+- `oxixml-xslt`: `FileResolver::with_external_entities` reads external entities and the external DTD
+  subset, inside the directory.
+- `oxixml-xslt`: `XsltError::location` says where an error is: the URI of the module, the line and the
+  column of the innermost instruction or declaration, of the function body that failed, or of the
+  place where a module is not well-formed. `Display` puts it in front: `main.xsl:4:5: XTSE0010: …`.
+- `oxixml-xslt`: `XsltError::messages` keeps what a transformation said before it failed,
+  `Parameters::with_message_sink` calls the host with every message while the transformation runs, and
+  `Transformation::message_records` gives each message its location and whether it terminates.
+- `oxixml-xslt`: `Parameters::with_node_origins` keeps, for every node of the result, the location of
+  the instruction that made it and of the source node being processed; `ResultTree::origin` answers with
+  a `NodeOrigin`, also for nodes that were built in a variable and copied from there.
+- `oxixml-fn`: `exslt::registry` has the functions of EXSLT Common, Math, Sets, Strings, Regular
+  Expressions and Dates and Times, and `node-set` under the names of Microsoft and Xalan. They are there
+  for a host that asks: `StaticOptions::with_functions(exslt::registry())`. No function writes files;
+  `dyn:evaluate` and `func:function` are not provided.
+- `oxixml-xpath`: `XPath::compile_shared` compiles against an `Arc<StaticContext>` that several
+  expressions use, and `StaticContext::with_shared_functions` takes a library that several contexts use.
 
 ### Fixed
 
@@ -53,6 +86,35 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   shorthands.
 - `oxixml-fo`: spaces inside an expression do not divide the value of a shorthand.
 - `oxixml-fo`: an error in the value of a shorthand names the shorthand.
+- `oxixml-xslt`: `FileResolver` reads `file:/path` and `file://localhost/path`, and the document URI
+  of a file whose name needs percent-encoding is a URI.
+- `oxixml-xslt`: `FileResolver` decodes documents in the encoding they declare and texts in the encoding
+  `unparsed-text()` names, with `FOUT1190` and `FOUT1200` for those it cannot decode. It read UTF-8 only
+  and reported anything else as missing.
+- `oxixml-xslt`: `$err:module` is the module the failing instruction is in, also when that one was
+  included or imported, and `$err:line-number` and `$err:column-number` are known for every instruction.
+- `oxixml-xslt`: a message in a global variable that is evaluated again, because it depends on one
+  declared later, is no longer repeated.
+- `oxixml-xslt`: a source document keeps its line and column numbers when `xsl:strip-space` applies to it.
+- `oxixml-xslt`: the elements of a stylesheet share one static context for equal settings instead of
+  keeping one each. Compiling the DocBook XSL 1.79.2 stylesheet for XSL-FO takes 129 MB of peak memory
+  instead of 925 MB, and about 0.4 s instead of 1.1 s.
+- `oxixml-xpath`: `a and b and …`, `or`, `!`, predicates, `?` and calls of a call's result are evaluated
+  in a loop, as are any number of variables of one `for`, `let`, `some` or `every`, and a chain of
+  variables is freed in one. Before, about 3,500 operators or 40,000 variables overflowed a 2 MiB stack,
+  which ends the process. An expression that still nests too deeply is `XPDY0130`.
+- `oxixml-xpath`: the operators are parsed by precedence climbing instead of one function a level. In a
+  build without optimization 30 nested parentheses need 370 KiB of stack instead of 2.1 MiB.
+- `oxixml-xslt`: a template that ends in `xsl:call-template` or `xsl:apply-templates`, also within
+  `xsl:if` and `xsl:choose`, is left before the call is made. Recursion of that shape takes no stack and
+  may go on for a million calls (`XTDE0640` after that); before, it failed after about 200 with default
+  parameters. `Parameters::with_recursion_limit` counts these calls as it did.
+- `oxixml-xslt`: recursion that has to come back takes less than half of the stack it took: on a thread of
+  2 MiB, 545 levels of a named template fit instead of 211, and 288 of `xsl:apply-templates` instead of
+  118.
+- `oxixml-xslt`: compiling a stylesheet takes less stack for each level its elements nest: on a thread
+  of 2 MiB, 33 levels fit instead of 22 in a build without optimization, and about 400 instead of 350 in
+  one with it.
 
 ## 0.1.3 - 2026-12-08
 

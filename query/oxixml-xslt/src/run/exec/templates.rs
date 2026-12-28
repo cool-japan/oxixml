@@ -2,7 +2,7 @@
 //! template, and binding its parameters and the built-in rules.
 
 use super::super::{Bindings, Context, Emitter, Transformer};
-use super::Flow;
+use super::{Flow, TemplateCall};
 use crate::compile::{
     Instruction, ModeRef, NoMatchPolicy, ParamDecl, SortKey, Template, WithParam,
 };
@@ -74,6 +74,7 @@ impl Transformer {
         mode: &ModeRef,
         sort: &[SortKey],
         params: &[WithParam],
+        tail: bool,
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
@@ -107,7 +108,13 @@ impl Transformer {
             scoped.bindings = Bindings::default();
             scoped.tunnel = tunnel.clone();
             scoped.rule = None;
-            self.apply_one(&scoped, &bindings, out, 0)?;
+            if tail && offset + 1 == size {
+                return match self.matching_call(&scoped, &bindings)? {
+                    Some(call) => Ok(Flow::TailCall(call)),
+                    None => self.apply_built_in(&scoped, &bindings, out),
+                };
+            }
+            self.apply_one(&scoped, &bindings, out)?;
         }
         Ok(Flow::Normal)
     }
@@ -140,44 +147,62 @@ impl Transformer {
             }
             None => context.clone(),
         };
-        self.apply_one(&scoped, supplied, out, 0)?;
+        self.apply_one(&scoped, supplied, out)?;
         Ok(())
     }
 
-    /// Applies the best-matching rule at or after `start` in the mode's rule list.
+    /// Applies the best-matching rule, or the built-in one when none matches.
     fn apply_one(
         &mut self,
         context: &Context,
         supplied: &Bindings,
         out: &mut Emitter,
-        start: usize,
     ) -> XsltResult<Flow> {
+        match self.matching_call(context, supplied)? {
+            Some(call) => self.invoke(call, out),
+            None => self.apply_built_in(context, supplied, out),
+        }
+    }
+
+    /// The call of the best-matching rule for the context item, `None` when no rule matches.
+    #[inline(never)]
+    fn matching_call(
+        &mut self,
+        context: &Context,
+        supplied: &Bindings,
+    ) -> XsltResult<Option<Box<TemplateCall>>> {
         self.check_declared_typing(context)?;
-        let node = match &context.item {
-            Some(Item::Node(node)) => node.clone(),
+        let found = match &context.item {
+            Some(Item::Node(node)) => self.find_rule(context, node, 0, None, None)?,
             // XSLT 3.0 §6.3 lets any item be the one a template rule is applied to — an atomic
             // value, a map, an array, a function item — and §5.5.2's predicate pattern is the one
             // form that can match one. The built-in rule decides when none does.
-            Some(item) => {
-                let item = item.clone();
-                return match self.find_item_rule(context, &item, start, None, None)? {
-                    Some((position, index)) => {
-                        let mut scoped = context.clone();
-                        scoped.rule = Some(position);
-                        self.instantiate(index, &scoped, supplied, out)
-                    }
-                    None => self.built_in_item_rule(context, &item, supplied, out),
-                };
-            }
-            None => return Ok(Flow::Normal),
+            Some(item) => self.find_item_rule(context, item, 0, None, None)?,
+            None => None,
         };
-        match self.find_rule(context, &node, start, None, None)? {
-            Some((position, index)) => {
-                let mut scoped = context.clone();
-                scoped.rule = Some(position);
-                self.instantiate(index, &scoped, supplied, out)
-            }
-            None => self.built_in_rule(context, &node, supplied, out),
+        Ok(found.map(|(position, index)| {
+            let mut context = context.clone();
+            context.rule = Some(position);
+            Box::new(TemplateCall {
+                index,
+                context,
+                supplied: supplied.clone(),
+                location: None,
+            })
+        }))
+    }
+
+    /// Applies the built-in rule to the context item.
+    fn apply_built_in(
+        &mut self,
+        context: &Context,
+        supplied: &Bindings,
+        out: &mut Emitter,
+    ) -> XsltResult<Flow> {
+        match &context.item {
+            Some(Item::Node(node)) => self.built_in_rule(context, node, supplied, out),
+            Some(item) => self.built_in_item_rule(context, item, supplied, out),
+            None => Ok(Flow::Normal),
         }
     }
 
@@ -480,25 +505,30 @@ impl Transformer {
         }
     }
 
-    pub(super) fn call_template(
+    /// The call an `xsl:call-template` makes.
+    #[inline(never)]
+    pub(super) fn template_call(
         &mut self,
         name: &ExpandedName,
         params: &[WithParam],
         context: &Context,
-        out: &mut Emitter,
-    ) -> XsltResult<Flow> {
-        let ir = Arc::clone(&self.runtime.ir);
-        let Some(index) = ir.named_templates.get(name).copied() else {
+    ) -> XsltResult<Box<TemplateCall>> {
+        let Some(index) = self.runtime.ir.named_templates.get(name).copied() else {
             return Err(XsltError::dynamic(
                 "XTSE0650",
                 format!("no template named `{name}` is declared"),
             ));
         };
-        let (bindings, tunnel) = self.parameter_bindings(params, context)?;
-        let mut scoped = context.clone();
-        scoped.bindings = Bindings::default();
-        scoped.tunnel = tunnel;
-        self.instantiate(index, &scoped, &bindings, out)
+        let (supplied, tunnel) = self.parameter_bindings(params, context)?;
+        let mut context = context.clone();
+        context.bindings = Bindings::default();
+        context.tunnel = tunnel;
+        Ok(Box::new(TemplateCall {
+            index,
+            context,
+            supplied,
+            location: None,
+        }))
     }
 
     /// Instantiates the template at `index` with the supplied non-tunnel parameters.
@@ -509,12 +539,49 @@ impl Transformer {
         supplied: &Bindings,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
+        self.invoke(
+            Box::new(TemplateCall {
+                index,
+                context: context.clone(),
+                supplied: supplied.clone(),
+                location: None,
+            }),
+            out,
+        )
+    }
+
+    /// Makes a call, and every further call that ends the template called before it.
+    ///
+    /// # Errors
+    ///
+    /// `XTDE0640` when the calls nest too deeply or do not end, plus whatever a template raises.
+    pub(super) fn invoke(
+        &mut self,
+        mut call: Box<TemplateCall>,
+        out: &mut Emitter,
+    ) -> XsltResult<Flow> {
         let ir = Arc::clone(&self.runtime.ir);
-        let Some(template) = ir.templates.get(index) else {
-            return Ok(Flow::Normal);
-        };
         self.enter()?;
-        let result = self.instantiate_body(template, context, supplied, out);
+        let mut made = 0_usize;
+        let result = loop {
+            let Some(template) = ir.templates.get(call.index) else {
+                break Ok(Flow::Normal);
+            };
+            match self.instantiate_body(template, &mut call, out) {
+                Ok(Flow::TailCall(next)) => {
+                    // What the templates before did is done, so nothing of them is kept.
+                    call = next;
+                    made += 1;
+                    if let Err(error) = self.check_tail_calls(made) {
+                        break Err(error.at(call.location.take()));
+                    }
+                }
+                Ok(flow) => break Ok(flow),
+                // An error that says nothing of where it is belongs to the call. The one that
+                // made the first call sees to that itself.
+                Err(error) => break Err(error.at(call.location.take())),
+            }
+        };
         self.leave();
         result
     }
@@ -522,39 +589,51 @@ impl Transformer {
     fn instantiate_body(
         &mut self,
         template: &Template,
-        context: &Context,
-        supplied: &Bindings,
+        call: &mut TemplateCall,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
-        let mut scoped = context.clone();
-        // The focus the `xsl:context-item` declaration asks for is settled before the
-        // parameters are bound: with `use="absent"`, XSLT 3.0 §10.1.1 evaluates "the contained
-        // sequence constructor, *and any xsl:param elements*, with an absent focus".
-        super::super::context_item::apply_context_item(
-            template.context_item.as_deref(),
-            &mut scoped,
-        )?;
-        scoped.bindings = self.bind_parameters(&template.params, supplied, &scoped)?;
-        self.runtime.current.borrow_mut().push(scoped.item.clone());
+        self.prepare(template, call)?;
+        self.runtime
+            .current
+            .borrow_mut()
+            .push(call.context.item.clone());
         let result = match &template.as_type {
             // XSLT 3.0 §6.7: with `as` on `xsl:template` the body's result is converted to
             // the required type before it is written, and a failure is `XTTE0505`.
-            Some(required) if required.is_checked() => self.typed_body(
-                &template.content,
-                required,
-                "XTTE0505",
-                "template",
-                &scoped,
-                out,
-            ),
-            _ => self.run_sequence(&template.content, &scoped, out),
+            Some(required) if required.is_checked() => self
+                .typed_body(
+                    &template.content,
+                    required,
+                    "XTTE0505",
+                    "template",
+                    &call.context,
+                    out,
+                )
+                .map_err(|error| error.at(template.location.clone())),
+            _ => self.run_sequence(&template.content, &call.context, out),
         };
         self.runtime.current.borrow_mut().pop();
         result
     }
 
+    /// Settles the focus and the parameters the body of `template` runs with.
+    #[inline(never)]
+    fn prepare(&mut self, template: &Template, call: &mut TemplateCall) -> XsltResult<()> {
+        // The focus the `xsl:context-item` declaration asks for is settled before the
+        // parameters are bound: with `use="absent"`, XSLT 3.0 §10.1.1 evaluates "the contained
+        // sequence constructor, *and any xsl:param elements*, with an absent focus".
+        super::super::context_item::apply_context_item(
+            template.context_item.as_deref(),
+            &mut call.context,
+        )?;
+        call.context.bindings =
+            self.bind_parameters(&template.params, &call.supplied, &call.context)?;
+        Ok(())
+    }
+
     /// Runs a body whose declared type must be checked: the result is collected, converted and
     /// only then written to `out`.
+    #[inline(never)]
     fn typed_body(
         &mut self,
         content: &[Instruction],
@@ -639,13 +718,15 @@ impl Transformer {
                 None => {
                     let mut scoped = context.clone();
                     scoped.bindings = bindings.clone();
-                    let default = self.bound_value(
-                        parameter.select.as_ref(),
-                        &parameter.content,
-                        parameter.as_type.is_some(),
-                        parameter.base_uri.as_deref(),
-                        &scoped,
-                    )?;
+                    let default = self
+                        .bound_value(
+                            parameter.select.as_ref(),
+                            &parameter.content,
+                            parameter.as_type.is_some(),
+                            parameter.base_uri.as_deref(),
+                            &scoped,
+                        )
+                        .map_err(|error| error.at(parameter.location.clone()))?;
                     (
                         default,
                         "XTTE0600",
@@ -654,7 +735,13 @@ impl Transformer {
                 }
             };
             if let Some(required) = &parameter.as_type {
-                value = required.convert(value, conversion_code, &description)?;
+                value = required
+                    .convert(value, conversion_code, &description)
+                    .map_err(|error| match source {
+                        // Whoever supplied the value is where to look for it.
+                        Some(_) => error,
+                        None => error.at(parameter.location.clone()),
+                    })?;
             }
             bindings = bindings.bind(parameter.name.clone(), value);
         }
@@ -672,7 +759,7 @@ impl Transformer {
         for parameter in params {
             let value = self.with_param_value(parameter, context)?;
             if parameter.tunnel {
-                tunnel = tunnel.bind(parameter.name.clone(), value);
+                tunnel = tunnel.rebind(parameter.name.clone(), value);
             } else {
                 ordinary = ordinary.bind(parameter.name.clone(), value);
             }
@@ -681,6 +768,15 @@ impl Transformer {
     }
 
     pub(crate) fn with_param_value(
+        &mut self,
+        parameter: &WithParam,
+        context: &Context,
+    ) -> XsltResult<XpathValue> {
+        self.unlocated_with_param_value(parameter, context)
+            .map_err(|error| error.at(parameter.location.clone()))
+    }
+
+    fn unlocated_with_param_value(
         &mut self,
         parameter: &WithParam,
         context: &Context,
@@ -721,6 +817,22 @@ impl Transformer {
     /// recurses, "those parameters are passed on in the implicit `xsl:apply-templates`
     /// instruction", so `supplied` travels down with the recursion rather than being dropped.
     fn built_in_rule(
+        &mut self,
+        context: &Context,
+        node: &NodeRef,
+        supplied: &Bindings,
+        out: &mut Emitter,
+    ) -> XsltResult<Flow> {
+        let Some(origins) = self.runtime.origins.get().map(std::rc::Rc::clone) else {
+            return self.apply_built_in_rule(context, node, supplied, out);
+        };
+        origins.enter(None, Some(node));
+        let outcome = self.apply_built_in_rule(context, node, supplied, out);
+        origins.leave();
+        outcome
+    }
+
+    fn apply_built_in_rule(
         &mut self,
         context: &Context,
         node: &NodeRef,
@@ -890,7 +1002,7 @@ impl Transformer {
             let mut scoped = context.with_focus(member_item, offset + 1, size);
             scoped.rule = None;
             scoped.bindings = Bindings::default();
-            self.apply_one(&scoped, supplied, out, 0)?;
+            self.apply_one(&scoped, supplied, out)?;
         }
         Ok(Flow::Normal)
     }
@@ -912,7 +1024,7 @@ impl Transformer {
                 let mut scoped = context.with_focus(Item::Node(attribute), offset + 1, size);
                 scoped.rule = None;
                 scoped.bindings = Bindings::default();
-                self.apply_one(&scoped, supplied, out, 0)?;
+                self.apply_one(&scoped, supplied, out)?;
             }
         }
         let children = node.children();
@@ -921,7 +1033,7 @@ impl Transformer {
             let mut scoped = context.with_focus(Item::Node(child), offset + 1, size);
             scoped.rule = None;
             scoped.bindings = Bindings::default();
-            self.apply_one(&scoped, supplied, out, 0)?;
+            self.apply_one(&scoped, supplied, out)?;
         }
         Ok(Flow::Normal)
     }

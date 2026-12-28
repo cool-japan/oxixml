@@ -202,11 +202,14 @@ pub struct XsltCatalogResolver {
 
 impl XsltCatalogResolver {
     /// Builds a resolver rooted at `directory`, with or without a catalog.
+    ///
+    /// The files it serves are not confined to `directory`: the command runs with the authority
+    /// of whoever typed it, and a stylesheet in `styles/fo` includes `../common/names.xsl`.
     #[must_use]
     pub fn new(catalog: Option<Catalog>, directory: impl Into<PathBuf>) -> Self {
         Self {
             catalog,
-            fallback: oxixml_xslt::FileResolver::new(directory),
+            fallback: oxixml_xslt::FileResolver::unconfined(directory),
         }
     }
 

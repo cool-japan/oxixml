@@ -8,12 +8,14 @@
 use super::{Bindings, Context, Emitter, Transformer};
 use crate::compile::{Instruction, VariableDecl};
 use crate::error::{XsltError, XsltResult};
+use crate::location::Location;
 use oxixml_infoset::{ExpandedName, Item, Sequence};
 use oxixml_xpath::XpathValue;
 use std::sync::Arc;
 
 mod control;
 mod instruction;
+mod nodes;
 mod templates;
 
 /// The most results one `cache="yes"` `xsl:function` memoizes within a transformation.
@@ -56,11 +58,36 @@ pub(crate) enum Flow {
     Break(Sequence),
     /// `xsl:next-iteration` was reached, with the parameters it supplied.
     NextIteration(Vec<(ExpandedName, XpathValue)>),
+    /// The last instruction calls a template, which whoever runs the enclosing template is to
+    /// make in its place. Only an instruction marked by
+    /// [`mark_tail_calls`](crate::compile::mark_tail_calls) ends like this.
+    TailCall(Box<TemplateCall>),
+}
+
+/// A template, and everything it is instantiated with.
+#[derive(Debug)]
+pub(crate) struct TemplateCall {
+    /// The index of the template in the stylesheet.
+    index: usize,
+    /// The focus, the tunnel parameters and the mode.
+    context: Context,
+    /// The non-tunnel parameters.
+    supplied: Bindings,
+    /// Where the call is written.
+    location: Option<Location>,
 }
 
 impl Flow {
     fn is_normal(&self) -> bool {
         matches!(self, Self::Normal)
+    }
+
+    /// Remembers where a call that is still to be made is written.
+    fn called_from(mut self, location: Option<&Location>) -> Self {
+        if let Self::TailCall(call) = &mut self {
+            call.location = location.cloned();
+        }
+        self
     }
 }
 
@@ -88,13 +115,49 @@ impl Transformer {
         self.run_plain(instructions, context, out)
     }
 
+    /// Runs a sequence constructor in which `xsl:on-empty` has no part.
+    fn run_plain(
+        &mut self,
+        instructions: &[Instruction],
+        context: &Context,
+        out: &mut Emitter,
+    ) -> XsltResult<Flow> {
+        // The copy of the context that takes the variables up is in the frame of a function of
+        // its own, so that recursion through a constructor without variables does not pay for it.
+        if instructions
+            .iter()
+            .any(|instruction| matches!(instruction, Instruction::Variable(_)))
+        {
+            return self.run_binding(instructions, context, out);
+        }
+        for instruction in instructions {
+            let flow = self.run_instruction(instruction, context, out)?;
+            if !flow.is_normal() {
+                return Ok(flow);
+            }
+        }
+        Ok(Flow::Normal)
+    }
+
     /// Runs the instructions that are not `xsl:on-empty`/`xsl:on-non-empty` into a throwaway
     /// emitter, to learn whether they produce anything.
+    #[inline(never)]
     fn probe_emptiness(
         &mut self,
         instructions: &[Instruction],
         context: &Context,
     ) -> XsltResult<bool> {
+        let rehearsal = self.runtime.messages.rehearse();
+        let outcome = self.probe(instructions, context);
+        match &outcome {
+            // The instructions run again, for their output this time.
+            Ok(_) => drop(self.runtime.messages.discard(rehearsal)),
+            Err(_) => self.runtime.messages.accept(rehearsal),
+        }
+        outcome
+    }
+
+    fn probe(&mut self, instructions: &[Instruction], context: &Context) -> XsltResult<bool> {
         let ordinary: Vec<&Instruction> = instructions
             .iter()
             .filter(|instruction| !matches!(instruction, Instruction::OnEmpty { .. }))
@@ -104,7 +167,6 @@ impl Transformer {
         // itself the answer.
         let mut attributes_written = false;
         let mut probe = Emitter::tree();
-        let quiet = self.runtime.messages.borrow().len();
         let mut scoped = context.clone();
         for instruction in ordinary {
             if let Instruction::Variable(declaration) = instruction {
@@ -120,8 +182,6 @@ impl Transformer {
                 Err(error) => return Err(error),
             }
         }
-        // The probe is not part of the transformation, so anything it said is forgotten.
-        self.runtime.messages.borrow_mut().truncate(quiet);
         // Nothing reaching the emitter at all settles the question without building a tree.
         if probe.is_empty() {
             return Ok(!attributes_written);
@@ -136,6 +196,7 @@ impl Transformer {
         Ok(!attributes_written && tree.root_children().is_empty())
     }
 
+    #[inline(never)]
     fn run_gated(
         &mut self,
         instructions: &[Instruction],
@@ -172,7 +233,9 @@ impl Transformer {
         Ok(Flow::Normal)
     }
 
-    fn run_plain(
+    /// Runs a sequence constructor that declares variables.
+    #[inline(never)]
+    fn run_binding(
         &mut self,
         instructions: &[Instruction],
         context: &Context,
@@ -199,6 +262,15 @@ impl Transformer {
     ///
     /// Any dynamic error the declaration raises.
     pub(crate) fn variable_value(
+        &mut self,
+        declaration: &VariableDecl,
+        context: &Context,
+    ) -> XsltResult<XpathValue> {
+        self.unlocated_variable_value(declaration, context)
+            .map_err(|error| error.at(declaration.location.clone()))
+    }
+
+    fn unlocated_variable_value(
         &mut self,
         declaration: &VariableDecl,
         context: &Context,
@@ -350,7 +422,8 @@ impl Transformer {
                     XpathValue::from(sequence),
                     "XTTE0780",
                     &format!("the result of the function `{name}`"),
-                )?
+                )
+                .map_err(|error| error.at(function.location.clone()))?
                 .into_sequence()?,
             None => sequence,
         };

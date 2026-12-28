@@ -1,6 +1,7 @@
 //! [`XdmError`] and the [`ErrorCode`]s of the XPath/XQuery error vocabulary that the data
 //! model itself can raise.
 
+use crate::tree::SourcePosition;
 use std::error::Error;
 use std::fmt;
 
@@ -121,6 +122,7 @@ impl fmt::Display for ErrorCode {
 pub struct XdmError {
     code: ErrorCode,
     message: String,
+    position: Option<SourcePosition>,
 }
 
 impl XdmError {
@@ -130,13 +132,43 @@ impl XdmError {
         Self {
             code,
             message: message.into(),
+            position: None,
         }
+    }
+
+    /// Records where in the source text the condition was found, unless the error already says.
+    #[must_use]
+    pub(crate) fn or_position(mut self, position: impl FnOnce() -> SourcePosition) -> Self {
+        if self.position.is_none() {
+            self.position = Some(position());
+        }
+        self
     }
 
     /// The specification error code.
     #[must_use]
     pub const fn code(&self) -> ErrorCode {
         self.code
+    }
+
+    /// Where in the document the condition was found, for an error parsing one.
+    ///
+    /// It is present for every error of [`Tree::parse_str`](crate::Tree::parse_str) and its
+    /// siblings, whether or not the parse records source positions, and absent for an error that
+    /// is not about a source text. An error in the replacement text of an entity is placed where
+    /// the document refers to the entity.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::{SourcePosition, Tree};
+    ///
+    /// let error = Tree::parse_str("<a>\n  <b></c>\n</a>").expect_err("not well-formed");
+    /// assert_eq!(error.position(), Some(SourcePosition { line: 2, column: 6 }));
+    /// ```
+    #[must_use]
+    pub const fn position(&self) -> Option<SourcePosition> {
+        self.position
     }
 
     /// The human-readable diagnostic message.

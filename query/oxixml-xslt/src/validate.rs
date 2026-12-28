@@ -378,6 +378,11 @@ const YES_NO: &[&str] = &["yes", "no", "true", "false", "1", "0"];
 /// `XTSE0090` for an attribute the element may not carry, `XTSE0010` for a required attribute
 /// that is missing, `XTSE0020` for a value outside a closed set.
 pub(crate) fn validate_module(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
+    validate_unlocated(element, conditional).map_err(|error| error.at_node(element))
+}
+
+/// [`validate_module`], leaving an error about the module element itself without its location.
+fn validate_unlocated(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
     // A stylesheet written for a later version than this processor implements is read in
     // forwards-compatible mode, where an unrecognized attribute is ignored rather than
     // rejected — so nothing is checked there.
@@ -453,7 +458,8 @@ fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
     for (index, child) in children.iter().enumerate() {
         let is_last =
             index == last || (local == Some("try") && xslt_local_name(child) == Some("catch"));
-        walk_breaks(child, child_break_position(local, position, is_last))?;
+        walk_breaks(child, child_break_position(local, position, is_last))
+            .map_err(|error| error.at_node(child))?;
     }
     Ok(())
 }
@@ -554,7 +560,7 @@ fn check_prefix_lists_within(element: &NodeRef, conditional: &mut Vec<NodeRef>) 
         if declared_version_and_condition(&child).1 {
             conditional.push(child.clone());
         }
-        check_prefix_lists_within(&child, conditional)?;
+        check_prefix_lists_within(&child, conditional).map_err(|error| error.at_node(&child))?;
     }
     Ok(())
 }
@@ -611,7 +617,7 @@ fn walk_checked(
     check_on_empty_is_last(element)?;
     for child in element.children() {
         if child.node_kind() == NodeKind::Element && !excluded_noting(&child, conditional) {
-            walk(&child, extensions, conditional)?;
+            walk(&child, extensions, conditional).map_err(|error| error.at_node(&child))?;
         }
     }
     Ok(())

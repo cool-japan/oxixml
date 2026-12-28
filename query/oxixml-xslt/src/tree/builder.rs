@@ -12,8 +12,11 @@
 
 use super::store::{Declarations, ResultNode, ResultStore, ResultTree};
 use crate::error::{XsltError, XsltResult};
-use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
+use crate::origin::{NodeOrigin, Origins};
+use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, SourcePosition, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, XMLNS_NAMESPACE};
+use std::rc::Rc;
+use std::sync::Arc;
 
 /// What the element nodes built inside an element's content see of that element's namespaces.
 ///
@@ -74,6 +77,8 @@ struct RawNode {
     copied_base_uri: Option<String>,
     typed_id: bool,
     typed_idref: bool,
+    position: Option<SourcePosition>,
+    origin: Option<Arc<NodeOrigin>>,
 }
 
 impl RawNode {
@@ -91,6 +96,8 @@ impl RawNode {
             copied_base_uri: None,
             typed_id: false,
             typed_idref: false,
+            position: None,
+            origin: None,
         }
     }
 }
@@ -104,6 +111,8 @@ pub(crate) struct ResultBuilder {
     base_uri: Option<String>,
     declarations: Declarations,
     merge_root_text: bool,
+    /// What tells the origin of a node, when the transformation running keeps origins.
+    origins: Option<Rc<Origins>>,
 }
 
 impl ResultBuilder {
@@ -116,6 +125,7 @@ impl ResultBuilder {
             base_uri: None,
             declarations: Declarations::default(),
             merge_root_text: true,
+            origins: crate::run::current_origins(),
         }
     }
 
@@ -176,11 +186,46 @@ impl ResultBuilder {
         self.raw.first().map_or(0, |data| data.children.len())
     }
 
+    /// A builder for a tree that is not made by an instruction.
+    pub(crate) fn without_origins() -> Self {
+        Self {
+            origins: None,
+            ..Self::new()
+        }
+    }
+
+    /// Records where the node added last is written: the element or attribute, or the text,
+    /// comment or processing instruction, a stripped source document is being copied from.
+    pub(crate) fn note_position(&mut self, position: Option<SourcePosition>) {
+        if let Some(node) = self.raw.last_mut() {
+            node.position = position;
+        }
+    }
+
+    /// Gives `node` the origin of what is made now.
+    fn note_origin(&self, node: &mut RawNode) {
+        if let Some(origins) = &self.origins {
+            node.origin = origins.current();
+        }
+    }
+
+    /// Gives the nodes added from index `start` on, which are a copy of `node` without its
+    /// content, the origin of that copy.
+    fn note_copy(&mut self, start: usize, node: &NodeRef) {
+        let Some(origins) = &self.origins else {
+            return;
+        };
+        if let Some(copy) = self.raw.get_mut(start) {
+            copy.origin = origins.of_copy(node);
+        }
+    }
+
     fn current(&self) -> usize {
         self.open.last().copied().unwrap_or(0)
     }
 
-    fn push_child(&mut self, node: RawNode) -> usize {
+    fn push_child(&mut self, mut node: RawNode) -> usize {
+        self.note_origin(&mut node);
         let index = self.raw.len();
         let parent = self.current();
         self.raw.push(node);
@@ -323,11 +368,13 @@ impl ResultBuilder {
                 .find(|slot| self.raw.get(*slot).and_then(|d| d.name.as_ref()) == Some(&name))
         });
         if let Some(slot) = existing {
+            let origin = self.origins.as_ref().and_then(|origins| origins.current());
             if let Some(data) = self.raw.get_mut(slot) {
                 data.value = value;
                 data.prefix = prefix;
                 data.typed_id = is_id;
                 data.typed_idref = is_idref;
+                data.origin = origin;
             }
             return Ok(());
         }
@@ -337,6 +384,7 @@ impl ResultBuilder {
         node.value = value;
         node.typed_id = is_id;
         node.typed_idref = is_idref;
+        self.note_origin(&mut node);
         let slot = self.raw.len();
         self.raw.push(node);
         if let Some(element) = self.raw.get_mut(index) {
@@ -506,6 +554,7 @@ impl ResultBuilder {
     ///
     /// Whatever the underlying primitive raises.
     pub(crate) fn copy_of_with(&mut self, node: &NodeRef, copy_namespaces: bool) -> XsltResult<()> {
+        let start = self.raw.len();
         match node.node_kind() {
             NodeKind::Document => {
                 for child in node.children() {
@@ -519,6 +568,7 @@ impl ResultBuilder {
                 let prefix = copied_element_prefix(node, &name);
                 self.open_element(name, prefix, Inheritance::Copied);
                 self.note_copied_base_uri(node.base_uri());
+                self.note_copy(start, node);
                 for namespace in node.namespaces() {
                     if !copy_namespaces {
                         break;
@@ -533,7 +583,9 @@ impl ResultBuilder {
                     let name = attribute
                         .node_name()
                         .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
+                    let start = self.raw.len();
                     self.attribute(name, None, attribute.string_value())?;
+                    self.note_copy(start, &attribute);
                 }
                 for child in node.children() {
                     self.copy_of_with(&child, copy_namespaces)?;
@@ -545,19 +597,27 @@ impl ResultBuilder {
                     .node_name()
                     .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
                 self.attribute(name, None, node.string_value())?;
+                self.note_copy(start, node);
             }
             NodeKind::Namespace => {
                 let prefix = node.node_name().map(|n| n.local_name().to_owned());
                 self.namespace(prefix, &node.string_value())?;
             }
-            NodeKind::Text => self.text(&node.string_value(), carries_disabled_escaping(node)),
-            NodeKind::Comment => self.comment(&node.string_value()),
+            NodeKind::Text => {
+                self.text(&node.string_value(), carries_disabled_escaping(node));
+                self.note_copy(start, node);
+            }
+            NodeKind::Comment => {
+                self.comment(&node.string_value());
+                self.note_copy(start, node);
+            }
             NodeKind::ProcessingInstruction => {
                 let target = node
                     .node_name()
                     .map(|n| n.local_name().to_owned())
                     .unwrap_or_default();
                 self.processing_instruction(&target, &node.string_value())?;
+                self.note_copy(start, node);
             }
         }
         Ok(())
@@ -638,10 +698,12 @@ impl ResultBuilder {
                 }
             }
         }
-        Ok((
-            ResultTree::from_store(ResultStore::new(out, self.document_uri, self.declarations)),
-            roots,
-        ))
+        let tree =
+            ResultTree::from_store(ResultStore::new(out, self.document_uri, self.declarations));
+        if let Some(origins) = &self.origins {
+            origins.register(&tree.store);
+        }
+        Ok((tree, roots))
     }
 
     fn materialize(
@@ -665,6 +727,8 @@ impl ResultBuilder {
         data.typed_id = raw.typed_id;
         data.typed_idref = raw.typed_idref;
         data.base_uri = base.map(str::to_owned);
+        data.position = raw.position;
+        data.origin.clone_from(&raw.origin);
 
         if raw.kind != NodeKind::Element {
             out.push(data);

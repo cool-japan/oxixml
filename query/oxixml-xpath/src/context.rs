@@ -13,6 +13,7 @@
 //!   dateTime and implicit timezone, and the resolver that answers `fn:doc`.
 
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
+use crate::resource::ResourceError;
 use crate::types::SequenceType;
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
@@ -73,6 +74,20 @@ pub const ERR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
 pub trait DocumentResolver: fmt::Debug + Send + Sync {
     /// The document `fn:doc(uri)` returns, or `None` when the URI names nothing.
     fn document(&self, uri: &str) -> Option<NodeRef>;
+
+    /// The same retrieval as [`DocumentResolver::document`], but saying *why* it failed.
+    ///
+    /// `fn:doc` consults this method, and puts the reason in the message of the `FODC0002` it
+    /// raises. The default implementation delegates to [`DocumentResolver::document`] and
+    /// reports [`ResourceError::NotFound`]; a resolver that can tell a missing document from one
+    /// it refuses, or from one that is not well-formed, overrides it.
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no document.
+    fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        self.document(uri).ok_or(ResourceError::NotFound)
+    }
 
     /// The nodes `fn:collection(uri)` returns; `None` selects the default collection.
     ///
@@ -164,6 +179,8 @@ pub enum TextRetrievalError {
     /// `FOUT1190` — the encoding is not one this processor supports, or is not the encoding
     /// the resource is actually in.
     UnsupportedEncoding,
+    /// `FOUT1170` — the resolver will not serve the URI.
+    Refused,
     /// `FOUT1200` — the octets retrieved are not a valid encoding of characters.
     InvalidOctets,
 }
@@ -472,6 +489,27 @@ impl StaticContext {
     #[must_use]
     pub fn with_functions(mut self, functions: FunctionRegistry) -> Self {
         self.functions = Arc::new(functions);
+        self
+    }
+
+    /// Replaces the function library with one that other static contexts use too.
+    ///
+    /// A host that compiles against many static contexts — one per element of a stylesheet, say —
+    /// builds its library once and hands it to each of them.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::StaticContext;
+    /// use std::sync::Arc;
+    ///
+    /// let library = Arc::new(oxixml_fn::builtins());
+    /// let context = StaticContext::new().with_shared_functions(Arc::clone(&library));
+    /// assert!(std::ptr::eq(context.functions(), &*library));
+    /// ```
+    #[must_use]
+    pub fn with_shared_functions(mut self, functions: Arc<FunctionRegistry>) -> Self {
+        self.functions = functions;
         self
     }
 
@@ -819,6 +857,17 @@ struct Binding {
     name: ExpandedName,
     value: XpathValue,
     parent: Option<Arc<Binding>>,
+}
+
+/// Frees a chain with a loop, because the drop glue would recurse once for every variable in
+/// scope, and a `let` may bind any number of them.
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(mut binding) = parent.and_then(Arc::into_inner) {
+            parent = binding.parent.take();
+        }
+    }
 }
 
 /// Everything evaluation needs that compilation did not.

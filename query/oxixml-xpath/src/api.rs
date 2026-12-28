@@ -46,11 +46,42 @@ impl XPath {
         version: XPathVersion,
         static_context: StaticContext,
     ) -> XPathResult<CompiledXPath> {
+        Self::compile_shared(expression, version, Arc::new(static_context))
+    }
+
+    /// Compiles `expression` under `version` against a static context that other expressions use
+    /// too.
+    ///
+    /// The compiled expression keeps its static context, so expressions compiled with
+    /// [`XPath::compile`] each keep one of their own. A host with many expressions in one scope
+    /// shares it here.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+    /// use std::sync::Arc;
+    ///
+    /// let scope = Arc::new(StaticContext::new().with_namespace("p", "urn:p"));
+    /// let first = XPath::compile_shared("//p:a", XPathVersion::XPath31, Arc::clone(&scope))?;
+    /// let second = XPath::compile_shared("//p:b", XPathVersion::XPath31, Arc::clone(&scope))?;
+    /// assert!(Arc::ptr_eq(first.static_context(), second.static_context()));
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`XPath::compile`].
+    pub fn compile_shared(
+        expression: &str,
+        version: XPathVersion,
+        static_context: Arc<StaticContext>,
+    ) -> XPathResult<CompiledXPath> {
         let parsed = parser::parse(expression, version, &static_context)?;
         Ok(CompiledXPath {
             source: expression.to_owned(),
             version,
-            static_context: Arc::new(static_context),
+            static_context,
             expression: parsed,
         })
     }
@@ -180,6 +211,7 @@ impl CompiledXPath {
     /// Any dynamic error.
     pub fn evaluate_value_in(&self, context: &DynamicContext) -> XPathResult<XpathValue> {
         let context = context.clone().with_version(self.version);
+        let _origin = eval::StackOrigin::mark();
         eval::evaluate(&self.expression, &context)
     }
 

@@ -45,9 +45,9 @@
 //! | Compiling | [`Stylesheet`], [`CompiledStylesheet`], [`StaticOptions`] |
 //! | Running | [`CompiledStylesheet::transform`], [`Parameters`], [`Transformation`] |
 //! | Output | [`OutputProperties`], [`OutputMethod`], [`serialize`] |
-//! | Result tree | [`ResultTree`] |
-//! | External resources | [`Resolver`], [`MemoryResolver`], [`FileResolver`] |
-//! | Errors | [`XsltError`], [`ErrorPhase`] |
+//! | Result tree | [`ResultTree`], [`NodeOrigin`] |
+//! | External resources | [`Resolver`], [`MemoryResolver`], [`FileResolver`], [`ResourceError`] |
+//! | Errors and messages | [`XsltError`], [`ErrorPhase`], [`Location`], [`Message`] |
 //!
 //! # The XSLT this processor implements
 //!
@@ -143,7 +143,10 @@ mod avt;
 mod compile;
 mod content;
 mod error;
+mod location;
+mod message;
 pub mod names;
+mod origin;
 mod output;
 mod pattern;
 mod pattern30;
@@ -157,8 +160,13 @@ mod validate;
 pub use api::{CompiledStylesheet, Parameters, StaticOptions, Stylesheet, Transformation};
 pub use compile::{StaticEnv, XsltVersion};
 pub use error::{ERROR_NAMESPACE, ErrorPhase, XsltError, XsltResult};
+pub use location::Location;
+pub use message::Message;
 pub use names::XSLT_NAMESPACE;
+pub use origin::NodeOrigin;
 pub use output::{OutputMethod, OutputProperties, Standalone};
+/// Why a [`Resolver`] has no document or text to give.
+pub use oxixml_xpath::ResourceError;
 pub use pattern::Pattern;
 pub use resolve::{FileResolver, MemoryResolver, Resolver, resolve_uri};
 pub use run::DEFAULT_STACK_SIZE;

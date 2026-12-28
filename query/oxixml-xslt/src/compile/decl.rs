@@ -218,6 +218,7 @@ fn simplified_stylesheet(
     let priority = pattern.default_priority();
     let index = compiler.ir.templates.len();
     compiler.ir.templates.push(Template {
+        location: env.locate(element),
         pattern: Some(Arc::new(pattern)),
         as_type: None,
         alternative: 0,
@@ -438,6 +439,11 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
         None => None,
     };
     let (modes, all_modes) = template_modes(element, env)?;
+    // The result of a template with `as` is converted once the body is done.
+    let mut content = content;
+    if as_type.is_none() {
+        super::mark_tail_calls(&mut content);
+    }
     let content = Arc::new(content);
     let params = Arc::new(params);
 
@@ -457,6 +463,7 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
             for (alternative, default) in priorities.into_iter().enumerate() {
                 let index = compiler.ir.templates.len();
                 compiler.ir.templates.push(Template {
+                    location: env.locate(element),
                     pattern: Some(Arc::clone(&pattern)),
                     as_type: as_type.clone(),
                     alternative,
@@ -503,9 +510,15 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
                     ));
                 }
             }
-            compiler.declare("XTSE0660", "template", name.to_string());
+            compiler.declare(
+                "XTSE0660",
+                "template",
+                name.to_string(),
+                env.locate(element),
+            );
             let index = compiler.ir.templates.len();
             compiler.ir.templates.push(Template {
+                location: env.locate(element),
                 pattern: None,
                 as_type: as_type.clone(),
                 alternative: 0,
@@ -587,7 +600,7 @@ fn global_variable(
 ) -> XsltResult<()> {
     let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
     let precedence = compiler.precedence;
-    compiler.declare("XTSE0630", "global", name.to_string());
+    compiler.declare("XTSE0630", "global", name.to_string(), env.locate(element));
     let required = is_parameter && yes(&env.shadowed_attribute(element, "required")?);
     let select = optional_expression(element, "select", env)?;
     // Kept for `Compiler::check_global_self_reference`, which can only judge the scope of this
@@ -595,7 +608,7 @@ fn global_variable(
     if let Some(text) = env.shadowed_attribute(element, "select")? {
         compiler
             .global_selects
-            .push((name.clone(), text, env.clone()));
+            .push((name.clone(), text, env.clone(), env.locate(element)));
     }
     let content = sequence_constructor(compiler, element, env)?;
     // As `super::instr::parameter` for a template's own `xsl:param`: a global parameter
@@ -618,6 +631,7 @@ fn global_variable(
         as_type: super::instr::required_type(element, env)?,
         import_precedence: precedence,
         base_uri: env.base_uri().map(Arc::from),
+        location: env.locate(element),
     };
     match compiler
         .ir
@@ -1331,7 +1345,7 @@ fn attribute_set(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
     };
     compiler
         .attribute_set_references
-        .extend(uses.iter().cloned());
+        .extend(uses.iter().map(|name| (name.clone(), env.locate(element))));
     let content = sequence_constructor(compiler, element, env)?;
     compiler
         .ir
@@ -1374,7 +1388,12 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
     let cache = super::instr::yes(&env.shadowed_attribute(element, "cache")?)
         || super::instr::no(&env.shadowed_attribute(element, "new-each-time")?);
     let overrides_extension = overrides_extension_function(element, env)?;
-    compiler.declare("XTSE0770", "function", format!("{name}#{arity}"));
+    compiler.declare(
+        "XTSE0770",
+        "function",
+        format!("{name}#{arity}"),
+        env.locate(element),
+    );
     let existing_precedence = compiler
         .ir
         .functions
@@ -1384,6 +1403,7 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
         compiler.ir.functions.insert(
             (name, arity),
             UserFunction {
+                location: env.locate(element),
                 as_type: super::instr::required_type(element, env)?,
                 params,
                 content,
@@ -1498,7 +1518,12 @@ fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
     // Unprefixed, the name is in no namespace, as a `use-character-maps` naming it is
     // ([`crate::compile::resolve_names`]).
     let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
-    compiler.declare("XTSE1580", "character-map", name.to_string());
+    compiler.declare(
+        "XTSE1580",
+        "character-map",
+        name.to_string(),
+        env.locate(element),
+    );
     let mut map = std::collections::BTreeMap::new();
     for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element
