@@ -43,16 +43,23 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
-        let separator = match separator {
-            Some(avt) => self.evaluate_avt(avt, context)?,
-            None if select.is_some() && self.ir().version != crate::compile::XsltVersion::V10 => {
-                " ".to_owned()
+        let text = match (select, separator) {
+            // XSLT 3.0 §11.4.3, with XSLT 1.0 behavior: "If no separator attribute is present, and
+            // if the select attribute is present, then all items in the atomized result sequence
+            // other than the first are ignored."
+            (Some(select), None) if select.version().is_xpath_10() => {
+                self.evaluate_first_string(select, context)?
             }
-            None => String::new(),
-        };
-        let text = match select {
-            Some(select) => self.evaluate_string(select, context, &separator)?,
-            None => self.run_to_simple_content(content, context, &separator)?,
+            (Some(select), None) => self.evaluate_string(select, context, " ")?,
+            (Some(select), Some(separator)) => {
+                let separator = self.evaluate_avt(separator, context)?;
+                self.evaluate_string(select, context, &separator)?
+            }
+            (None, None) => self.run_to_simple_content(content, context, "")?,
+            (None, Some(separator)) => {
+                let separator = self.evaluate_avt(separator, context)?;
+                self.run_to_simple_content(content, context, &separator)?
+            }
         };
         out.text_node(&text, disable_escaping && self.escaping_may_be_disabled());
         Ok(Flow::Normal)
@@ -98,6 +105,12 @@ impl Transformer {
         for item in value.into_sequence()?.iter() {
             match item {
                 Item::Node(node) => out.copy_node_with(node, copy_namespaces)?,
+                // XSLT 1.0 §11.3: what is neither a node-set nor a result tree fragment "is
+                // converted to a string and then inserted into the result tree, as with
+                // xsl:value-of".
+                Item::Atomic(value) if select.version().is_xpath_10() => {
+                    out.atomic_10(value, &select.atomic_string(value))?;
+                }
                 other => out.item(other)?,
             }
         }
@@ -313,8 +326,7 @@ impl Transformer {
         // hands a catching `xsl:catch` as `$err:value` — message-0501 reads an element
         // with a comment child back out of it, so the nodes have to be kept alongside
         // the string rather than replaced by it.
-        let produced = self.message_content(select, content, context);
-        let (text, value) = produced.unwrap_or_default();
+        let (text, value) = self.message_content_or_nothing(select, content, context);
         let terminate = self.evaluate_avt(terminate, context);
         // XSLT 3.0 §3.7: an attribute written as an attribute value template must
         // still produce one of the values the attribute permits; anything else is
@@ -514,9 +526,7 @@ impl Transformer {
                 oxixml_infoset::Sequence::empty(),
             )
         } else {
-            let (text, value) = self
-                .message_content(select, content, context)
-                .unwrap_or_default();
+            let (text, value) = self.message_content_or_nothing(select, content, context);
             self.runtime
                 .messages
                 .say(Message::new(text.clone(), true, location.cloned()));

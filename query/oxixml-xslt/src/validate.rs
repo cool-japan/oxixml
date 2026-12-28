@@ -271,7 +271,7 @@ const SERIALIZATION_ATTRIBUTES: &[&str] = &[
     "use-character-maps",
 ];
 
-/// `xsl:result-document` takes the serialization parameters plus its own four.
+/// `xsl:result-document` takes the serialization parameters plus its own five.
 const RESULT_DOCUMENT_ATTRIBUTES: &[&str] = &[
     "format",
     "href",
@@ -294,6 +294,7 @@ const RESULT_DOCUMENT_ATTRIBUTES: &[&str] = &[
     "media-type",
     "normalization-form",
     "omit-xml-declaration",
+    "output-version",
     "parameter-document",
     "standalone",
     "suppress-indentation",

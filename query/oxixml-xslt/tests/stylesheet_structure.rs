@@ -366,3 +366,175 @@ fn the_last_of_two_equal_space_declarations_counts() {
         );
     }
 }
+
+/// XSLT 3.0 §4.3: comments and processing instructions are removed and the text nodes they
+/// separated merged before white space is stripped, so what follows a comment is no
+/// whitespace-only text node of its own. The body of a template and of a function is no exception
+/// (`id-016` of the W3C suite).
+#[test]
+fn text_around_a_comment_is_one_text_node() {
+    let rule = |body: &str| {
+        stylesheet(
+            "",
+            &format!(
+                r#"<xsl:template match="/">{body}</xsl:template><xsl:template match="r">R</xsl:template>"#
+            ),
+        )
+    };
+    for separator in ["<!-- c -->", "<?pi?>", "<!-- c --><?pi?>"] {
+        assert_eq!(
+            outcome(
+                &rule(&format!("a {separator}\n  <xsl:apply-templates/>")),
+                "<r/>"
+            ),
+            "a \n  R",
+            "{separator}"
+        );
+        assert_eq!(
+            outcome(
+                &rule(&format!("\n {separator}\n b<xsl:apply-templates/>")),
+                "<r/>"
+            ),
+            "\n \n bR",
+            "{separator}"
+        );
+        // White space on both sides is white space still.
+        assert_eq!(
+            outcome(
+                &rule(&format!(" {separator} <xsl:apply-templates/> {separator} ")),
+                "<r/>"
+            ),
+            "R",
+            "{separator}"
+        );
+    }
+}
+
+/// Serialization 3.1 §5: `#x7F`–`#x9F` and `#x2028` are written as character references by the
+/// `xml` method in every version; read literally, `#x85` and `#x2028` are line ends to XML 1.1.
+#[test]
+fn the_line_ends_of_xml_1_1_are_written_as_references() {
+    let copy = |version: &str| {
+        format!(
+            r##"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output version="{version}" cdata-section-elements="c"/><xsl:template match="/"><r a="&#x2028;&#x85;">&#x85;&#x2028;<c>x&#x2028;y</c></r></xsl:template></xsl:stylesheet>"##
+        )
+    };
+    for version in ["1.0", "1.1"] {
+        let result = outcome(&copy(version), "<r/>");
+        assert_eq!(
+            result.split_once("?>").map(|(_, rest)| rest),
+            Some(
+                "<r a=\"&#8232;&#133;\">&#133;&#8232;<c><![CDATA[x]]>&#8232;<![CDATA[y]]></c></r>"
+            ),
+            "{version}"
+        );
+        let read = Tree::parse_str(&result).expect("a well-formed result");
+        assert_eq!(read.root().string_value(), "\u{85}\u{2028}x\u{2028}y");
+    }
+}
+
+/// A module declared as XML 1.1 may undeclare a prefix, so what is wrong with this one is the
+/// value `T` alone: §3.5 has `XTSE0020` for it (`xml-version-041` of the W3C suite). The same
+/// module declared as XML 1.0 is not namespace-well-formed (§3.11.1, `XTSE0165`).
+#[test]
+fn a_module_of_xml_1_1_may_undeclare_a_prefix() {
+    let module = |xml: &str, value: &str| {
+        format!(
+            r##"<?xml version="{xml}"?><xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:template match="/"><xsl:result-document method="xml" output-version="1.1" undeclare-prefixes="{value}"><doc xmlns:a="http://a/" xsl:inherit-namespaces="no"><p xmlns:a=""/></doc></xsl:result-document></xsl:template></xsl:stylesheet>"##
+        )
+    };
+    assert_eq!(outcome(&module("1.1", "T"), "<r/>"), "XTSE0020");
+    assert_eq!(outcome(&module("1.0", "yes"), "<r/>"), "XTSE0165");
+    assert_eq!(
+        outcome(&module("1.1", "yes"), "<r/>")
+            .split_once("?>")
+            .map(|(_, rest)| rest),
+        Some(r#"<doc xmlns:a="http://a/"><p xmlns:a=""/></doc>"#)
+    );
+}
+
+/// XSLT 3.0 §25.1: `output-version` on `xsl:result-document` overrides the `version` of
+/// `xsl:output`; `version` there is the standard attribute of §3.4 and says nothing of the output.
+#[test]
+fn a_result_document_has_an_output_version() {
+    let result = |attributes: &str| {
+        outcome(
+            &format!(
+                r##"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output version="1.1"/><xsl:param name="v" select="'1.0'"/><xsl:template match="/"><xsl:result-document {attributes}><o/></xsl:result-document></xsl:template></xsl:stylesheet>"##
+            ),
+            "<r/>",
+        )
+    };
+    for (attributes, version) in [
+        ("", "1.1"),
+        (r#"version="2.0""#, "1.1"),
+        (r#"output-version="1.0""#, "1.0"),
+        (r#"output-version="{$v}""#, "1.0"),
+        (r#"_output-version="{'1.0'}""#, "1.0"),
+    ] {
+        assert_eq!(
+            result(attributes),
+            format!(r#"<?xml version="{version}" encoding="UTF-8"?><o/>"#),
+            "{attributes}"
+        );
+    }
+}
+
+/// Namespaces in XML §6.1: a declaration holds until another one of the same prefix within its
+/// scope, so a binding that comes back has to be declared again.
+#[test]
+fn a_binding_that_comes_back_is_declared_again() {
+    let copy = |body: &str| {
+        outcome(
+            &stylesheet(
+                "",
+                &format!(r#"<xsl:template match="/">{body}</xsl:template>"#),
+            ),
+            "<r/>",
+        )
+    };
+    for body in [
+        r#"<a xmlns:p="u1"><b xmlns:p="u2"><p:c xmlns:p="u1"/></b></a>"#,
+        r#"<a xmlns="u1"><b xmlns="u2"><c xmlns="u1"/></b></a>"#,
+        r#"<a xmlns="u1"><b xmlns=""><c xmlns="u1"/></b></a>"#,
+    ] {
+        assert_eq!(copy(body), body);
+    }
+}
+
+/// XSLT 3.0 §3.13.2: any attribute of an XSLT element can be given by a shadow attribute, the
+/// serialization parameters among them, and the attribute it stands for is ignored beside it.
+#[test]
+fn a_serialization_parameter_can_be_a_shadow_attribute() {
+    let result = |output: &str, attributes: &str| {
+        outcome(
+            &format!(
+                r##"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:param name="m" static="yes" select="'text'"/><xsl:output {output}/><xsl:template match="/"><xsl:result-document {attributes}><o>t</o></xsl:result-document></xsl:template></xsl:stylesheet>"##
+            ),
+            "<r/>",
+        )
+    };
+    assert_eq!(result(r#"_method="{$m}""#, ""), "t");
+    assert_eq!(result(r#"_method="{$m}" method="xml""#, ""), "t");
+    assert_eq!(result("", r#"_method="{$m}""#), "t");
+    assert_eq!(result(r#"_method="{$m}s""#, ""), "XTSE1570");
+}
+
+/// Serialization 3.1 §7: an SVG element is written without its prefix and with its namespace as the
+/// default one, and the default namespace it was given in the stylesheet is not declared beside it.
+#[test]
+fn an_unprefixed_foreign_element_has_one_default_namespace() {
+    for around in ["", r#"<p xmlns="http://www.w3.org/1999/xhtml">"#] {
+        let close = if around.is_empty() { "" } else { "</p>" };
+        let text = format!(
+            r##"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform"><xsl:output method="xhtml" html-version="5" omit-xml-declaration="yes" indent="no"/><xsl:template match="/">{around}<s:svg xmlns:s="http://www.w3.org/2000/svg" xmlns="http://www.w3.org/1999/xhtml" version="1.1"/>{close}</xsl:template></xsl:stylesheet>"##
+        );
+        let result = outcome(&text, "<r/>");
+        assert!(
+            result.ends_with(&format!(
+                r#"{around}<svg xmlns="http://www.w3.org/2000/svg" version="1.1"></svg>{close}"#
+            )),
+            "{result}"
+        );
+    }
+}

@@ -255,6 +255,7 @@ pub struct StaticContext {
     default_collation: String,
     undeclared_variables: bool,
     xslt_functions: bool,
+    exponent_numbers: bool,
     xquery_host_language: bool,
     host_signatures: Option<HostSignatures>,
     unknown_function_fallback: Option<UnknownFunctionFallback>,
@@ -322,6 +323,7 @@ impl StaticContext {
             default_collation: CODEPOINT_COLLATION.to_owned(),
             undeclared_variables: false,
             xslt_functions: false,
+            exponent_numbers: false,
             xquery_host_language: false,
             host_signatures: None,
             unknown_function_fallback: None,
@@ -349,6 +351,27 @@ impl StaticContext {
     #[must_use]
     pub const fn has_xslt_functions(&self) -> bool {
         self.xslt_functions
+    }
+
+    /// Declares that an expression of XPath 1.0 converts numbers to strings as later versions do:
+    /// `1.0E6` and `INF`, where [XPath 1.0 §4.2](https://www.w3.org/TR/xpath-10/#function-string)
+    /// has `1000000` and `Infinity`.
+    ///
+    /// This is what the *XPath 1.0 compatibility mode* of XPath 2.0 and later has, which changes
+    /// the conversion of arguments and operands but not that of an `xs:double` to a string, nor the
+    /// type of a literal: `1000000` is an `xs:integer` there, whose string has no exponent. XSLT
+    /// 3.0 puts it in force for a part of a stylesheet of a later version that says
+    /// `version="1.0"`. Without effect on an expression of any other version.
+    #[must_use]
+    pub const fn with_exponent_numbers(mut self) -> Self {
+        self.exponent_numbers = true;
+        self
+    }
+
+    /// Whether numbers are converted as later versions do — see [`Self::with_exponent_numbers`].
+    #[must_use]
+    pub const fn has_exponent_numbers(&self) -> bool {
+        self.exponent_numbers
     }
 
     /// Declares that the expressions compiled against this context come from an XQuery module.

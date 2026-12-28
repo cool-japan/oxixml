@@ -366,6 +366,36 @@ fn string_value(value: &XpathValue) -> XsltResult<String> {
     Ok(parts.join(" "))
 }
 
+/// The attributes in no namespace that an XSLT element has once shadow attributes are applied,
+/// each under the name of the attribute it stands for.
+///
+/// # Errors
+///
+/// Every static error expanding a shadow attribute raises.
+pub(crate) fn effective_attributes(
+    element: &NodeRef,
+    env: &StaticEnv,
+) -> XsltResult<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for attribute_node in element.attributes() {
+        let Some(name) = attribute_node.node_name() else {
+            continue;
+        };
+        if name.namespace().is_some() {
+            continue;
+        }
+        let local = name.local_name();
+        let local = local.strip_prefix('_').unwrap_or(local);
+        if out.iter().any(|(known, _)| known == local) {
+            continue;
+        }
+        if let Some(value) = shadowed_attribute(element, local, env)? {
+            out.push((local.to_owned(), value));
+        }
+    }
+    Ok(out)
+}
+
 /// The value an XSLT element's attribute has once shadow attributes are applied.
 ///
 /// §3.13.2 restricts the mechanism to "attributes in the stylesheet where the attribute name is

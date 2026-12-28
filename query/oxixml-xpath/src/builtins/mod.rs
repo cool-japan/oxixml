@@ -227,7 +227,7 @@ fn call_as(
         if let Some(result) = xpath10::call(context, name.local_name(), arguments)? {
             return Ok(result);
         }
-        if let Some(converted) = xpath10::coerce(name.local_name(), arguments)? {
+        if let Some(converted) = xpath10::coerce(context, name.local_name(), arguments)? {
             return dispatch(context, name, &converted, kind);
         }
     }

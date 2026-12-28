@@ -41,6 +41,7 @@ use oxixml_xpath::{
 };
 use oxixml_xsd::TimezoneOffset;
 use simple::simple_content;
+pub(crate) use simple::simple_content_of;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
@@ -1062,11 +1063,11 @@ impl Transformer {
         })
     }
 
-    /// Evaluates an expression to its string value, following the version's rules.
+    /// Evaluates an expression to the string its items make, with `separator` between them.
     ///
     /// # Errors
     ///
-    /// Any dynamic error the expression raises.
+    /// Any dynamic error the expression raises, and whatever atomizing an item raises.
     pub(crate) fn evaluate_string(
         &self,
         compiled: &CompiledXPath,
@@ -1074,7 +1075,34 @@ impl Transformer {
         separator: &str,
     ) -> XsltResult<String> {
         let value = self.evaluate(compiled, context)?;
-        self.simple_content_of(&value, separator)
+        simple_content_of(compiled, value, separator)
+    }
+
+    /// Evaluates an expression to the string of its first item alone, or to a zero-length string
+    /// when it selects nothing.
+    ///
+    /// This is what an attribute value template and `xsl:value-of/@select` have with XSLT 1.0
+    /// behavior: "all items other than the first item in the resulting sequence are discarded"
+    /// ([XSLT 3.0 §5.6.1](https://www.w3.org/TR/xslt-30/#attribute-value-templates)).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transformer::evaluate_string`].
+    pub(crate) fn evaluate_first_string(
+        &self,
+        compiled: &CompiledXPath,
+        context: &Context,
+    ) -> XsltResult<String> {
+        let value = self.evaluate(compiled, context)?;
+        for item in value.iter() {
+            if let Some(node) = item.as_node() {
+                return Ok(node.string_value());
+            }
+            if let Some(first) = item.atomize()?.first() {
+                return Ok(compiled.atomic_string(first));
+            }
+        }
+        Ok(String::new())
     }
 
     /// The item an initial match selection contributes, space-stripped.
@@ -1130,31 +1158,6 @@ impl Transformer {
         }
     }
 
-    /// The string an already-evaluated sequence reduces to under the simple-content rule.
-    ///
-    /// [XSLT 3.0 §5.7.2](https://www.w3.org/TR/xslt-30/#constructing-simple-content) discards
-    /// zero-length text nodes, merges what is left of adjacent text nodes and only then atomizes
-    /// and joins with `separator`; XSLT 1.0 took the string value of the first item alone, which
-    /// backwards-compatible behaviour keeps.
-    ///
-    /// # Errors
-    ///
-    /// Whatever atomizing an item raises — a map, an array or a function item has no string
-    /// value.
-    pub(crate) fn simple_content_of(
-        &self,
-        value: &XpathValue,
-        separator: &str,
-    ) -> XsltResult<String> {
-        if self.ir().version == crate::compile::XsltVersion::V10 {
-            return Ok(match value.first() {
-                Some(item) => item.string_value()?,
-                None => String::new(),
-            });
-        }
-        simple_content(value.iter(), separator)
-    }
-
     /// Evaluates an expression to its effective boolean value.
     ///
     /// # Errors
@@ -1181,7 +1184,11 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<String> {
         Self::expand(template, |compiled| {
-            self.evaluate_string(compiled, context, " ")
+            if compiled.version().is_xpath_10() {
+                self.evaluate_first_string(compiled, context)
+            } else {
+                self.evaluate_string(compiled, context, " ")
+            }
         })
     }
 
@@ -1198,7 +1205,7 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<String> {
         Self::expand(template, |compiled| {
-            simple_content(self.evaluate(compiled, context)?.iter(), " ")
+            self.evaluate_string(compiled, context, " ")
         })
     }
 
@@ -1338,6 +1345,16 @@ impl Transformer {
     ) -> XsltResult<(ResultTree, Sequence)> {
         let mut emitter = Emitter::sequence();
         emitter.set_base_uri(base.map(str::to_owned));
+        self.run_into_sequence(instructions, context, emitter)
+    }
+
+    /// Runs a sequence constructor into `emitter`, which collects a sequence.
+    fn run_into_sequence(
+        &mut self,
+        instructions: &[Instruction],
+        context: &Context,
+        mut emitter: Emitter,
+    ) -> XsltResult<(ResultTree, Sequence)> {
         self.runtime
             .temporary_output
             .set(self.runtime.temporary_output.get() + 1);
@@ -1431,7 +1448,8 @@ impl Transformer {
         context: &Context,
         separator: &str,
     ) -> XsltResult<String> {
-        let (_tree, sequence) = self.run_to_sequence(instructions, None, context)?;
+        let (_tree, sequence) =
+            self.run_into_sequence(instructions, context, Emitter::simple_content())?;
         simple_content(sequence.iter(), separator)
     }
 

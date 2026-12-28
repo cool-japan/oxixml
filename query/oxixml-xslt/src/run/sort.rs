@@ -299,8 +299,13 @@ impl Transformer {
                 }
                 // XSLT 3.0 §13.1: outside XSLT 1.0 behaviour a sort key value of more than one
                 // item, after atomization, is the type error `XTTE1020`.
-                let atomized = value.atomize()?;
-                if atomized.len() > 1 && self.ir().version != crate::compile::XsltVersion::V10 {
+                let mut atomized = value.atomize()?;
+                if key.xslt10_behavior {
+                    // "With XSLT 1.0 behavior, the effective sort key value is the first item in
+                    // the sequence."
+                    atomized.truncate(1);
+                }
+                if atomized.len() > 1 {
                     return Err(crate::error::XsltError::dynamic(
                         "XTTE1020",
                         format!(
@@ -309,12 +314,15 @@ impl Transformer {
                         ),
                     ));
                 }
-                typed = atomized.first().cloned().filter(|_| atomized.len() == 1);
-                let mut parts = Vec::with_capacity(value.len());
-                for item in value.iter() {
-                    parts.push(item.string_value()?);
-                }
-                parts.join(" ")
+                let text = match atomized.first() {
+                    Some(first) => match &key.select {
+                        Some(select) => select.atomic_string(first),
+                        None => first.string_value(),
+                    },
+                    None => String::new(),
+                };
+                typed = atomized.into_iter().next();
+                text
             }
             None => context
                 .item

@@ -104,22 +104,70 @@ fn a_global_has_one_value() {
     assert_eq!(result.message_records().len(), 1);
 }
 
-/// §9.11: a circularity is `XTDE0640`, also for an `xsl:try` within it, and a reference to a
-/// global that is declared later is none.
+/// §9.11: a circularity is `XTDE0640`, and a reference to a global that is declared later is none.
+/// An `xsl:try` around the reference catches no error of the global, which is declared outside it
+/// (§8.3, `try-028` of the W3C suite).
 #[test]
 fn a_circularity_within_a_try_is_xtde0640() {
     let guarded = r#"<xsl:variable name="a"><xsl:try select="$b"><xsl:catch select="local-name-from-QName($err:code)"/></xsl:try></xsl:variable>"#;
     let shown = r#"<xsl:template match="/"><o><xsl:value-of select="$a"/></o></xsl:template>"#;
     for (other, expected) in [
         (r#"<xsl:variable name="b" select="1"/>"#, "<o>1</o>"),
-        (r#"<xsl:variable name="b" select="$a"/>"#, "<o>XTDE0640</o>"),
-        (
-            r#"<xsl:variable name="b" select="1 div 0"/>"#,
-            "<o>FOAR0001</o>",
-        ),
+        (r#"<xsl:variable name="b" select="$a"/>"#, "XTDE0640"),
+        (r#"<xsl:variable name="b" select="1 div 0"/>"#, "FOAR0001"),
     ] {
         assert_eq!(outcome(&format!("{guarded}{other}{shown}")), expected);
         assert_eq!(outcome(&format!("{other}{guarded}{shown}")), expected);
+    }
+}
+
+/// §8.3: an `xsl:try` within the global itself catches the error of the global's own expression,
+/// and one around a reference to it does not, wherever the reference is written.
+#[test]
+fn a_failure_of_a_global_is_caught_within_it_only() {
+    let shown = |variable: &str, body: &str| {
+        outcome(&format!(
+            r#"{variable}<xsl:template name="t"><xsl:value-of select="$g"/></xsl:template><xsl:template match="/"><o>{body}</o></xsl:template>"#
+        ))
+    };
+    let failing = r#"<xsl:variable name="g" select="1 div 0"/>"#;
+    let guarded = r#"<xsl:variable name="g"><xsl:try select="1 div 0"><xsl:catch select="'caught'"/></xsl:try></xsl:variable>"#;
+    for body in [
+        r#"<xsl:try select="string($g)"><xsl:catch select="'no'"/></xsl:try>"#,
+        r#"<xsl:try><xsl:value-of select="$g"/><xsl:catch select="'no'"/></xsl:try>"#,
+        r#"<xsl:try><xsl:call-template name="t"/><xsl:catch select="'no'"/></xsl:try>"#,
+        r#"<xsl:try><xsl:try select="string($g)"><xsl:catch errors="x" select="'no'"/></xsl:try><xsl:catch select="'no'"/></xsl:try>"#,
+    ] {
+        assert_eq!(shown(failing, body), "FOAR0001", "{body}");
+        assert_eq!(shown(guarded, body), "<o>caught</o>", "{body}");
+    }
+}
+
+/// An error of a global that the content of a message met is done with there (§23.1, §23.2). An equal
+/// error of the body of the `xsl:try` itself is caught (§8.3), and one of a pattern is a non-match.
+#[test]
+fn a_failure_of_a_global_in_a_message_is_not_taken_for_a_later_one() {
+    let failing = r#"<xsl:variable name="g" select="1 div 0"/>"#;
+    let division = r#"<xsl:value-of select="1 div 0"/>"#;
+    for before in [
+        r#"<xsl:message select="$g"/>"#,
+        r#"<xsl:message><xsl:value-of select="$g"/></xsl:message>"#,
+        r#"<xsl:try><xsl:assert test="false()" select="$g"/><xsl:catch/></xsl:try>"#,
+    ] {
+        assert_eq!(
+            outcome(&format!(
+                r#"{failing}<xsl:template match="/"><o><xsl:try><x>{before}{division}</x><xsl:catch select="'caught'"/></xsl:try></o></xsl:template>"#
+            )),
+            "<o>caught</o>",
+            "{before}"
+        );
+        assert_eq!(
+            outcome(&format!(
+                r#"{failing}<xsl:template match="a[1 div 0]">no</xsl:template><xsl:template match="a">a</xsl:template><xsl:template match="/"><o>{before}<xsl:apply-templates select="r/a"/></o></xsl:template>"#
+            )),
+            "<o>aa</o>",
+            "{before}"
+        );
     }
 }
 
@@ -240,14 +288,14 @@ fn a_global_that_catches_errors_has_one_value_beside_a_long_chain() {
     );
 }
 
-/// An error caught where a global is referred to does not make an equal error of a pattern's own
-/// that of the global (§5.5.4: the item does not match).
+/// An error of a global that an assertion turns into its own (§23.2), which is then caught, does not
+/// make an equal error of a pattern's own that of the global (§5.5.4: the item does not match).
 #[test]
 fn a_caught_failure_of_a_global_does_not_reach_a_pattern() {
     let rules = r#"<xsl:template match="a[1 div 0]">no</xsl:template><xsl:template match="a">a</xsl:template>"#;
     assert_eq!(
         outcome(&format!(
-            r#"<xsl:variable name="g" select="1 div 0"/>{rules}<xsl:template match="/"><o><xsl:try select="$g"><xsl:catch/></xsl:try><xsl:apply-templates select="r/a"/></o></xsl:template>"#
+            r#"<xsl:variable name="g" select="1 div 0"/>{rules}<xsl:template match="/"><o><xsl:try><xsl:assert test="$g"/><xsl:catch/></xsl:try><xsl:apply-templates select="r/a"/></o></xsl:template>"#
         )),
         "<o>aa</o>"
     );

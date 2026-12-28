@@ -400,7 +400,7 @@ impl Transformer {
         match select {
             Some(select) => {
                 let value = self.evaluate(select, context)?;
-                let text = self.simple_content_of(&value, " ")?;
+                let text = crate::run::simple_content_of(select, value.clone(), " ")?;
                 Ok((text, value.into_sequence()?))
             }
             None => {
@@ -410,6 +410,21 @@ impl Transformer {
                 Ok((root.string_value(), Sequence::from_items(items)))
             }
         }
+    }
+
+    /// The same for a message, which an error in its content leaves empty (XSLT 3.0 §23.1). The
+    /// error is done with here, so it is not to be taken for a later one that is equal to it.
+    pub(super) fn message_content_or_nothing(
+        &mut self,
+        select: Option<&oxixml_xpath::CompiledXPath>,
+        content: &[Instruction],
+        context: &Context,
+    ) -> (String, Sequence) {
+        self.message_content(select, content, context)
+            .unwrap_or_else(|_| {
+                self.runtime.global_failure.take();
+                Default::default()
+            })
     }
 
     /// Settles the serialization parameters of an `xsl:result-document` whose `format` or whose
@@ -517,6 +532,8 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
+        // A failure an expression before this one met and did without is no concern of this body.
+        self.runtime.global_failure.take();
         let attempt = match select {
             Some(select) => self
                 .evaluate(select, context)
@@ -546,9 +563,16 @@ impl Transformer {
         if error.is("OXIXML0001") {
             return Err(error);
         }
+        // What is caught "does not include errors that occur while evaluating references to
+        // variables whose declaration and initialization is outside the xsl:try" (XSLT 3.0 §8.3),
+        // which is where every global is declared (`try-028`).
+        if let Some(failure) = crate::run::global_failure(&error) {
+            return Err(failure);
+        }
+        // One that something in the body did without is not to be taken for a later equal error.
+        self.runtime.global_failure.take();
         let namespace = error.namespace().map(str::to_owned);
         let local = error.code().unwrap_or_default().to_owned();
-        self.runtime.global_failure.take();
         for clause in catches {
             if !clause
                 .errors

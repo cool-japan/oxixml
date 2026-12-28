@@ -795,7 +795,7 @@ pub(crate) fn atomize_for_arithmetic(value: &XpathValue) -> XPathResult<Vec<Atom
 /// `XPTY0004` under XPath 2.0 semantics when the value holds more than one item.
 pub(crate) fn string_of(value: &XpathValue, context: &DynamicContext) -> XPathResult<String> {
     if context.version().is_xpath_10() {
-        return compare::string_10(value);
+        return compare::string_10(value, context);
     }
     match value.as_slice() {
         [] => Ok(String::new()),

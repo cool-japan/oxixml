@@ -49,6 +49,9 @@ pub(crate) struct Emitter {
     /// pair of items in the sequence being serialized is separated by it, not only the adjacent
     /// atomic values that §5.7.1 would otherwise join with a space.
     item_separator: Option<(String, usize)>,
+    /// Whether the result is reduced to a string, so that the type of an atomic value does not
+    /// matter — only what it converts to.
+    simple_content: bool,
 }
 
 impl Emitter {
@@ -61,6 +64,7 @@ impl Emitter {
             final_result: false,
             previous_was_atomic: vec![false],
             item_separator: None,
+            simple_content: false,
         }
     }
 
@@ -83,6 +87,16 @@ impl Emitter {
             final_result: false,
             previous_was_atomic: vec![false],
             item_separator: None,
+            simple_content: false,
+        }
+    }
+
+    /// An emitter for the sequence that is reduced to the string of an attribute, a comment or
+    /// the like.
+    pub(crate) fn simple_content() -> Self {
+        Self {
+            simple_content: true,
+            ..Self::sequence()
         }
     }
 
@@ -314,12 +328,29 @@ impl Emitter {
             self.entries.push(Entry::Atomic(value));
             return Ok(());
         }
+        self.atomic_text(&value.string_value())
+    }
+
+    /// Appends the atomic value an XPath 1.0 expression selected, which becomes `text` where it
+    /// does not keep its type.
+    pub(crate) fn atomic_10(&mut self, value: &AtomicValue, text: &str) -> XsltResult<()> {
+        if self.sequence_mode && !self.nested() {
+            return self.atomic(if self.simple_content {
+                AtomicValue::string(text)
+            } else {
+                value.clone()
+            });
+        }
+        self.atomic_text(text)
+    }
+
+    /// Appends the text of an atomic value, space-separated from an atomic value before it.
+    fn atomic_text(&mut self, text: &str) -> XsltResult<()> {
         // `item-separator` belongs to *sequence normalization*, which acts on the top level of
         // the sequence being serialized; inside constructed element content the single space of
         // XSLT 3.0 §5.7.1 still parts adjacent atomic values, whatever the destination declares.
         let separated = (self.nested() || !self.separates_items())
             && self.previous_was_atomic.last().copied().unwrap_or(false);
-        let text = value.string_value();
         if separated {
             self.builder.text(" ", false);
         }
@@ -328,7 +359,7 @@ impl Emitter {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
-        self.builder.text(&text, false);
+        self.builder.text(text, false);
         if let Some(last) = self.previous_was_atomic.last_mut() {
             *last = true;
         }

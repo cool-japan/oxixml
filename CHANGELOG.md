@@ -55,9 +55,29 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-xslt`: a reference to a variable that is not in scope is the static error `XPST0008` (XPath 3.1
   §3.1.2, XSLT 3.0 §9.9) in every expression and pattern. It was reported when the expression was
   evaluated, so that a stylesheet with such a reference in a template it never used compiled.
+- `oxixml-xslt`: in a stylesheet with `version="1.0"` a number becomes the string XPath 1.0 §4.2 gives it,
+  decimal digits at any magnitude, `Infinity` and `-Infinity`; it was `1.0E6`, `1.0E-7` and `INF`. This
+  holds for `xsl:value-of`, `xsl:copy-of`, attribute value templates, `xsl:number`, `xsl:sort` and the
+  string functions. A part of a later stylesheet that says `version="1.0"` keeps the exponent, as XSLT 3.0
+  §3.9.1 has it, and a literal there is an `xs:integer` or `xs:decimal`: `string(1000000)` is `1000000`.
+- `oxixml-xpath`: an XPath 1.0 expression converts an `xs:double` to a string in that way too, also for
+  `oxixml-schematron` with a query binding of XPath 1.0. `StaticContext::with_exponent_numbers` asks for
+  the form of later versions.
+- `oxixml-xslt`: whether only the first item of a sequence counts is decided by the version of the element
+  and not of the principal module (XSLT 3.0 §3.9), and for `xsl:value-of` without `separator`, attribute
+  value templates, `xsl:number` and `xsl:sort` alone. The `select` of `xsl:attribute`, `xsl:comment`,
+  `xsl:processing-instruction`, `xsl:namespace` and `xsl:message` has all items with `version="1.0"` too.
+- `oxixml-xslt`: `xsl:try` does not catch an error that a global variable raises, since that is declared
+  outside it (§8.3); an `xsl:try` within the variable does. A circularity met in one is no longer caught.
+  An error of a global in the content of `xsl:message` or `xsl:assert`, which has no other effect, is not
+  taken for an equal error after it, in the `xsl:try` or in a pattern.
 
 ### Added
 
+- `oxixml-xslt`: `output-version` on `xsl:result-document`, which overrides the `version` of `xsl:output`
+  (XSLT 3.0 §25.1); it was `XTSE0090`.
+- `oxixml-xpath`: `CompiledXPath::atomic_string`, `atomic_string_value_10`,
+  `StaticContext::with_exponent_numbers` and `has_exponent_numbers`.
 - `oxixml-fo`: `refine_element` and `StyleScope` refine one object at a time, without a `FoTree`.
 - `oxixml-fo`: `Linear`, `Value::Linear` and `Value::ColumnWidth` hold sums such as `100% - 32pt`
   and `1in + proportional-column-width(1)`.
@@ -160,6 +180,26 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ### Fixed
 
+- `oxixml-xslt`: text on the two sides of a comment or a processing instruction in the body of a template or
+  function is one text node, so white space after the comment stays when there is text before it (§4.3).
+- `oxixml-xslt`: `key()` with a key of `version="1.0"` compares strings (§20.2.2, XSLT 1.0 §12.2):
+  `key('k', 4)` found nothing. A number has the string that `string()` gives it in that module.
+- `oxixml-xslt`: with `version="1.0"`, `xsl:number` writes `NaN` for a value that is no number, infinite or
+  empty, in its place of the format (§12.2): `NaN. ` with `format="1. "`. It wrote the value, or `0` for
+  infinity. Without XSLT 1.0 behavior infinity is `XTDE0980` too, and -0.5 is 0 in every version.
+- `oxixml-xslt`: a namespace declaration that an inner element replaced is written again where an element
+  further in has it back; the result was not namespace-well-formed or in another namespace.
+- `oxixml-xslt`: `undeclare-prefixes="yes"` writes `xmlns:p=""` when the output is XML 1.1; it did nothing.
+- `oxixml-xslt`: `#x7F` to `#x9F` and `#x2028` are written as character references by the `xml` method in every
+  version, and outside of CDATA sections (Serialization 3.1 §5); read as XML 1.1 they were line ends.
+- `oxixml-xslt`: a serialization parameter of `xsl:output` or `xsl:result-document` can be given by a shadow
+  attribute, `_method="{$m}"` (§3.13.2); it was ignored.
+- `oxixml-infoset`: a document that declares XML 1.1 may undeclare a prefix with `xmlns:p=""` (Namespaces in
+  XML 1.1 §5), unless `ParseOptions::namespaces_version` says otherwise.
+- `oxixml-testsuite`: the XML Signature runner expected ECDSA to be unsupported. It asks for core validity over
+  P-256 and P-384 now, as the driver of `oxixml-dsig` does: 45 of 45.
+- Conformance, 28 December 2026: XSLT 3.0 7377/7448, 71 failed (7348/7428 with the same suite before 0.1.4), QT3 and
+  XSTS as before. `date-018` is a new entry of the ledger: it fixes a date that has passed.
 - `oxixml-schematron`: a schema keeps its namespaces once. Compiling n namespaces and n rules costs in
   proportion to n rather than n² (4,000 of each: 1,033 ms before, 39 ms now), and an alternative that
   writes many prefixes of one namespace is compiled once (4,000 alternatives with 20 prefixes of the XML
@@ -223,8 +263,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   error, sends what it says as a message and passes it on as `$err:value` (§23.2). `xsl:message` and
   `xsl:assert` may have both a `select` attribute and content.
 - `oxixml-xslt`: a global variable or parameter is evaluated when an expression first refers to it. An
-  unused one costs nothing and raises nothing, its messages included; a circularity met inside `xsl:try`
-  is `XTDE0640` (§9.11) and no longer `XPST0008`. A chain of 1,000 globals that each refer to one declared
+  unused one costs nothing and raises nothing, its messages included; a circularity met
+  from inside `xsl:try` is `XTDE0640` (§9.11) and no longer `XPST0008`. A chain of 1,000 globals that each refer to one declared
   later takes 3.3 ms instead of 11.2 s, in the order of their references 3.3 ms instead of 72 ms. A
   chain takes no more stack for its length, also where it leads through functions and templates.
 - `oxixml-xslt`: with `version="1.0"`, static expressions (`use-when`, static variables, shadow attributes)

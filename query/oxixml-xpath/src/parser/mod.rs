@@ -1388,8 +1388,9 @@ impl<'a> Parser<'a> {
         text: &str,
         offset: usize,
     ) -> XPathResult<AtomicValue> {
-        // XPath 1.0 has exactly one numeric type, and it is the IEEE double.
-        let effective = if self.version.is_xpath_10() {
+        // XPath 1.0 has exactly one numeric type, and it is the IEEE double. The XPath 1.0
+        // compatibility mode of later versions leaves the type of a literal as it is.
+        let effective = if self.version.is_xpath_10() && !self.context.has_exponent_numbers() {
             AtomicType::Double
         } else {
             atomic_type

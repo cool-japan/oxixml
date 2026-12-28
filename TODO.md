@@ -88,7 +88,7 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] `oxixml-fn` — F&O 3.1 function library over XDM values (strings/numbers/dates/sequences/regex funcs), collation framework (codepoint + UCA-lite), err:* codes.
 - [x] `oxixml-xpath` — lexer/parser for 1.0→3.1 grammar (path exprs, predicates, FLWOR-lite for 3.1 `let`, maps/arrays), static context (ns/vars/functions), dynamic eval over infoset, number/string/boolean coercion rules per version.
 - [x] `oxixml-xquery` — XQuery 3.1 on the xpath core: FLWOR (+ window/group by), constructors, modules, typeswitch. Gate: QT3/FOTS via the workspace driver (`testsuite/oxixml-testsuite`) — XQuery 29744/29744 passed, 0 failed, 2077 skipped (100.0%); XPath 21731/21731 passed, 0 failed, 10090 skipped (100.0%). Both denominators reconcile to the 31821-case catalogue. The run is gated on **zero wrong answers** rather than zero failures: a per-case timeout measures the machine, a wrong answer measures the processor. XQUF remains a documented gap.
-- [x] `oxixml-xslt` — XSLT 1.0 complete (template rules, apply/call, keys, number, sort, output method) then 2.0/3.0 (grouping, regex instrs, functions, initial-template, xsl:context-item, xsl:map, JSON/adaptive output, `fn:transform`, `fn:current-output-uri`; streaming out of scope this cycle). Gate: xslt30-test over the **whole 14601-case catalogue** — 7349/7428 adjudicated passed, 79 failed, 7173 skipped (98.9% of adjudicated cases). All 79 failures are in the expected-failure ledger, which each run compares in both directions; 35 of them are this workspace's own backlog and are listed under "Roadmap" below. The crate's own `tests/conformance.rs` additionally guards a per-test-set floor for each area the work has concentrated on, so a regression cannot hide behind the total.
+- [x] `oxixml-xslt` — XSLT 1.0 complete (template rules, apply/call, keys, number, sort, output method) then 2.0/3.0 (grouping, regex instrs, functions, initial-template, xsl:context-item, xsl:map, JSON/adaptive output, `fn:transform`, `fn:current-output-uri`; streaming out of scope this cycle). Gate: xslt30-test over the **whole 14601-case catalogue** — 7377/7448 adjudicated passed, 71 failed, 7153 skipped (99.0% of adjudicated cases). All 71 failures are in the expected-failure ledger, which each run compares in both directions; 24 of them are this workspace's own backlog and are listed under "Roadmap" below. The crate's own `tests/conformance.rs` additionally guards a per-test-set floor for each area the work has concentrated on, so a regression cannot hide behind the total.
 
 ## Phase 6 — Security & formatting  ✅
 
@@ -204,8 +204,8 @@ is skipped under `not-implemented:transform`.
 | 10 | `xsl:evaluate` |
 | 7 | the `parameter-document` serialization parameter |
 
-- [ ] `xsl:package` / `xsl:use-package` — 462 of the 704, plus six ledgered failures
-  (`package-001r`, `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007`).
+- [ ] `xsl:package` / `xsl:use-package` — 462 of the 704, plus five ledgered failures
+  (`package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007`).
 - [ ] `xsl:merge` (90) · `xsl:source-document` (59) · `xsl:accumulator` (53) · `xsl:fork` (23) —
   the streaming-adjacent declarations, which also unblock part of the 2899 `dependency:streaming`
   cases the catalogue itself gates on.
@@ -213,19 +213,15 @@ is skipped under `not-implemented:transform`.
 
 ### R2 — the named engine gaps, by what closes them
 
-The last measured run named 35. `current-output-uri-017` and `use-when-0136` have been fixed since,
-and are out of the ledger, on the evidence of tests written for the rules; no run over the suite has
-confirmed them yet.
+24 of them in the run of 28 December 2026 (xslt30-test of 10 June 2026).
 
 | what it needs | ids |
 |---|---|
-| `xsl:package` / `xsl:use-package` (R1) | `package-001r`, `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007` |
+| `xsl:package` / `xsl:use-package` (R1) | `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007` |
 | a scope-aware rewrite of the compiler's attribute-permission table (which decides 465 passing `error` cases) | `namespace-2633`, `shadow-008`, `static-025`, `static-026` |
-| preserving whitespace-only source text nodes (R4) | `id-016`, `xml-version-021` |
-| the XML parser rather than the XSLT engine (R5) | `catalog-004`, `catalog-012` |
 | the compile-time construct backlog itself, which these two cases *measure* | `catalog-006`, `catalog-006b` |
-| a code disagreement where the reference processor raises what this one raises | `static-012`, `static-013`, `static-013c` |
-| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `shadow-001`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134`, `xml-version-041` |
+| the code for a default value that does not match its declared type | `static-013` |
+| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134` |
 
 ### R3 — `cost:unicode-90`: 1460 declined cases, and the decline needs re-measuring
 
@@ -251,32 +247,16 @@ whole-catalogue run. Naming the set lifts the decline with no code change —
   C-class, and one is the 30-second timeout above. The raw trace is reproducible with
   `OXIXML_XSLT30_SETS=unicode-90`.
 
-### R4 — XML 1.1 and whitespace-only text nodes
+### R4 — XML 1.1 and whitespace-only text nodes  ✅
 
-- [ ] Find out why `id-016` (ten runs of three spaces missing from the result and nothing else) and
-  `xml-version-021` (one text node whose content is a LINE SEPARATOR between two spaces — XML 1.1
-  normalizes U+2028 to a line feed) lose whitespace-only text. The engine itself keeps every
-  whitespace-only source node that no `xsl:strip-space` names (XSLT 3.0 §4.4): checked by hand for
-  `xsl:copy-of`, `xsl:apply-templates`, `shallow-copy` and XML 1.1 line ends, on a document given as
-  a tree. The two cases have to be looked at with the suite at hand; one rule they may have hit is
-  fixed since (of two equal declarations the last one counts, §4.4.2). Both resemble the suite's
-  whitespace-defect cluster and are **not** suite defects: the reference processor records a plain
-  `result="pass"` for each with no normalization comment.
-- [ ] `xml-version-041` — undeclaring a prefixed namespace binding with an empty URI requires
-  Namespaces in XML 1.1. The suite expects `XTSE0020`; this processor raises `XTSE0165`, which is what
-  §3.11.1 has for a module that is not well-formed, and says nothing of `XTSE0020`. To be decided with
-  the case at hand: whether the suite means the caller's own parse of the module.
+- [x] `id-016`: text on the two sides of a comment in the body of a template is one text node
+  (XSLT 3.0 §4.3); the white space was missing from the stylesheet, not from the source document.
+- [x] `xml-version-021`: passes since the last of two equal space declarations counts (§4.4.2).
+- [x] `xml-version-041`: a document that declares XML 1.1 may undeclare a prefix, so the case reaches
+  the attribute it is about.
 
-### R5 — two ids away from the XML parser (`oxixml-infoset`)
+### R5 — what follows a parameter entity that was not read (`oxixml-infoset`)
 
-`catalog-004` and `catalog-012` retrieve every stylesheet module in the suite with `fn:document`,
-so one unparseable module fails them. The two parser gaps behind them are closed in 0.1.4: external
-parameter entities are expanded and `ExternalEntity` carries the base URI of its declaration.
-
-- [ ] Rerun the two ids on a machine with the suite. `fn:document` must parse with a resolver and
-  with `ParseOptions::read_external_subset`, which is the host's side:
-  `oxixml_xslt::FileResolver::with_external_entities` does both, and the suite's driver
-  (`testsuite/oxixml-testsuite/src/xslt30/resources.rs`) does not ask for it.
 - [ ] After a parameter entity that was not read, `oxixml-infoset` still processes the entity and
   attribute-list declarations that follow, where XML 1.0 §5.1 says not to (unless
   `standalone="yes"`). Following the rule makes documents that load today fail, so it needs a
@@ -317,9 +297,16 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 
 **`oxixml-xslt`**
 
-- [ ] With `version="1.0"`, `xsl:value-of` and `string()` write a number from a million on with an
-  exponent (`1.0E6`) and infinity as `INF`; XPath 1.0 §4.2 has decimal digits and `Infinity`.
-  Found while working on recursion in 0.1.4.
+- [ ] A stylesheet parameter that is mandatory only by its type raises `XTDE0050` when it is static and
+  `XTDE0700` when it is not. XSLT 3.0 §2.3.2 has `XTDE0050` for both; `static-012` and `error-0610d` of
+  the suite expect `XTDE0700` for both. To be settled one way.
+- [ ] A part of a later stylesheet that says `version="1.0"` is compiled as XPath 1.0, whose grammar has
+  no `()` or `instance of`; XSLT 3.0 §3.9.1 asks for the XPath 1.0 compatibility mode of XPath 3.1 there,
+  which keeps them. A whole stylesheet of `version="1.0"` is in the same position when it is read as one
+  of XSLT 3.0. Of the 121 suite cases behind `dependency:backwards_compatibility`, which the run skips,
+  72 pass when they are let through and 8 fail; `backwards-023` and `math-3317` passed before XPath 1.0
+  had its own grammar here, and are errors since, `backwards-045`, `-046` and `xpath-compat-0102` too. The
+  other failures: `backwards-019`, `-032`, `docbook-001`, `-002`, `system-property-019`.
 - [ ] Compiling a stylesheet recurses along its elements and aborts when the stack is used up: on
   2 MiB about 33 nested elements fit in a debug build and about 400 in a release build (22 and 350
   in 0.1.3). An error instead needs a way for a host to declare the stack of a compilation; the
@@ -330,9 +317,6 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] A sequence constructor that binds n local variables and refers to each of them takes time in
   proportion to n³ or so: 8 ms at 100, 123 ms at 400, 1.0 s at 800, 45 s at 3,000. The same before
   0.1.4.
-- [ ] Whether the first item alone of a sequence counts, as with XSLT 1.0 behavior, is read from the
-  `version` of the principal module (`Transformer::simple_content_of`) and not from that of the
-  element (XSLT 3.0 §3.9).
 - [ ] `(/list/item | x)[position() = 1]` — a union of rooted and relative paths whose first positional
   predicate is neither a number nor `last()` — is evaluated from every node where `x` selects
   something, reading `/list/item` each time.
@@ -424,6 +408,20 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] A reference written out as text in a namespace name, `?a&amp;b;c`, is replaced a second time when the
   document declares an entity of that name: the namespace resolver does not say whether it could
   normalize the value. Present in 0.1.2.
+
+**`oxixml-html`** (html5lib-tests after 20 June 2026, commit 9329e64, with which the recorded figures agree)
+
+- [ ] The tokenizer tests of September 2026 expect `<?name data>` to be a processing instruction, which HTML
+  had no syntax for before: 7018 of 7046 pass, the other 28 get the comment that was the rule until then.
+- [ ] The tree construction tests have moved to web-platform-tests (`html/syntax/parsing`); the driver
+  reads the directory `tree-construction` and finds 23 blocks of other tests when that is not there.
+
+**`oxixml-sparql-syntax`** (four cases of the rdf-tests of 21 December 2026, all newer than 0.1.3)
+
+- [ ] `syn-group-by-values-scope-01` and `-02`: a query with `GROUP BY` and a trailing `VALUES` is written
+  with the `VALUES` inside the pattern, and reading that gives another algebra.
+- [ ] `codepoint-esc-01-bad` and `-03-bad`: SPARQL 1.2 no longer allows a codepoint escape outside of IRIs
+  and strings; SPARQL 1.1 §19.2 does, and this parser decodes them anywhere in every version.
 
 **`oxixml-sparql-results`**
 

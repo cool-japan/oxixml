@@ -174,6 +174,7 @@ impl Expansion {
         // collations-0127 imports a module that sets `default-collation` on exactly this
         // element.
         frame.env = element_env(element, env)?;
+        frame.env.set_module_version();
         // XSLT 3.0 §3.13.1: "If the xsl:stylesheet or xsl:transform element itself is effectively
         // excluded, the effect is to exclude all the children of the xsl:stylesheet or
         // xsl:transform element, but not the xsl:stylesheet or xsl:transform element or its
@@ -503,7 +504,8 @@ impl Compiler {
                 host_functions: self.host_functions.clone(),
             },
         );
-        let env = element_env(&element, &env)?;
+        let mut env = element_env(&element, &env)?;
+        env.set_module_version();
         self.ir.version = env.version();
         self.ir.default_collation = env.default_collation().map(str::to_owned);
         // The one rule of a simplified stylesheet is in the unnamed mode, whatever

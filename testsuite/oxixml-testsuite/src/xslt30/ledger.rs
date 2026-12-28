@@ -55,7 +55,7 @@ use crate::report::SuiteReport;
 #[cfg(test)]
 const DEPENDENCY_GROUNDS: &[&str] = &["streaming", "network"];
 
-/// Every case the full catalogue reports as failing — 79 of them, exactly once each.
+/// Every case the full catalogue reports as failing — 71 of them, exactly once each.
 ///
 /// Grouped by class in reporting order and sorted by id inside each group, so that a reader can
 /// take in one class at a time and still find an id by eye; a run's failing list comes out sorted,
@@ -112,6 +112,15 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    this\".",
     },
     ExpectedFailure {
+        id: "date/date-018",
+        class: FailureClass::SuiteDefect,
+        evidence: "The case fixes its answer to the day it is run: it asserts that \
+                   xs:dateTime('2026-12-23T13:13:00') <= current-dateTime() is false, which it was \
+                   until 23 December 2026. XPath and XQuery Functions and Operators 3.1 §15.3 \
+                   makes fn:current-dateTime the current date and time, so from that moment on no \
+                   conforming processor can pass it. It passed here before then.",
+    },
+    ExpectedFailure {
         id: "for-each-group/for-each-group-085",
         class: FailureClass::SuiteDefect,
         evidence: "The mirror image of the other whitespace cases and the one with no reference \
@@ -151,6 +160,28 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
         class: FailureClass::SuiteDefect,
         evidence: "Whitespace-only difference, with the reference processor's own \
                    result=\"pass\" comment=\"OK after ignoring whitespace text\" record.",
+    },
+    ExpectedFailure {
+        id: "static/static-012",
+        class: FailureClass::SuiteDefect,
+        evidence: "Expects XTDE0700 for a static stylesheet parameter that is implicitly mandatory \
+                   and has no value, and this processor raises XTDE0050. XSLT 3.0 §2.3.2 defines \
+                   XTDE0050 for exactly that, \"a visible stylesheet parameter that is explicitly \
+                   or implicitly mandatory, and no value for this parameter is supplied\", and \
+                   §9.2.2 keeps XTDE0700 for the parameters of a template. The reference processor \
+                   records a wrongError too, \"Expected XTDE0700; got XPTY0004\". For a parameter that \
+                   is not static error-0610d asks for XTDE0700 as well, and there this processor \
+                   follows the suite.",
+    },
+    ExpectedFailure {
+        id: "static/static-013c",
+        class: FailureClass::SuiteDefect,
+        evidence: "Wants XTTE0590 for a value of the wrong type, and supplies the right one: \
+                   <param as=\"xs:string\" select=\"111\"/> is the integer 111 for a parameter \
+                   declared as xs:integer, because admin/catalog-schema.xsd says of the `as` there \
+                   that \"no casting or conversion takes place to that type\" and that it is \"only \
+                   there for documentation purposes\". The reference processor records a wrongError \
+                   too, \"Expected XTTE0590; got XTTE0570\".",
     },
     // ---------------------------------------------------------------------------------------
     // dependency — a capability this processor declares it does not have, or a resource the run
@@ -384,21 +415,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    \"WROONG TYPE returned\" (the case's spelling) where a node is wanted.",
     },
     ExpectedFailure {
-        id: "catalog/catalog-004",
-        class: FailureClass::EngineGap,
-        evidence: "The case walks the whole catalogue and retrieves every stylesheet module in it \
-                   with fn:document, so one module this workspace cannot parse fails the case. Two \
-                   remain, both in the XML parser rather than in the XSLT engine or this driver: \
-                   whitespace-011.xsl declares an external parameter entity \
-                   (<!ENTITY % ext SYSTEM \"entity.ent\">%ext;) and parameter entities are not \
-                   expanded; include-0101b.xsl declares its general entities inside an external \
-                   subset, whose own system identifiers are relative to that subset rather than to \
-                   the document (XML 1.0 §4.2.2), and an ExternalEntity carries the system \
-                   identifier as written with no base URI for a resolver to chain from. The base \
-                   URI of the retrieved document itself is correct: this case previously failed on \
-                   use-when-0136.xsl and no longer does.",
-    },
-    ExpectedFailure {
         id: "catalog/catalog-006",
         class: FailureClass::EngineGap,
         evidence: "The catalogue's own way of measuring this workspace's compile-time backlog: the \
@@ -414,28 +430,11 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
         evidence: "The same inventory walk as catalog-006, over the same construct list.",
     },
     ExpectedFailure {
-        id: "catalog/catalog-012",
-        class: FailureClass::EngineGap,
-        evidence: "The same whole-catalogue walk and the same two unparseable modules as \
-                   catalog-004; only the property the case asks each retrieved stylesheet about \
-                   differs.",
-    },
-    ExpectedFailure {
         id: "higher-order-functions/higher-order-functions-066",
         class: FailureClass::EngineGap,
         evidence: "An XTTE0780-versus-XPTY0004 disagreement over an xsl:function result type: the \
                    engine reports the stylesheet function's declared result type as violated \
                    where the case wants the type error attributed to the expression.",
-    },
-    ExpectedFailure {
-        id: "id/id-016",
-        class: FailureClass::EngineGap,
-        evidence: "NOT a suite defect, however much it resembles the whitespace cluster: the \
-                   reference processor records it as a plain result=\"pass\" with no \
-                   normalization comment, so it produced the whitespace this processor omits. Ten \
-                   runs of three spaces are missing from the result and nothing else differs. \
-                   XSLT 3.0 §4.4 preserves whitespace-only text nodes from a source document \
-                   unless xsl:strip-space says otherwise.",
     },
     ExpectedFailure {
         id: "initial-function/initial-function-905",
@@ -476,12 +475,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    err unconditionally. One case against a workspace-wide change of behaviour.",
     },
     ExpectedFailure {
-        id: "package/package-001r",
-        class: FailureClass::EngineGap,
-        evidence: "Returns a raw sequence where the case expects a tree. xsl:package is the \
-                   largest single construct in the compile backlog (432 skips).",
-    },
-    ExpectedFailure {
         id: "package/package-100",
         class: FailureClass::EngineGap,
         evidence: "A function a used package exposes must be visible to the using package; the \
@@ -491,13 +484,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
         id: "package/package-101",
         class: FailureClass::EngineGap,
         evidence: "The same package-visibility requirement as package-100.",
-    },
-    ExpectedFailure {
-        id: "shadow/shadow-001",
-        class: FailureClass::EngineGap,
-        evidence: "Writes _select=\"${}{$N}\", whose {} is an empty expression this parser reports \
-                   as XPST0003. Nobody has yet established the intended reading from the \
-                   specification, so the entry records an open question rather than a known fix.",
     },
     ExpectedFailure {
         id: "shadow/shadow-008",
@@ -528,24 +514,11 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
                    comparison.",
     },
     ExpectedFailure {
-        id: "static/static-012",
-        class: FailureClass::EngineGap,
-        evidence: "Expects XTDE0700 and this processor raises XPTY0004 — which is what the \
-                   reference processor raises too: its published results record this case as a \
-                   wrongError, \"Expected XTDE0700; got XPTY0004\". The two processors agree with \
-                   each other and disagree with the catalogue.",
-    },
-    ExpectedFailure {
         id: "static/static-013",
         class: FailureClass::EngineGap,
-        evidence: "Expects XTDE0050 and raises XPTY0004; the reference processor records the \
-                   identical wrongError, \"Expected XTDE0050; got XPTY0004\".",
-    },
-    ExpectedFailure {
-        id: "static/static-013c",
-        class: FailureClass::EngineGap,
-        evidence: "Expects XTTE0590 and raises XTTE0570; the reference processor records the \
-                   identical wrongError, \"Expected XTTE0590; got XTTE0570\".",
+        evidence: "A default value that does not match the declared type: expects XTDE0050 and \
+                   raises XTTE0600. The reference processor records a wrongError as well, \
+                   \"Expected XTDE0050; got XPTY0004\".",
     },
     ExpectedFailure {
         id: "static/static-025",
@@ -589,23 +562,6 @@ pub const EXPECTED_FAILURES: &[ExpectedFailure] = &[
         class: FailureClass::EngineGap,
         evidence: "A consistency judgement across import groups: the engine reports XTSE3450 for \
                    static declarations the case holds to be consistent.",
-    },
-    ExpectedFailure {
-        id: "xml-version/xml-version-021",
-        class: FailureClass::EngineGap,
-        evidence: "NOT a suite defect, for the same reason id-016 is not: the reference processor \
-                   records a plain result=\"pass\" with no normalization comment. One text node is \
-                   missing and its content is a LINE SEPARATOR between two spaces — XML 1.1 \
-                   normalizes U+2028 to a line feed, after which the node is whitespace-only and \
-                   this processor drops it, while every neighbouring element whose content is not \
-                   whitespace-only survives intact.",
-    },
-    ExpectedFailure {
-        id: "xml-version/xml-version-041",
-        class: FailureClass::EngineGap,
-        evidence: "Expects XTSE0020 and raises XTSE0165 — the right diagnosis (\"undeclaring a \
-                   prefixed namespace binding with an empty URI requires Namespaces in XML 1.1\") \
-                   under the wrong code, on a stylesheet the parser is entitled to reject.",
     },
 ];
 

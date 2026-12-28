@@ -138,8 +138,12 @@ impl ParseOptions {
         self
     }
 
-    /// Selects the version of Namespaces in XML whose rules apply. Defaults to
-    /// [`NamespacesVersion::default`].
+    /// Selects the version of Namespaces in XML whose rules apply.
+    ///
+    /// Without a choice the document decides, since [Namespaces in XML
+    /// 1.1](https://www.w3.org/TR/xml-names11/) is the edition for XML 1.1 documents: one
+    /// that declares `version="1.1"` may undeclare a prefix with `xmlns:p=""`, and any other
+    /// document may not.
     #[must_use]
     pub const fn namespaces_version(mut self, version: NamespacesVersion) -> Self {
         self.namespaces_version = Some(version);
@@ -710,6 +714,12 @@ impl<'a> Parser<'a> {
                 // including the ones inside an entity's replacement text, so the expander
                 // never has to reinterpret what it already resolved.
                 self.expander.set_version(self.xml_version);
+                // No element is open yet, so no binding is lost with the stack replaced.
+                if self.options.namespaces_version.is_none()
+                    && matches!(self.xml_version, XmlVersion::Explicit1_1)
+                {
+                    self.namespaces = NamespaceStack::new(NamespacesVersion::V1_1);
+                }
             }
             Event::DocType(doctype) => {
                 self.flush_text()?;

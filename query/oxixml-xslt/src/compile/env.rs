@@ -131,6 +131,9 @@ pub struct StaticEnv {
     default_element_namespace: Option<String>,
     default_collation: Option<String>,
     version: XsltVersion,
+    /// Whether the outermost element of the module says `version="1.0"`, see
+    /// [`StaticEnv::set_module_version`].
+    module_is_xslt10: bool,
     base_uri: Option<String>,
     /// The URI of the module the environment belongs to, which `xml:base` does not change.
     module: Option<Arc<str>>,
@@ -179,6 +182,7 @@ impl Clone for StaticEnv {
             default_element_namespace: self.default_element_namespace.clone(),
             default_collation: self.default_collation.clone(),
             version: self.version,
+            module_is_xslt10: self.module_is_xslt10,
             base_uri: self.base_uri.clone(),
             module: self.module.clone(),
             default_mode: self.default_mode.clone(),
@@ -205,6 +209,7 @@ impl StaticEnv {
             default_element_namespace: None,
             default_collation: None,
             version,
+            module_is_xslt10: matches!(version, XsltVersion::V10),
             base_uri: None,
             module: None,
             default_mode: None,
@@ -456,6 +461,25 @@ impl StaticEnv {
         }
     }
 
+    /// Takes the version in force, that of the outermost element, for the version the module is
+    /// written in.
+    ///
+    /// A module that says `version="1.0"` is one of XSLT 1.0, whose expressions convert a number
+    /// to a string as [XPath 1.0 §4.2](https://www.w3.org/TR/xpath-10/#function-string) has it.
+    /// XSLT 1.0 has no `version` attribute on any other element of its own, so one there belongs
+    /// to a stylesheet of a later version, and asks for the XPath 1.0 compatibility mode of
+    /// [XSLT 3.0 §3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0), which leaves that
+    /// conversion as it is (`xpath-compat-0109`, `xslt-compat-012`).
+    pub(crate) fn set_module_version(&mut self) {
+        self.module_is_xslt10 = self.xslt10_behavior();
+        self.invalidate();
+    }
+
+    /// Whether the module is one of XSLT 1.0, see [`Self::set_module_version`].
+    pub(crate) const fn module_is_xslt10(&self) -> bool {
+        self.module_is_xslt10
+    }
+
     /// This environment for an expression that XSLT 1.0 behavior does not reach: a static
     /// expression, whose "XPath 1.0 compatibility mode" is "false"
     /// ([XSLT 3.0 §9.7](https://www.w3.org/TR/xslt-30/#static-expression)), or one in a text value
@@ -606,6 +630,7 @@ impl StaticEnv {
             default_collation: self.default_collation.clone(),
             base_uri: self.base_uri.clone(),
             xslt10_behavior: self.xslt10_behavior(),
+            module_is_xslt10: self.module_is_xslt10,
             library,
         };
         if let Some(context) = self.contexts.borrow().get(&key) {
@@ -659,6 +684,11 @@ impl StaticEnv {
                 .with_host_signatures(Arc::clone(&library.signatures));
             // XSLT 3.0 §3.9.1: with XSLT 1.0 behavior, a call to an extension function this
             // processor has no implementation of compiles, and is `XTDE1425` only if evaluated.
+            let context = if self.module_is_xslt10 {
+                context
+            } else {
+                context.with_exponent_numbers()
+            };
             if self.xslt10_behavior() {
                 context.with_unknown_function_fallback(functions::unavailable_extension_function())
             } else {

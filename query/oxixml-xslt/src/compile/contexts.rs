@@ -31,6 +31,7 @@ pub(super) struct ContextKey {
     pub(super) default_collation: Option<String>,
     pub(super) base_uri: Option<String>,
     pub(super) xslt10_behavior: bool,
+    pub(super) module_is_xslt10: bool,
     /// The [`Library::index`] of the library.
     pub(super) library: usize,
 }

@@ -713,6 +713,8 @@ fn key(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResul
         content,
         collation,
         composite,
+        xslt10_behavior: env.xslt10_behavior(),
+        module_is_xslt10: env.module_is_xslt10(),
     });
     Ok(())
 }
@@ -913,17 +915,11 @@ pub(crate) fn apply_output_attributes(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<()> {
-    for attribute_node in element.attributes() {
-        let Some(name) = attribute_node.node_name() else {
-            continue;
-        };
-        if name.namespace().is_some() {
-            continue;
-        }
+    for (name, value) in super::statics::effective_attributes(element, env)? {
         apply_output_attribute(
             properties,
-            name.local_name(),
-            &attribute_node.string_value(),
+            &name,
+            &value,
             &OutputNames::Static(env),
             env.version(),
         )?;
@@ -1118,19 +1114,12 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
     }
     // XSLT 3.0 §26.1 lets several `xsl:output` declarations contribute to one output
     // definition, but not disagree; the judgement waits until every module is compiled.
-    for attribute_node in element.attributes() {
-        let Some(attribute_name) = attribute_node.node_name() else {
-            continue;
-        };
-        if attribute_name.namespace().is_some() || attribute_name.local_name() == "name" {
-            continue;
+    for (parameter, value) in super::statics::effective_attributes(element, env)? {
+        if parameter != "name" {
+            compiler
+                .output_attributes
+                .push((name.clone(), parameter, value, compiler.precedence));
         }
-        compiler.output_attributes.push((
-            name.clone(),
-            attribute_name.local_name().to_owned(),
-            attribute_node.string_value(),
-            compiler.precedence,
-        ));
     }
     // `use-character-maps` is resolved after all character maps have been seen.
     if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {

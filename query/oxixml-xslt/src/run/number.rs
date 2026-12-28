@@ -10,7 +10,7 @@ use super::{Context, Transformer};
 use crate::compile::{NumberLevel, NumberSpec};
 use crate::error::XsltResult;
 use crate::names::XmlText as _;
-use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
+use oxixml_infoset::{AtomicValue, ExpandedName, NodeKind, NodeRef, XdmNode};
 
 mod count;
 
@@ -30,20 +30,37 @@ impl Transformer {
         let numbers = match &spec.value {
             Some(value) => {
                 let sequence = self.evaluate(value, context)?.into_sequence()?.atomize()?;
-                let backwards = self.ir().version == crate::compile::XsltVersion::V10;
-                let mut out = Vec::with_capacity(sequence.len());
-                for item in sequence.iter() {
+                let backwards = value.version().is_xpath_10();
+                // XSLT 3.0 §12.2, with XSLT 1.0 behavior: "All items in the atomized sequence
+                // after the first are discarded", and an empty sequence counts as `NaN`.
+                let counted = if backwards { 1 } else { sequence.len() };
+                let mut out = Vec::with_capacity(counted);
+                if backwards && sequence.is_empty() {
+                    out.push(Count::NotANumber);
+                }
+                for item in sequence.iter().take(counted) {
                     let number = item
                         .as_atomic()
                         .and_then(oxixml_infoset::AtomicValue::as_f64)
                         .or_else(|| item.string_value().ok()?.xml_trim().parse::<f64>().ok())
                         .unwrap_or(f64::NAN);
-                    // XSLT 3.0 §12.3: an item that cannot be converted to a non-negative
-                    // integer is `XTDE0980`. XSLT 1.0 behaviour instead formats the value as
-                    // it stands, which is why the version decides.
-                    if number.is_nan() || number.round() < 0.0 {
+                    // XSLT 3.0 §12.2: what `xs:integer(round(number($V)))` makes no integer of, an
+                    // infinity included, or a negative one is `XTDE0980`. With XSLT 1.0 behavior
+                    // "the string `NaN` is inserted into the formatted result string in its proper
+                    // position" for the former.
+                    if backwards && !number.is_finite() {
+                        out.push(Count::NotANumber);
+                        continue;
+                    }
+                    // `fn:round` takes a half towards positive infinity, so -0.5 is zero.
+                    let number = if (-0.5..0.0).contains(&number) {
+                        0.0
+                    } else {
+                        number
+                    };
+                    if !number.is_finite() || number < 0.0 {
                         if backwards {
-                            return Ok(item.string_value()?);
+                            return Ok(value.atomic_string(&AtomicValue::double(number)));
                         }
                         return Err(crate::error::XsltError::dynamic(
                             "XTDE0980",
@@ -510,6 +527,9 @@ fn format_one(
     ordinal: Option<&str>,
     language: Option<&str>,
 ) -> String {
+    if *number == Count::NotANumber {
+        return number.to_string();
+    }
     let alphabetic = letter_value == Some("alphabetic");
     let first = token.chars().next().unwrap_or('1');
     let language = NumberLanguage::parse(language);

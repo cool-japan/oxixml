@@ -30,6 +30,7 @@ use std::fmt;
 /// | `+ - * div mod` | both operands go through `number()`, so `"3" + 4` is `7` | operands are atomized, `xs:untypedAtomic` becomes `xs:double`, and `xs:string` is a type error |
 /// | `= != < <= > >=` | node-set/node-set, node-set/number, node-set/string, node-set/boolean and scalar/scalar each have their own rule | one rule: atomize, then look for a pair that satisfies the corresponding value comparison |
 /// | `number()` of a node-set | the first node in document order | every atomized item must be castable, and a sequence of more than one item is a type error |
+/// | `string()` of a number | decimal digits at any magnitude, and `Infinity` | an exponent from a million on and below a millionth, and `INF` |
 /// | division by zero | `INF`, `-INF` or `NaN` — never an error | `FOAR0001` for `xs:decimal` and `xs:integer` |
 /// | `last()`, `position()` | 1-based within the step's node-list | unchanged |
 ///

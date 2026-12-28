@@ -812,10 +812,12 @@ impl Writer<'_> {
         if !(unused_prefix || normalized) {
             return false;
         }
-        !node.attributes.iter().any(|attribute| {
-            tree.raw(*attribute)
-                .is_some_and(|data| data.prefix.as_deref() == prefix)
-        })
+        // An attribute without a prefix is in no namespace, so none carries the default one.
+        prefix.is_none()
+            || !node.attributes.iter().any(|attribute| {
+                tree.raw(*attribute)
+                    .is_some_and(|data| data.prefix.as_deref() == prefix)
+            })
     }
 
     /// Writes `xmlns=""` when the element at `index` has no default namespace in scope but an
@@ -839,14 +841,8 @@ impl Writer<'_> {
         if unprefixed || self.method == OutputMethod::Html {
             return;
         }
-        let inherited = self
-            .scope
-            .get(..outer)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .find(|(prefix, _)| prefix.is_none())
-            .is_some_and(|(_, uri)| !uri.is_empty());
+        let inherited = binding_in(self.scope.get(..outer).unwrap_or_default(), None)
+            .is_some_and(|uri| !uri.is_empty());
         if !inherited {
             return;
         }
@@ -861,6 +857,55 @@ impl Writer<'_> {
         }
         self.scope.push((None, String::new()));
         self.out.push_str(" xmlns=\"\"");
+    }
+
+    /// Writes `xmlns:p=""` for each prefix that an ancestor start tag declared and that the element
+    /// at `index` has not in scope, when `undeclare-prefixes` asks for it.
+    ///
+    /// [Serialization 3.1 §5.1.8](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_UNDECLARE-PREFIXES)
+    /// allows it from Namespaces in XML 1.1 on, that is, when XML 1.1 is written
+    /// (`xml-version-026`).
+    fn undeclare_prefixes(&mut self, tree: &ResultTree, index: usize, outer: usize) {
+        if !self.properties.undeclare_prefixes
+            || !self.method.is_xml_like()
+            || self.normalizes_prefixes()
+            || self.properties.xml_version() == "1.0"
+        {
+            return;
+        }
+        let kept = |prefix: &str| {
+            tree.raw(index).is_some_and(|node| {
+                node.namespaces.iter().any(|namespace| {
+                    tree.raw(*namespace).is_some_and(|binding| {
+                        binding
+                            .name
+                            .as_ref()
+                            .is_some_and(|name| name.local_name() == prefix)
+                    })
+                })
+            })
+        };
+        let inherited = self.scope.get(..outer).unwrap_or_default();
+        let mut undeclared: Vec<String> = Vec::new();
+        for (prefix, _) in inherited {
+            if let Some(prefix) = prefix
+                && !undeclared.contains(prefix)
+                && binding_in(inherited, Some(prefix)).is_some_and(|uri| !uri.is_empty())
+                && !kept(prefix)
+            {
+                undeclared.push(prefix.clone());
+            }
+        }
+        for prefix in undeclared {
+            self.out.push_str(&format!(" xmlns:{prefix}=\"\""));
+            self.scope.push((Some(prefix), String::new()));
+        }
+    }
+
+    /// The namespace name `prefix` has where the next declaration is written, a zero-length one
+    /// when it was undeclared.
+    fn bound_to(&self, prefix: Option<&str>) -> Option<&str> {
+        binding_in(&self.scope, prefix)
     }
 
     fn element(&mut self, tree: &ResultTree, index: usize, depth: usize) {
@@ -904,17 +949,14 @@ impl Writer<'_> {
         self.out.push_str(&name);
 
         let outer = self.scope.len();
-        if unprefixed && let Some(uri) = node.name.as_ref().and_then(ExpandedName::namespace) {
-            let already = self
-                .scope
-                .iter()
-                .any(|(bound, bound_uri)| bound.is_none() && bound_uri == uri);
-            if !already {
-                self.scope.push((None, uri.to_owned()));
-                self.out.push_str(" xmlns=\"");
-                self.out.push_str(&self.escape_markup(uri));
-                self.out.push('"');
-            }
+        if unprefixed
+            && let Some(uri) = node.name.as_ref().and_then(ExpandedName::namespace)
+            && self.bound_to(None) != Some(uri)
+        {
+            self.scope.push((None, uri.to_owned()));
+            self.out.push_str(" xmlns=\"");
+            self.out.push_str(&self.escape_markup(uri));
+            self.out.push('"');
         }
         for namespace in node.namespaces.clone() {
             let Some(binding) = tree.raw(namespace) else {
@@ -928,10 +970,7 @@ impl Writer<'_> {
                 continue;
             }
             let owned = prefix.map(str::to_owned);
-            let already = self
-                .scope
-                .iter()
-                .any(|(bound, uri)| bound.as_deref() == prefix && *uri == binding.value);
+            let already = self.bound_to(prefix) == Some(binding.value.as_str());
             self.scope.push((owned.clone(), binding.value.clone()));
             if already || (self.method == OutputMethod::Html && !self.normalizes_prefixes()) {
                 continue;
@@ -946,6 +985,7 @@ impl Writer<'_> {
             self.out.push('"');
         }
         self.undeclare_default_namespace(tree, index, outer, unprefixed);
+        self.undeclare_prefixes(tree, index, outer);
 
         for attribute in node.attributes.clone() {
             let Some(data) = tree.raw(attribute) else {
@@ -1150,7 +1190,7 @@ impl Writer<'_> {
     }
 
     /// Writes a CDATA section, splitting it around any `]]>` the text contains and around any
-    /// character the output encoding cannot represent.
+    /// character that has to be written as a reference, which a CDATA section cannot spell.
     fn write_cdata(&mut self, text: &str) {
         let escaped = text
             .split("]]>")
@@ -1158,7 +1198,7 @@ impl Writer<'_> {
             .join("]]]]><![CDATA[>");
         let mut open = false;
         for character in escaped.chars() {
-            if self.representable(character) {
+            if self.representable(character) && !self.escapes_as_reference(character) {
                 if !open {
                     self.out.push_str("<![CDATA[");
                     open = true;
@@ -1281,21 +1321,25 @@ impl Writer<'_> {
     /// rather than the text node's.
     ///
     /// [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
-    /// asks the same of the `xml` method under `version="1.1"`, for a wider range and a different
-    /// reason: XML 1.1 admits the C0 and C1 controls *only* written as character references, so a
-    /// serializer that writes one literally produces a document no parser will read back.
-    /// `xml-version-007` puts `#x8` and `#x1F` in an attribute and asks for both back numerically.
+    /// asks the same of the `xml` method, in every version for `#x7F`–`#x9F` and for `#x2028`,
+    /// LINE SEPARATOR: `#x85` and `#x2028` written literally are line ends to an XML 1.1 parser,
+    /// which reads a line feed back. Under `version="1.1"` the C0 controls join them, because XML
+    /// 1.1 admits those *only* written as character references. `xml-version-007` puts `#x8` and
+    /// `#x1F` in an attribute and asks for both back numerically.
     fn escapes_as_reference(&self, character: char) -> bool {
         match self.method {
-            OutputMethod::Html | OutputMethod::Xhtml => matches!(character as u32, 0x7f..=0x9f),
+            OutputMethod::Html => matches!(character as u32, 0x7f..=0x9f),
+            // The rules of the `xml` method hold here too, except where §6 changes them.
+            OutputMethod::Xhtml => matches!(character as u32, 0x7f..=0x9f | 0x2028),
             // Tab, newline and carriage return are outside the rule: they are ordinary
             // whitespace in every version of XML, and a text node full of `&#10;` would make an
             // indented result unreadable. The attribute escaper writes all three numerically for
             // its own reason — a literal one there is normalized away on the way back in.
             OutputMethod::Xml => {
-                self.properties.xml_version() == "1.1"
-                    && !matches!(character, '\t' | '\n' | '\r')
-                    && matches!(character as u32, 0x1..=0x1f | 0x7f..=0x9f)
+                matches!(character as u32, 0x7f..=0x9f | 0x2028)
+                    || (self.properties.xml_version() == "1.1"
+                        && !matches!(character, '\t' | '\n' | '\r')
+                        && matches!(character as u32, 0x1..=0x1f))
             }
             OutputMethod::Text | OutputMethod::Json | OutputMethod::Adaptive => false,
         }
@@ -1336,6 +1380,15 @@ impl Writer<'_> {
         }
         out
     }
+}
+
+/// The namespace name the innermost declaration of `prefix` in `scope` gives it.
+fn binding_in<'a>(scope: &'a [(Option<String>, String)], prefix: Option<&str>) -> Option<&'a str> {
+    scope
+        .iter()
+        .rev()
+        .find(|(bound, _)| bound.as_deref() == prefix)
+        .map(|(_, uri)| uri.as_str())
 }
 
 /// The namespaces the HTML5 syntax spells without a prefix.

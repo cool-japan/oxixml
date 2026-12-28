@@ -12,6 +12,7 @@ use super::{Context, Transformer};
 use crate::error::{XsltError, XsltResult};
 use oxixml_fn::Collation;
 use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, XdmNode};
+use oxixml_xpath::{atomic_string_value, atomic_string_value_10};
 use oxixml_xsd::TimezoneOffset;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -34,6 +35,9 @@ pub(crate) struct KeyIndex {
     implicit_timezone: TimezoneOffset,
     /// Whether the declarations of this key name said `composite="yes"`.
     composite: bool,
+    /// The conversion to a string that every value goes through when the key is processed in
+    /// backwards compatible mode.
+    to_string: Option<fn(&AtomicValue) -> String>,
     hashed: Option<HashMap<Vec<String>, Vec<NodeRef>>>,
     scanned: Vec<(Vec<AtomicValue>, Vec<NodeRef>)>,
 }
@@ -43,12 +47,14 @@ impl KeyIndex {
         collation: Arc<dyn Collation>,
         implicit_timezone: TimezoneOffset,
         composite: bool,
+        to_string: Option<fn(&AtomicValue) -> String>,
     ) -> Self {
         let hashed = (collation.uri() == oxixml_fn::CODEPOINT_COLLATION).then(HashMap::new);
         Self {
             collation,
             implicit_timezone,
             composite,
+            to_string,
             hashed,
             scanned: Vec::new(),
         }
@@ -57,6 +63,20 @@ impl KeyIndex {
     /// Whether a lookup argument is one composite key rather than a list of keys.
     pub(crate) const fn is_composite(&self) -> bool {
         self.composite
+    }
+
+    /// `value` as this key compares it.
+    ///
+    /// [XSLT 3.0 §20.2.2](https://www.w3.org/TR/xslt-30/#func-key) has the values of the key and
+    /// the requested ones "converted after atomization to a sequence of strings, by applying a
+    /// cast to each item" in backwards compatible mode, so that `key('k', 4)` finds what
+    /// `use="@n"` files under `4`. A key that a module of XSLT 1.0 declares has the strings of
+    /// XPath 1.0 on both sides, which are the ones `string()` makes of the same numbers there.
+    fn comparable(&self, value: &AtomicValue) -> AtomicValue {
+        match self.to_string {
+            Some(to_string) => AtomicValue::string(to_string(value)),
+            None => value.clone(),
+        }
     }
 
     fn insert(&mut self, key: Vec<AtomicValue>, node: NodeRef) {
@@ -187,7 +207,7 @@ impl Transformer {
             push(index.get(values));
         } else {
             for value in values {
-                push(index.get(std::slice::from_ref(value)));
+                push(index.get(&[index.comparable(value)]));
             }
         }
         if let Some(top) = top {
@@ -275,7 +295,24 @@ impl Transformer {
             ),
         };
         let implicit_timezone = self.runtime.fn_context.implicit_timezone();
-        let mut index = KeyIndex::new(collation, implicit_timezone, composite);
+        // "A key … is processed in backwards compatible mode if (a) at least one of the xsl:key
+        // elements in the definition of the key enables backwards compatible behavior, and (b) the
+        // effective value of the composite attribute is no" (XSLT 3.0 §20.2.2).
+        let older = || {
+            definitions
+                .iter()
+                .filter_map(|at| ir.keys.get(*at))
+                .filter(|definition| !composite && definition.xslt10_behavior)
+        };
+        let to_string: Option<fn(&AtomicValue) -> String> =
+            if older().any(|definition| definition.module_is_xslt10) {
+                Some(atomic_string_value_10)
+            } else if older().next().is_some() {
+                Some(atomic_string_value)
+            } else {
+                None
+            };
+        let mut index = KeyIndex::new(collation, implicit_timezone, composite, to_string);
         let mut nodes = Vec::new();
         collect(root, &mut nodes);
         for definition_index in definitions.iter().copied() {
@@ -310,7 +347,7 @@ impl Transformer {
                     index.insert(values, node.clone());
                 } else {
                     for value in values {
-                        index.insert(vec![value], node.clone());
+                        index.insert(vec![index.comparable(&value)], node.clone());
                     }
                 }
             }

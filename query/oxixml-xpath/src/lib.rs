@@ -147,7 +147,7 @@ pub use eval::{CallGuard, DEFAULT_MAX_CALL_DEPTH, DEFAULT_STACK_SIZE, Evaluation
 pub use function::XpathFunction;
 pub use resource::ResourceError;
 pub use types::{ItemType, KindTest, NameTest, Occurrence, SequenceType, SingleType};
-pub use value::{XpathItem, XpathValue, atomic_string_value};
+pub use value::{XpathItem, XpathValue, atomic_string_value, atomic_string_value_10};
 pub use version::XPathVersion;
 
 /// Re-export of [`oxixml_fn::FN_NAMESPACE`], the namespace of the `fn:` functions.

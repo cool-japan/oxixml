@@ -221,6 +221,33 @@ impl CompiledXPath {
         self.version
     }
 
+    /// The string `value` converts to where this expression is evaluated: in XPath 1.0 that of
+    /// [`atomic_string_value_10`](crate::atomic_string_value_10), unless the static context
+    /// [says otherwise](StaticContext::with_exponent_numbers), and
+    /// [`atomic_string_value`](crate::atomic_string_value) in every later version.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::AtomicValue;
+    /// use oxixml_xpath::{StaticContext, XPath, XPathVersion};
+    ///
+    /// let million = AtomicValue::double(1e6);
+    /// let first = XPath::compile("1000000", XPathVersion::XPath10, StaticContext::new())?;
+    /// assert_eq!(first.atomic_string(&million), "1000000");
+    /// let later = XPath::compile("1000000", XPathVersion::XPath31, StaticContext::new())?;
+    /// assert_eq!(later.atomic_string(&million), "1.0E6");
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    #[must_use]
+    pub fn atomic_string(&self, value: &oxixml_infoset::AtomicValue) -> String {
+        if self.version.is_xpath_10() && !self.static_context().has_exponent_numbers() {
+            crate::value::atomic_string_value_10(value)
+        } else {
+            crate::value::atomic_string_value(value)
+        }
+    }
+
     /// The static context the expression was compiled against.
     #[must_use]
     pub const fn static_context(&self) -> &Arc<StaticContext> {

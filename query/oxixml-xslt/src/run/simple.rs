@@ -1,7 +1,8 @@
 //! Constructing simple content: a sequence reduced to one string.
 
 use crate::error::XsltResult;
-use oxixml_infoset::{Item, NodeKind, XdmNode};
+use oxixml_infoset::{AtomicValue, Item, NodeKind, XdmNode};
+use oxixml_xpath::{CompiledXPath, XpathItem, XpathValue};
 
 /// Reduces a sequence to the string
 /// [XSLT 3.0 §5.7.2](https://www.w3.org/TR/xslt-30/#constructing-simple-content) prescribes.
@@ -50,6 +51,32 @@ pub(super) fn simple_content<'a, I: SimpleContentItem + 'a>(
     Ok(parts.join(separator))
 }
 
+/// The string the value of `compiled` reduces to under the simple-content rule, its numbers
+/// converted as the version of the expression has it ([`CompiledXPath::atomic_string`]).
+///
+/// # Errors
+///
+/// Whatever atomizing an item raises — a map or a function item has no string value.
+pub(crate) fn simple_content_of(
+    compiled: &CompiledXPath,
+    value: XpathValue,
+    separator: &str,
+) -> XsltResult<String> {
+    if !compiled.version().is_xpath_10() {
+        return simple_content(value.iter(), separator);
+    }
+    let converted: Vec<XpathItem> = value
+        .iter()
+        .map(|item| match item {
+            XpathItem::Value(Item::Atomic(atomic)) => {
+                XpathItem::from(AtomicValue::string(compiled.atomic_string(atomic)))
+            }
+            other => other.clone(),
+        })
+        .collect();
+    simple_content(converted.iter(), separator)
+}
+
 /// What [`simple_content`] needs of an item.
 ///
 /// Simple content is constructed both from the data-model items a sequence constructor yields
@@ -90,7 +117,7 @@ impl SimpleContentItem for Item {
     }
 }
 
-impl SimpleContentItem for oxixml_xpath::XpathItem {
+impl SimpleContentItem for XpathItem {
     fn text_node_value(&self) -> Option<String> {
         self.as_node()
             .and_then(|node| (node.node_kind() == NodeKind::Text).then(|| node.string_value()))

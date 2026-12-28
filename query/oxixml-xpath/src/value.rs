@@ -205,6 +205,54 @@ pub fn atomic_string_value(value: &AtomicValue) -> String {
     }
 }
 
+/// The string an atomic value converts to under XPath 1.0.
+///
+/// A number is an `xs:double` there, and
+/// [XPath 1.0 §4.2](https://www.w3.org/TR/xpath-10/#function-string) writes it without an
+/// exponent, whatever its magnitude: `1000000` and `0.0000001`, where
+/// [`atomic_string_value`] has `1.0E6` and `1.0E-7`. Infinity is `Infinity`, and negative zero is
+/// `0`.
+///
+/// Every other type converts as [`atomic_string_value`] has it. That includes `xs:float`, which
+/// is none of the four types of XPath 1.0: §4.2 leaves the string of any other type to that type.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_infoset::AtomicValue;
+/// use oxixml_xpath::{atomic_string_value, atomic_string_value_10};
+///
+/// let million = AtomicValue::double(1e6);
+/// assert_eq!(atomic_string_value_10(&million), "1000000");
+/// assert_eq!(atomic_string_value(&million), "1.0E6");
+/// ```
+#[must_use]
+pub fn atomic_string_value_10(value: &AtomicValue) -> String {
+    match value.data() {
+        AtomicData::Double(double) => format_number_10(f64::from(*double)),
+        _ => atomic_string_value(value),
+    }
+}
+
+/// [XPath 1.0 §4.2](https://www.w3.org/TR/xpath-10/#function-string): a number to a string. The
+/// digits are as many as tell the number from every other one, and no more, which is what Rust
+/// writes for an `f64`.
+fn format_number_10(value: f64) -> String {
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-Infinity"
+        } else {
+            "Infinity"
+        }
+        .to_owned();
+    }
+    if value == 0.0 {
+        return "0".to_owned();
+    }
+    // `NaN` is written `NaN`.
+    value.to_string()
+}
+
 /// [F&O 3.1 §19.1.1](https://www.w3.org/TR/xpath-functions-31/#casting-to-string): `xs:double`
 /// to `xs:string`.
 fn format_double(value: f64) -> String {

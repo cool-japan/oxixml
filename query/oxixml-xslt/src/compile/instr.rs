@@ -272,20 +272,6 @@ fn strips_space_before(element: &NodeRef) -> bool {
         .is_some_and(|local| DECLARATIONS_STRIPPING_SPACE_BEFORE.contains(&local))
 }
 
-/// Whether the node after `position` — §4.3 having removed the comments and processing
-/// instructions in between first — is one of those declarations.
-fn declaration_follows(children: &[NodeRef], position: usize) -> bool {
-    children[position + 1..]
-        .iter()
-        .find(|node| {
-            !matches!(
-                node.node_kind(),
-                NodeKind::Comment | NodeKind::ProcessingInstruction
-            )
-        })
-        .is_some_and(strips_space_before)
-}
-
 /// Whether whitespace-only text children of this element are significant.
 ///
 /// [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) keeps such a text node
@@ -830,18 +816,15 @@ fn result_document(
     // runs. A deferred `format` defers all of them: the output definition it names is not known
     // until then, and the instruction's own parameters have to be applied *over* it.
     let mut deferred_parameters = Vec::new();
-    for attribute_node in element.attributes() {
-        let Some(name) = attribute_node.node_name() else {
-            continue;
+    for (name, value) in super::statics::effective_attributes(element, env)? {
+        // XSLT 3.0 §25.1: "The output-version attribute on the xsl:result-document instruction
+        // overrides the version attribute on xsl:output"; `version` is the standard attribute here.
+        let local = match name.as_str() {
+            "href" | "format" | "use-character-maps" | "version" => continue,
+            "output-version" => "version",
+            other => other,
         };
-        if name.namespace().is_some() {
-            continue;
-        }
-        let local = name.local_name();
-        if matches!(local, "href" | "format" | "use-character-maps") {
-            continue;
-        }
-        let template = env.compile_avt(&attribute_node.string_value())?;
+        let template = env.compile_avt(&value)?;
         match template.constant() {
             Some(constant) if deferred_format.is_none() => {
                 crate::compile::decl::apply_output_attribute(
@@ -1236,6 +1219,7 @@ pub(crate) fn sort_keys(
             collation: optional_avt(&child, "collation", &child_env)?,
             default_collation: child_env.default_collation().map(str::to_owned),
             stable: !no(&env.shadowed_attribute(&child, "stable")?),
+            xslt10_behavior: child_env.xslt10_behavior(),
         });
         // XSLT 3.0 §3.5: a `stable` written without curly brackets must lie inside its fixed
         // value space, which makes anything else the static error `XTSE0020`. A value template
@@ -1337,25 +1321,28 @@ pub(crate) fn params_and_body(
     // front of an excluded `xsl:param` was stripped before the parameter was excluded.
     let children = element.children();
     let preserve = preserves_space(element);
-    for (position, child) in children.iter().enumerate() {
+    let mut pending = String::new();
+    for child in &children {
         match child.node_kind() {
-            NodeKind::Text => {
-                let text = child.string_value();
+            // One text node with what follows a comment or a processing instruction: §4.3 removes
+            // those first (`id-016`).
+            NodeKind::Text => pending.push_str(&child.string_value()),
+            NodeKind::Element => {
                 // A whitespace-only text node survives `xml:space="preserve"` here as anywhere
                 // else — `context-item-019` writes a template whose whole body is the two
                 // spaces after its `xsl:context-item` — except in front of a declaration, which
                 // XSLT 3.0 §4.3 strips whatever the attribute says. That exception is also what
                 // keeps a declaration *reachable*: a preserved space in front of an `xsl:param`
                 // would start the body, and the parameter after it would no longer be one.
-                if is_xml_whitespace(&text)
-                    && (!preserve || declaration_follows(&children, position))
-                {
+                flush_text(
+                    &mut body,
+                    &mut pending,
+                    scope.env(),
+                    preserve && !strips_space_before(child),
+                )?;
+                if super::exclusion::is_excluded(child) {
                     continue;
                 }
-                body.push(text_instruction(&text, scope.env(), false)?);
-            }
-            NodeKind::Element if super::exclusion::is_excluded(child) => {}
-            NodeKind::Element => {
                 if xslt_local_name(child) == Some("param") && body.is_empty() {
                     let child_env = element_env(child, scope.env())?;
                     let declared = parameter(compiler, child, &child_env)
@@ -1383,6 +1370,7 @@ pub(crate) fn params_and_body(
             _ => {}
         }
     }
+    flush_text(&mut body, &mut pending, scope.env(), preserve)?;
     Ok((params, body))
 }
 

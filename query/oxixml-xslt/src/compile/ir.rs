@@ -160,6 +160,9 @@ pub(crate) struct SortKey {
     /// the stylesheet-wide one the runtime carries.
     pub(crate) default_collation: Option<String>,
     pub(crate) stable: bool,
+    /// Whether the `xsl:sort` is processed with XSLT 1.0 behavior: of a sort key value of several
+    /// items the first one counts (XSLT 3.0 §13.1.2).
+    pub(crate) xslt10_behavior: bool,
 }
 
 /// How `xsl:for-each-group` forms its groups.
@@ -655,6 +658,11 @@ pub(crate) struct KeyDefinition {
     pub(crate) collation: Option<String>,
     /// `composite="yes"`, which every declaration of one key name must share.
     pub(crate) composite: bool,
+    /// Whether the declaration is processed with XSLT 1.0 behavior.
+    pub(crate) xslt10_behavior: bool,
+    /// Whether it is written in a module of XSLT 1.0, where a number becomes the string of XPath
+    /// 1.0.
+    pub(crate) module_is_xslt10: bool,
 }
 
 /// A compiled `xsl:attribute-set`.

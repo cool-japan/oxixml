@@ -529,7 +529,7 @@ fn parse_number(text: &str) -> f64 {
 }
 
 /// The XPath 1.0 `string()` conversion: a node-set becomes the string value of its *first* node.
-pub(crate) fn string_10(value: &XpathValue) -> XPathResult<String> {
+pub(crate) fn string_10(value: &XpathValue, context: &DynamicContext) -> XPathResult<String> {
     match value.as_slice() {
         [] => Ok(String::new()),
         items if items.iter().any(XpathItem::is_node) => Ok(value
@@ -537,6 +537,11 @@ pub(crate) fn string_10(value: &XpathValue) -> XPathResult<String> {
             .first()
             .map(XdmNode::string_value)
             .unwrap_or_default()),
+        [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))]
+            if !context.static_context().has_exponent_numbers() =>
+        {
+            Ok(crate::value::atomic_string_value_10(atomic))
+        }
         [item] => item.string_value(),
         _ => Ok(String::new()),
     }
@@ -604,7 +609,7 @@ fn general_10(
         let rights = if numeric {
             Operands::Numbers(vec![number_10(other)])
         } else {
-            Operands::Strings(vec![string_10(other)?])
+            Operands::Strings(vec![string_10(other, context)?])
         };
         let (lefts, rights) = if flipped {
             (rights, lefts)
@@ -626,9 +631,8 @@ fn general_10(
         if is_numeric(left) || is_numeric(right) {
             return Ok(compare_numbers(op, number_10(left), number_10(right)));
         }
-        let a = string_10(left)?;
-        let b = string_10(right)?;
-        let _ = context;
+        let a = string_10(left, context)?;
+        let b = string_10(right, context)?;
         return Ok(match op {
             GeneralOp::Equal => a == b,
             _ => a != b,
