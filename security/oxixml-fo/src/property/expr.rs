@@ -8,37 +8,48 @@
 //! value functions (`from-parent()`, `inherited-property-value()`,
 //! `from-nearest-specified-value()`, …).
 
+use core::fmt;
+
 use crate::error::{FoError, Result};
 use crate::property::datatype::{Color, Length, Linear, Unit};
-use crate::property::lexer::{Operator, Token, tokenize};
+use crate::property::extensions::Extensions;
+use crate::property::lexer::{Lexeme, Operator, Token, tokenize};
+use crate::property::parse::split_commas;
 use crate::property::spec::PercentBase;
 use crate::property::value::Value;
 
-/// A parsed property value expression.
+/// A parsed property value expression, borrowed from its text.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Expr {
+pub(crate) enum Expr<'a> {
     /// A number with an optional unit name.
-    Numeric(f64, Option<String>),
+    Numeric(f64, Option<&'a str>),
     /// A percentage.
     Percent(f64),
     /// A hexadecimal colour literal.
-    Color(String),
+    Color(&'a str),
     /// A quoted string.
-    Literal(String),
+    Literal(&'a str),
     /// A keyword or enumeration token.
-    Name(String),
+    Name(&'a str),
     /// A function call.
-    Call(String, Vec<Expr>),
+    Call(&'a str, Vec<Expr<'a>>),
+    /// A call of a function outside the core library: its name and the text of
+    /// its arguments.
+    Foreign(&'a str, &'a str),
     /// Unary negation.
-    Negate(Box<Expr>),
-    /// A binary operation.
-    Binary(Operator, Box<Expr>, Box<Expr>),
+    Negate(Box<Expr<'a>>),
+    /// Operands joined by left-associative operators of the same precedence.
+    ///
+    /// A chain is flat, so that a long one, `1pt + 1pt + …`, is evaluated and
+    /// dropped by a loop; a tree of binary operations would be as deep as the
+    /// chain is long.
+    Chain(Box<Expr<'a>>, Vec<(Operator, Expr<'a>)>),
 }
 
 /// The result of evaluating an expression, before it is converted into the
 /// datatype the property expects.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum Eval {
+pub(crate) enum Eval<'a> {
     /// An absolute numeric: `value` expressed in points raised to `power`.
     /// A unit-less number has a power of zero.
     Numeric {
@@ -58,26 +69,64 @@ pub(crate) enum Eval {
         share: f64,
     },
     /// An enumeration token.
-    Token(String),
+    Token(&'a str),
     /// A string literal.
-    Literal(String),
+    Literal(&'a str),
     /// A colour.
     Color(Color),
     /// A complete property value, produced by the property value functions.
     Value(Value),
 }
 
-impl Eval {
+impl Eval<'_> {
     /// A dimensionless number.
-    pub(crate) fn number(value: f64) -> Self {
+    pub(crate) const fn number(value: f64) -> Self {
         Self::Numeric { value, power: 0 }
     }
 
     /// A length in points.
-    pub(crate) fn length(points: f64) -> Self {
+    pub(crate) const fn length(points: f64) -> Self {
         Self::Numeric {
             value: points,
             power: 1,
+        }
+    }
+
+    /// Whether no number in this is infinite or NaN.
+    fn is_finite(&self) -> bool {
+        match self {
+            Self::Numeric { value, .. } | Self::Percent(value) => value.is_finite(),
+            Self::Partial { linear, share } => {
+                linear.length.points().is_finite()
+                    && linear.percent.is_finite()
+                    && share.is_finite()
+            }
+            Self::Value(Value::ProportionalColumnWidth(share)) => share.is_finite(),
+            _ => true,
+        }
+    }
+}
+
+/// The value in the notation of a stylesheet, for error messages.
+impl fmt::Display for Eval<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Numeric { value, power: 0 } => write!(f, "`{value}`"),
+            Self::Numeric { value, power: 1 } => write!(f, "`{value}pt`"),
+            Self::Numeric { value, power } => write!(f, "`{value}` of unit power {power}"),
+            Self::Percent(percent) => write!(f, "`{percent}%`"),
+            Self::Partial { linear, share } => {
+                write!(f, "`{} + {}%`", linear.length, linear.percent)?;
+                if *share != 0.0 {
+                    write!(f, " and {share} shares")?;
+                }
+                Ok(())
+            }
+            Self::Token(text) => write!(f, "`{text}`"),
+            Self::Literal(text) => write!(f, "`'{text}'`"),
+            Self::Color(color) => write!(f, "`{color}`"),
+            Self::Value(Value::Absent) => f.write_str("a property without a value"),
+            Self::Value(value) => write!(f, "`{value}`"),
         }
     }
 }
@@ -139,6 +188,17 @@ pub(crate) trait EvalContext {
 
     /// `system-color()`.
     fn system_color(&self, name: &str) -> Result<Color>;
+
+    /// A function that is not in the core library. `None` if the caller of
+    /// refinement does not know it either.
+    fn foreign_function(&self, _name: &str, _arguments: &str) -> Option<Result<Value>> {
+        None
+    }
+
+    /// The notations beyond XSL 1.1 that are in force.
+    fn extensions(&self) -> Extensions {
+        Extensions::default()
+    }
 }
 
 // --------------------------------------------------------------------- parse
@@ -152,15 +212,15 @@ pub(crate) trait EvalContext {
 /// value in XSL 1.1 nests anywhere near this deep.
 const MAX_DEPTH: usize = 128;
 
-struct Parser<'a> {
-    property: &'a str,
-    tokens: Vec<Token>,
+struct Parser<'p, 'a> {
+    property: &'p str,
+    tokens: Vec<Lexeme<'a>>,
     position: usize,
     /// How many nested productions are currently on the stack.
     depth: usize,
 }
 
-impl<'a> Parser<'a> {
+impl<'a> Parser<'_, 'a> {
     /// Runs `descend` one level deeper, refusing to go past [`MAX_DEPTH`].
     fn nested<T>(&mut self, descend: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         if self.depth >= MAX_DEPTH {
@@ -175,114 +235,143 @@ impl<'a> Parser<'a> {
         result
     }
 
-    fn peek(&self) -> Option<&Token> {
-        self.tokens.get(self.position)
+    fn peek(&self) -> Option<Token<'a>> {
+        self.tokens.get(self.position).map(|lexeme| lexeme.token)
     }
 
-    fn next(&mut self) -> Option<Token> {
-        let token = self.tokens.get(self.position).cloned();
-        if token.is_some() {
-            self.position += 1;
-        }
-        token
+    /// The next token in the words of an error message.
+    fn found(&self) -> String {
+        self.tokens
+            .get(self.position)
+            .map_or_else(|| "the end of the expression".to_owned(), Lexeme::to_string)
     }
 
-    fn expect(&mut self, expected: &Token) -> Result<()> {
+    fn expect(&mut self, expected: Token<'_>, text: &str) -> Result<()> {
         if self.peek() == Some(expected) {
             self.position += 1;
             Ok(())
         } else {
             Err(FoError::expression(
                 self.property,
-                format!("expected {expected:?}, found {:?}", self.peek()),
+                format!("expected `{text}`, found {}", self.found()),
             ))
         }
     }
 
     /// `Expr ::= AdditiveExpr`
-    fn expr(&mut self) -> Result<Expr> {
+    fn expr(&mut self) -> Result<Expr<'a>> {
         self.nested(Self::additive)
     }
 
-    fn additive(&mut self) -> Result<Expr> {
-        let mut left = self.multiplicative()?;
-        while let Some(Token::Operator(op @ (Operator::Add | Operator::Subtract))) = self.peek() {
-            let op = *op;
-            self.position += 1;
-            let right = self.multiplicative()?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
-        }
-        Ok(left)
+    fn additive(&mut self) -> Result<Expr<'a>> {
+        self.chain(Self::multiplicative, |op| {
+            matches!(op, Operator::Add | Operator::Subtract)
+        })
     }
 
-    fn multiplicative(&mut self) -> Result<Expr> {
-        let mut left = self.unary()?;
-        while let Some(Token::Operator(
-            op @ (Operator::Multiply | Operator::Divide | Operator::Modulo),
-        )) = self.peek()
+    fn multiplicative(&mut self) -> Result<Expr<'a>> {
+        self.chain(Self::unary, |op| {
+            matches!(op, Operator::Multiply | Operator::Divide | Operator::Modulo)
+        })
+    }
+
+    /// Operands read by `operand`, joined by the operators `accept` selects.
+    fn chain(
+        &mut self,
+        operand: fn(&mut Self) -> Result<Expr<'a>>,
+        accept: fn(Operator) -> bool,
+    ) -> Result<Expr<'a>> {
+        let first = operand(self)?;
+        let mut rest = Vec::new();
+        while let Some(Token::Operator(op)) = self.peek()
+            && accept(op)
         {
-            let op = *op;
             self.position += 1;
-            let right = self.unary()?;
-            left = Expr::Binary(op, Box::new(left), Box::new(right));
+            rest.push((op, operand(self)?));
         }
-        Ok(left)
+        Ok(if rest.is_empty() {
+            first
+        } else {
+            Expr::Chain(Box::new(first), rest)
+        })
     }
 
-    fn unary(&mut self) -> Result<Expr> {
+    fn unary(&mut self) -> Result<Expr<'a>> {
         // A `- - - …` or `+ + + …` chain recurses on itself, so it is bounded
         // by the same counter.
-        if self.peek() == Some(&Token::Operator(Operator::Subtract)) {
+        if self.peek() == Some(Token::Operator(Operator::Subtract)) {
             self.position += 1;
             let inner = self.nested(Self::unary)?;
             return Ok(Expr::Negate(Box::new(inner)));
         }
-        if self.peek() == Some(&Token::Operator(Operator::Add)) {
+        if self.peek() == Some(Token::Operator(Operator::Add)) {
             self.position += 1;
             return self.nested(Self::unary);
         }
         self.primary()
     }
 
-    fn primary(&mut self) -> Result<Expr> {
-        match self.next() {
-            Some(Token::LeftParen) => {
-                let inner = self.expr()?;
-                self.expect(&Token::RightParen)?;
-                Ok(inner)
-            }
-            Some(Token::Numeric(value, unit)) => Ok(Expr::Numeric(value, unit)),
-            Some(Token::Percent(value)) => Ok(Expr::Percent(value)),
-            Some(Token::Color(text)) => Ok(Expr::Color(text)),
-            Some(Token::Literal(text)) => Ok(Expr::Literal(text)),
-            Some(Token::Name(text)) => Ok(Expr::Name(text)),
-            Some(Token::Function(name)) => {
-                self.expect(&Token::LeftParen)?;
-                let mut arguments = Vec::new();
-                if self.peek() != Some(&Token::RightParen) {
-                    loop {
-                        arguments.push(self.expr()?);
-                        if self.peek() == Some(&Token::Comma) {
-                            self.position += 1;
-                        } else {
-                            break;
-                        }
-                    }
-                }
-                self.expect(&Token::RightParen)?;
-                Ok(Expr::Call(name, arguments))
-            }
-            other => Err(FoError::expression(
+    fn primary(&mut self) -> Result<Expr<'a>> {
+        let Some(token) = self.peek() else {
+            return Err(FoError::expression(
                 self.property,
-                format!("unexpected {other:?}"),
-            )),
+                "unexpected end of the expression",
+            ));
+        };
+        let atom = match token {
+            Token::LeftParen => {
+                self.position += 1;
+                let inner = self.expr()?;
+                self.expect(Token::RightParen, ")")?;
+                return Ok(inner);
+            }
+            Token::Function(name) => {
+                self.position += 1;
+                return self.call(name);
+            }
+            Token::Numeric(value, unit) => Expr::Numeric(value, unit),
+            Token::Percent(value) => Expr::Percent(value),
+            Token::Color(text) => Expr::Color(text),
+            Token::Literal(text) => Expr::Literal(text),
+            Token::Name(text) => Expr::Name(text),
+            Token::Foreign(name, arguments) => Expr::Foreign(name, arguments),
+            Token::RightParen | Token::Comma | Token::Operator(_) => {
+                return Err(FoError::expression(
+                    self.property,
+                    format!("unexpected {}", self.found()),
+                ));
+            }
+        };
+        self.position += 1;
+        Ok(atom)
+    }
+
+    /// The arguments of `name`, whose parenthesis comes next.
+    fn call(&mut self, name: &'a str) -> Result<Expr<'a>> {
+        self.expect(Token::LeftParen, "(")?;
+        let mut arguments = Vec::new();
+        if self.peek() != Some(Token::RightParen) {
+            loop {
+                arguments.push(self.expr()?);
+                if self.peek() == Some(Token::Comma) {
+                    self.position += 1;
+                } else {
+                    break;
+                }
+            }
         }
+        self.expect(Token::RightParen, ")")?;
+        Ok(Expr::Call(name, arguments))
     }
 }
 
 /// Parses a complete property value expression.
-pub(crate) fn parse(property: &str, input: &str) -> Result<Expr> {
-    let tokens = tokenize(property, input)?;
+pub(crate) fn parse<'a>(
+    property: &str,
+    input: &'a str,
+    extensions: Extensions,
+) -> Result<Expr<'a>> {
+    let tokens = tokenize(property, input, extensions)?;
     if tokens.is_empty() {
         return Err(FoError::expression(property, "empty expression"));
     }
@@ -296,7 +385,7 @@ pub(crate) fn parse(property: &str, input: &str) -> Result<Expr> {
     if parser.position != parser.tokens.len() {
         return Err(FoError::expression(
             property,
-            format!("trailing {:?}", parser.tokens[parser.position]),
+            format!("trailing {}", parser.found()),
         ));
     }
     Ok(expr)
@@ -304,11 +393,31 @@ pub(crate) fn parse(property: &str, input: &str) -> Result<Expr> {
 
 // ------------------------------------------------------------------ evaluate
 
+/// Parses and evaluates the value of a property.
+///
+/// The arithmetic is that of IEEE 754 (§5.9.5), so an expression may go through
+/// an infinity or NaN, but no property has a value that is one.
+pub(crate) fn evaluate_text<'a>(input: &'a str, context: &dyn EvalContext) -> Result<Eval<'a>> {
+    let expr = parse(context.property_name(), input, context.extensions())?;
+    let value = evaluate(&expr, context)?;
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(FoError::expression(
+            context.property_name(),
+            "the expression has no finite value",
+        ))
+    }
+}
+
 /// Evaluates a parsed expression against a property context.
-pub(crate) fn evaluate(expr: &Expr, context: &dyn EvalContext) -> Result<Eval> {
+pub(crate) fn evaluate<'a>(expr: &Expr<'a>, context: &dyn EvalContext) -> Result<Eval<'a>> {
     match expr {
         Expr::Numeric(value, unit) => match unit {
             None => Ok(Eval::number(*value)),
+            Some("ex") if context.extensions().unit_ex => {
+                Ok(Eval::length(value * context.font_size() * EX_PER_EM))
+            }
             Some(name) => {
                 let unit = Unit::parse(name).ok_or_else(|| {
                     FoError::expression(
@@ -331,14 +440,21 @@ pub(crate) fn evaluate(expr: &Expr, context: &dyn EvalContext) -> Result<Eval> {
             Some(reference) => Ok(Eval::length(reference.points() * value / 100.0)),
             None => Ok(Eval::Percent(*value)),
         },
-        Expr::Color(text) => Color::from_hex(text).map(Eval::Color).ok_or_else(|| {
-            FoError::expression(
-                context.property_name(),
-                format!("`{text}` is not an RGB colour"),
-            )
-        }),
-        Expr::Literal(text) => Ok(Eval::Literal(text.clone())),
-        Expr::Name(text) => Ok(Eval::Token(text.clone())),
+        Expr::Color(text) => {
+            let color = if context.extensions().color_notations {
+                Color::from_hex_with_alpha(text)
+            } else {
+                Color::from_hex(text)
+            };
+            color.map(Eval::Color).ok_or_else(|| {
+                FoError::expression(
+                    context.property_name(),
+                    format!("`{text}` is not an RGB colour"),
+                )
+            })
+        }
+        Expr::Literal(text) => Ok(Eval::Literal(text)),
+        Expr::Name(text) => Ok(Eval::Token(text)),
         Expr::Negate(inner) => match evaluate(inner, context)? {
             Eval::Numeric { value, power } => Ok(Eval::Numeric {
                 value: -value,
@@ -352,19 +468,29 @@ pub(crate) fn evaluate(expr: &Expr, context: &dyn EvalContext) -> Result<Eval> {
             )?),
             other => Err(FoError::expression(
                 context.property_name(),
-                format!("cannot negate {other:?}"),
+                format!("cannot negate {other}"),
             )),
         },
-        Expr::Binary(op, left, right) => {
-            let left = evaluate(left, context)?;
-            let right = evaluate(right, context)?;
-            apply(*op, left, right, context)
+        Expr::Chain(first, rest) => {
+            let mut value = evaluate(first, context)?;
+            for (op, operand) in rest {
+                let operand = evaluate(operand, context)?;
+                value = apply(*op, &value, &operand, context)?;
+            }
+            Ok(value)
         }
         Expr::Call(name, arguments) => call(name, arguments, context),
+        Expr::Foreign("fop-rgb-icc", arguments) if context.extensions().color_notations => {
+            fop_rgb_icc(arguments, context).map(Eval::Color)
+        }
+        Expr::Foreign(name, arguments) => context
+            .foreign_function(name, arguments)
+            .unwrap_or_else(|| Err(unknown_function(name, context)))
+            .map(Eval::Value),
     }
 }
 
-fn numeric(value: &Eval, context: &dyn EvalContext) -> Result<(f64, i32)> {
+fn numeric(value: &Eval<'_>, context: &dyn EvalContext) -> Result<(f64, i32)> {
     match value {
         Eval::Numeric { value, power } => Ok((*value, *power)),
         // A property value function may yield a scalar, which then takes part
@@ -384,13 +510,13 @@ fn numeric(value: &Eval, context: &dyn EvalContext) -> Result<(f64, i32)> {
         }
         other => Err(FoError::expression(
             context.property_name(),
-            format!("{other:?} is not a numeric"),
+            format!("{other} is not a numeric"),
         )),
     }
 }
 
 /// Splits a value of unit power one into the parts of [`Eval::Partial`].
-fn as_partial(value: &Eval, context: &dyn EvalContext) -> Option<(Linear, f64)> {
+fn as_partial(value: &Eval<'_>, context: &dyn EvalContext) -> Option<(Linear, f64)> {
     let fixed = |points: f64| Some((Linear::fixed(Length::from_points(points)), 0.0));
     match value {
         Eval::Numeric { value, power: 1 } => fixed(*value),
@@ -418,7 +544,7 @@ fn as_partial(value: &Eval, context: &dyn EvalContext) -> Option<(Linear, f64)> 
     }
 }
 
-fn partial(linear: Option<Linear>, share: f64, context: &dyn EvalContext) -> Result<Eval> {
+fn partial<'a>(linear: Option<Linear>, share: f64, context: &dyn EvalContext) -> Result<Eval<'a>> {
     let linear = linear.ok_or_else(|| {
         FoError::expression(
             context.property_name(),
@@ -438,24 +564,24 @@ fn partial(linear: Option<Linear>, share: f64, context: &dyn EvalContext) -> Res
 
 /// Arithmetic with an operand only layout can resolve. Sums and scaling stay
 /// linear and can be carried along; `None` means the operands are ordinary.
-fn apply_partial(
+fn apply_partial<'a>(
     op: Operator,
-    left: &Eval,
-    right: &Eval,
+    left: &Eval<'_>,
+    right: &Eval<'_>,
     context: &dyn EvalContext,
-) -> Option<Result<Eval>> {
-    let open = |value: &Eval| {
+) -> Option<Result<Eval<'a>>> {
+    let open = |value: &Eval<'_>| {
         as_partial(value, context)
             .is_some_and(|(linear, share)| linear.percent != 0.0 || share != 0.0)
     };
     if !open(left) && !open(right) {
         return None;
     }
-    let scalar = |value: &Eval| match numeric(value, context) {
+    let scalar = |value: &Eval<'_>| match numeric(value, context) {
         Ok((value, 0)) => Some(value),
         _ => None,
     };
-    let scaled = |value: &Eval, factor: f64| {
+    let scaled = |value: &Eval<'_>, factor: f64| {
         let (linear, share) = as_partial(value, context)?;
         let linear = Linear::fixed(Length::ZERO).add_scaled(linear, factor);
         Some(partial(linear, share * factor, context))
@@ -481,12 +607,17 @@ fn apply_partial(
     }
 }
 
-fn apply(op: Operator, left: Eval, right: Eval, context: &dyn EvalContext) -> Result<Eval> {
-    if let Some(result) = apply_partial(op, &left, &right, context) {
+fn apply<'a>(
+    op: Operator,
+    left: &Eval<'_>,
+    right: &Eval<'_>,
+    context: &dyn EvalContext,
+) -> Result<Eval<'a>> {
+    if let Some(result) = apply_partial(op, left, right, context) {
         return result;
     }
-    let (left_value, left_power) = numeric(&left, context)?;
-    let (right_value, right_power) = numeric(&right, context)?;
+    let (left_value, left_power) = numeric(left, context)?;
+    let (right_value, right_power) = numeric(right, context)?;
     match op {
         Operator::Add | Operator::Subtract | Operator::Modulo => {
             if left_power != right_power {
@@ -494,7 +625,7 @@ fn apply(op: Operator, left: Eval, right: Eval, context: &dyn EvalContext) -> Re
                     context.property_name(),
                     format!(
                         "`{}` requires operands of the same unit power, got {left_power} and {right_power}",
-                        operator_name(op)
+                        op.name()
                     ),
                 ));
             }
@@ -519,17 +650,7 @@ fn apply(op: Operator, left: Eval, right: Eval, context: &dyn EvalContext) -> Re
     }
 }
 
-fn operator_name(op: Operator) -> &'static str {
-    match op {
-        Operator::Add => "+",
-        Operator::Subtract => "-",
-        Operator::Multiply => "*",
-        Operator::Divide => "div",
-        Operator::Modulo => "mod",
-    }
-}
-
-fn argument_name(arguments: &[Expr]) -> Option<&str> {
+fn argument_name<'a>(arguments: &[Expr<'a>]) -> Option<&'a str> {
     match arguments.first() {
         Some(Expr::Name(name)) => Some(name),
         Some(Expr::Literal(name)) => Some(name),
@@ -538,9 +659,9 @@ fn argument_name(arguments: &[Expr]) -> Option<&str> {
 }
 
 /// The colour profile of `rgb-icc()`: a name, or Apache FOP's `#CMYK`.
-fn profile_name(arguments: &[Expr]) -> Option<&str> {
+fn profile_name<'a>(arguments: &[Expr<'a>]) -> Option<&'a str> {
     match arguments.first() {
-        Some(Expr::Color(name)) if name == Color::CMYK_PROFILE => Some(name),
+        Some(Expr::Color(name)) if *name == Color::CMYK_PROFILE => Some(name),
         _ => argument_name(arguments),
     }
 }
@@ -549,7 +670,7 @@ fn profile_name(arguments: &[Expr]) -> Option<&str> {
 /// percentages.
 fn cmyk_components(
     function: &str,
-    arguments: &[Expr],
+    arguments: &[Expr<'_>],
     context: &dyn EvalContext,
 ) -> Result<[f64; 4]> {
     arity(function, arguments, 4, context)?;
@@ -570,7 +691,7 @@ fn cmyk_components(
     Ok(components)
 }
 
-fn zero_power(value: &Eval, context: &dyn EvalContext, function: &str) -> Result<f64> {
+fn zero_power(value: &Eval<'_>, context: &dyn EvalContext, function: &str) -> Result<f64> {
     let (value, power) = numeric(value, context)?;
     if power != 0 {
         return Err(FoError::expression(
@@ -582,8 +703,8 @@ fn zero_power(value: &Eval, context: &dyn EvalContext, function: &str) -> Result
 }
 
 fn same_power(
-    left: &Eval,
-    right: &Eval,
+    left: &Eval<'_>,
+    right: &Eval<'_>,
     context: &dyn EvalContext,
     f: &str,
 ) -> Result<(f64, f64, i32)> {
@@ -598,7 +719,12 @@ fn same_power(
     Ok((left_value, right_value, left_power))
 }
 
-fn arity(name: &str, arguments: &[Expr], expected: usize, context: &dyn EvalContext) -> Result<()> {
+fn arity(
+    name: &str,
+    arguments: &[Expr<'_>],
+    expected: usize,
+    context: &dyn EvalContext,
+) -> Result<()> {
     if arguments.len() == expected {
         Ok(())
     } else {
@@ -612,19 +738,100 @@ fn arity(name: &str, arguments: &[Expr], expected: usize, context: &dyn EvalCont
     }
 }
 
+/// What `ex` is without a font to measure, CSS 2 §4.3.2.
+const EX_PER_EM: f64 = 0.5;
+
+fn unknown_function(name: &str, context: &dyn EvalContext) -> FoError {
+    FoError::expression(
+        context.property_name(),
+        format!("unknown function `{name}()`"),
+    )
+}
+
+/// `fop-rgb-icc(red, green, blue, name, uri, …)` of Apache FOP, whose arguments
+/// are no expressions: the URI may be missing between its two commas.
+fn fop_rgb_icc(arguments: &str, context: &dyn EvalContext) -> Result<Color> {
+    let fail = |message: String| FoError::expression(context.property_name(), message);
+    let number = |text: &str| {
+        let (text, scale) = match text.strip_suffix('%') {
+            Some(percent) => (percent.trim_end(), 100.0),
+            None => (text, 1.0),
+        };
+        let number = text.parse::<f64>().ok().filter(|number| number.is_finite());
+        number.map(|number| number / scale)
+    };
+    let arguments = split_commas(arguments);
+    let [red, green, blue, name, _uri, components @ ..] = arguments.as_slice() else {
+        return Err(fail(
+            "`fop-rgb-icc()` takes at least five arguments".to_owned(),
+        ));
+    };
+    let mut fallback = [0u8; 3];
+    for (slot, text) in fallback.iter_mut().zip([red, green, blue]) {
+        let value = number(text)
+            .filter(|value| (0.0..=1.0).contains(value))
+            .ok_or_else(|| {
+                fail(format!(
+                    "the colour component `{text}` is not between 0 and 1"
+                ))
+            })?;
+        *slot = channel(value * 255.0);
+    }
+    let name = name.trim_matches(['"', '\'']);
+    if name.is_empty() {
+        return Err(fail(
+            "the fourth argument of `fop-rgb-icc()` must be a colour profile name".to_owned(),
+        ));
+    }
+    let components = components
+        .iter()
+        .map(|text| number(text).ok_or_else(|| fail(format!("`{text}` is not a number"))))
+        .collect::<Result<_>>()?;
+    Ok(Color::RgbIcc {
+        red: fallback[0],
+        green: fallback[1],
+        blue: fallback[2],
+        profile: name.to_owned(),
+        components,
+    })
+}
+
+/// The alpha value of a colour: a number from 0 to 1 or a percentage. Values
+/// out of range are clamped, as CSS Color has it.
+fn alpha(value: &Eval<'_>, context: &dyn EvalContext, function: &str) -> Result<f64> {
+    let alpha = match value {
+        Eval::Percent(percent) => percent / 100.0,
+        other => zero_power(other, context, function)?,
+    };
+    finite(alpha, context).map(|alpha| alpha.clamp(0.0, 1.0))
+}
+
+fn finite(value: f64, context: &dyn EvalContext) -> Result<f64> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(FoError::expression(
+            context.property_name(),
+            "a component of the colour is not a finite number",
+        ))
+    }
+}
+
 fn channel(value: f64) -> u8 {
     value.round().clamp(0.0, 255.0) as u8
 }
 
 /// A colour component: a number up to 255 or, as in CSS, a percentage of it.
-fn color_channel(value: &Eval, context: &dyn EvalContext, function: &str) -> Result<u8> {
-    match value {
-        Eval::Percent(percent) => Ok(channel(percent * 255.0 / 100.0)),
-        other => zero_power(other, context, function).map(channel),
-    }
+fn color_channel(value: &Eval<'_>, context: &dyn EvalContext, function: &str) -> Result<u8> {
+    let value = match value {
+        Eval::Percent(percent) => percent * 255.0 / 100.0,
+        other => zero_power(other, context, function)?,
+    };
+    finite(value, context).map(channel)
 }
 
-fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eval> {
+fn call<'a>(name: &str, arguments: &[Expr<'a>], context: &dyn EvalContext) -> Result<Eval<'a>> {
+    let extensions = context.extensions();
     match name {
         // 5.10.1 Number functions.
         "floor" | "ceiling" | "round" | "abs" => {
@@ -658,18 +865,24 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
             Ok(Eval::Numeric { value, power })
         }
         // 5.10.2 Colour functions.
-        "rgb" => {
-            arity(name, arguments, 3, context)?;
+        "rgb" | "rgba" => {
+            // CSS Color 4 makes the two names aliases of each other.
+            if !(extensions.color_notations && arguments.len() == 4) {
+                arity(name, arguments, 3, context)?;
+            }
             let mut channels = [0u8; 3];
             for (slot, argument) in channels.iter_mut().zip(arguments) {
                 let value = evaluate(argument, context)?;
-                *slot = color_channel(&value, context, "rgb")?;
+                *slot = color_channel(&value, context, name)?;
             }
-            Ok(Eval::Color(Color::rgb(
-                channels[0],
-                channels[1],
-                channels[2],
-            )))
+            let [red, green, blue] = channels;
+            Ok(Eval::Color(match arguments.get(3) {
+                None => Color::rgb(red, green, blue),
+                Some(argument) => {
+                    let value = evaluate(argument, context)?;
+                    Color::rgba(red, green, blue, alpha(&value, context, name)?)
+                }
+            }))
         }
         "rgb-icc" => {
             if arguments.len() < 4 {
@@ -695,7 +908,7 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
             } else {
                 for argument in &arguments[4..] {
                     let value = evaluate(argument, context)?;
-                    components.push(zero_power(&value, context, "rgb-icc")?);
+                    components.push(finite(zero_power(&value, context, "rgb-icc")?, context)?);
                 }
             }
             Ok(Eval::Color(Color::RgbIcc {
@@ -767,10 +980,12 @@ fn call(name: &str, arguments: &[Expr], context: &dyn EvalContext) -> Result<Eva
             let share = zero_power(&value, context, "proportional-column-width")?;
             Ok(Eval::Value(Value::ProportionalColumnWidth(share)))
         }
-        other => Err(FoError::expression(
-            context.property_name(),
-            format!("unknown function `{other}()`"),
-        )),
+        // An extension: the expressions of XSL need no function around them.
+        "calc" => {
+            arity(name, arguments, 1, context)?;
+            evaluate(&arguments[0], context)
+        }
+        other => Err(unknown_function(other, context)),
     }
 }
 
@@ -828,12 +1043,12 @@ mod tests {
         }
     }
 
-    fn eval(input: &str) -> Eval {
+    fn eval(input: &str) -> Eval<'_> {
         let context = Bare {
             font_size: 10.0,
             reference: None,
         };
-        let expr = parse("test", input).expect("parses");
+        let expr = parse("test", input, Extensions::default()).expect("parses");
         evaluate(&expr, &context).expect("evaluates")
     }
 
@@ -844,15 +1059,23 @@ mod tests {
     fn deeply_nested_parentheses_are_rejected_instead_of_overflowing() {
         for levels in [700_usize, 10_000, 100_000] {
             let input = format!("{}1pt{}", "(".repeat(levels), ")".repeat(levels));
-            let error = parse("test", &input).expect_err("a chain that deep must be refused");
+            let error = parse("test", &input, Extensions::default())
+                .expect_err("a chain that deep must be refused");
             assert!(
                 error.to_string().contains("nests more than"),
                 "unexpected error: {error}"
             );
         }
-        assert!(parse("test", &format!("{}1pt", "-".repeat(100_000))).is_err());
+        assert!(
+            parse(
+                "test",
+                &format!("{}1pt", "-".repeat(100_000)),
+                Extensions::default()
+            )
+            .is_err()
+        );
         let arguments = format!("{}1pt{}", "round(".repeat(1000), ")".repeat(1000));
-        assert!(parse("test", &arguments).is_err());
+        assert!(parse("test", &arguments, Extensions::default()).is_err());
     }
 
     #[test]
@@ -881,12 +1104,12 @@ mod tests {
             }
         );
         assert_eq!(eval("1in div 1pt"), Eval::number(72.0));
-        assert!(parse("test", "1pt + 1").is_ok());
+        assert!(parse("test", "1pt + 1", Extensions::default()).is_ok());
         let context = Bare {
             font_size: 10.0,
             reference: None,
         };
-        let expr = parse("test", "1pt + 1").expect("parses");
+        let expr = parse("test", "1pt + 1", Extensions::default()).expect("parses");
         assert!(evaluate(&expr, &context).is_err(), "mixed unit powers");
     }
 
@@ -931,7 +1154,7 @@ mod tests {
             font_size: 10.0,
             reference: Some(Length::from_points(200.0)),
         };
-        let expr = parse("test", "50% + 5pt").expect("parses");
+        let expr = parse("test", "50% + 5pt", Extensions::default()).expect("parses");
         assert_eq!(
             evaluate(&expr, &context).expect("evaluates"),
             Eval::length(105.0)
@@ -998,7 +1221,7 @@ mod tests {
             reference: None,
         };
         let left = Eval::Value(Value::Linear(width));
-        assert!(apply(Operator::Add, left, Eval::Percent(1.0), &context).is_err());
+        assert!(apply(Operator::Add, &left, &Eval::Percent(1.0), &context).is_err());
     }
 
     #[test]
@@ -1007,7 +1230,7 @@ mod tests {
             font_size: 10.0,
             reference: None,
         };
-        let expr = parse("test", "nonesuch(1)").expect("parses");
+        let expr = parse("test", "nonesuch(1)", Extensions::default()).expect("parses");
         assert!(evaluate(&expr, &context).is_err());
     }
 }

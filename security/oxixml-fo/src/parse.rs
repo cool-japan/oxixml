@@ -13,7 +13,7 @@ use oxixml_xml::reader::NsReader;
 
 use crate::error::{FoError, Result, SourcePosition};
 use crate::fo::{Category, ContentModel, FoElement};
-use crate::property::{PropertyKey, RefineOptions, refine};
+use crate::property::{PropertyId, PropertyKey, RefineOptions, refine};
 use crate::tree::{FoNode, FoTree, ForeignElement, NodeId, NodeKind, ResolvedProperties};
 
 /// The XSL-FO namespace, `http://www.w3.org/1999/XSL/Format`.
@@ -569,6 +569,8 @@ impl<'a> Builder<'a> {
                 Some(key) => {
                     if self.options.refine.validate_applicability
                         && !element.accepts_property(key.id)
+                        && !(key.id == PropertyId::TextDecoration
+                            && self.options.refine.extensions.text_decoration_everywhere)
                     {
                         return Err(FoError::InapplicableProperty {
                             fo: element,

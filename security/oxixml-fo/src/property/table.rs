@@ -26,7 +26,7 @@ macro_rules! spec {
 pub(crate) static SPECS: [PropertySpec; PROPERTY_COUNT] = [
     spec!(AbsolutePosition, "absolute-position", false, false, None, ["auto", "absolute", "fixed"], 0, "auto", None),
     spec!(ActiveState, "active-state", false, false, None, ["link", "visited", "active", "hover", "focus"], 0, "", None),
-    spec!(AlignmentAdjust, "alignment-adjust", false, false, None, ["auto", "baseline", "before-edge", "text-before-edge", "middle", "central", "after-edge", "text-after-edge", "ideographic", "alphabetic", "hanging", "mathematical"], forms::LENGTH | forms::PERCENT, "auto", None),
+    spec!(AlignmentAdjust, "alignment-adjust", false, false, None, ["auto", "baseline", "before-edge", "text-before-edge", "middle", "central", "after-edge", "text-after-edge", "ideographic", "alphabetic", "hanging", "mathematical"], forms::LENGTH | forms::PERCENT, "auto", LineHeight),
     spec!(AlignmentBaseline, "alignment-baseline", false, false, None, ["auto", "baseline", "before-edge", "text-before-edge", "middle", "central", "after-edge", "text-after-edge", "ideographic", "alphabetic", "hanging", "mathematical"], 0, "auto", None),
     spec!(AllowedHeightScale, "allowed-height-scale", true, false, None, ["any"], forms::PERCENT, "any", IntrinsicHeight),
     spec!(AllowedWidthScale, "allowed-width-scale", true, false, None, ["any"], forms::PERCENT, "any", IntrinsicWidth),

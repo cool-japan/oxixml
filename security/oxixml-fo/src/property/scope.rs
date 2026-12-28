@@ -45,6 +45,27 @@ pub trait StyleScope {
         None
     }
 
+    /// Evaluates a function that is not in the core function library, such as
+    /// `linear-gradient(…)`, for the value of `property`.
+    ///
+    /// `arguments` is the text between the parentheses, which need not be an
+    /// expression of XSL. `None` means that the function is unknown here too,
+    /// and an error is a message for the author of the stylesheet.
+    ///
+    /// `system-font()` is passed on as well, with the name of the font and that
+    /// of a property as its arguments, because refinement knows no fonts. A
+    /// scope that does not know it leaves the property with its initial value,
+    /// and [`FoError::SystemFontUnavailable`](crate::FoError::SystemFontUnavailable)
+    /// tells the caller.
+    fn function(
+        &self,
+        _name: &str,
+        _arguments: &str,
+        _property: PropertyId,
+    ) -> Option<Result<Value, String>> {
+        None
+    }
+
     /// The `column-number` an `fo:table-cell` or `fo:table-column` has when
     /// none is specified (XSL 1.1 §5.4.2).
     fn implied_column_number(&self) -> i64 {

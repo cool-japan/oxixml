@@ -66,6 +66,13 @@ fn main() {
 }
 ```
 
+## Beyond XSL 1.1
+
+`RefineOptions::extensions` turns on notations of CSS and Apache FOP that many stylesheets use:
+colour names in any case, colours with an alpha value, `fop-rgb-icc()`, the unit `ex`, `calc()`,
+`text-decoration` on every object, and the script in `xml:lang`. All of them are off by default.
+A `StyleScope` can evaluate further functions, for example `linear-gradient()`.
+
 ## What it replaces
 
 `oxixml-fo` replaces the FO-tree front end of Apache FOP (Java) — the part of an XSL-FO

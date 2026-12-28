@@ -31,6 +31,45 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   - `merge-property-values()` falls back to the value of the parent (§5.10.4);
   - `RefineOptions::initial_font_size` is the length of `medium`, as documented; it had no effect
     on the keyword.
+- `oxixml-fo`: `RefineOptions` has the new fields `sheet_width`, `sheet_height` and `extensions`, so a
+  struct literal needs `..RefineOptions::default()`. The iterator of `&ResolvedProperties` has the new
+  type `PropertyIter` instead of `Map`.
+- `oxixml-fo`: `font="caption"` and the other system fonts no longer make the font properties `Absent`. They
+  have their initial values, and a warning says so (see Added).
+- `oxixml-fo`: values that are errors now, as the definitions of the properties have it:
+  - negative widths of borders and change bars, paddings, `font-size`, `line-height`, `height`, `width`
+    and `border-separation`;
+  - a `font-weight` outside of 100 to 900;
+  - an expression with an infinite result or none, `1pt div 0`, and a length beyond `Length::MAX`,
+    2147483.647pt;
+  - an empty shorthand, `font-family`, `voice-family`, `language`, `country`, `script` or `text-align`;
+    `border=""` meant `border="none"`;
+  - a property value function whose value is not of a type that the property has, such as
+    `color="from-parent(font-size)"` or `margin-top="from-parent(space-before)"` (§5.9.12), or whose
+    argument is a shorthand or not a property (§5.10.4). The argument was ignored if it was unknown;
+  - `proportional-column-width()` for anything but `column-width` (§5.10.4);
+  - `.conditionality` other than `discard` and `retain`, `.precedence` other than `force` and a number;
+  - two widths, styles or colours in `border`; a single length, an empty part or a colour between the
+    lengths in `text-shadow`.
+- `oxixml-fo`: computed values that now follow XSL 1.1:
+  - `baseline-shift` in percent refers to the line height of the parent (§7.14.3); it was 1.2 times the
+    font size of the object. `alignment-adjust` in percent is a length if the line height, the font size
+    of an `fo:character` or the height of a graphic is known (§7.14.1). A percentage of a `normal` line
+    height stays one;
+  - a length or a percentage as `line-height` has the precedence `force` and the conditionality `retain`,
+    and a component of `line-height` on top of a number or of `normal` no longer makes the others zero
+    (§7.16.4);
+  - `font-stretch="wider"` and `"narrower"` are a step from the parent (§7.9.5);
+  - `size="landscape"` and `"portrait"` set the page width and height (§7.31.21); they meant `auto`;
+  - only the region of `xml:lang` is a `country`: `zh-Hant-TW` gave `Hant-TW`. Without a region it is
+    `none`; it was that of the parent (§7.31.24);
+  - a component with `inherit` is that of the parent; it was ignored;
+  - a percentage that a function takes from another property for `font-size` or `line-height` is one of
+    the font size, and the result a length;
+  - negative dimensions, also `min-height`, `max-height`, `min-width` and `max-width`, `column-gap` and
+    `extent` are zero, and counts such as `column-count` and `initial-page-number`
+    are rounded to an integer of at least 1;
+  - `from-parent(font-size)` on the root is a length and not `medium`.
 - `oxixml-xslt`: `FileResolver` serves only what is in its directory, as documented. Absolute paths,
   `file:` URIs, `..` (also percent-encoded) and symbolic links that lead out of it name nothing for
   `document()`, `doc()`, `unparsed-text()`, `xsl:include` and `xsl:import`; they were all read. A
@@ -86,6 +125,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-fo`: the colour names of SVG, percentages in `rgb()`, `cmyk()`, `Color::cmyk`, and the
   profile name `#CMYK` in `rgb-icc()`.
 - `oxixml-fo`: unquoted URIs in `src` and `external-destination`.
+- `oxixml-fo`: `Extensions`, notations beyond XSL 1.1 that are off unless `RefineOptions::extensions` asks
+  for them: colour names in any case, `#rgba`, `#rrggbbaa`, `rgba()` and `fop-rgb-icc()`; the unit `ex`;
+  `calc()`; `text-decoration` on every formatting object; the `script` in `xml:lang`.
+- `oxixml-fo`: `Color::rgba`, `Color::alpha`, `Color::ALPHA_PROFILE` and `Color::from_hex_with_alpha`. A
+  colour that is not opaque is a `Color::RgbIcc` with a profile name of its own, so `Color` has no new
+  variant.
+- `oxixml-fo`: `StyleScope::function` evaluates functions that refinement does not know, such as
+  `linear-gradient()`, and describes system fonts. `FoError::SystemFontUnavailable` is the warning about
+  a system font that nobody described; `FoError::is_warning` tells warnings from errors.
+- `oxixml-fo`: `text-shadow="red 1pt 2pt, 3pt 4pt 5pt"` (§7.17.5), a list with a list for each shadow.
+  Commas between the parts of a shadow, the only notation that was read, still give one flat list.
+- `oxixml-fo`: `PercentBase::AreaHeight`, `Space::line_height` and `Length::MAX`.
+- `oxixml-fo`: property value functions for components, `space-before.optimum="from-parent()"` and
+  `"from-parent(space-after.maximum)"` (§5.9.12).
+- `oxixml-fo`: white space around the slash in `font="12pt / 14pt serif"`.
+- `oxixml-fo`: `max(1pt, 2pt)` and other expressions as the width in `border` and its parts.
 - `oxixml-infoset`: `XdmError::position`, the line and column of an error in a document, whether or not
   the parse records source positions.
 - `oxixml-xpath`: `ResourceError` and `DocumentResolver::document_result` tell a document that is not
@@ -180,6 +235,15 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ### Fixed
 
+- `oxixml-fo`: an expression with many operators, `1pt + 1pt + …`, no longer overflows the stack. Chains are
+  evaluated and dropped by a loop.
+- `oxixml-fo`: `refine_element` evaluates only what is specified. Initial and inherited values are shared
+  between objects; they were computed or copied for about 130 properties of each object. It takes about a
+  tenth of the time for objects with one attribute and a fifth for objects with many.
+- `oxixml-fo`: error messages quote the stylesheet, ``trailing `2pt` ``, and not the tokens of the parser,
+  and name what a colour or a number should have been instead of ``is not one of []``.
+- `oxixml-fo`: `ResolvedProperties::from_pairs` keeps the last of several values for a property, as
+  documented; it kept the first.
 - `oxixml-xslt`: text on the two sides of a comment or a processing instruction in the body of a template or
   function is one text node, so white space after the comment stays when there is text before it (§4.3).
 - `oxixml-xslt`: `key()` with a key of `version="1.0"` compares strings (§20.2.2, XSLT 1.0 §12.2):

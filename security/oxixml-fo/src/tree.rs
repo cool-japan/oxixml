@@ -7,9 +7,11 @@
 //! values computed from it.
 
 use core::fmt;
+use std::sync::Arc;
 
 use crate::error::FoError;
 use crate::fo::FoElement;
+use crate::property::layout::Layout;
 use crate::property::{PropertyId, PropertyKey, Value};
 
 /// A handle to a node of an [`FoTree`].
@@ -62,10 +64,61 @@ pub enum NodeKind {
 
 /// The refined values of the properties that apply to one formatting object.
 ///
-/// Entries are sorted by [`PropertyId`], so lookups are a binary search.
-#[derive(Debug, Clone, Default, PartialEq)]
+/// Entries are sorted by [`PropertyId`]. Initial and inherited values are
+/// shared between objects, so a copy of one is cheap.
+#[derive(Clone, Default)]
 pub struct ResolvedProperties {
-    entries: Vec<(PropertyId, Value)>,
+    /// Sorted by property.
+    entries: Vec<(PropertyId, Slot)>,
+    /// Where to find a property in `entries`, if they are exactly those of a
+    /// formatting object.
+    layout: Option<&'static Layout>,
+}
+
+/// A value that several objects may have in common: most properties of an
+/// object have an initial or an inherited value, and copying those must be
+/// cheap.
+#[derive(Clone)]
+pub(crate) enum Slot {
+    /// An initial value.
+    Static(&'static Value),
+    /// A value that was computed for some object.
+    Shared(Arc<Value>),
+}
+
+impl Slot {
+    pub(crate) fn value(&self) -> &Value {
+        match self {
+            Self::Static(value) => value,
+            Self::Shared(value) => value,
+        }
+    }
+}
+
+impl PartialEq for Slot {
+    fn eq(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
+}
+
+impl fmt::Debug for Slot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value().fmt(f)
+    }
+}
+
+impl PartialEq for ResolvedProperties {
+    fn eq(&self, other: &Self) -> bool {
+        self.entries == other.entries
+    }
+}
+
+impl fmt::Debug for ResolvedProperties {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedProperties")
+            .field("entries", &self.entries)
+            .finish()
+    }
 }
 
 impl ResolvedProperties {
@@ -73,9 +126,22 @@ impl ResolvedProperties {
     /// sorted. Later pairs win over earlier ones.
     #[must_use]
     pub fn from_pairs(mut pairs: Vec<(PropertyId, Value)>) -> Self {
+        pairs.reverse();
         pairs.sort_by_key(|(id, _)| *id);
         pairs.dedup_by_key(|(id, _)| *id);
-        Self { entries: pairs }
+        let shared = |(id, value)| (id, Slot::Shared(Arc::new(value)));
+        Self {
+            entries: pairs.into_iter().map(shared).collect(),
+            layout: None,
+        }
+    }
+
+    /// A property set with the entries of `layout`.
+    pub(crate) fn with_layout(layout: &'static Layout, entries: Vec<(PropertyId, Slot)>) -> Self {
+        Self {
+            entries,
+            layout: Some(layout),
+        }
     }
 
     /// An empty set with room for `capacity` properties.
@@ -83,16 +149,32 @@ impl ResolvedProperties {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             entries: Vec::with_capacity(capacity),
+            layout: None,
+        }
+    }
+
+    /// The index of an entry, or the one at which to insert it.
+    fn position(&self, property: PropertyId) -> Result<usize, usize> {
+        let position = self.layout.and_then(|layout| layout.position(property));
+        match position {
+            Some(index) => Ok(index),
+            None => self.entries.binary_search_by_key(&property, |(id, _)| *id),
         }
     }
 
     /// The refined value of `property`, if it applies to this object.
     #[must_use]
     pub fn get(&self, property: PropertyId) -> Option<&Value> {
-        self.entries
-            .binary_search_by_key(&property, |(id, _)| *id)
-            .ok()
-            .map(|index| &self.entries[index].1)
+        self.slot(property).map(Slot::value)
+    }
+
+    /// Like [`Self::get`], for a value that is to be shared.
+    pub(crate) fn slot(&self, property: PropertyId) -> Option<&Slot> {
+        let index = match self.layout {
+            Some(layout) => layout.position(property),
+            None => self.position(property).ok(),
+        };
+        self.entries.get(index?).map(|(_, slot)| slot)
     }
 
     /// The refined value of `property`, or [`Value::Absent`].
@@ -104,15 +186,27 @@ impl ResolvedProperties {
 
     /// Inserts or replaces a value.
     pub fn set(&mut self, property: PropertyId, value: Value) {
-        match self.entries.binary_search_by_key(&property, |(id, _)| *id) {
-            Ok(index) => self.entries[index].1 = value,
-            Err(index) => self.entries.insert(index, (property, value)),
+        self.set_slot(property, Slot::Shared(Arc::new(value)));
+    }
+
+    pub(crate) fn set_slot(&mut self, property: PropertyId, slot: Slot) {
+        match self.position(property) {
+            Ok(index) => self.entries[index].1 = slot,
+            Err(index) => {
+                self.layout = None;
+                self.entries.insert(index, (property, slot));
+            }
         }
+    }
+
+    /// Replaces the value at `index` of the layout.
+    pub(crate) fn set_at(&mut self, index: usize, slot: Slot) {
+        self.entries[index].1 = slot;
     }
 
     /// Iterates over every refined property, in identifier order.
     pub fn iter(&self) -> impl Iterator<Item = (PropertyId, &Value)> {
-        self.entries.iter().map(|(id, value)| (*id, value))
+        self.entries.iter().map(|(id, slot)| (*id, slot.value()))
     }
 
     /// The number of refined properties.
@@ -130,18 +224,37 @@ impl ResolvedProperties {
 
 impl<'a> IntoIterator for &'a ResolvedProperties {
     type Item = (PropertyId, &'a Value);
-    type IntoIter = std::iter::Map<
-        std::slice::Iter<'a, (PropertyId, Value)>,
-        fn(&'a (PropertyId, Value)) -> (PropertyId, &'a Value),
-    >;
+    type IntoIter = PropertyIter<'a>;
 
     fn into_iter(self) -> Self::IntoIter {
-        fn project(entry: &(PropertyId, Value)) -> (PropertyId, &Value) {
-            (entry.0, &entry.1)
-        }
-        self.entries.iter().map(project)
+        PropertyIter(self.entries.iter())
     }
 }
+
+/// The iterator over the properties in a [`ResolvedProperties`], in identifier
+/// order.
+#[derive(Debug, Clone)]
+pub struct PropertyIter<'a>(std::slice::Iter<'a, (PropertyId, Slot)>);
+
+impl<'a> Iterator for PropertyIter<'a> {
+    type Item = (PropertyId, &'a Value);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.0.next().map(|(id, slot)| (*id, slot.value()))
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.0.size_hint()
+    }
+}
+
+impl DoubleEndedIterator for PropertyIter<'_> {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        self.0.next_back().map(|(id, slot)| (*id, slot.value()))
+    }
+}
+
+impl ExactSizeIterator for PropertyIter<'_> {}
 
 /// One node of an [`FoTree`].
 #[derive(Debug, Clone)]
@@ -241,8 +354,8 @@ pub struct FoTree {
 }
 
 impl FoTree {
-    /// What refinement had to approximate, in document order: every
-    /// [`FoError::MixedPercentages`] of the document.
+    /// What refinement had to approximate, in document order: every error of the
+    /// document that [is a warning](FoError::is_warning).
     #[must_use]
     pub fn warnings(&self) -> &[FoError] {
         &self.warnings

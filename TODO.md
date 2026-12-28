@@ -96,6 +96,16 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] `oxixml-dsig` — XMLDSig Core: Reference/Transforms (enveloped, c14n, base64, XPath filter), digest via support::hash, HMAC/RSA PKCS#1 v1.5/RSASSA-PSS/DSA/ECDSA sign+verify via support::bigint, SignedInfo canonicalization; KeyInfo model; X.509 parsing + RFC 5280 §6.1 certification-path validation. Gaps: XSLT transform, EC curves beyond P-256/P-384, certificate revocation (CRL/OCSP) and policy/name-constraint checks. Gate: W3C interop 45 docs incl. forged/tampered negative sweeps.
 - [x] `oxixml-enc` — XMLEnc structure model + AES-128/256-CBC/GCM (pure, safe) encrypt/decrypt, RSA-OAEP + PKCS#1 v1.5 key transport + RSA key generation, key wrap (AES-KW), ECDH-ES/DH key agreement with ConcatKDF derivation. Gaps: Triple DES + PBKDF2 (disallowed/deferred by policy), curves beyond P-256/P-384, building a `dh`/`dh-es` AgreementMethod by hand.
 - [x] `oxixml-fo` — XSL-FO 1.1 object/property model, FO tree building + property resolution (inheritance, shorthands), simple area-model line-breaking primitives; **rendering stays in `fop`**.
+  - [x] Refinement for FOP: ranges of values, percentages of baselines, opt-in extensions, sharing of initial and
+    inherited values (0.1.4).
+  - [ ] `from-nearest-specified-value(line-height.optimum)` multiplies a number with the font size of the
+    parent, because `StyleScope` does not tell that of the ancestor.
+  - [ ] Relative lengths, `1em`, are not rejected for `change-bar-offset` and `change-bar-width` (§7.30.3, §7.30.6).
+  - [ ] The padding and border widths of the regions must be zero (§6.4.14); they are kept as specified, and
+    the formula of §5.3.2 then makes the margins of an `fo:region-body` negative.
+  - [ ] A property function inside a border shorthand, `border="1pt solid from-parent(border-top-color)"`, is
+    not recognised as a colour, width or style.
+  - [ ] `change-bar-width="medium"` stays a keyword, unlike the border widths; its length is that of §7.8.9.
 
 ## Phase 7 — Umbrella, CLI, testsuite harness
 

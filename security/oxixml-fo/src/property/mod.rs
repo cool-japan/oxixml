@@ -36,11 +36,16 @@
 //! ```
 
 pub(crate) mod applicability;
+mod box_model;
+mod constraint;
+mod context;
 pub mod corresponding;
 pub mod datatype;
 mod expr;
+mod extensions;
 mod id;
 mod key;
+pub(crate) mod layout;
 mod lexer;
 mod parse;
 mod resolve;
@@ -57,6 +62,7 @@ pub use crate::property::datatype::{
     Color, Conditionality, Keep, KeepValue, Length, LengthBpIp, LengthConditional, LengthRange,
     Linear, Measure, Precedence, Shape, Space, Unit,
 };
+pub use crate::property::extensions::Extensions;
 pub use crate::property::id::{PROPERTY_COUNT, PropertyId};
 pub use crate::property::key::PropertyKey;
 pub use crate::property::spec::{Compound, PercentBase, PropertySpec, forms};

@@ -146,6 +146,18 @@ pub enum FoError {
         /// The reference value all the percentages are taken to refer to.
         assumed: PercentBase,
     },
+    /// A system font was asked for, with `font="caption"` for example, that
+    /// nobody could describe.
+    ///
+    /// This is a warning as well: the font properties are set to their initial
+    /// values. See [`StyleScope::function`](crate::property::StyleScope::function)
+    /// for how a caller supplies system fonts.
+    SystemFontUnavailable {
+        /// The property as written, such as `font`.
+        property: String,
+        /// The name of the system font, such as `caption`.
+        font: String,
+    },
 }
 
 impl fmt::Display for FoError {
@@ -211,6 +223,11 @@ impl fmt::Display for FoError {
                 "`{property}` adds up percentages of different reference values; \
                  all of them are taken to refer to {assumed:?}"
             ),
+            Self::SystemFontUnavailable { property, font } => write!(
+                f,
+                "the system font `{font}` of `{property}` is not available; \
+                 initial values are used instead"
+            ),
         }
     }
 }
@@ -218,6 +235,16 @@ impl fmt::Display for FoError {
 impl std::error::Error for FoError {}
 
 impl FoError {
+    /// Whether this only reports an approximation. Refinement went on, and the
+    /// attribute it is about has not been ignored.
+    #[must_use]
+    pub const fn is_warning(&self) -> bool {
+        matches!(
+            self,
+            Self::MixedPercentages { .. } | Self::SystemFontUnavailable { .. }
+        )
+    }
+
     /// Builds an [`FoError::Xml`] from an [`oxixml_xml`] error and a reader offset.
     pub(crate) fn xml(error: &oxixml_xml::Error, offset: usize) -> Self {
         Self::Xml {

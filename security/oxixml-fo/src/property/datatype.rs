@@ -99,6 +99,13 @@ impl Length {
     /// The zero length.
     pub const ZERO: Self = Self(0.0);
 
+    /// The largest length a property value may have, in either direction.
+    ///
+    /// It is the largest number of millipoints in 32 bits, about 757 metres and
+    /// the limit of Apache FOP. Refinement rejects a specification beyond it, so
+    /// that a formatter can add up lengths without looking for infinities.
+    pub const MAX: Self = Self(i32::MAX as f64 / 1000.0);
+
     /// Creates a length from a measurement in points.
     #[must_use]
     pub const fn from_points(points: f64) -> Self {
@@ -419,6 +426,18 @@ impl Space {
         }
     }
 
+    /// Builds the short form of `line-height`: the three lengths take
+    /// `measure`, the precedence is `force` and the conditionality `retain`
+    /// (XSL 1.1 §7.16.4).
+    #[must_use]
+    pub fn line_height(measure: Measure) -> Self {
+        Self {
+            precedence: Precedence::Force,
+            conditionality: Conditionality::Retain,
+            ..Self::uniform(measure)
+        }
+    }
+
     /// Clamps `minimum` and `maximum` around `optimum`, as XSL 1.1 §5.11
     /// requires when the specified range is inconsistent.
     #[must_use]
@@ -652,6 +671,57 @@ impl Color {
         }
     }
 
+    /// The profile name of an sRGB colour with an alpha value.
+    ///
+    /// XSL 1.1 has no such colours. They are read if
+    /// [`Extensions::color_notations`](crate::property::Extensions::color_notations)
+    /// is set.
+    pub const ALPHA_PROFILE: &'static str = "#alpha";
+
+    /// Builds an sRGB colour that is `alpha` opaque, from 0 to 1.
+    ///
+    /// Unless it is opaque, the result is a [`Color::RgbIcc`] of the profile
+    /// [`ALPHA_PROFILE`](Self::ALPHA_PROFILE) with the alpha value as its only
+    /// component, so code that knows nothing about transparency falls back to
+    /// the opaque colour. [`Color::alpha`] reads the value.
+    ///
+    /// ```
+    /// use oxixml_fo::property::Color;
+    ///
+    /// let color = Color::rgba(0xff, 0x00, 0x00, 0.5);
+    /// assert_eq!(color.alpha(), 0.5);
+    /// assert_eq!(color.to_string(), "#ff000080");
+    /// assert_eq!(Color::rgba(1, 2, 3, 1.0), Color::rgb(1, 2, 3));
+    /// ```
+    #[must_use]
+    pub fn rgba(red: u8, green: u8, blue: u8, alpha: f64) -> Self {
+        if alpha >= 1.0 {
+            return Self::rgb(red, green, blue);
+        }
+        Self::RgbIcc {
+            red,
+            green,
+            blue,
+            profile: Self::ALPHA_PROFILE.to_owned(),
+            components: vec![alpha.max(0.0)],
+        }
+    }
+
+    /// How opaque the colour is: 1 for every colour of XSL 1.1 but
+    /// `transparent`, for which it is 0.
+    #[must_use]
+    pub fn alpha(&self) -> f64 {
+        match self {
+            Self::Transparent => 0.0,
+            Self::RgbIcc {
+                profile,
+                components,
+                ..
+            } if profile == Self::ALPHA_PROFILE => components.first().copied().unwrap_or(1.0),
+            _ => 1.0,
+        }
+    }
+
     /// Builds an sRGB colour from three channel values.
     #[must_use]
     pub const fn rgb(red: u8, green: u8, blue: u8) -> Self {
@@ -735,11 +805,50 @@ impl Color {
             _ => None,
         }
     }
+
+    /// Parses the notations of [`Color::from_hex`], and `#rgba` and
+    /// `#rrggbbaa` of CSS Color 4.
+    ///
+    /// ```
+    /// use oxixml_fo::property::Color;
+    ///
+    /// assert_eq!(Color::from_hex_with_alpha("#f00"), Color::from_hex("#f00"));
+    /// assert_eq!(Color::from_hex_with_alpha("#f003"), Some(Color::rgba(255, 0, 0, 0.2)));
+    /// assert_eq!(Color::from_hex_with_alpha("#ff000033"), Some(Color::rgba(255, 0, 0, 0.2)));
+    /// ```
+    #[must_use]
+    pub fn from_hex_with_alpha(text: &str) -> Option<Self> {
+        let split = match text.len() {
+            5 => 4,
+            9 => 7,
+            _ => return Self::from_hex(text),
+        };
+        let (color, alpha) = text.split_at_checked(split)?;
+        if !alpha.bytes().all(|digit| digit.is_ascii_hexdigit()) {
+            return None;
+        }
+        let largest = if alpha.len() == 1 { 15.0 } else { 255.0 };
+        let alpha = f64::from(u8::from_str_radix(alpha, 16).ok()?) / largest;
+        match Self::from_hex(color)? {
+            Self::Rgb { red, green, blue } => Some(Self::rgba(red, green, blue, alpha)),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Color {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::RgbIcc {
+                red,
+                green,
+                blue,
+                profile,
+                ..
+            } if profile == Self::ALPHA_PROFILE => {
+                let alpha = (self.alpha() * 255.0).round() as u8;
+                write!(f, "#{red:02x}{green:02x}{blue:02x}{alpha:02x}")
+            }
             Self::Rgb { red, green, blue }
             | Self::RgbIcc {
                 red, green, blue, ..
@@ -781,5 +890,10 @@ mod tests {
         assert_eq!(Color::from_hex("#fff"), Some(Color::rgb(255, 255, 255)));
         assert_eq!(Color::from_hex("#zzz"), None);
         assert_eq!(Color::from_hex("fff"), None);
+        // Alpha values are an extension that has to be asked for.
+        assert_eq!(Color::from_hex("#ffff"), None);
+        for text in ["#zfff", "#fffz", "ffff", "#fffff", "#ffffff+f", "#\u{e9}ab"] {
+            assert_eq!(Color::from_hex_with_alpha(text), None, "{text}");
+        }
     }
 }

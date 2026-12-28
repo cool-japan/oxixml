@@ -35,6 +35,9 @@
 //! entities declared in its internal DTD subset are replaced, and a reference
 //! to an external one is an error.
 //!
+//! Notations of CSS and Apache FOP that XSL 1.1 does not have are read only if
+//! [`property::Extensions`] asks for them.
+//!
 //! # Example
 //!
 //! ```
@@ -117,4 +120,6 @@ pub use crate::error::{FoError, Result, SourcePosition};
 pub use crate::fo::FoElement;
 pub use crate::parse::{FO_NAMESPACE, FoDocument, ParseOptions, XML_NAMESPACE};
 pub use crate::property::{PropertyId, PropertyKey, RefineOptions, Value};
-pub use crate::tree::{FoNode, FoTree, ForeignElement, NodeId, NodeKind, ResolvedProperties};
+pub use crate::tree::{
+    FoNode, FoTree, ForeignElement, NodeId, NodeKind, PropertyIter, ResolvedProperties,
+};
