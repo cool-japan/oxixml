@@ -13,6 +13,7 @@ pub mod external;
 mod parse;
 mod position;
 mod store;
+mod subset;
 mod tree_impl;
 
 pub use builder::{Annotation, TreeBuilder};

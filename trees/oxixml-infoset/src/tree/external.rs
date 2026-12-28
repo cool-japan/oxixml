@@ -22,8 +22,11 @@
 //! retrieved from, which is generally not the referencing document's. A comment and a text node
 //! have no `[base URI]` property of their own and go on reading their parent's.
 //!
-//! The entity's system identifier is resolved against the document URI
-//! ([`ParseOptions::document_uri`](crate::ParseOptions::document_uri)) to get that URI. A parse
+//! The entity's system identifier is resolved against the URI of the entity its *declaration* was
+//! read from ([XML 1.0 §4.2.2](https://www.w3.org/TR/xml/#sec-external-ent)) to get that URI: the
+//! document's ([`ParseOptions::document_uri`](crate::ParseOptions::document_uri)) for a
+//! declaration in the internal subset, the external subset's for one written there. A resolver
+//! finds it in [`ExternalEntity::base_uri`]. A parse
 //! given no document URI has nothing to resolve a relative identifier against, and the spliced
 //! content then keeps the base URI of the reference point, as everything around it does.
 //!
@@ -58,8 +61,13 @@
 //! # Ok::<(), oxixml_infoset::XdmError>(())
 //! ```
 
+use oxixml_support::fs::{ReadError, read_within};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
+
+use oxixml_iri::Iri;
+
+use super::builder::resolve_system_id;
 
 /// The name [`ExternalEntity::name`] carries when what is being retrieved is the *external
 /// subset* of a document type declaration rather than a general entity.
@@ -81,19 +89,87 @@ use std::path::{Component, Path, PathBuf};
 /// ```
 pub const EXTERNAL_SUBSET_NAME: &str = "[dtd]";
 
-/// The declaration of an external parsed general entity, as the resolver sees it.
+/// The declaration of an external parsed entity, as the resolver sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ExternalEntity<'a> {
     /// The entity name, without the `&` and `;` of a reference.
     ///
     /// [`EXTERNAL_SUBSET_NAME`] when the request is for a document type declaration's external
-    /// subset, which has no name of its own.
+    /// subset, which has no name of its own, and the name with a `%` before it when it is for a
+    /// parameter entity, which may share its name with a general one. Both are SAX2's conventions.
     pub name: &'a str,
     /// The public identifier of the declaration, if it had one.
     pub public_id: Option<&'a str>,
     /// The system identifier of the declaration, exactly as it was written.
     pub system_id: &'a str,
+    /// What [`system_id`](Self::system_id) is relative to when it is a relative reference: the
+    /// location of the entity the declaration was read from
+    /// ([XML 1.0 §4.2.2](https://www.w3.org/TR/xml/#sec-external-ent)).
+    ///
+    /// For a declaration in the document's own internal subset, and for the external subset
+    /// itself, that is the document, so this equals [`document_uri`](Self::document_uri). For a
+    /// declaration in the external subset or in an external parameter entity it is the system
+    /// identifier *that* entity was retrieved by, resolved in its turn; in a document with no URI
+    /// the result is a reference relative to the document.
+    pub base_uri: Option<&'a str>,
+    /// The URI of the document being parsed, or `None` when it has none
+    /// ([`ParseOptions::document_uri`](crate::ParseOptions::document_uri)).
+    pub document_uri: Option<&'a str>,
+}
+
+impl ExternalEntity<'_> {
+    /// The [system identifier](Self::system_id) resolved against the
+    /// [base](Self::base_uri) of its declaration, which is where the entity is.
+    ///
+    /// Relative to the document when the document has no URI; the system identifier as written
+    /// when it cannot be resolved.
+    #[must_use]
+    pub fn location(&self) -> String {
+        resolve_reference(self.base_uri, self.system_id)
+    }
+}
+
+/// Resolves `reference` against `base`, which may itself be a relative reference. In that case the
+/// result is relative to whatever `base` is relative to, and keeps the leading `..` segments that
+/// climb above it.
+pub(super) fn resolve_reference(base: Option<&str>, reference: &str) -> String {
+    if let Some(absolute) = resolve_system_id(base, reference) {
+        return absolute;
+    }
+    let Some(base) = base.filter(|base| Iri::parse(*base).is_err()) else {
+        return reference.to_owned();
+    };
+    if reference.starts_with('/') {
+        return reference.to_owned();
+    }
+    join_paths(directory_of(base), reference)
+}
+
+/// `path` up to and including its last `/`, or nothing when it has none.
+fn directory_of(path: &str) -> &str {
+    path.rfind('/').map_or("", |slash| &path[..=slash])
+}
+
+/// `directory`, which is empty or ends with a `/`, followed by `reference`, without `.` segments
+/// and with each `..` that can be applied applied.
+fn join_paths(directory: &str, reference: &str) -> String {
+    let mut segments: Vec<&str> = Vec::new();
+    let joined = format!("{directory}{reference}");
+    let (root, path) = match joined.strip_prefix('/') {
+        Some(path) => ("/", path),
+        None => ("", joined.as_str()),
+    };
+    for segment in path.split('/') {
+        match segment {
+            "." => {}
+            ".." if segments.last().is_some_and(|&last| last != "..") => {
+                segments.pop();
+            }
+            segment => segments.push(segment),
+        }
+    }
+    format!("{root}{}", segments.join("/"))
 }
 
 /// Why an external parsed general entity could not be retrieved.
@@ -148,11 +224,12 @@ impl std::error::Error for ExternalEntityError {
     }
 }
 
-/// Retrieves the replacement text of an external parsed general entity.
+/// Retrieves the replacement text of an external parsed entity.
 ///
-/// Returning `Ok(None)` means "I do not know this entity", which leaves the reference with no
-/// replacement text and so rejects the document — the same outcome as parsing without a resolver
-/// at all. Returning `Ok(Some(text))` hands over the entity's replacement text, which is parsed
+/// Returning `Ok(None)` means "I do not know this entity", which leaves a reference to a general
+/// entity with no replacement text and so rejects the document — the same outcome as parsing
+/// without a resolver at all; an external subset or a parameter entity is then left unread.
+/// Returning `Ok(Some(text))` for a general entity hands over the entity's replacement text, which is parsed
 /// as `content` ([XML 1.0 §4.3.2](https://www.w3.org/TR/xml/#wf-entities)) in the namespace scope
 /// of the reference and spliced into the tree in its place.
 pub trait ExternalEntityResolver {
@@ -177,7 +254,14 @@ pub const DEFAULT_MAX_ENTITY_BYTES: usize = 8 * 1024 * 1024;
 /// it denotes stays inside the base directory. Every other scheme — `http:`, `https:`, `ftp:`, …
 /// — is refused without any I/O, so a document cannot make the parser open a network connection.
 /// An absolute path, a `..` that climbs out of the base directory and a host-bearing `file://`
-/// authority are refused for the same reason.
+/// authority are refused for the same reason, and so are a symbolic link that leads out of it and
+/// anything that is not a regular file. No more than one byte past the
+/// [limit](Self::with_max_bytes) is read.
+///
+/// The base directory is the directory of the document, unless
+/// [`with_document_directory`](Self::with_document_directory) says otherwise. A relative system identifier
+/// declared in an external subset or an external parameter entity is relative to *that* entity
+/// ([`ExternalEntity::base_uri`]), and still has to stay inside the base directory.
 ///
 /// # Examples
 ///
@@ -190,6 +274,8 @@ pub const DEFAULT_MAX_ENTITY_BYTES: usize = 8 * 1024 * 1024;
 #[derive(Debug, Clone)]
 pub struct FileEntityResolver {
     base: PathBuf,
+    /// Where the document is below `base`: empty, or a path that ends with a `/`.
+    document_directory: String,
     max_bytes: usize,
 }
 
@@ -199,6 +285,7 @@ impl FileEntityResolver {
     pub fn new(base: impl Into<PathBuf>) -> Self {
         Self {
             base: base.into(),
+            document_directory: String::new(),
             max_bytes: DEFAULT_MAX_ENTITY_BYTES,
         }
     }
@@ -210,10 +297,72 @@ impl FileEntityResolver {
         self
     }
 
-    /// The base directory system identifiers are resolved against.
+    /// Says that the document is in `directory`, a `/`-separated path below the base directory,
+    /// rather than in the base directory itself.
+    ///
+    /// This is for a document whose entities are outside its own directory: a module `fo/a.xsl`
+    /// that refers to `../common/entities.ent` is read with the directory that holds both `fo`
+    /// and `common` as the base, which nothing can climb out of.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::FileEntityResolver;
+    ///
+    /// let resolver = FileEntityResolver::new("stylesheets").with_document_directory("fo");
+    /// assert_eq!(resolver.document_directory(), "fo/");
+    /// ```
+    #[must_use]
+    pub fn with_document_directory(mut self, directory: &str) -> Self {
+        let directory = directory.trim_matches('/');
+        self.document_directory = match directory.is_empty() {
+            true => String::new(),
+            false => format!("{directory}/"),
+        };
+        self
+    }
+
+    /// The directory of the document below the base directory: empty, or a path that ends with a
+    /// `/`.
+    #[must_use]
+    pub fn document_directory(&self) -> &str {
+        &self.document_directory
+    }
+
+    /// The base directory, which every retrieved file is below.
     #[must_use]
     pub fn base(&self) -> &Path {
         &self.base
+    }
+
+    /// The path of `entity` below the base directory, or why it has none.
+    fn locate_entity(&self, entity: &ExternalEntity<'_>) -> Result<PathBuf, &'static str> {
+        // Only a relative system identifier is relative to anything; the others are for `locate`
+        // to judge as they are.
+        if entity.system_id.is_empty()
+            || entity.system_id.starts_with('/')
+            || split_scheme(entity.system_id).is_some()
+        {
+            return self.locate(entity.system_id);
+        }
+        let own = self.document_directory.as_str();
+        let directory = match (entity.base_uri, entity.document_uri) {
+            (Some(base), document) if entity.base_uri != document => match document {
+                Some(document) => {
+                    let root = directory_of(document)
+                        .strip_suffix(own)
+                        .ok_or("the document is not where the resolver was told it is")?;
+                    let below = base
+                        .strip_prefix(root)
+                        .ok_or("it is declared in an entity outside the base directory")?;
+                    directory_of(below).to_owned()
+                }
+                None => format!("{own}{}", directory_of(base)),
+            },
+            _ => own.to_owned(),
+        };
+        // Any `..` is left for `locate`, because it is what refuses the ones that climb out.
+        self.locate(&format!("{directory}{}", entity.system_id))
     }
 
     /// Turns a system identifier into the path it names below the base directory, or explains why
@@ -228,9 +377,8 @@ impl FileEntityResolver {
         if candidate.is_absolute() {
             return Err("an absolute path is outside the base directory");
         }
-        // Resolve `.` and `..` textually: the result must still be *below* the base directory,
-        // and a symbolic link must not be able to change that answer after the fact, so the
-        // target is never canonicalized.
+        // `.` and `..` are resolved in the text, so that what the identifier names does not
+        // depend on the symbolic links on the way; `read_within` refuses those that lead out.
         let mut resolved = PathBuf::new();
         for component in candidate.components() {
             match component {
@@ -246,7 +394,7 @@ impl FileEntityResolver {
                 }
             }
         }
-        Ok(self.base.join(resolved))
+        Ok(resolved)
     }
 }
 
@@ -255,22 +403,36 @@ impl ExternalEntityResolver for FileEntityResolver {
         &mut self,
         entity: &ExternalEntity<'_>,
     ) -> Result<Option<String>, ExternalEntityError> {
-        let path =
-            self.locate(entity.system_id)
-                .map_err(|detail| ExternalEntityError::Refused {
-                    system_id: entity.system_id.to_owned(),
-                    detail,
-                })?;
-        let bytes = std::fs::read(&path).map_err(|source| ExternalEntityError::Io {
-            system_id: entity.system_id.to_owned(),
-            source,
-        })?;
-        if bytes.len() > self.max_bytes {
-            return Err(ExternalEntityError::TooLarge {
+        let path = self
+            .locate_entity(entity)
+            .map_err(|detail| ExternalEntityError::Refused {
                 system_id: entity.system_id.to_owned(),
+                detail,
+            })?;
+        let system_id = || entity.system_id.to_owned();
+        let limit = u64::try_from(self.max_bytes).unwrap_or(u64::MAX);
+        let bytes = read_within(&self.base, &path, limit).map_err(|error| match error {
+            ReadError::Outside => ExternalEntityError::Refused {
+                system_id: system_id(),
+                detail: "a symbolic link leads out of the base directory",
+            },
+            ReadError::NotAFile => ExternalEntityError::Refused {
+                system_id: system_id(),
+                detail: "it is not a regular file",
+            },
+            ReadError::TooLarge(_) => ExternalEntityError::TooLarge {
+                system_id: system_id(),
                 limit: self.max_bytes,
-            });
-        }
+            },
+            ReadError::Io(source) => ExternalEntityError::Io {
+                system_id: system_id(),
+                source,
+            },
+            other => ExternalEntityError::Io {
+                system_id: system_id(),
+                source: std::io::Error::other(other),
+            },
+        })?;
         let text = String::from_utf8(bytes).map_err(|error| ExternalEntityError::Io {
             system_id: entity.system_id.to_owned(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
@@ -353,18 +515,15 @@ mod tests {
     #[test]
     fn relative_identifiers_resolve_below_the_base() {
         let resolver = FileEntityResolver::new("/base");
-        assert_eq!(resolver.locate("a.ent"), Ok(PathBuf::from("/base/a.ent")));
+        assert_eq!(resolver.locate("a.ent"), Ok(PathBuf::from("a.ent")));
         assert_eq!(
             resolver.locate("sub/./a.ent"),
-            Ok(PathBuf::from("/base/sub/a.ent"))
+            Ok(PathBuf::from("sub/a.ent"))
         );
-        assert_eq!(
-            resolver.locate("sub/../a.ent"),
-            Ok(PathBuf::from("/base/a.ent"))
-        );
+        assert_eq!(resolver.locate("sub/../a.ent"), Ok(PathBuf::from("a.ent")));
         assert_eq!(
             resolver.locate("file:a%20b.ent"),
-            Ok(PathBuf::from("/base/a b.ent"))
+            Ok(PathBuf::from("a b.ent"))
         );
     }
 
@@ -390,6 +549,77 @@ mod tests {
         assert!(resolver.locate("c:/windows/win.ini").is_err());
     }
 
+    /// XML 1.0 §4.2.2: a relative system identifier is relative to the location of the entity
+    /// its declaration is in, however deep the chain of entities is.
+    #[test]
+    fn a_reference_is_resolved_against_a_base_that_may_be_relative_itself() {
+        for (base, reference, expected) in [
+            (None, "a.dtd", "a.dtd"),
+            (Some("dtd/a.dtd"), "b.ent", "dtd/b.ent"),
+            (Some("dtd/a.dtd"), "./x/../b.ent", "dtd/b.ent"),
+            (Some("dtd/a.dtd"), "../../b.ent", "../b.ent"),
+            (Some("../a.dtd"), "../b.ent", "../../b.ent"),
+            (Some("dtd/a.dtd"), "/b.ent", "/b.ent"),
+            (Some("dtd/a.dtd"), "http://h/b.ent", "http://h/b.ent"),
+            (Some("http://h/d/a.dtd"), "../b.ent", "http://h/b.ent"),
+        ] {
+            assert_eq!(resolve_reference(base, reference), expected, "{base:?}");
+        }
+    }
+
+    #[test]
+    fn a_declaration_in_an_entity_is_located_from_that_entity() {
+        let entity = |base_uri, document_uri, system_id| ExternalEntity {
+            name: "e",
+            public_id: None,
+            system_id,
+            base_uri,
+            document_uri,
+        };
+        let flat = FileEntityResolver::new("/base");
+        let nested = FileEntityResolver::new("/base").with_document_directory("fo");
+        let document = Some("http://h/x/fo/a.xsl");
+        // In the document itself, the directory of the document counts.
+        assert_eq!(
+            flat.locate_entity(&entity(document, document, "e.ent")),
+            Ok(PathBuf::from("e.ent"))
+        );
+        assert_eq!(
+            nested.locate_entity(&entity(document, document, "../common/e.ent")),
+            Ok(PathBuf::from("common/e.ent"))
+        );
+        // In an entity, the directory of that entity, with a document URI or without.
+        let common = Some("http://h/x/common/a.ent");
+        assert_eq!(
+            nested.locate_entity(&entity(common, document, "b.ent")),
+            Ok(PathBuf::from("common/b.ent"))
+        );
+        assert_eq!(
+            nested.locate_entity(&entity(Some("../common/a.ent"), None, "b.ent")),
+            Ok(PathBuf::from("common/b.ent"))
+        );
+        assert_eq!(
+            flat.locate_entity(&entity(Some("dtd/a.dtd"), None, "b.ent")),
+            Ok(PathBuf::from("dtd/b.ent"))
+        );
+        // And nothing leaves the base directory on the way.
+        for (resolver, base, document, system_id) in [
+            (&flat, Some("dtd/a.dtd"), None, "../../secret"),
+            (&flat, common, document, "b.ent"),
+            (&nested, common, document, "../../secret"),
+            (&nested, common, document, "/etc/passwd"),
+            (&nested, common, document, "file:///etc/passwd"),
+            (&nested, common, Some("http://h/other/a.xsl"), "b.ent"),
+        ] {
+            assert!(
+                resolver
+                    .locate_entity(&entity(base, document, system_id))
+                    .is_err(),
+                "{base:?} {system_id}"
+            );
+        }
+    }
+
     #[test]
     fn a_missing_file_is_an_io_error_not_a_refusal() {
         let mut resolver = FileEntityResolver::new(std::env::temp_dir());
@@ -398,6 +628,8 @@ mod tests {
                 name: "e",
                 public_id: None,
                 system_id: "oxixml-infoset-does-not-exist.ent",
+                base_uri: None,
+                document_uri: None,
             })
             .expect_err("the file does not exist");
         assert!(matches!(error, ExternalEntityError::Io { .. }), "{error}");
@@ -415,6 +647,8 @@ mod tests {
             name: "g",
             public_id: None,
             system_id: "greeting.ent",
+            base_uri: None,
+            document_uri: None,
         };
         let mut resolver = FileEntityResolver::new(&dir);
         let text = resolver.resolve(&request).expect("the file is readable");

@@ -20,6 +20,9 @@ pub use entity::{EntityDecl, EntityDefinition, EntityKind, ExternalId, NotationD
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
 
+use oxixml_support::pos::TextPosition;
+use oxixml_xml::XmlVersion;
+
 use crate::automaton::CompiledContent;
 use crate::error::{ValidityError, ValidityErrorKind};
 
@@ -32,6 +35,20 @@ fn first_occurrence<T: Hash + Eq>(seen: &mut HashSet<T>, item: T) -> bool {
     probes::tally(1);
     seen.insert(item)
 }
+
+/// Where a declaration begins, for the errors found once the whole DTD is read.
+///
+/// No part of what is declared: two declarations that differ only in it are equal.
+#[derive(Debug, Clone, Copy, Default)]
+struct DeclaredAt(TextPosition);
+
+impl PartialEq for DeclaredAt {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DeclaredAt {}
 
 /// A list of declarations or names whose elements are read only through counted access: one
 /// probe per element [`Self::iter`] yields, and one per element when [`Self::as_slice`] hands
@@ -77,9 +94,16 @@ impl<T> ProbedList<T> {
         self.0.iter().inspect(|_| probes::tally(1))
     }
 
-    /// The elements, each counted as it is yielded.
-    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
-        self.0.iter_mut().inspect(|_| probes::tally(1))
+    /// The element at `index`, counted.
+    pub(crate) fn get(&self, index: usize) -> Option<&T> {
+        probes::tally(1);
+        self.0.get(index)
+    }
+
+    /// The element at `index`, counted.
+    pub(crate) fn get_mut(&mut self, index: usize) -> Option<&mut T> {
+        probes::tally(1);
+        self.0.get_mut(index)
     }
 
     /// All the elements at once, counted as one probe each: whoever receives them may read every
@@ -168,6 +192,7 @@ pub struct Dtd {
     has_external_subset: bool,
     saw_parameter_entity_reference: bool,
     external_subset_read: bool,
+    xml11: bool,
 }
 
 impl Dtd {
@@ -187,6 +212,23 @@ impl Dtd {
     /// Sets the document element type name.
     pub fn set_name(&mut self, name: impl Into<String>) {
         self.name = Some(name.into());
+    }
+
+    /// The version of XML the DTD was read as (see
+    /// [`DtdParser::with_xml_version`](crate::DtdParser::with_xml_version)), which decides what
+    /// a character reference in an attribute value may stand for.
+    #[must_use]
+    pub fn xml_version(&self) -> XmlVersion {
+        if self.xml11 {
+            XmlVersion::Explicit1_1
+        } else {
+            XmlVersion::Implicit1_0
+        }
+    }
+
+    /// Sets the version of XML.
+    pub fn set_xml_version(&mut self, version: XmlVersion) {
+        self.xml11 = crate::names::is_xml11(version);
     }
 
     /// The external identifier of the external subset, if the document type
@@ -395,6 +437,18 @@ impl Dtd {
         self.declaration_errors.push(error);
     }
 
+    /// Locates the declaration errors from the one at index `first` on at `position`.
+    pub(crate) fn locate_declaration_errors(&mut self, first: usize, position: TextPosition) {
+        for error in self.declaration_errors.iter_mut().skip(first) {
+            *error.position_mut() = position;
+        }
+    }
+
+    /// The declaration errors, to be located elsewhere.
+    pub(crate) fn declaration_errors_mut(&mut self) -> &mut [ValidityError] {
+        &mut self.declaration_errors
+    }
+
     /// Returns `true` when the DTD declares nothing at all.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -416,39 +470,51 @@ impl Dtd {
         let mut errors = Vec::new();
         for list in self.attributes.values() {
             let element = list.element();
+            // Where the second attribute of each type is defined, the first one too many.
+            let mut second_id = None;
+            let mut second_notation = None;
             let mut id_attributes = 0_usize;
             let mut notation_attributes = 0_usize;
             for declaration in list.iter() {
                 match declaration.att_type() {
                     AttributeType::Id => {
                         id_attributes += 1;
+                        if id_attributes == 2 {
+                            second_id = Some(declaration.position());
+                        }
                         if declaration.default().value().is_some() {
-                            errors.push(ValidityError::detached(
+                            errors.push(ValidityError::new(
                                 ValidityErrorKind::IdAttributeHasDefault {
                                     element: element.to_owned(),
                                     attribute: declaration.name().to_owned(),
                                 },
+                                declaration.position(),
                             ));
                         }
                     }
                     AttributeType::Notation(names) => {
                         notation_attributes += 1;
+                        if notation_attributes == 2 {
+                            second_notation = Some(declaration.position());
+                        }
                         if matches!(
                             self.elements.get(element).map(ElementDecl::content),
                             Some(ContentSpec::Empty)
                         ) {
-                            errors.push(ValidityError::detached(
+                            errors.push(ValidityError::new(
                                 ValidityErrorKind::NotationOnEmptyElement {
                                     element: element.to_owned(),
                                 },
+                                declaration.position(),
                             ));
                         }
                         for notation in names {
                             if !self.notations.contains_key(notation) {
-                                errors.push(ValidityError::detached(
+                                errors.push(ValidityError::new(
                                     ValidityErrorKind::NotationNotDeclared {
                                         value: notation.clone(),
                                     },
+                                    declaration.position(),
                                 ));
                             }
                         }
@@ -456,27 +522,30 @@ impl Dtd {
                     _ => {}
                 }
                 if let Some(duplicate) = declaration.att_type().first_duplicate_token() {
-                    errors.push(ValidityError::detached(
+                    errors.push(ValidityError::new(
                         ValidityErrorKind::DuplicateEnumerationToken {
                             element: element.to_owned(),
                             attribute: declaration.name().to_owned(),
                             token: duplicate.to_owned(),
                         },
+                        declaration.position(),
                     ));
                 }
             }
-            if id_attributes > 1 {
-                errors.push(ValidityError::detached(
+            if let Some(position) = second_id {
+                errors.push(ValidityError::new(
                     ValidityErrorKind::MultipleIdAttributes {
                         element: element.to_owned(),
                     },
+                    position,
                 ));
             }
-            if notation_attributes > 1 {
-                errors.push(ValidityError::detached(
+            if let Some(position) = second_notation {
+                errors.push(ValidityError::new(
                     ValidityErrorKind::MultipleNotationAttributes {
                         element: element.to_owned(),
                     },
+                    position,
                 ));
             }
         }
@@ -484,11 +553,12 @@ impl Dtd {
             if let Some(notation) = entity.notation()
                 && !self.notations.contains_key(notation)
             {
-                errors.push(ValidityError::detached(
+                errors.push(ValidityError::new(
                     ValidityErrorKind::EntityNotationNotDeclared {
                         entity: entity.name().to_owned(),
                         notation: notation.to_owned(),
                     },
+                    entity.position(),
                 ));
             }
         }

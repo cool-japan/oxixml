@@ -744,7 +744,7 @@ impl TreeBuilder<'_> {
     /// start tags follow.
     ///
     /// Once the element has more than a few attributes, the qualified names
-    /// of its attributes, as the DOM spells them, are kept in a set that lasts
+    /// of its attributes are kept in a set that lasts
     /// as long as the parse, so that neither one tag with many attributes nor
     /// many tags with a few each cost time in the square of the element's
     /// attributes. Only the tree builder changes the attributes of an element
@@ -792,7 +792,7 @@ impl TreeBuilder<'_> {
                     self.record_original(node, &attribute.name);
                 }
                 if let Some(names) = names.as_mut() {
-                    self.note_attribute_name(names, name, node);
+                    names.insert(name.into_owned());
                 }
             }
         }

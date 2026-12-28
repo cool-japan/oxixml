@@ -12,56 +12,25 @@
 //! `content`, so it may hold any number of elements and character data around them, but every
 //! element it opens must close in it. A declaration in the external subset or in a parameter
 //! entity, and the text of an external entity, are beyond what the reader sees; for those,
-//! [`check_entity_text`] applies the same checks when the validator expands the reference.
+//! [`check_content_of`] applies the same checks when the validator expands the reference.
 //!
 //! An error is located where the event the reader was reading begins, which is where the
 //! well-formedness check of `oxixml_dom` and of `oxixml_sax` locate it.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
 
-use oxixml_support::pos::{LineColTracker, TextPosition};
+use oxixml_xml::XmlVersion;
 use oxixml_xml::errors::{IllFormedError, WellFormedError};
 use oxixml_xml::events::Event;
 use oxixml_xml::reader::{Config, Reader};
 
 use super::Run;
+use super::locate::{position, text_from};
 use crate::error::Error;
 use crate::limits::ExpansionLimits;
-use crate::model::{Dtd, EntityDecl};
-
-/// The byte order mark that may start a document. The reader skips it without counting it in
-/// its offsets.
-const BYTE_ORDER_MARK: char = '\u{feff}';
-
-/// The length of the byte order mark `text` starts with: 3, or 0 without a mark.
-fn mark_len(text: &str) -> usize {
-    if text.starts_with(BYTE_ORDER_MARK) {
-        BYTE_ORDER_MARK.len_utf8()
-    } else {
-        0
-    }
-}
-
-/// The part of `text` from `offset` on, an offset the reader reports.
-fn text_from(text: &str, offset: u64) -> &str {
-    usize::try_from(offset)
-        .ok()
-        .and_then(|offset| offset.checked_add(mark_len(text)))
-        .and_then(|start| text.get(start..))
-        .unwrap_or_default()
-}
-
-/// Where in `text` the reader offset `offset` is. As everywhere in this workspace, a byte order
-/// mark at the start is left out of line and column.
-fn position(text: &str, offset: u64) -> TextPosition {
-    let end = usize::try_from(offset)
-        .ok()
-        .and_then(|offset| offset.checked_add(mark_len(text)))
-        .map_or(text.len(), |end| end.min(text.len()));
-    let mut tracker = LineColTracker::skipping_byte_order_mark();
-    tracker.advance(text.as_bytes().get(..end).unwrap_or_default());
-    tracker.position()
-}
+use crate::model::EntityDecl;
+use crate::names::{find_restricted_char, is_literal_char, is_xml11};
+use crate::text_declaration::without_text_declaration;
 
 /// Has the well-formedness check of `config` follow references to entities within `limits`, the
 /// limits of the validator, which expands the same references itself: the check opens no more
@@ -82,25 +51,19 @@ pub(super) fn is_doctype_at(text: &str, offset: u64) -> bool {
 }
 
 /// `error`, met reading the event of `text` that starts at reader offset `offset`, located there.
-///
-/// Kept out of line, as the other paths to an error are, so that the frames of the functions that
-/// expand entities one inside another stay small (see [`ExpansionLimits::max_depth`]).
 #[cold]
-#[inline(never)]
 pub(super) fn located(text: &str, offset: u64, error: &oxixml_xml::Error) -> Error {
     Error::Xml(format!("{error} (at {})", position(text, offset)))
 }
 
-/// `error`, met expanding the reference that starts at reader offset `offset` of `text`, the
-/// document or (when `document` is `false`) the replacement text of an entity: located in the
-/// document when it is a message of its own, which does not say where.
+/// `error`, met feeding the event of the document `text` that starts at reader offset `offset`,
+/// or the replacement text of the entity it refers to: located there when it is a message of its
+/// own, or an error of the DTD's, which does not say where.
 #[cold]
-#[inline(never)]
-pub(super) fn reference_error(text: &str, offset: u64, document: bool, error: Error) -> Error {
+pub(super) fn reference_error(text: &str, offset: u64, error: Error) -> Error {
     match error {
-        Error::Xml(message) if document => {
-            Error::Xml(format!("{message} (at {})", position(text, offset)))
-        }
+        Error::Xml(message) => Error::Xml(format!("{message} (at {})", position(text, offset))),
+        Error::Dtd(error) => Error::from(error.or_at(position(text, offset))),
         other => other,
     }
 }
@@ -131,43 +94,10 @@ fn in_entity(error: oxixml_xml::Error) -> oxixml_xml::Error {
 }
 
 /// Whether the reader checks the replacement text of `entity` itself: an internal entity the
-/// internal subset declares.
-fn checked_by_reader(entity: &EntityDecl) -> bool {
+/// internal subset declares. It reads the text only where it reads the reference, too: in the
+/// document, and in the entities it checks.
+pub(super) fn checked_by_reader(entity: &EntityDecl) -> bool {
     !entity.is_declared_externally() && !entity.definition().is_external()
-}
-
-/// Checks `text`, the replacement text of `entity` referenced in content while the entities
-/// `stack` (outermost first) are being expanded, unless the reader has checked it already: the
-/// reader checks an internal entity of the internal subset and, within it, the ones it refers
-/// to, but none reached through an entity declared elsewhere.
-///
-/// The text must match `content` (XML 1.0 §4.3.2); the text of an external entity may start with
-/// a text declaration (§4.3.1). A text that does once does wherever the entity is referred to:
-/// `checked` keeps the entities found so, by name, with the text of an external one, which is
-/// read again at each reference, so that a text is checked once however often it is referred to.
-#[inline(never)]
-pub(super) fn check_entity_text(
-    dtd: &Dtd,
-    stack: &[String],
-    entity: &EntityDecl,
-    text: &str,
-    checked: &mut HashMap<String, Option<String>>,
-) -> Result<(), Error> {
-    let external = entity.definition().is_external();
-    match checked.get(entity.name()) {
-        Some(None) if !external => return Ok(()),
-        Some(Some(known)) if external && known == text => return Ok(()),
-        _ => {}
-    }
-    let checked_by_the_reader = checked_by_reader(entity)
-        && stack
-            .iter()
-            .all(|name| dtd.general_entity(name).is_some_and(checked_by_reader));
-    if !checked_by_the_reader {
-        check_content_of(entity, text)?;
-    }
-    checked.insert(entity.name().to_owned(), external.then(|| text.to_owned()));
-    Ok(())
 }
 
 #[cfg(test)]
@@ -177,8 +107,15 @@ thread_local! {
 }
 
 /// Checks that `text`, the replacement text of `entity`, matches `content`, after a text
-/// declaration for an external entity.
-fn check_content_of(entity: &EntityDecl, text: &str) -> Result<(), Error> {
+/// declaration (XML 1.0 §4.3.1) for an external entity.
+///
+/// `version` is that of the document, which holds for every entity it refers to (XML 1.1 §4.3.4).
+/// For the texts the reader does not check: see [`checked_by_reader`].
+pub(super) fn check_content_of(
+    entity: &EntityDecl,
+    text: &str,
+    version: XmlVersion,
+) -> Result<(), Error> {
     #[cfg(test)]
     CONTENT_CHECKS.with(|checks| checks.set(checks.get() + 1));
     let ill_formed = |reason: String| {
@@ -191,23 +128,41 @@ fn check_content_of(entity: &EntityDecl, text: &str) -> Result<(), Error> {
         )
     };
     let content = if entity.definition().is_external() {
-        without_text_declaration(text).map_err(ill_formed)?
+        Cow::Borrowed(without_text_declaration(text, version).map_err(ill_formed)?)
     } else {
-        text
+        without_restricted_characters(text, version)
     };
-    // XML 1.1 allows character references XML 1.0 does not, and fewer characters written as
-    // themselves. The version of the document is not known here, so text that either version
-    // allows passes: the characters are the only difference between the two checks.
-    check_as_content(content, "")
-        .or_else(|error| check_as_content(content, "<?xml version=\"1.1\"?>").map_err(|_| error))
+    let declaration = if is_xml11(version) {
+        "<?xml version=\"1.1\"?>"
+    } else {
+        ""
+    };
+    check_as_content(&content, declaration)
         .map_err(|error| ill_formed(in_entity(error).to_string()))
+}
+
+/// `text`, the replacement text of an internal entity, with another character that is neither
+/// white space nor part of a name in the place of each that may not be written as itself.
+///
+/// XML 1.1 allows a reference to such a character in the declaration of an entity, whose
+/// replacement text then holds the character (XML 1.1 §4.5); that the declaration does not hold
+/// it as itself is checked where the declaration is read.
+fn without_restricted_characters(text: &str, version: XmlVersion) -> Cow<'_, str> {
+    if find_restricted_char(text, version).is_none() {
+        return Cow::Borrowed(text);
+    }
+    let stand_in = |c| {
+        if is_literal_char(c, version) {
+            c
+        } else {
+            '\u{D7}'
+        }
+    };
+    Cow::Owned(text.chars().map(stand_in).collect())
 }
 
 /// Checks `content` as the content of [`ENTITY_ELEMENT`], in a document that starts with
 /// `declaration`.
-///
-/// Out of line: its reader would otherwise take room in the frame of every entity expanded.
-#[inline(never)]
 fn check_as_content(content: &str, declaration: &str) -> Result<(), oxixml_xml::Error> {
     let document = format!(
         "{declaration}<!DOCTYPE {ENTITY_ELEMENT} SYSTEM \"{ENTITY_ELEMENT}\">\
@@ -222,112 +177,7 @@ fn check_as_content(content: &str, declaration: &str) -> Result<(), oxixml_xml::
     }
 }
 
-/// `text`, the text of an external parsed entity, without the text declaration it starts with,
-/// if any, once that has been checked against `TextDecl` (XML 1.0 §4.3.1).
-///
-/// A byte order mark before it is skipped. Only a declaration at the very start is one: one
-/// anywhere else is left in the text, where the check of its content rejects it.
-fn without_text_declaration(text: &str) -> Result<&str, String> {
-    let text = text.strip_prefix(BYTE_ORDER_MARK).unwrap_or(text);
-    let Some(rest) = text.strip_prefix("<?xml") else {
-        return Ok(text);
-    };
-    // `<?xml-stylesheet …?>` is an ordinary processing instruction.
-    if !rest.starts_with(is_space) {
-        return Ok(text);
-    }
-    let Some(end) = rest.find("?>") else {
-        return Err("the text declaration is not closed".to_owned());
-    };
-    let (declaration, after) = rest.split_at(end);
-    check_text_declaration(declaration)?;
-    Ok(after.get(2..).unwrap_or_default())
-}
-
-/// Checks `declaration`, what lies between the `<?xml` and the `?>` of a text declaration:
-///
-/// ```text
-/// TextDecl     ::= '<?xml' VersionInfo? EncodingDecl S? '?>'
-/// VersionInfo  ::= S 'version' Eq ("'" VersionNum "'" | '"' VersionNum '"')
-/// EncodingDecl ::= S 'encoding' Eq ('"' EncName '"' | "'" EncName "'" )
-/// ```
-fn check_text_declaration(declaration: &str) -> Result<(), String> {
-    let mut rest = declaration;
-    if let Some(version) = pseudo_attribute(&mut rest, "version") {
-        let digits = version.strip_prefix("1.").unwrap_or_default();
-        if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-            return Err(format!(
-                "malformed text declaration: `{version}` does not match the `VersionNum` production"
-            ));
-        }
-    }
-    let Some(encoding) = pseudo_attribute(&mut rest, "encoding") else {
-        return Err("malformed text declaration: the encoding declaration is missing".to_owned());
-    };
-    let mut characters = encoding.chars();
-    if !characters
-        .next()
-        .is_some_and(|first| first.is_ascii_alphabetic())
-        || !characters.all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '.' | '_' | '-'))
-    {
-        return Err(format!(
-            "malformed text declaration: `{encoding}` does not match the `EncName` production"
-        ));
-    }
-    if rest.trim_start_matches(is_space).is_empty() {
-        Ok(())
-    } else {
-        Err(format!(
-            "malformed text declaration: `{}` is not allowed in it",
-            rest.trim()
-        ))
-    }
-}
-
-/// Reads `S name Eq AttValue` off the front of `rest`, returning the value without its quotes,
-/// or `None`, leaving `rest` alone, when `rest` does not start that way.
-fn pseudo_attribute<'a>(rest: &mut &'a str, name: &str) -> Option<&'a str> {
-    let after_space = rest.trim_start_matches(is_space);
-    if after_space.len() == rest.len() {
-        return None;
-    }
-    let value = after_space
-        .strip_prefix(name)?
-        .trim_start_matches(is_space)
-        .strip_prefix('=')?
-        .trim_start_matches(is_space);
-    let quote = value.chars().next().filter(|ch| matches!(ch, '"' | '\''))?;
-    let value = value.get(1..)?;
-    let end = value.find(quote)?;
-    *rest = value.get(end + 1..)?;
-    value.get(..end)
-}
-
-/// The `S` production of XML 1.0.
-fn is_space(ch: char) -> bool {
-    matches!(ch, ' ' | '\t' | '\r' | '\n')
-}
-
-impl Run<'_> {
-    /// The error for `error`, met reading the event that starts at reader offset `offset` of
-    /// `text`, the document or (when `document` is `false`) the replacement text of an entity,
-    /// whose reader does not check it (see [`Self::not_well_formed`]).
-    #[cold]
-    #[inline(never)]
-    pub(super) fn read_error(
-        &mut self,
-        text: &str,
-        offset: u64,
-        document: bool,
-        error: &oxixml_xml::Error,
-    ) -> Error {
-        if document {
-            self.not_well_formed(text, offset, error)
-        } else {
-            Error::Xml(error.to_string())
-        }
-    }
-
+impl<'a> Run<'a> {
     /// The error for the document `text` failing a well-formedness check in the event that
     /// starts at reader offset `offset`.
     ///
@@ -338,10 +188,9 @@ impl Run<'_> {
     /// validator, so that the [`DtdError`](crate::DtdError) it reports, whose kind tells which
     /// limit or constraint failed, wins over the reader's message.
     #[cold]
-    #[inline(never)]
     pub(super) fn not_well_formed(
         &mut self,
-        text: &str,
+        text: &'a str,
         offset: u64,
         error: &oxixml_xml::Error,
     ) -> Error {
@@ -349,16 +198,15 @@ impl Run<'_> {
         let mut reader = Reader::from_str(rest);
         let replayed = match reader.read_event() {
             Ok(Event::Start(start) | Event::Empty(start)) => self.start_element(&start),
-            // Fed as replacement text of its own, the reference is expanded where every other
-            // one is (see `Run::feed`).
-            Ok(Event::GeneralRef(_)) => match rest.find(';') {
-                Some(end) => self.feed(rest.get(..=end).unwrap_or_default(), false),
-                None => Ok(()),
+            Ok(Event::GeneralRef(reference)) => match self.general_reference(&reference, true) {
+                Ok(Some(level)) => self.feed_replacement(level),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
             },
             _ => Ok(()),
         };
         match replayed {
-            Err(fatal @ Error::Dtd(_)) => fatal,
+            Err(fatal @ Error::Dtd(_)) => reference_error(text, offset, fatal),
             _ => located(text, offset, error),
         }
     }
@@ -367,69 +215,6 @@ impl Run<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn offsets_skip_a_leading_byte_order_mark() {
-        let text = "\u{feff}<a>\n <b/></a>";
-        assert_eq!(text_from(text, 0), "<a>\n <b/></a>");
-        assert_eq!(text_from(text, 5), "<b/></a>");
-        assert_eq!(position(text, 0), TextPosition::new(0, 0, 3));
-        assert_eq!(position(text, 5), TextPosition::new(1, 1, 8));
-        assert!(text_from(text, 99).is_empty());
-        assert_eq!(position(text, 99), TextPosition::new(1, 9, 16));
-    }
-
-    #[test]
-    fn a_second_byte_order_mark_is_a_character() {
-        let text = "\u{feff}\u{feff}<a/>";
-        assert_eq!(text_from(text, 0), "\u{feff}<a/>");
-        assert_eq!(position(text, 3), TextPosition::new(0, 1, 6));
-    }
-
-    #[test]
-    fn a_text_declaration_needs_an_encoding_after_an_optional_version() {
-        assert_eq!(check_text_declaration(" encoding=\"UTF-8\""), Ok(()));
-        assert_eq!(
-            check_text_declaration(" version='1.0' encoding='x-1_a.b' "),
-            Ok(())
-        );
-        for declaration in [
-            " encoding=\"UTF8\" version=\"1.0\" ",
-            " version=\"1.0\"",
-            " version=\"1.0\" standalone=\"yes\"",
-            " version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"",
-            " version=\"2.0\" encoding=\"UTF-8\"",
-            " version=\"1.\" encoding=\"UTF-8\"",
-            " encoding=\"8bit\"",
-            " encoding=\"UTF-8",
-            "encoding=\"UTF-8\"",
-            "",
-        ] {
-            assert!(
-                check_text_declaration(declaration).is_err(),
-                "{declaration:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn only_a_leading_text_declaration_is_taken_off() {
-        assert_eq!(without_text_declaration("<?xml encoding='a'?>x"), Ok("x"));
-        assert_eq!(
-            without_text_declaration("\u{feff}<?xml version='1.0' encoding='a'?><b/>"),
-            Ok("<b/>")
-        );
-        assert_eq!(
-            without_text_declaration("<?xml-stylesheet href='s'?>x"),
-            Ok("<?xml-stylesheet href='s'?>x")
-        );
-        assert_eq!(
-            without_text_declaration("\n<?xml encoding='a'?>x"),
-            Ok("\n<?xml encoding='a'?>x")
-        );
-        assert!(without_text_declaration("<?xml encoding='a'").is_err());
-        assert!(without_text_declaration("<?xml version='1.0'?>x").is_err());
-    }
 
     #[test]
     fn end_tags_meeting_the_surrounding_element_are_told_as_the_text_has_them() {

@@ -804,3 +804,29 @@ fn a_clone_holds_the_bindings_its_count_says() -> Result<(), NamespaceError> {
     }
     Ok(())
 }
+
+/// Every message that quotes a name quotes it once.
+#[test]
+fn messages_quote_a_name_once() {
+    let message = |error: NamespaceError| error.to_string();
+    assert_eq!(
+        message(NamespaceError::UnknownPrefix(b"q".to_vec())),
+        r#"unknown namespace prefix "q""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidXmlPrefixBind(b"urn:a".to_vec())),
+        r#"the namespace prefix "xml" cannot be bound to "urn:a""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidXmlnsPrefixBind(b"urn:a".to_vec())),
+        r#"the namespace prefix "xmlns" cannot be bound to "urn:a""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidPrefixForXml(b"q".to_vec())),
+        r#"the namespace prefix "q" cannot be bound to "http://www.w3.org/XML/1998/namespace""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidPrefixForXmlns(b"q".to_vec())),
+        r#"the namespace prefix "q" cannot be bound to "http://www.w3.org/2000/xmlns/""#
+    );
+}

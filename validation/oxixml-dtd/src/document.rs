@@ -7,7 +7,7 @@
 //!    subset first, then — only if a resolver allows it — the external subset);
 //! 2. replay the document through a [`Validator`], checking that it is well
 //!    formed: one that is not is never valid, but an [`Error::Xml`];
-//! 3. expand general-entity references *as content*, recursively, so that
+//! 3. expand general-entity references *as content*, however deep they nest, so that
 //!    markup inside an entity is validated exactly as if it had been written
 //!    out. Every expansion is charged against the same
 //!    [`Budget`], which is what stops an expansion bomb here as
@@ -42,18 +42,28 @@
 //! # Ok::<(), oxixml_dtd::Error>(())
 //! ```
 
+use std::borrow::Cow;
+use std::cell::OnceCell;
+use std::collections::HashMap;
+
+use oxixml_xml::XmlVersion;
 use oxixml_xml::events::{BytesRef, BytesStart, Event};
 use oxixml_xml::reader::Reader;
 
 use crate::entity::builtin_entity;
 use crate::error::{DtdError, DtdErrorKind, Error, ValidityError, ValidityErrorKind};
 use crate::limits::{Budget, ExpansionLimits};
-use crate::model::{Dtd, EntityDefinition};
-use crate::parser::DtdParser;
-use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest, ResolverError};
+use crate::model::{Dtd, EntityDecl, EntityDefinition, ExternalId};
+use crate::names::normalize_line_ends;
+use crate::open_entities::OpenEntities;
+use crate::parser::{DtdParser, resolve};
+use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest};
 use crate::validate::{ValidationOptions, Validator};
 
+mod locate;
 mod well_formed;
+
+use locate::{DocumentOffsets, body_offset, document_offset, locate_offsets};
 
 /// The outcome of validating a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,18 +211,30 @@ impl DocumentValidator {
         // the two phases would each silently get their own complete budget, doubling (or, with
         // more phases, multiplying) the total an attacker could spend before either one ever
         // reports `EntityExpansionLimit`.
+        let external_texts = KeptTexts::default();
         let (outcome, spent) = {
+            let validator = Validator::new(&dtd, options);
+            // The errors in the DTD come first, and are located already.
+            let located = validator.errors().len();
             let mut run = Run {
-                validator: Validator::new(&dtd, options),
+                validator,
                 dtd: &dtd,
                 budget: self.parser.budget(),
-                entity_stack: Vec::new(),
+                open_entities: OpenEntities::default(),
                 standalone: options.standalone,
                 resolver: self.parser.resolver_mut(),
+                external_texts: ExternalTexts::new(&external_texts),
+                checked_entity_texts: HashMap::new(),
             };
-            let fed = run.feed(xml, true);
+            let fed = run.feed_document(xml);
             let spent = run.budget;
-            (fed.map(|()| run.validator.finish()), spent)
+            let finished = fed.map(|()| {
+                let mut errors = run.validator.finish();
+                let found = errors.iter_mut().skip(located);
+                locate_offsets(xml, found.map(ValidityError::position_mut).collect());
+                errors
+            });
+            (finished, spent)
         };
         // Written back so that `self.parser.budget()` — and so
         // [`DtdParser::budget`](crate::DtdParser::budget) for anyone driving this validator and
@@ -232,6 +254,7 @@ impl DocumentValidator {
     fn read_prolog(&mut self, xml: &str, base: Option<&str>) -> Result<(Dtd, Option<bool>), Error> {
         let mut reader = Reader::from_str(xml);
         let mut standalone = None;
+        let mut version = XmlVersion::Implicit1_0;
         loop {
             // Well-formedness is checked up to the document type declaration, which goes to the
             // DTD parser first: its caps turn a hostile internal subset into a clean error. The
@@ -243,6 +266,10 @@ impl DocumentValidator {
                 .map_err(|error| well_formed::located(xml, offset, &error))?
             {
                 Event::Decl(declaration) => {
+                    // A later version than 1.1 is read as XML 1.0, as the reader does.
+                    if matches!(declaration.version(), Ok(ref number) if **number == *b"1.1") {
+                        version = XmlVersion::Explicit1_1;
+                    }
                     if let Some(value) = declaration.standalone() {
                         let value = value.map_err(|error| Error::Xml(error.to_string()))?;
                         standalone = match value.as_ref() {
@@ -256,7 +283,30 @@ impl DocumentValidator {
                     let body = text
                         .decode()
                         .map_err(|error| Error::Xml(error.to_string()))?;
-                    let dtd = self.parser.parse_doctype_with_base(&body, base)?;
+                    let start = body_offset(xml, offset, &body);
+                    let to_document = DocumentOffsets::new(start, &body, version);
+                    self.parser.set_document(version, standalone == Some(true));
+                    let mut dtd =
+                        self.parser
+                            .parse_doctype_with_base(&body, base)
+                            .map_err(|error| {
+                                if !error.entity_stack().is_empty() {
+                                    return error;
+                                }
+                                let mut position = to_document.of(error.position());
+                                locate_offsets(xml, vec![&mut position]);
+                                DtdError::new(error.into_kind(), position, Vec::new())
+                            })?;
+                    let positions = dtd
+                        .declaration_errors_mut()
+                        .iter_mut()
+                        .map(|error| {
+                            let position = error.position_mut();
+                            *position = to_document.of(*position);
+                            position
+                        })
+                        .collect();
+                    locate_offsets(xml, positions);
                     return Ok((dtd, standalone));
                 }
                 Event::Start(_) | Event::Empty(_) | Event::Eof => {
@@ -267,7 +317,9 @@ impl DocumentValidator {
                     // doctype-less document silently inherit — and validate its own content
                     // against — whatever budget an *earlier* call happened to leave behind.
                     self.parser.set_budget(self.limits.budget());
-                    return Ok((Dtd::new(), standalone));
+                    let mut dtd = Dtd::new();
+                    dtd.set_xml_version(version);
+                    return Ok((dtd, standalone));
                 }
                 _ => {}
             }
@@ -285,69 +337,149 @@ pub fn validate_str(xml: &str) -> Result<ValidationReport, Error> {
     DocumentValidator::new().validate_str(xml)
 }
 
-/// One pass of a document (or of one entity's replacement text) through the
-/// validator.
+/// One pass of a document through the validator.
 struct Run<'a> {
     validator: Validator<'a>,
     dtd: &'a Dtd,
     budget: Budget,
-    entity_stack: Vec<String>,
+    /// The entities being expanded.
+    open_entities: OpenEntities<'a>,
     standalone: Option<bool>,
     resolver: &'a mut dyn EntityResolver,
+    external_texts: ExternalTexts<'a>,
+    /// The replacement text of each entity found to match `content`, by the name of the entity.
+    checked_entity_texts: HashMap<&'a str, &'a str>,
 }
 
-impl Run<'_> {
-    /// Replays `text` as XML content through the validator.
-    ///
-    /// `document` distinguishes the document itself — which has a prolog — from
-    /// the replacement text of an entity, which does not.
-    fn feed(&mut self, text: &str, document: bool) -> Result<(), Error> {
+/// A text being read: the document, or the replacement text of an entity referred to in the
+/// text around it.
+struct Level<'a> {
+    reader: Reader<&'a [u8]>,
+    /// Whether the reader of the document checks the content of this text for well-formedness
+    /// (see [`well_formed`]): it does for the document and, below it, for the entities the
+    /// internal subset declares.
+    checked_by_reader: bool,
+}
+
+impl<'a> Level<'a> {
+    fn document(text: &'a str, limits: ExpansionLimits) -> Self {
         let mut reader = Reader::from_str(text);
         reader.config_mut().expand_empty_elements = true;
-        // Replacement text is no document (it may hold several elements, or text alone): it is
-        // checked as content where it is referred to, see `well_formed`.
-        reader.config_mut().check_well_formedness = document;
-        well_formed::expand_within(reader.config_mut(), self.budget.limits());
+        reader.config_mut().check_well_formedness = true;
+        well_formed::expand_within(reader.config_mut(), limits);
+        Self {
+            reader,
+            checked_by_reader: true,
+        }
+    }
+
+    /// Replacement text is no document (it may hold several elements, or text alone): it is
+    /// checked as content where it is referred to, see [`well_formed`].
+    fn replacement(text: &'a str, checked_by_reader: bool) -> Self {
+        let mut reader = Reader::from_str(text);
+        reader.config_mut().expand_empty_elements = true;
+        Self {
+            reader,
+            checked_by_reader,
+        }
+    }
+}
+
+impl<'a> Run<'a> {
+    /// Replays `text`, the document, through the validator.
+    fn feed_document(&mut self, text: &'a str) -> Result<(), Error> {
+        let mut document = Level::document(text, self.budget.limits());
         loop {
-            let offset = reader.buffer_position();
-            let event = match reader.read_event() {
+            let offset = document.reader.buffer_position();
+            let event = match document.reader.read_event() {
                 Ok(event) => event,
-                Err(error) => return Err(self.read_error(text, offset, document, &error)),
+                Err(error) => return Err(self.not_well_formed(text, offset, &error)),
             };
-            match event {
-                Event::Start(start) => self.start_element(&start)?,
-                Event::End(end) => {
-                    let name = decode(end.name().as_ref())?;
-                    self.validator.end_element(&name);
-                }
-                Event::Text(chunk) => {
-                    let text = chunk
-                        .decode()
-                        .map_err(|error| Error::Xml(error.to_string()))?;
-                    self.validator.characters(&text);
-                }
-                Event::CData(chunk) => {
-                    // A CDATA section is character data even when it is empty,
-                    // and its white space is never ignorable (erratum E15).
-                    let text = chunk
-                        .decode()
-                        .map_err(|error| Error::Xml(error.to_string()))?;
-                    self.validator.markup();
-                    self.validator.reference_data(&text);
-                }
-                Event::Comment(_) | Event::PI(_) => self.validator.markup(),
-                Event::GeneralRef(reference) => {
-                    // The one place a reference is expanded, so that expanding it takes one frame.
-                    if let Err(error) = self.general_reference(&reference) {
-                        return Err(well_formed::reference_error(text, offset, document, error));
-                    }
-                }
-                Event::Eof => return Ok(()),
-                Event::Decl(_) if !document => {
-                    // A text declaration at the head of an external entity.
-                }
-                _ => {}
+            if matches!(event, Event::Eof) {
+                return Ok(());
             }
+            // The offset alone, which costs nothing: only the errors found are located by line
+            // and column, once the document is read.
+            self.validator.set_position(document_offset(text, offset));
+            let fed = match self.feed_event(event, document.checked_by_reader) {
+                Ok(Some(level)) => self.feed_replacement(level),
+                Ok(None) => Ok(()),
+                Err(error) => Err(error),
+            };
+            fed.map_err(|error| well_formed::reference_error(text, offset, error))?;
+        }
+    }
+
+    /// Replays the replacement text `level` of the entity opened last, and those of the entities
+    /// it refers to in turn, through the validator.
+    ///
+    /// The texts around the innermost are kept on a list: the nesting of entities, which
+    /// [`ExpansionLimits::max_depth`] bounds, does not grow the stack.
+    fn feed_replacement(&mut self, level: Level<'a>) -> Result<(), Error> {
+        let mut around: Vec<Level<'a>> = Vec::new();
+        let mut current = level;
+        loop {
+            let event = current
+                .reader
+                .read_event()
+                .map_err(|error| Error::Xml(error.to_string()))?;
+            if matches!(event, Event::Eof) {
+                self.open_entities.close();
+                match around.pop() {
+                    Some(outer) => current = outer,
+                    None => return Ok(()),
+                }
+            } else if let Some(inner) = self.feed_event(event, current.checked_by_reader)? {
+                around.push(std::mem::replace(&mut current, inner));
+            }
+        }
+    }
+
+    /// Feeds one event to the validator. A reference to an entity opens the entity, whose
+    /// replacement text is returned for the caller to feed.
+    fn feed_event(
+        &mut self,
+        event: Event<'_>,
+        checked_by_reader: bool,
+    ) -> Result<Option<Level<'a>>, Error> {
+        match event {
+            Event::Start(start) => self.start_element(&start)?,
+            Event::End(end) => {
+                let name = decode(end.name().as_ref())?;
+                self.validator.end_element(&name);
+            }
+            Event::Text(chunk) => {
+                let text = chunk
+                    .decode()
+                    .map_err(|error| Error::Xml(error.to_string()))?;
+                self.validator.characters(&self.normalize_line_ends(&text));
+            }
+            Event::CData(chunk) => {
+                // A CDATA section is character data even when it is empty,
+                // and its white space is never ignorable (erratum E15).
+                let text = chunk
+                    .decode()
+                    .map_err(|error| Error::Xml(error.to_string()))?;
+                self.validator.markup();
+                self.validator.reference_data(&text);
+            }
+            Event::Comment(_) | Event::PI(_) => self.validator.markup(),
+            Event::GeneralRef(reference) => {
+                return self.general_reference(&reference, checked_by_reader);
+            }
+            // A `Decl` in replacement text is the text declaration of an external entity.
+            _ => {}
+        }
+        Ok(None)
+    }
+
+    /// `text`, read at the current level, with its line ends normalized (§2.11). Those of an
+    /// entity are already: an internal one's in its declaration, an external one's as a whole.
+    fn normalize_line_ends<'t>(&self, text: &'t str) -> Cow<'t, str> {
+        if self.open_entities.is_empty() {
+            normalize_line_ends(text, self.dtd.xml_version())
+        } else {
+            Cow::Borrowed(text)
         }
     }
 
@@ -359,6 +491,7 @@ impl Run<'_> {
             let attribute = attribute.map_err(|error| Error::Xml(error.to_string()))?;
             let key = decode(attribute.key.as_ref())?;
             let raw = decode(&attribute.value)?;
+            let raw = self.normalize_line_ends(&raw).into_owned();
             let value = match self
                 .dtd
                 .normalize_attribute_value(&raw, false, &mut self.budget)
@@ -384,8 +517,13 @@ impl Run<'_> {
         Ok(())
     }
 
-    /// Expands a general-entity or character reference found in content.
-    fn general_reference(&mut self, reference: &BytesRef<'_>) -> Result<(), Error> {
+    /// Feeds a character reference found in content, or opens the general entity referred to and
+    /// returns its replacement text.
+    fn general_reference(
+        &mut self,
+        reference: &BytesRef<'_>,
+        checked_by_reader: bool,
+    ) -> Result<Option<Level<'a>>, Error> {
         if reference.is_char_ref() {
             let resolved = reference
                 .resolve_char_ref()
@@ -395,7 +533,7 @@ impl Run<'_> {
                 // space, even when it denotes one.
                 self.validator.reference_data(c.encode_utf8(&mut [0_u8; 4]));
             }
-            return Ok(());
+            return Ok(None);
         }
         let name = decode(reference.as_ref())?;
         // Erratum E15: the reference itself makes an `EMPTY` element non-empty,
@@ -403,12 +541,12 @@ impl Run<'_> {
         self.validator.markup();
         if let Some(builtin) = builtin_entity(&name) {
             self.validator.reference_data(builtin);
-            return Ok(());
+            return Ok(None);
         }
         let Some(entity) = self.dtd.general_entity(&name) else {
             self.validator
                 .report_error(ValidityErrorKind::EntityNotDeclared { name });
-            return Ok(());
+            return Ok(None);
         };
         if entity.is_unparsed() {
             return Err(Error::from(DtdError::detached(
@@ -421,56 +559,109 @@ impl Run<'_> {
                     detail: format!("entity `{name}` is declared in the external subset"),
                 });
         }
-        if self.entity_stack.contains(&name) {
+        if self.open_entities.contains(&name) {
             return Err(Error::from(DtdError::detached(
                 DtdErrorKind::RecursiveEntity {
-                    chain: self.entity_stack.clone(),
+                    chain: self.open_entities.chain(),
                     name,
                 },
             )));
         }
 
-        let declared_base = entity.base().map(str::to_owned);
         let text = match entity.definition() {
-            EntityDefinition::Internal(text) => text.clone(),
-            EntityDefinition::External { id, .. } => {
-                let system_id = id.system_id().unwrap_or_default().to_owned();
-                let public_id = id.public_id().map(str::to_owned);
-                let request = ResolveRequest {
-                    kind: ExternalKind::GeneralEntity,
-                    name: Some(&name),
-                    public_id: public_id.as_deref(),
-                    system_id: &system_id,
-                    base: declared_base.as_deref(),
-                };
-                match self.resolver.resolve(&request) {
-                    Ok(resolved) => resolved.text,
-                    Err(ResolverError::Denied) => {
-                        return Err(Error::from(DtdError::detached(
-                            DtdErrorKind::ExternalEntityDenied { system_id },
-                        )));
-                    }
-                    Err(ResolverError::Unavailable(reason)) => {
-                        return Err(Error::from(DtdError::detached(
-                            DtdErrorKind::ExternalEntityUnavailable { system_id, reason },
-                        )));
-                    }
-                }
-            }
+            EntityDefinition::Internal(text) => text.as_str(),
+            EntityDefinition::External { id, .. } => self.external_text(entity, id)?,
         };
 
         self.budget
-            .check_depth(self.entity_stack.len() + 1)
+            .check_depth(self.open_entities.len() + 1)
             .map_err(Error::from)?;
         self.budget
             .charge_expansion(text.chars().count())
             .map_err(Error::from)?;
-        let checked = self.validator.checked_entity_texts();
-        well_formed::check_entity_text(self.dtd, &self.entity_stack, entity, &text, checked)?;
-        self.entity_stack.push(name);
-        let result = self.feed(&text, false);
-        self.entity_stack.pop();
-        result
+        let checked_by_reader = checked_by_reader && well_formed::checked_by_reader(entity);
+        // A text matches `content`, or does not, wherever the entity is referred to: it is
+        // checked once. The text of an external entity is read again at each reference; when it
+        // is still the same, `external_text` returns the one that was checked.
+        let name = entity.name();
+        let known = self.checked_entity_texts.get(name);
+        if !known.is_some_and(|known| std::ptr::eq(*known, text)) {
+            if !checked_by_reader {
+                well_formed::check_content_of(entity, text, self.dtd.xml_version())?;
+            }
+            self.checked_entity_texts.insert(name, text);
+        }
+        self.open_entities.open(name);
+        Ok(Some(Level::replacement(text, checked_by_reader)))
+    }
+
+    /// Asks the resolver for the text of the external entity `entity`, identified by `id`.
+    fn external_text(&mut self, entity: &'a EntityDecl, id: &ExternalId) -> Result<&'a str, Error> {
+        let system_id = id.system_id().unwrap_or_default();
+        let request = ResolveRequest {
+            kind: ExternalKind::GeneralEntity,
+            name: Some(entity.name()),
+            public_id: id.public_id(),
+            system_id,
+            base: entity.base(),
+        };
+        let text = resolve(self.resolver, &request)
+            .map_err(DtdError::detached)?
+            .text;
+        let text = match normalize_line_ends(&text, self.dtd.xml_version()) {
+            Cow::Borrowed(_) => text,
+            Cow::Owned(normalized) => normalized,
+        };
+        Ok(match self.checked_entity_texts.get(entity.name()) {
+            Some(&known) if known == text => known,
+            _ => self.external_texts.keep(text),
+        })
+    }
+}
+
+/// The texts of the external entities a document refers to, kept while it is validated, as the
+/// texts being read borrow them: a list each of whose nodes holds the next, so that keeping one
+/// more text moves none of those kept before.
+#[derive(Default)]
+struct KeptTexts {
+    first: OnceCell<Box<KeptText>>,
+}
+
+struct KeptText {
+    text: String,
+    next: OnceCell<Box<KeptText>>,
+}
+
+/// Frees the nodes one after another rather than each from within the one before it, which takes
+/// stack for every one of them.
+impl Drop for KeptTexts {
+    fn drop(&mut self) {
+        let mut node = self.first.take();
+        while let Some(mut kept) = node {
+            node = kept.next.take();
+        }
+    }
+}
+
+/// Where the next text goes in [`KeptTexts`].
+struct ExternalTexts<'a> {
+    free: &'a OnceCell<Box<KeptText>>,
+}
+
+impl<'a> ExternalTexts<'a> {
+    fn new(texts: &'a KeptTexts) -> Self {
+        Self { free: &texts.first }
+    }
+
+    fn keep(&mut self, text: String) -> &'a str {
+        let kept = self.free.get_or_init(|| {
+            Box::new(KeptText {
+                text,
+                next: OnceCell::new(),
+            })
+        });
+        self.free = &kept.next;
+        &kept.text
     }
 }
 

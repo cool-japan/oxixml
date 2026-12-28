@@ -333,11 +333,12 @@ impl<R: AsyncBufRead + Unpin> NsReader<R> {
     ) -> Result<Span> {
         // According to https://www.w3.org/TR/xml11/#dt-etag the end name should
         // match the start name literally. See `Config::check_end_names`.
+        let open = self.reader.open_elements();
         let result = self.reader.read_to_end_into_async(end, buf).await?;
         // `read_to_end_into_async` consumed the closing tag. Because nobody can
         // access its content anymore, we directly pop the opening tag's
         // namespace scope.
-        self.resolver_mut().pop();
+        self.close_skipped(open);
         Ok(result)
     }
 
@@ -358,10 +359,11 @@ impl<R: AsyncBufRead + Unpin> NsReader<R> {
         end: QName<'n>,
         buf: &'b mut Vec<u8>,
     ) -> Result<BytesText<'b>> {
+        let open = self.reader.open_elements();
         let result = self.reader.read_text_into_async(end, buf).await?;
         // `read_text_into_async` consumed the closing tag, so pop its namespace
         // scope.
-        self.resolver_mut().pop();
+        self.close_skipped(open);
         Ok(result)
     }
 

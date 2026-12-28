@@ -21,6 +21,7 @@
 //! zeros are removed at construction — so that two equal decimals share one representation and
 //! hash alike, and so that a decimal whose value is integral hashes like the equal integer.
 
+use super::numeric_key::Digits;
 use core::cmp::Ordering;
 use oxixml_support::bigint::BigUint;
 use oxixml_xsd::{Decimal, Integer};
@@ -446,16 +447,20 @@ impl BigDecimal {
             self.scale = 0;
             return;
         }
-        let ten = BigInteger::from_i64(10);
-        while self.scale > 0 {
-            let Some((quotient, remainder)) = self.unscaled.div_rem(&ten) else {
-                break;
-            };
-            if !remainder.is_zero() {
-                break;
-            }
-            self.unscaled = quotient;
-            self.scale -= 1;
+        // An odd significand, as every finite double that is not whole has, ends in no zero.
+        let odd = self.unscaled.magnitude().bit(0);
+        if self.scale == 0 || odd {
+            return;
+        }
+        let bytes = self.unscaled.magnitude().to_be_bytes();
+        let mut digits = Digits::from_be_bytes(&bytes);
+        let cancelled = digits.cancel_tens(self.scale);
+        if cancelled > 0 {
+            self.unscaled = BigInteger::from_parts(
+                self.unscaled.is_negative(),
+                BigUint::from_be_bytes(&digits.to_be_bytes()),
+            );
+            self.scale -= cancelled;
         }
     }
 
@@ -966,6 +971,25 @@ mod tests {
             "79228162514264337593543950336",
         ] {
             assert_eq!(parse_big_decimal(text).expect("parses").to_string(), text);
+        }
+    }
+
+    /// Each number of trailing zeros is dropped, on either side of the nine a digit holds, and
+    /// no more than there are fractional digits.
+    #[test]
+    fn any_number_of_trailing_zeros_is_dropped() {
+        for zeros in (0..30).chain([899, 900, 901, 2_400]) {
+            for (sign, digits) in [("", "7"), ("-", "1234567890123456789012345")] {
+                let zeros = "0".repeat(zeros);
+                let whole = parse_big_decimal(&format!("{sign}{digits}{zeros}.{zeros}"))
+                    .expect("a decimal");
+                assert_eq!(whole.scale(), 0);
+                assert_eq!(whole.to_string(), format!("{sign}{digits}{zeros}"));
+                let fraction =
+                    parse_big_decimal(&format!("{sign}3.{digits}{zeros}")).expect("a decimal");
+                assert_eq!(fraction.scale() as usize, digits.len());
+                assert_eq!(fraction.to_string(), format!("{sign}3.{digits}"));
+            }
         }
     }
 

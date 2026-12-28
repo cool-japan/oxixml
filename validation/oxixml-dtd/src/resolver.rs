@@ -32,9 +32,9 @@
 //! # Ok::<(), oxixml_dtd::DtdError>(())
 //! ```
 
+use oxixml_support::fs::{ReadError, read_within};
 use std::collections::BTreeMap;
 use std::fmt;
-use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// What is being resolved.
@@ -368,33 +368,30 @@ impl EntityResolver for FilesystemResolver {
                     request.system_id
                 ))
             })?;
-        let absolute = self.root.join(&relative);
-        // `locate`/`normalize_relative` above only collapse `.`/`..` *lexically* in the
-        // requested path string; they say nothing about symlinks the filesystem itself might
-        // follow. A `root/escape.dtd` that is a symlink pointing outside `root` would otherwise
-        // be read straight through, silently breaking the "nothing outside root will ever be
-        // read" guarantee. Canonicalizing both sides resolves every symlink (and any remaining
-        // `.`/`..`) at the OS level, so the containment check that follows is real rather than
-        // purely textual — and the root itself must be canonicalized too, not just the target,
-        // since a root that is itself reached through a symlink would otherwise make even a
-        // legitimate, non-hostile request fail the prefix check.
-        let canonical_root = std::fs::canonicalize(&self.root).map_err(|error| {
-            ResolverError::Unavailable(format!(
-                "the resolver root `{}` could not be canonicalized: {error}",
-                self.root.display()
-            ))
-        })?;
-        let canonical_target = std::fs::canonicalize(&absolute)
-            .map_err(|error| ResolverError::Unavailable(error.to_string()))?;
-        if !canonical_target.starts_with(&canonical_root) {
-            return Err(ResolverError::Unavailable(format!(
-                "`{}` resolves outside the resolver root",
-                request.system_id
-            )));
-        }
-        let bytes = read_regular_file(&canonical_target, self.max_file_size).map_err(|reason| {
-            ResolverError::Unavailable(format!("`{}` {reason}", request.system_id))
-        })?;
+        // `locate` collapses `.` and `..` in the text of the identifier only; `read_within` follows
+        // the symbolic links on the way, and refuses a file they lead outside the root.
+        let bytes =
+            read_within(&self.root, &relative, self.max_file_size).map_err(
+                |error| match error {
+                    ReadError::Outside => ResolverError::Unavailable(format!(
+                        "`{}` resolves outside the resolver root",
+                        request.system_id
+                    )),
+                    ReadError::NotAFile => ResolverError::Unavailable(format!(
+                        "`{}` is not a regular file",
+                        request.system_id
+                    )),
+                    ReadError::TooLarge(limit) => ResolverError::Unavailable(format!(
+                        "`{}` is larger than {limit} bytes, the most this resolver reads of a file",
+                        request.system_id
+                    )),
+                    ReadError::Io(error) => ResolverError::Unavailable(format!(
+                        "`{}` cannot be read: {error}",
+                        request.system_id
+                    )),
+                    other => ResolverError::Unavailable(format!("`{}` {other}", request.system_id)),
+                },
+            )?;
         let text = decode(bytes).map_err(ResolverError::Unavailable)?;
         let base = relative.to_string_lossy().replace('\\', "/");
         Ok(ResolvedEntity {
@@ -402,43 +399,6 @@ impl EntityResolver for FilesystemResolver {
             base: Some(base),
         })
     }
-}
-
-/// The bytes of the regular file at `path`, which may hold at most `limit` of them; why not,
-/// told after the path.
-fn read_regular_file(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
-    // Looking at the path cannot wait, as opening a FIFO waits for a writer. The file opened is
-    // looked at again, in case another file took the path in between; a FIFO that did has made
-    // the open wait already.
-    let metadata = std::fs::metadata(path).map_err(|error| format!("cannot be read: {error}"))?;
-    if !metadata.is_file() {
-        return Err("is not a regular file".to_owned());
-    }
-    let file = std::fs::File::open(path).map_err(|error| format!("cannot be read: {error}"))?;
-    let opened = file
-        .metadata()
-        .map_err(|error| format!("cannot be read: {error}"))?;
-    if !opened.is_file() {
-        return Err("is not a regular file".to_owned());
-    }
-    read_at_most(file, limit, opened.len())
-}
-
-/// The bytes `reader` holds, which may be at most `limit`: no more than one byte past it is
-/// read. `expected` sizes the buffer, so that it is not copied as it grows.
-fn read_at_most(reader: impl Read, limit: u64, expected: u64) -> Result<Vec<u8>, String> {
-    let capacity = usize::try_from(expected.min(limit.saturating_add(1))).unwrap_or(0);
-    let mut bytes = Vec::with_capacity(capacity);
-    reader
-        .take(limit.saturating_add(1))
-        .read_to_end(&mut bytes)
-        .map_err(|error| format!("cannot be read: {error}"))?;
-    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > limit {
-        return Err(format!(
-            "is larger than {limit} bytes, the most this resolver reads of a file"
-        ));
-    }
-    Ok(bytes)
 }
 
 /// Decodes UTF-8 (or UTF-16, when a byte-order mark says so), stripping any BOM, without
@@ -610,30 +570,5 @@ mod tests {
         bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
         assert_eq!(decode(bytes), Ok("ab".to_owned()));
         assert_eq!(decode(b"\xEF\xBB\xBFab".to_vec()), Ok("ab".to_owned()));
-    }
-
-    /// An endless source that counts the bytes it hands out.
-    struct Counting<'a>(&'a mut u64);
-
-    impl Read for Counting<'_> {
-        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            buffer.fill(b'a');
-            *self.0 += u64::try_from(buffer.len()).unwrap_or(u64::MAX);
-            Ok(buffer.len())
-        }
-    }
-
-    #[test]
-    fn no_more_than_one_byte_past_the_limit_is_read() {
-        let mut handed_out = 0;
-        let refused = read_at_most(Counting(&mut handed_out), 1_000, u64::MAX);
-        assert!(
-            matches!(refused, Err(ref reason) if reason.contains("larger than 1000 bytes")),
-            "{refused:?}"
-        );
-        assert_eq!(handed_out, 1_001);
-        let mut handed_out = 0;
-        let read = read_at_most(Counting(&mut handed_out).take(1_000), 1_000, 1_000);
-        assert_eq!(read.map(|bytes| bytes.len()), Ok(1_000));
     }
 }

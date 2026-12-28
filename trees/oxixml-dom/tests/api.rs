@@ -308,3 +308,19 @@ fn the_builder_exposes_the_document_under_construction() -> Result<(), Box<dyn s
     assert_eq!(doc.to_xml(), "<a><!--c--><?pi d?><![CDATA[raw]]>&e;t</a>");
     Ok(())
 }
+
+/// `:a` is an XML `Name`, and stays the name it was given: it has no prefix to
+/// take off, and is not `a`.
+#[test]
+fn a_name_that_begins_with_a_colon_is_kept() -> Result<(), oxixml_dom::DomError> {
+    let mut document = oxixml_dom::Document::new();
+    let element = document.create_element(":e")?;
+    document.set_attribute(element, "a", "1")?;
+    document.set_attribute(element, ":a", "2")?;
+    let root = document.root();
+    document.append_child(root, element)?;
+    assert_eq!(document.get_attribute(element, "a"), Some("1"));
+    assert_eq!(document.get_attribute(element, ":a"), Some("2"));
+    assert_eq!(document.to_xml(), "<:e a=\"1\" :a=\"2\"/>");
+    Ok(())
+}

@@ -531,8 +531,8 @@ where
     /// |[`DeEvent::Text`] |`text content` or `<![CDATA[cdata content]]>` (probably mixed)|Returns event content unchanged, expects the `</tag>` after that
     /// |[`DeEvent::Eof`]  |                           |Emits [`InvalidXml(IllFormed(MissingEndTag))`](DeError::InvalidXml)
     ///
-    /// [`Text`]: Event::Text
-    /// [`CData`]: Event::CData
+    /// [`Text`]: crate::events::Event::Text
+    /// [`CData`]: crate::events::Event::CData
     pub(crate) fn read_string_impl(&mut self, allow_start: bool) -> Result<Cow<'de, str>, DeError> {
         match self.next()? {
             // Reached by doc tests only: this file, lines 979 and 996
@@ -583,7 +583,7 @@ where
         }
     }
 
-    /// Drops all events until event with [name](BytesEnd::name()) `name` won't be
+    /// Drops all events until event with [name](crate::events::BytesEnd::name()) `name` won't be
     /// dropped. This method should be called after [`Self::next()`] has taken the start
     /// tag of `name`; the deserializer leaves that element, and any it is inside within it.
     #[cfg(feature = "overlapped-lists")]

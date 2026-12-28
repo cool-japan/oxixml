@@ -500,6 +500,47 @@ fn external_entities_are_read_on_request_and_inside_the_directory() {
     );
 }
 
+/// XML 1.0 §4.2.2: a system identifier is relative to the resource its declaration is in, which
+/// for one in the external subset or in an external parameter entity is not the document. Those
+/// files are confined like any other.
+#[test]
+fn system_identifiers_are_relative_to_the_entity_that_declares_them() {
+    let scratch = Scratch::new();
+    let allowed = scratch.allowed();
+    scratch.write(
+        "allowed/book.xml",
+        "<!DOCTYPE s SYSTEM 'sub/main.dtd'><s>[&word;][&part;]</s>",
+    );
+    scratch.write(
+        "allowed/sub/main.dtd",
+        "<!ENTITY % names SYSTEM 'deeper/names.mod'>%names;",
+    );
+    scratch.write(
+        "allowed/sub/deeper/names.mod",
+        "<!ENTITY word 'w'><!ENTITY part SYSTEM 'part.ent'>",
+    );
+    scratch.write("allowed/sub/deeper/part.ent", "<i>right</i>");
+    scratch.write("allowed/part.ent", "<i>beside the document</i>");
+    let resolver = FileResolver::new(&allowed).with_external_entities();
+    let node = resolver.document_result("book.xml").expect("inside");
+    assert_eq!(oxixml_infoset::XdmNode::string_value(&node), "[w][right]");
+
+    scratch.write("secret.mod", "<!ENTITY word 'secret'>");
+    scratch.write(
+        "allowed/climbs.xml",
+        "<!DOCTYPE s SYSTEM 'sub/climbs.dtd'><s>&word;</s>",
+    );
+    scratch.write(
+        "allowed/sub/climbs.dtd",
+        "<!ENTITY % names SYSTEM '../../secret.mod'>%names;",
+    );
+    let refused = resolver.document_result("climbs.xml").expect_err("outside");
+    assert!(
+        refused.to_string().contains("access was refused"),
+        "{refused}"
+    );
+}
+
 #[test]
 fn a_memory_resolver_reports_a_document_that_does_not_parse() {
     let resolver = MemoryResolver::new().with_document("urn:broken", "<a>\n<b></a>");

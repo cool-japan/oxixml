@@ -1,7 +1,7 @@
 //! Tree construction: the insertion modes of
 //! [HTML § 13.2.6](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction).
 //!
-//! The tree builder drives the [`Tokenizer`](crate::Tokenizer) and turns its
+//! The tree builder drives the [`Tokenizer`] and turns its
 //! tokens into an [`oxixml_dom::Document`]. It keeps the four pieces of state
 //! the standard describes — the insertion mode, the stack of open elements, the
 //! list of active formatting elements, and the head/form element pointers — and

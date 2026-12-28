@@ -34,7 +34,7 @@
 //!   a decoder. A chunk boundary anywhere at all — inside a tag, a character
 //!   reference, a comment or a multi-byte character — produces the identical
 //!   tree; see the [`stream`] module.
-//! * **[`serialize`]** — the HTML fragment serialization algorithm of
+//! * **[`serialize()`]** — the HTML fragment serialization algorithm of
 //!   [HTML § 13.3](https://html.spec.whatwg.org/multipage/syntax.html#serialising-html-fragments),
 //!   so a parsed tree can be written back out as HTML rather than as XML.
 //! * **[`dump_tree`]** — the html5lib tree dump format, which is what the
@@ -92,7 +92,7 @@
 //!
 //! **The tree shape is never affected**, and the original HTML spelling is kept
 //! on the side: [`ParseOutput::original_html`] returns it, and both
-//! [`serialize`] and [`dump_tree`] use it, so a document that needed a rewrite
+//! [`serialize()`] and [`dump_tree`] use it, so a document that needed a rewrite
 //! still round-trips through this crate unchanged. Well-formed HTML never
 //! triggers any of these rewrites at all.
 //!

@@ -326,6 +326,23 @@ pub enum WellFormedError {
     ///
     /// [`XMLDecl`]: https://www.w3.org/TR/xml/#NT-XMLDecl
     InvalidXmlDeclaration(String),
+    /// The document starts with the byte order mark of one encoding and its XML
+    /// declaration names another, which [section 4.3.3] makes a fatal error.
+    /// Only reported with the `encoding` feature.
+    ///
+    /// [section 4.3.3]: https://www.w3.org/TR/xml/#charencoding
+    ConflictingEncoding {
+        /// The name of the encoding whose byte order mark was found.
+        byte_order_mark: &'static str,
+        /// The encoding declared, as written.
+        declared: String,
+    },
+    /// The XML declaration names an encoding that this crate cannot decode,
+    /// which [section 4.3.3] makes a fatal error. Contains the name as written.
+    /// Only reported with the `encoding` feature.
+    ///
+    /// [section 4.3.3]: https://www.w3.org/TR/xml/#charencoding
+    UnsupportedEncoding(String),
     /// A `<!DOCTYPE>` declaration appears after the root element started, or a
     /// second one appears.
     MisplacedDoctype,
@@ -434,6 +451,17 @@ impl fmt::Display for WellFormedError {
             Self::InvalidXmlDeclaration(reason) => {
                 write!(f, "malformed XML declaration: {}", reason)
             }
+            Self::ConflictingEncoding {
+                byte_order_mark,
+                declared,
+            } => write!(
+                f,
+                "the XML declaration names the encoding `{declared}`, but the document starts \
+                 with the byte order mark of {byte_order_mark}"
+            ),
+            Self::UnsupportedEncoding(declared) => {
+                write!(f, "the declared encoding `{declared}` is not supported")
+            }
             Self::MisplacedDoctype => {
                 f.write_str("`<!DOCTYPE>` must appear once, before the root element")
             }
@@ -468,9 +496,8 @@ pub struct PositionInEvent {
     /// event when [`lines`](Self::lines) is `0`, from the start of its line
     /// otherwise.
     pub column: u64,
-    /// The bytes between the start of the event and the problem, as UTF-8 encodes
-    /// the text: the bytes of the input, unless the document is in another
-    /// encoding and has characters outside ASCII there.
+    /// The bytes of the input between the start of the event and the problem, whatever
+    /// encoding the document is in.
     pub bytes: u64,
 }
 

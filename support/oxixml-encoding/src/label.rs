@@ -434,8 +434,8 @@ fn encoding_for_lowercase_label(label: &str) -> Option<Encoding> {
         // Per the WHATWG Encoding Standard, a bare "utf-16" label (no endianness suffix) is
         // resolved as UTF-16LE for compatibility with the (much more common) little-endian
         // content that historically omitted the suffix.
-        "utf-16" | "utf-16le" | "utf16" | "utf16le" | "ucs-2" | "unicode" | "iso-10646-ucs-2"
-        | "csunicode" => Some(Encoding::Utf16Le),
+        "unicodefeff" | "utf-16" | "utf-16le" | "utf16" | "utf16le" | "ucs-2" | "unicode"
+        | "iso-10646-ucs-2" | "csunicode" => Some(Encoding::Utf16Le),
 
         // --- UTF-16, big-endian ----------------------------------------------------------------
         "utf-16be" | "utf16be" | "unicodefffe" => Some(Encoding::Utf16Be),
@@ -638,6 +638,9 @@ mod tests {
         assert_eq!(Encoding::for_label("utf-16"), Some(Encoding::Utf16Le));
         assert_eq!(Encoding::for_label("utf-16le"), Some(Encoding::Utf16Le));
         assert_eq!(Encoding::for_label("utf-16be"), Some(Encoding::Utf16Be));
+        // The two labels the WHATWG table names after how the byte order mark reads.
+        assert_eq!(Encoding::for_label("unicodeFEFF"), Some(Encoding::Utf16Le));
+        assert_eq!(Encoding::for_label("unicodeFFFE"), Some(Encoding::Utf16Be));
         assert_eq!(Encoding::for_label("unicodeFFFE"), Some(Encoding::Utf16Be));
     }
 

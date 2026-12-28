@@ -74,8 +74,8 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   default implementations on top of the existing methods, do the same for `document()`, `doc()`,
   `unparsed-text()`, `xsl:include`, `xsl:import` and `fn:transform`. The error message gives the reason,
   with the position of a well-formedness error.
-- `oxixml-xslt`: `FileResolver::with_external_entities` reads external entities and the external DTD
-  subset, inside the directory.
+- `oxixml-xslt`: `FileResolver::with_external_entities` reads external entities, parameter entities
+  among them, and the external DTD subset, inside the directory.
 - `oxixml-xslt`: `XsltError::location` says where an error is: the URI of the module, the line and the
   column of the innermost instruction or declaration, of the function body that failed, or of the
   place where a module is not well-formed. `Display` puts it in front: `main.xsl:4:5: XTSE0010: …`.
@@ -105,6 +105,33 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   variables on demand; `DynamicContext::resolve_variable` is what a variable reference evaluates to.
 - `oxixml-xpath`: `calling_static_context` and `dynamic_call_depth` tell a host function where it was
   called from.
+- `oxixml-infoset`: parameter entities are expanded: internal ones in every parse, external ones through
+  the resolver when `ParseOptions::read_external_subset` is set. Without a resolver nothing is retrieved, as
+  before. Expansion is charged against the limits that hold for general entities.
+- `oxixml-infoset`: `ExternalEntity` has the fields `base_uri` and `document_uri` and the method `location`,
+  so a resolver can follow a chain of entities (XML 1.0 §4.2.2). The type is `#[non_exhaustive]`.
+- `oxixml-infoset`: `FileEntityResolver::with_document_directory`, for documents whose entities are outside
+  their own directory, such as the modules of DocBook XSL.
+- `oxixml-xml`: namespace declarations that a document type declaration supplies as attribute defaults
+  (`<!ATTLIST fo:root xmlns:fo CDATA #FIXED "…">`). With `Config::check_well_formedness`, `NsReader`
+  applies those of the internal subset; a program that has read the external subset supplies its
+  declarations with `NamespaceResolver::add_default`. Such a prefix was refused as unknown. Defaults
+  count towards the declarations one start tag may make.
+- `oxixml-dom` and `oxixml-sax`: the limit on the namespace declarations of one start tag can be set
+  (`BuilderOptions::with_max_namespace_declarations`, `XMLReader::set_max_namespace_declarations`), and
+  bytes transcoded to UTF-8 already can be read whatever encoding they declare
+  (`build::parse_utf8_reader` and its `_with` and `_with_resolver` forms, `XMLReader::parse_utf8`).
+- `oxixml-sax`: the prefix mappings that the internal subset supplies as attribute defaults are
+  reported, with `check_well_formedness` set. `NamespaceResolver::defaults_of` lists them.
+- `oxixml-dtd`: documents of XML 1.1: its line ends, its control characters and `RestrictedChar`, in the document,
+  the DTD and external entities. `DocumentValidator` takes the version from the document,
+  `DtdParser::with_xml_version` sets it.
+- `oxixml-xml`: `NsReader::entity_reader` reads the text of an external parsed entity with what the document
+  says where it refers to it: the namespace bindings, the declarations of the internal subset, the version,
+  the configuration and the limits on expansion.
+- `oxixml-support`: `fs::read_within` reads a regular file of bounded size from below one directory.
+- `oxixml-dtd`: `ValidationOptions::namespace_valid` reports a colon in a value of type `ID`, `IDREF(S)`, `ENTITY`,
+  `ENTITIES` or `NOTATION` (Namespaces in XML 1.0 §7) as `ValidityErrorKind::ColonInValue`. Off by default.
 
 ### Fixed
 
@@ -206,6 +233,62 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   duplicate checks of a prolog each read all the declarations again for every one of them: a module
   of 4,000 functions and as many variables compiled in 777 ms and now does in 55 ms. The expressions
   of a module share its static context instead of copying it.
+- `oxixml-infoset`: comparing an `xs:double`, an `xs:float` or an arbitrary-precision number as a map key
+  no longer goes through decimals whose normalization divided once per trailing zero (1,000 comparisons
+  of a 4,900-digit number: 272 ms before, 1.2 ms now; of a subnormal double: 3.05 s before, 0.13 ms now).
+- `oxixml-infoset`: the URI of an unparsed entity, a notation or an external general entity is resolved
+  against the entity its declaration was read from, no longer always against the document.
+- `oxixml-infoset`: an unparsed entity no longer replaces an earlier declaration of the same name, and a `[`
+  in a system identifier no longer hides the internal subset.
+- `oxixml-xml`: the messages of `NamespaceError` quote a name once (`unknown namespace prefix "q"`, where they had `'"q"'`).
+- `oxixml-xml`: `NsReader::read_to_end`, `read_text` and their buffered and asynchronous forms close the
+  namespace scopes of descendants read before the skip. Each such element left a scope open, so a
+  document was refused as nested deeper than 1,024 after about 1,020 of them.
+- `oxixml-encoding`: the WHATWG label `unicodefeff` names UTF-16LE.
+- `oxixml-xml`, with the `encoding` feature: a byte order mark wins over an XML declaration that names
+  another encoding. With `Config::check_well_formedness` such a declaration is an error
+  (`WellFormedError::ConflictingEncoding`), and so is one that names an encoding nothing here decodes
+  (`WellFormedError::UnsupportedEncoding`), which was read as UTF-8 without a word (XML 1.0 §4.3.3).
+- The documentation of private items builds without a warning in `oxixml-xml`, `oxixml-encoding`,
+  `oxixml-support`, `oxixml-infoset`, `oxixml-html` and `oxixml-sax`.
+- `oxixml-dom`, `oxixml-html`: a name that begins with a colon keeps it. `:a` became `a` in the tree, so
+  `<p a=1 :a=2>` was written as `a="1" a="2"` and `<p :a=1 a=2>` lost its second attribute.
+- `oxixml-dtd`: a character reference in the replacement text of an entity is not taken for a `<`, so
+  `<!ENTITY less "&#38;#60;">`, the form XML 1.0 §4.6 gives, may be used in an attribute value.
+- `oxixml-dtd`: entities being expanded are kept on the heap, so no value of `ExpansionLimits::max_depth`
+  makes nested entities overflow the stack. The limits themselves are unchanged.
+- `oxixml-dtd`: every error `DocumentValidator` returns says where in the document it is; validity errors,
+  and fatal ones met in content, were all at line 1, column 1. A fatal error in the external subset
+  has `[dtd]` as the outermost entry of its `entity_stack`. `DtdParser` locates violations in declarations.
+- `oxixml-dtd`: text declarations of the external subset and of external parameter entities are checked
+  (XML 1.0 §4.3.1), as are the characters of a DTD (§2.2) and a bare `%` in an entity value; an external
+  entity may not name a later version of XML than the document. These are errors now
+  (`DtdErrorKind::InvalidTextDeclaration`, `InvalidCharacter`). In particular a DTD that starts with
+  `<?xml version="1.0"?>`, without an encoding, is refused.
+- `oxixml-dtd`: `CR LF` in an attribute value of a document is one space (§2.11), not two.
+- `oxixml-dtd`: the external subset is held to the constraints the internal one was: a default value refers
+  to declared entities (else `ValidityErrorKind::EntityNotDeclared`) and to no external one, every `&` begins a
+  reference, an entity such as `AT&#38;T` may not be used in an attribute value, and comments, processing
+  instructions and the white space between the parts of a declaration follow the grammar.
+- `oxixml-dtd`: an undeclared parameter entity between the declarations of the internal subset is a validity
+  error (`ValidityErrorKind::ParameterEntityNotDeclared`), so `oxixml validate` ends with status 3 instead
+  of 2. It stays fatal in a document that is `standalone="yes"` (XML 1.0 §4.1).
+- `oxixml-xml`: `PositionInEvent::bytes` counts the bytes of the input in every encoding.
+- `oxixml-dtd`: `FilesystemResolver` opens files without waiting, so a FIFO that takes the place of a file
+  after the resolver has looked at it cannot block it (Linux, Android, Apple systems and the BSDs).
+- `oxixml-infoset`, `oxixml-dom`: `FileEntityResolver` followed a symbolic link out of its base directory, which
+  its documentation excludes; such a link is refused now. So is what is not a regular file: a FIFO
+  made it wait. It stops reading one byte past its limit, where it read the whole file first.
+- `oxixml-dom`: with the well-formedness checks on, an external entity could not refer to an entity the document
+  declares, use a prefix that an attribute default declares, or use the characters XML 1.1 adds. With or
+  without them, one could not be read where more than 256 namespace declarations were in scope.
+- `oxixml-xml`: checking entities nested n deep in content takes memory in proportion to n, no longer to its
+  square. With the depth limit of the caller raised, 8,000 levels took 1.8 GB in `oxixml-dtd`, and
+  30,000 took 158 s; 30,000 now take 0.7 s and 55 MB.
+- `oxixml-dtd`: attributes are looked up by index, so validating an element with many declared and written
+  attributes no longer takes quadratic time (2,000 attributes on 20 elements: 124 to 14 ms).
+- `oxixml-support`: `LineColTracker::advance` takes 22 to 38 % less time on chunks of 1 to 4 bytes, and
+  SAX parsing of bare elements 7 % less.
 
 ## 0.1.3 - 2026-12-08
 

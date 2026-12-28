@@ -108,8 +108,10 @@ pub mod error;
 pub mod limits;
 pub mod model;
 mod names;
+mod open_entities;
 pub mod parser;
 pub mod resolver;
+mod text_declaration;
 pub mod validate;
 
 pub use automaton::{CompiledContent, ContentAutomaton, ContentMatcher, Dfa, PositionAutomaton};

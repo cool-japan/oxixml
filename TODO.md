@@ -270,15 +270,17 @@ whole-catalogue run. Naming the set lifts the decline with no code change —
 ### R5 — two ids away from the XML parser (`oxixml-infoset`)
 
 `catalog-004` and `catalog-012` retrieve every stylesheet module in the suite with `fn:document`,
-so one unparseable module fails them. The base-URI resolution they were once blamed on is correct;
-two parser gaps remain.
+so one unparseable module fails them. The two parser gaps behind them are closed in 0.1.4: external
+parameter entities are expanded and `ExternalEntity` carries the base URI of its declaration.
 
-- [ ] Expand external **parameter** entities: `<!ENTITY % ext SYSTEM "entity.ent">%ext;` in a
-  document's internal subset is not expanded, so `whitespace-011.xsl` fails to parse.
-- [ ] Give `ExternalEntity` the base URI of its declaration. It carries `name`, `public_id` and
-  `system_id` and no base URI, so a resolver cannot chain: an external subset's own system
-  identifiers are relative to that subset rather than to the document (XML 1.0 §4.2.2), which is
-  what `include-0101b.xsl` needs. This is a breaking change to `oxixml-infoset`'s public type.
+- [ ] Rerun the two ids on a machine with the suite. `fn:document` must parse with a resolver and
+  with `ParseOptions::read_external_subset`, which is the host's side:
+  `oxixml_xslt::FileResolver::with_external_entities` does both, and the suite's driver
+  (`testsuite/oxixml-testsuite/src/xslt30/resources.rs`) does not ask for it.
+- [ ] After a parameter entity that was not read, `oxixml-infoset` still processes the entity and
+  attribute-list declarations that follow, where XML 1.0 §5.1 says not to (unless
+  `standalone="yes"`). Following the rule makes documents that load today fail, so it needs a
+  decision.
 
 ### R6 — ledger entries that must **not** be "fixed"
 
@@ -324,8 +326,6 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
   2 MiB assumed today would refuse what compiles on a larger thread.
 - [ ] Stripping or copying a source document recurses along its depth: about 360 levels fit on
   2 MiB in a debug build and 1,900 in a release build. Present in 0.1.3.
-- [ ] `FileResolver::with_external_entities` leaves external *parameter* entities unexpanded, as
-  the parser never asks the resolver for them.
 - [ ] `xsl:package` is rejected up front. Present in 0.1.2.
 - [ ] A sequence constructor that binds n local variables and refers to each of them takes time in
   proportion to n³ or so: 8 ms at 100, 123 ms at 400, 1.0 s at 800, 45 s at 3,000. The same before
@@ -371,89 +371,47 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 
 **`oxixml-xml`**
 
-- [ ] A UTF-8 byte order mark followed by `encoding='ISO-8859-1'` switches the decoder, where XML
-  1.0 §4.3.3 makes it a fatal error. Present in 0.1.2.
-- [ ] An unknown encoding label (UTF-32, UTF-7, EBCDIC, `x-user-defined`) is read as UTF-8 with
-  no diagnostic, here and in `oxixml-cli`. Present in 0.1.2.
-- [ ] `NamespaceError`'s display quotes the prefix twice (`unknown namespace prefix '"q"'`).
-  Present in 0.1.2.
 - [ ] Deserializer: a heavy type overflows a 2 MiB debug stack below the default limit of 128
-  (63 levels of a 40-field struct). Overflow present in 0.1.2; the limit is new in 0.1.3.
+  (63 levels of a 40-field struct). Overflow present in 0.1.2; the limit is new in 0.1.3. The
+  frames are those of the `Deserialize` implementation of the type, which the deserializer cannot
+  move to the heap; `Deserializer::max_depth` is documented for it. A lower default is the owner's
+  to choose.
 - [ ] Deserializer: counting nesting levels costs about 11 % on small items (80,000 items: 785 M
-  → 871 M instructions). Known cost of the 0.1.3 depth limit.
-- [ ] `NsReader::read_to_end` leaves a read-ahead child's scope pushed: past about 1,020 such
-  skipped elements a document is refused as nested deeper than 1,024. Present in 0.1.2.
-- [ ] Line and column tracking costs more on chunks of 1–4 bytes (SAX +2–6 % on bare elements).
-  Known cost of the 0.1.3 position tracking.
-- [ ] `PositionInEvent::bytes` is approximate in encodings other than UTF-8. Known limit of the
-  0.1.3 position tracking.
+  → 871 M instructions). Known cost of the 0.1.3 depth limit. By time it is about 2 % (80,000
+  items: 50.1 → 51.1 ms with it, 0.1.4).
 - [ ] `decode_namespace` costs +0.6–1.0 % per prefixed attribute in a single-codegen-unit build
-  (none in the standard build). Known cost of a 0.1.3 change.
-
-**`oxixml-encoding`**
-
-- [ ] The label table lacks the WHATWG label `unicodefeff` (UTF-16LE), so such a document is read
-  as UTF-8. Present in 0.1.2.
-
-**`oxixml-sax`**
-
-- [ ] The limit of 256 namespace declarations per element cannot be raised. Present in 0.1.2.
-- [ ] No counterpart of the reader's `from_utf8_reader`, new in 0.1.3. Limit of a 0.1.3 addition.
-- [ ] `cargo doc --document-private-items` fails. Present in 0.1.2.
-
-**`oxixml-dom`**
-
-- [ ] The limit of 256 namespace declarations per element cannot be raised. Present in 0.1.2.
-- [ ] No counterpart of the reader's `from_utf8_reader`, new in 0.1.3. Limit of a 0.1.3 addition.
+  (none in the standard build). Known cost of a 0.1.3 change: one test for values bound as UTF-8.
 
 **`oxixml-infoset`**
 
 - [ ] Namespace nodes cost elements × in-scope bindings; declared attribute defaults amplify a
-  document through them. Present in 0.1.2.
-- [ ] Namespace declarations supplied as attribute defaults by the internal subset are not
-  applied. Present in 0.1.2.
-- [ ] Double and float map keys are compared through decimals, whose normalization divides once
-  per trailing zero: 6.5 G instructions for 4,903 digits. Present in 0.1.2.
-
-**`oxixml-support`**
-
-- [ ] `cargo doc --document-private-items` fails. Present in 0.1.2.
+  document through them (20,000 `<e/>` with 100 declared bindings, 82 KB: 2 M nodes, 930 MB).
+  Present in 0.1.2. Needs namespace nodes that are not materialized, or a limit for the owner to
+  choose; charging the defaults against the entity budget would refuse ordinary DITA documents.
 
 **`oxixml-html`**
 
-- [ ] `:a` collapses onto `a`: `<p a=1 :a=2>` serializes as `a="1" a="2"`. Present in 0.1.2.
+- [ ] An attribute name rewritten to fit XML can meet another of the same tag, and the later one is
+  dropped: `<p a<=1 a_=2>` keeps `a<="1"` only. Present in 0.1.2.
 
 **`oxixml-dtd`**
 
-- [ ] `<!ENTITY less "&#38;#60;">` in an attribute value is refused ("contains a `<`"), though
-  XML 1.0 §4.6 makes it well-formed. Present in 0.1.2.
-- [ ] Text declarations are not checked in the external subset or external parameter entities
-  (`sun/not-wf/decl01`, `dtd07`, `p09fail1`, `p30fail1`, `not-sa-008`). Present in 0.1.2.
-- [ ] `version="1.1"` in a text declaration is accepted in a 1.0 document. Present in 0.1.2.
-- [ ] The validator lacks XML 1.1 support. Present in 0.1.2.
-- [ ] Namespace validity (NE08) is not checked. Present in 0.1.2.
-- [ ] Entity constraints inside external entities are not checked. Present in 0.1.2.
-- [ ] An undeclared parameter entity in the internal subset is fatal (exit 2) where a validity
-  error (exit 3) is right. Present in 0.1.2.
-- [ ] Every validity error is located at 1:1, including detached `Error::Dtd` errors from
-  content. Present in 0.1.2.
-- [ ] Entity expansion recurses: a `max_depth` raised above about 400 does not fit a 2 MiB debug
-  stack; an iterative expansion is wanted. Present in 0.1.2.
+- [ ] An undeclared parameter entity in the external subset is fatal, though XML 1.0 §4.1 makes it a
+  violated validity constraint there as well; a test asks for the fatal error. The owner decides.
 - [ ] Each reference in an attribute value costs about 640 instructions in the well-formedness
-  check: 10,000 references +60 %, a billion laughs (refused) +73–75 %. Known cost of 0.1.3.
-- [ ] A 4 MB entity referred to twice costs up to 90 % more (613 M → 1,166 M instructions), its
-  text checked once. Known cost of a 0.1.3 change.
-- [ ] `FilesystemResolver` checks the file type before opening (new in 0.1.3), but a FIFO swapped
-  in between still blocks; closing it needs a non-blocking open. Limit of a 0.1.3 addition.
+  check: 10,000 references +60 %, a billion laughs (refused) +73–75 %. Known cost of 0.1.3. In
+  0.1.4 a reference takes about 45 ns there, of 61 to 67 ns for the whole validation.
 - [ ] The counted guards hold only while code uses the counting wrappers (a scan over the raw
-  field passes). Limit of a 0.1.3 addition.
-- [ ] Per-attribute `get`/`get_mut` lookups are linear scans. Present in 0.1.2.
+  field passes). Limit of a 0.1.3 addition: that a new scan goes through the wrappers is a matter
+  of review.
 
 **`oxixml-cli`**
 
 - [ ] `validate --schematron` installs no document resolver, so a schema with `pattern/@documents`
   (supported by `oxixml-schematron` since 0.1.4) is an error there, and it does not print
   `Compiled::warnings`.
+- [ ] An unknown encoding label (UTF-32, UTF-7, EBCDIC, `x-user-defined`) is read as UTF-8 with no
+  diagnostic (`io_util`; the reader reports it with the well-formedness checks). Present in 0.1.2.
 - [ ] `validate --dtd` silently ignores `--xinclude`, `--catalog` and `--base`. Present in 0.1.2.
 - [ ] Under `validate --dtd` the root element type constraint cannot fail: the DOCTYPE is renamed
   to the root element. Present in 0.1.2.
@@ -473,6 +431,10 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 
 **`oxixml-schema`**
 
+- [ ] `XdmView::write_element` overflows a 2 MiB debug stack at about 230 nested elements, below its
+  limit of 256, so `an_assertion_over_a_document_nested_past_the_maximum_depth_is_reported_not_fatal`
+  aborts `cargo test`; it passes with 3 MiB. Present at 4f1db97, before the changes of 0.1.4 to the
+  parser crates.
 - [ ] The library entry point reports errors without a location. Known limit of the 0.1.3 error
   positions.
 

@@ -60,6 +60,16 @@ pub fn split_qualified_name(qualified_name: &str) -> DomResult<(Option<&str>, &s
     }
 }
 
+/// Splits an XML `Name` at its first colon, for a node created without regard to
+/// namespaces. A name that begins with a colon has no prefix to split off: an
+/// empty one would vanish from the qualified name, and make `:a` the name `a`.
+pub(crate) fn split_name(name: &str) -> (Option<&str>, &str) {
+    match name.split_once(':') {
+        Some((prefix, local)) if !prefix.is_empty() => (Some(prefix), local),
+        _ => (None, name),
+    }
+}
+
 /// Checks the namespace well-formedness constraints DOM Level 3 Core §1.3.3
 /// places on `createElementNS`.
 ///

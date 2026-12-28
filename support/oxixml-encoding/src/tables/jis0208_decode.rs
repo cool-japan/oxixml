@@ -3,7 +3,7 @@
 //!
 //! Source: <https://encoding.spec.whatwg.org/index-jis0208.txt> (WHATWG data dated
 //! 2024-09-18), transcribed mechanically: `JIS0208_DECODE[pointer]` is the decoded code
-//! point, or [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+//! point, or [`UNMAPPED`] if `pointer` has no assigned character.
 //!
 //! Used directly by the Shift_JIS, EUC-JP, and ISO-2022-JP decoders, each of which
 //! computes `pointer` from the encoded bytes by its own (different) arithmetic; see
@@ -12,7 +12,7 @@
 use super::UNMAPPED;
 
 /// `JIS0208_DECODE[pointer]` is the JIS X 0208 code point at `pointer`, or
-/// [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+/// [`UNMAPPED`] if `pointer` has no assigned character.
 /// Pointer range: `0..=11103` (source: index-jis0208.txt, 2024-09-18).
 #[rustfmt::skip]
 pub(crate) static JIS0208_DECODE: [u32; 11104] = [

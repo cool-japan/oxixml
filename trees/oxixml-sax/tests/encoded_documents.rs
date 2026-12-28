@@ -345,3 +345,32 @@ fn a_string_is_read_as_the_utf8_it_is() {
         }
     }
 }
+
+/// Bytes that were transcoded to UTF-8 are read as that, whatever encoding the
+/// XML declaration still names: here one that spells `é` as two other letters.
+#[test]
+fn transcoded_bytes_are_read_as_utf8() -> Result<(), SaxError> {
+    #[derive(Default)]
+    struct Text(String);
+    impl ContentHandler for Text {
+        fn characters(&mut self, text: &str) -> Result<(), SaxError> {
+            self.0.push_str(text);
+            Ok(())
+        }
+    }
+    let document = "<?xml version='1.0' encoding='ISO-8859-1'?><a>é</a>";
+    let mut transcoded = Text::default();
+    let mut declared = Text::default();
+    let reader = XMLReader::new();
+    reader.parse_utf8(
+        document.as_bytes(),
+        &mut Handlers::new().with_content(&mut transcoded),
+    )?;
+    reader.parse(
+        document.as_bytes(),
+        &mut Handlers::new().with_content(&mut declared),
+    )?;
+    assert_eq!(transcoded.0, "é");
+    assert_eq!(declared.0, "Ã©");
+    Ok(())
+}

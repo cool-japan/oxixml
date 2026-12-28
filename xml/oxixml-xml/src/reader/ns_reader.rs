@@ -28,6 +28,7 @@
 //! [expanded names]: https://www.w3.org/TR/xml-names11/#dt-expname
 
 use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
 use std::ops::Deref;
@@ -36,8 +37,8 @@ use std::path::Path;
 use crate::errors::{Result, WellFormedError};
 use crate::events::{BytesStart, BytesText, Event};
 use crate::name::{
-    LocalName, Namespace, NamespaceBindingsIter, NamespaceError, NamespaceResolver, QName,
-    ResolveResult,
+    LocalName, Namespace, NamespaceBindingsIter, NamespaceError, NamespaceResolver,
+    PrefixDeclaration, QName, ResolveResult,
 };
 use crate::reader::{Config, Reader, Span};
 use crate::utils::SeenNames;
@@ -153,7 +154,7 @@ impl<R> NsReader<R> {
     /// if one is pending.
     ///
     /// `pub(super)` so that the asynchronous implementation in the sibling
-    /// [`async_tokio`](super::async_tokio) module can reuse it.
+    /// `async_tokio` module can reuse it.
     pub(super) fn pop(&mut self) {
         if self.pending_pop {
             self.ns_resolver.pop();
@@ -161,11 +162,29 @@ impl<R> NsReader<R> {
         }
     }
 
+    /// Closes the namespace scopes of the elements that a skipping method read to
+    /// the end of, given how many elements were [open](Reader::open_elements)
+    /// before it did.
+    ///
+    /// That is one scope when the start tag of the element skipped was the last
+    /// event read, and more when descendants of it have been read since: their end
+    /// tags were consumed with its own.
+    ///
+    /// `pub(super)` so that the asynchronous implementation in the sibling
+    /// `async_tokio` module can reuse it.
+    pub(super) fn close_skipped(&mut self, open: usize) {
+        let closed = open.saturating_sub(self.reader.open_elements())
+            // The scope of an `Empty` or `End` event read last closes first.
+            + usize::from(std::mem::take(&mut self.pending_pop));
+        let level = self.ns_resolver.level().saturating_sub(closed);
+        self.ns_resolver.set_level(level);
+    }
+
     /// Updates the namespace resolver from a freshly read event, and schedules a
     /// scope pop for `Empty` and `End` events.
     ///
     /// `pub(super)` so that the asynchronous implementation in the sibling
-    /// [`async_tokio`](super::async_tokio) module can reuse it.
+    /// `async_tokio` module can reuse it.
     pub(super) fn process_event<'i>(&mut self, event: Result<Event<'i>>) -> Result<Event<'i>> {
         match event {
             Ok(Event::Start(e)) => {
@@ -189,8 +208,43 @@ impl<R> NsReader<R> {
                 self.pending_pop = true;
                 Ok(Event::End(e))
             }
+            Ok(Event::DocType(e)) => {
+                self.add_declared_defaults()?;
+                Ok(Event::DocType(e))
+            }
             e => e,
         }
+    }
+
+    /// Has the resolver supply the namespace declarations that the internal subset
+    /// just read gives as attribute defaults, as [XML 1.0 §3.3.2] asks of every
+    /// processor. Only the well-formedness checks read the subset, so there are
+    /// none unless [`Config::check_well_formedness`] is set.
+    ///
+    /// [XML 1.0 §3.3.2]: https://www.w3.org/TR/xml/#sec-attr-defaults
+    #[cold]
+    fn add_declared_defaults(&mut self) -> Result<()> {
+        let decoder = self.reader.decoder();
+        // The text was decoded from the document's encoding, which can spell it.
+        let encode = |text: &str| {
+            decoder
+                .encode(text.to_owned())
+                .unwrap_or_else(String::into_bytes)
+        };
+        for default in self.reader.namespace_defaults() {
+            let element = encode(&default.element);
+            let attribute = encode(&default.attribute);
+            let value = default.value.as_deref().map(encode);
+            if let Some(prefix) = QName(&attribute).as_namespace_binding() {
+                self.ns_resolver.add_declared_default(
+                    QName(&element),
+                    prefix,
+                    value.as_deref(),
+                    decoder,
+                )?;
+            }
+        }
+        Ok(())
     }
 
     /// Rejects a `Start`/`Empty` event that would nest the namespace scope
@@ -326,6 +380,99 @@ impl<R> NsReader<R> {
     #[inline]
     pub fn resolver_mut(&mut self) -> &mut NamespaceResolver {
         &mut self.ns_resolver
+    }
+
+    /// Creates a reader of `text`, the text of an external parsed entity that the
+    /// document refers to at the event last read: what the document says applies in
+    /// the entity too.
+    ///
+    /// The reader has the configuration of this one and starts with the namespace
+    /// bindings in scope here, and the namespace declarations the document type
+    /// declaration [supplies](NamespaceResolver::add_default) apply to the elements
+    /// of `text`. With [`Config::check_well_formedness`], `text` is checked as the
+    /// [`content`] of an element, against the declarations and the version of the
+    /// document, and what it expands counts towards the limits of the document.
+    ///
+    /// `text` is what [XML §4.3.2] calls the replacement text: the byte order mark
+    /// and the text declaration of the entity are not in it. The new reader does
+    /// not know which external entities are open, so a program that reads entities
+    /// inside entities has to detect recursion and limit the depth itself.
+    ///
+    /// ```
+    /// use oxixml_xml::events::Event;
+    /// use oxixml_xml::name::{Namespace, ResolveResult};
+    /// use oxixml_xml::reader::NsReader;
+    ///
+    /// let mut reader = NsReader::from_str(
+    ///     r#"<!DOCTYPE r [<!ENTITY e SYSTEM "e.xml">]><r xmlns:p="urn:p">&e;</r>"#,
+    /// );
+    /// while !matches!(reader.read_event().expect("well-formed"), Event::GeneralRef(_)) {}
+    ///
+    /// let mut entity = reader.entity_reader("<p:a/>").expect("the bindings are valid");
+    /// let (namespace, _) = entity.read_resolved_event().expect("the prefix is declared");
+    /// assert_eq!(namespace, ResolveResult::Bound(Namespace(b"urn:p")));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// When a namespace name in scope does not decode.
+    ///
+    /// [`content`]: https://www.w3.org/TR/xml/#NT-content
+    /// [XML §4.3.2]: https://www.w3.org/TR/xml/#wf-entities
+    pub fn entity_reader<'t>(&self, text: &'t str) -> Result<NsReader<&'t [u8]>> {
+        let mut entity = NsReader::from_str(text);
+        entity
+            .reader
+            .state
+            .enter_external_entity(&self.reader.state);
+        let decoder = self.reader.decoder();
+        let outer = &self.ns_resolver;
+        let resolver = &mut entity.ns_resolver;
+        resolver.set_max_declarations_per_element(outer.max_declarations_per_element());
+        for (prefix, namespace) in outer.bindings() {
+            let namespace = outer.decode_namespace(namespace, decoder)?;
+            let namespace = Namespace(namespace.as_bytes());
+            match prefix {
+                PrefixDeclaration::Default => resolver.add(prefix, namespace)?,
+                PrefixDeclaration::Named(prefix) => {
+                    let prefix = decoder.decode(prefix)?;
+                    resolver.add(PrefixDeclaration::Named(prefix.as_bytes()), namespace)?;
+                }
+            }
+        }
+        if !outer.has_defaults() {
+            return Ok(entity);
+        }
+        // Only what the text can use is looked up: a document may declare many
+        // defaults and refer to many entities. A `<` in a comment or a CDATA section
+        // adds a declaration nothing uses.
+        let mut names = HashSet::new();
+        for rest in text.split('<').skip(1) {
+            let end = rest.find(|ch: char| ch.is_ascii_whitespace() || matches!(ch, '/' | '>'));
+            let name = &rest[..end.unwrap_or(rest.len())];
+            if name.is_empty() || !names.insert(name) {
+                continue;
+            }
+            let Ok(written) = decoder.encode(name.to_owned()) else {
+                continue;
+            };
+            for (prefix, namespace) in outer.defaults_of(QName(&written)) {
+                let namespace = outer.decode_namespace(namespace, decoder)?;
+                let namespace = Namespace(namespace.as_bytes());
+                let element = QName(name.as_bytes());
+                match prefix {
+                    PrefixDeclaration::Default => {
+                        resolver.add_default(element, prefix, namespace)?;
+                    }
+                    PrefixDeclaration::Named(prefix) => {
+                        let prefix = decoder.decode(prefix)?;
+                        let prefix = PrefixDeclaration::Named(prefix.as_bytes());
+                        resolver.add_default(element, prefix, namespace)?;
+                    }
+                }
+            }
+        }
+        Ok(entity)
     }
 
     /// Resolves a potentially qualified **name** into _(namespace name, local name)_.
@@ -560,10 +707,11 @@ impl<R: BufRead> NsReader<R> {
     pub fn read_to_end_into(&mut self, end: QName, buf: &mut Vec<u8>) -> Result<Span> {
         // According to https://www.w3.org/TR/xml11/#dt-etag the end name should
         // match the start name literally. See `Config::check_end_names`.
+        let open = self.reader.open_elements();
         let result = self.reader.read_to_end_into(end, buf)?;
         // `read_to_end_into` consumed the closing tag. Because nobody can access
         // its content anymore, we directly pop the opening tag's namespace scope.
-        self.ns_resolver.pop();
+        self.close_skipped(open);
         Ok(result)
     }
 
@@ -581,9 +729,10 @@ impl<R: BufRead> NsReader<R> {
         end: QName,
         buf: &'b mut Vec<u8>,
     ) -> Result<BytesText<'b>> {
+        let open = self.reader.open_elements();
         let result = self.reader.read_text_into(end, buf)?;
         // `read_text_into` consumed the closing tag, so pop its namespace scope.
-        self.ns_resolver.pop();
+        self.close_skipped(open);
         Ok(result)
     }
 }
@@ -756,8 +905,9 @@ impl<'i> NsReader<&'i [u8]> {
     /// ```
     #[inline]
     pub fn read_to_end(&mut self, end: QName) -> Result<Span> {
+        let open = self.reader.open_elements();
         let result = self.reader.read_to_end(end)?;
-        self.ns_resolver.pop();
+        self.close_skipped(open);
         Ok(result)
     }
 
@@ -771,8 +921,9 @@ impl<'i> NsReader<&'i [u8]> {
     /// This method does not unescape read data, instead it returns content "as is".
     #[inline]
     pub fn read_text(&mut self, end: QName) -> Result<BytesText<'i>> {
+        let open = self.reader.open_elements();
         let result = self.reader.read_text(end)?;
-        self.ns_resolver.pop();
+        self.close_skipped(open);
         Ok(result)
     }
 }

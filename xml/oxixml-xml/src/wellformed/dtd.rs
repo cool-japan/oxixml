@@ -60,6 +60,23 @@ pub(crate) struct Dtd {
     ///
     /// [Entity Declared]: https://www.w3.org/TR/xml/#wf-entdeclared
     pub incomplete: bool,
+    /// The namespace declarations among the attributes the internal subset
+    /// declares, in the order they are declared. Only collected while namespace
+    /// processing is active.
+    pub namespace_defaults: Vec<NamespaceDefault>,
+}
+
+/// A declaration of an attribute named `xmlns` or `xmlns:…`, which supplies a
+/// namespace declaration to the elements that leave it out.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct NamespaceDefault {
+    /// The element type the attribute is declared for.
+    pub element: String,
+    /// The name of the attribute.
+    pub attribute: String,
+    /// The default value as written, without the white space a tokenized type
+    /// does not count; `None` when the declaration gives none.
+    pub value: Option<String>,
 }
 
 /// Builds an [`InvalidDoctype`](WellFormedError::InvalidDoctype) error.
@@ -657,9 +674,9 @@ impl<'a> Scanner<'a> {
     }
 
     /// `AttlistDecl ::= '<!ATTLIST' S Name AttDef* S? '>'`
-    fn attlist_decl(&mut self, dtd: &Dtd) -> Checked<()> {
+    fn attlist_decl(&mut self, dtd: &mut Dtd) -> Checked<()> {
         self.require_space("after `<!ATTLIST`")?;
-        self.name("as an element type name")?;
+        let element = self.name("as an element type name")?;
         loop {
             let checkpoint = self.pos;
             if !self.skip_space() {
@@ -669,19 +686,37 @@ impl<'a> Scanner<'a> {
                 self.pos = checkpoint;
                 break;
             }
-            self.att_def(dtd)?;
+            self.att_def(element, dtd)?;
         }
         self.skip_space();
         self.close_decl("<!ATTLIST")
     }
 
     /// `AttDef ::= S Name S AttType S DefaultDecl`
-    fn att_def(&mut self, dtd: &Dtd) -> Checked<()> {
-        self.name("as an attribute name")?;
+    fn att_def(&mut self, element: &str, dtd: &mut Dtd) -> Checked<()> {
+        let attribute = self.name("as an attribute name")?;
         self.require_space("after an attribute name")?;
+        let type_start = self.pos;
         self.att_type()?;
+        let tokenized = &self.input[type_start..self.pos] != "CDATA";
         self.require_space("before an attribute default declaration")?;
-        self.default_decl(dtd)
+        let value = self.default_decl(dtd)?;
+        if self.namespace_aware && (attribute == "xmlns" || attribute.starts_with("xmlns:")) {
+            dtd.namespace_defaults.push(NamespaceDefault {
+                element: element.to_owned(),
+                attribute: attribute.to_owned(),
+                value: value.map(|value| match tokenized {
+                    // §3.3.3: a value of any type but `CDATA` is a list of tokens.
+                    true => value
+                        .split(is_space)
+                        .filter(|token| !token.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                    false => value.to_owned(),
+                }),
+            });
+        }
+        Ok(())
     }
 
     /// ```text
@@ -751,9 +786,11 @@ impl<'a> Scanner<'a> {
     }
 
     /// `DefaultDecl ::= '#REQUIRED' | '#IMPLIED' | (('#FIXED' S)? AttValue)`
-    fn default_decl(&mut self, dtd: &Dtd) -> Checked<()> {
+    ///
+    /// Returns the `AttValue`, if there is one.
+    fn default_decl(&mut self, dtd: &Dtd) -> Checked<Option<&'a str>> {
         if self.eat_str("#REQUIRED") || self.eat_str("#IMPLIED") {
-            return Ok(());
+            return Ok(None);
         }
         if self.eat_str("#FIXED") {
             self.require_space("after `#FIXED`")?;
@@ -770,7 +807,8 @@ impl<'a> Scanner<'a> {
             &mut stack,
             &self.budget,
             &self.limits,
-        )
+        )?;
+        Ok(Some(value))
     }
 
     /// `AttValue ::= '"' ([^<&"] | Reference)* '"' | "'" ([^<&'] | Reference)* "'"`
@@ -1051,7 +1089,9 @@ fn attribute_reference_text<'d>(
     if name.starts_with('#') {
         return check_character_reference(name, version).map(|()| None);
     }
-    if !is_name(name) {
+    let entity = dtd.entities.get(name);
+    // The name of a declared entity was checked with its declaration.
+    if entity.is_none() && !is_name(name) {
         return Err(WellFormedError::InvalidName(name.to_owned()));
     }
     if namespace_aware && !is_ncname(name) {
@@ -1060,7 +1100,7 @@ fn attribute_reference_text<'d>(
     if PREDEFINED_ENTITIES.contains(&name) {
         return Ok(None);
     }
-    match dtd.entities.get(name) {
+    match entity {
         Some(Entity::Unparsed) => Err(WellFormedError::UnparsedEntityReference(name.to_owned())),
         Some(Entity::External) => Err(WellFormedError::ExternalEntityInAttributeValue(
             name.to_owned(),

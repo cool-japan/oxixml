@@ -598,6 +598,41 @@ fn the_file_resolver_reads_below_its_base_and_refuses_everything_else() -> Resul
 }
 
 #[test]
+#[cfg(unix)]
+fn a_symbolic_link_does_not_lead_the_file_resolver_out_of_its_base() -> Result<(), XdmError> {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("oxixml-infoset-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("base")).expect("a writable temporary directory");
+    std::fs::write(dir.join("secret"), "secret").expect("a writable temporary directory");
+    std::fs::write(dir.join("base/own"), "own").expect("a writable temporary directory");
+    symlink(dir.join("secret"), dir.join("base/file")).expect("a symbolic link");
+    symlink(&dir, dir.join("base/up")).expect("a symbolic link");
+    symlink("own", dir.join("base/inside")).expect("a symbolic link");
+    let read = |system_id: &str| {
+        let xml = format!(r#"<!DOCTYPE d [<!ENTITY e SYSTEM "{system_id}">]><d>&e;</d>"#);
+        parse_with(&xml, &mut FileEntityResolver::new(dir.join("base")))
+    };
+    for system_id in ["file", "up/secret"] {
+        let error = read(system_id).expect_err("the link leads out");
+        assert!(
+            error
+                .to_string()
+                .contains("leads out of the base directory"),
+            "{error}"
+        );
+    }
+    // One that stays inside is followed; a directory is not a file.
+    let tree = read("inside")?;
+    assert_eq!(tree.document_element().expect("root").string_value(), "own");
+    let error = read(".").expect_err("a directory");
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn an_element_declaration_beside_the_entity_does_not_get_in_the_way() -> Result<(), XdmError> {
     // The shape a document takes when it declares both the content model of its root and the
     // external entity that fills it: everything but the entity declarations is skipped, and the

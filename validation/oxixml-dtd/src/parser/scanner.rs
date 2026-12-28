@@ -20,6 +20,16 @@
 
 use oxixml_support::pos::{LineColTracker, TextPosition};
 
+/// The text of a subset or of an external entity, as the scanner reads it.
+#[derive(Debug)]
+pub(crate) struct Source {
+    /// What follows the text declaration, with its line ends normalized.
+    pub(crate) text: String,
+    /// Where `text` begins in the whole.
+    pub(crate) start: TextPosition,
+    pub(crate) base: Option<String>,
+}
+
 /// One input frame: a whole text plus the read cursor into it.
 #[derive(Debug)]
 struct Frame {
@@ -27,8 +37,29 @@ struct Frame {
     text: String,
     cursor: usize,
     tracker: LineColTracker,
+    /// Where the text begins in the entity that holds it: after a text declaration.
+    start: TextPosition,
+    /// How many spaces precede the text: §4.4.8 adds one, which is no part of the entity.
+    padding: u64,
     entity: Option<String>,
     base: Option<String>,
+}
+
+impl Frame {
+    /// The position of the next character in the entity.
+    fn position(&self) -> TextPosition {
+        let read = self.tracker.position();
+        let column = if read.line == 0 {
+            (self.start.column + read.column).saturating_sub(self.padding)
+        } else {
+            read.column
+        };
+        TextPosition::new(
+            self.start.line + read.line,
+            column,
+            (self.start.offset + read.offset).saturating_sub(self.padding),
+        )
+    }
 }
 
 /// A stack of input frames, read as a single character stream.
@@ -37,43 +68,42 @@ pub(crate) struct Scanner {
     frames: Vec<Frame>,
     next_id: u64,
     last_id: u64,
+    /// Where, in the base text, the reference being expanded begins, if one is.
+    reference: TextPosition,
 }
 
 impl Scanner {
-    /// Starts scanning `text`, with `base` as its base URI.
-    pub(crate) fn new(text: String, base: Option<String>) -> Self {
+    /// Starts scanning `source`.
+    pub(crate) fn new(source: Source) -> Self {
         let frame = Frame {
             id: 0,
-            text,
+            text: source.text,
             cursor: 0,
             tracker: LineColTracker::new(),
+            start: source.start,
+            padding: 0,
             entity: None,
-            base,
+            base: source.base,
         };
         Self {
             frames: vec![frame],
             next_id: 1,
             last_id: 0,
+            reference: TextPosition::start(),
         }
     }
 
-    /// Splices `text` in at the current position as the replacement text of
+    /// Splices `source` in at the current position as the replacement text of
     /// entity `name`.
     ///
     /// When `padded`, a space is attached before and after the replacement
     /// text, as XML 1.0 §4.4.8 requires for a parameter entity included in the
     /// DTD.
-    pub(crate) fn push_entity(
-        &mut self,
-        name: impl Into<String>,
-        text: &str,
-        base: Option<String>,
-        padded: bool,
-    ) {
+    pub(crate) fn push_entity(&mut self, name: impl Into<String>, source: Source, padded: bool) {
         let text = if padded {
-            format!(" {text} ")
+            format!(" {} ", source.text)
         } else {
-            text.to_owned()
+            source.text
         };
         let id = self.next_id;
         self.next_id += 1;
@@ -82,8 +112,10 @@ impl Scanner {
             text,
             cursor: 0,
             tracker: LineColTracker::new(),
+            start: source.start,
+            padding: u64::from(padded),
             entity: Some(name.into()),
-            base,
+            base: source.base,
         });
     }
 
@@ -178,6 +210,17 @@ impl Scanner {
         }
     }
 
+    /// Consumes the characters of the current frame before the first of `stops`, and appends them
+    /// to `out`.
+    pub(crate) fn take_before(&mut self, stops: &[char], out: &mut String) {
+        let rest = self.rest();
+        let length = rest.find(stops).unwrap_or(rest.len());
+        if length > 0 {
+            out.push_str(&rest[..length]);
+            self.advance_by(length);
+        }
+    }
+
     /// Consumes characters up to and including `terminator`, returning what came
     /// before it, or `None` when the terminator does not occur in the current
     /// frame.
@@ -220,7 +263,22 @@ impl Scanner {
     pub(crate) fn position(&self) -> TextPosition {
         self.frames
             .last()
-            .map_or_else(TextPosition::start, |frame| frame.tracker.position())
+            .map_or_else(TextPosition::start, Frame::position)
+    }
+
+    /// The position in the base text: the next character's, or, while an entity is being
+    /// expanded, that of the reference to it.
+    pub(crate) fn base_position(&mut self) -> TextPosition {
+        self.settle();
+        match self.frames.as_slice() {
+            [base] => base.position(),
+            _ => self.reference,
+        }
+    }
+
+    /// Records that the reference that comes next is about to be expanded.
+    pub(crate) fn begin_reference(&mut self) {
+        self.reference = self.base_position();
     }
 
     /// The names of the entities being expanded, outermost first.
@@ -229,6 +287,13 @@ impl Scanner {
             .iter()
             .filter_map(|frame| frame.entity.clone())
             .collect()
+    }
+
+    /// Whether the entity `name` is being expanded.
+    pub(crate) fn is_open(&self, name: &str) -> bool {
+        self.frames
+            .iter()
+            .any(|frame| frame.entity.as_deref() == Some(name))
     }
 
     /// The base URI in force, taken from the innermost frame that has one.
@@ -249,11 +314,35 @@ impl Scanner {
 mod tests {
     use super::*;
 
+    fn source(text: &str) -> Source {
+        Source {
+            text: text.to_owned(),
+            start: TextPosition::start(),
+            base: None,
+        }
+    }
+
+    #[test]
+    fn positions_leave_out_the_padding_and_count_what_precedes_the_text() {
+        let mut scanner = Scanner::new(source(""));
+        let declared = Source {
+            start: TextPosition::new(1, 5, 20),
+            ..source("ab\nc")
+        };
+        scanner.push_entity("p", declared, true);
+        assert_eq!(scanner.next_char(), Some(' '));
+        assert_eq!(scanner.position(), TextPosition::new(1, 5, 20));
+        assert_eq!(scanner.take_until("\n").as_deref(), Some("ab"));
+        assert_eq!(scanner.position(), TextPosition::new(2, 0, 23));
+        assert_eq!(scanner.next_char(), Some('c'));
+        assert_eq!(scanner.position(), TextPosition::new(2, 1, 24));
+    }
+
     #[test]
     fn frames_are_read_through_transparently() {
-        let mut scanner = Scanner::new("ab".to_owned(), None);
+        let mut scanner = Scanner::new(source("ab"));
         assert_eq!(scanner.next_char(), Some('a'));
-        scanner.push_entity("p", "XY", None, false);
+        scanner.push_entity("p", source("XY"), false);
         assert_eq!(scanner.next_char(), Some('X'));
         assert_eq!(scanner.next_char(), Some('Y'));
         assert_eq!(scanner.next_char(), Some('b'));
@@ -263,8 +352,8 @@ mod tests {
 
     #[test]
     fn parameter_entities_are_padded_with_spaces_in_the_dtd() {
-        let mut scanner = Scanner::new(String::new(), None);
-        scanner.push_entity("p", "X", None, true);
+        let mut scanner = Scanner::new(source(""));
+        scanner.push_entity("p", source("X"), true);
         assert_eq!(scanner.next_char(), Some(' '));
         assert_eq!(scanner.next_char(), Some('X'));
         assert_eq!(scanner.next_char(), Some(' '));
@@ -273,17 +362,17 @@ mod tests {
 
     #[test]
     fn frame_identity_tracks_where_a_character_came_from() {
-        let mut scanner = Scanner::new("<>".to_owned(), None);
+        let mut scanner = Scanner::new(source("<>"));
         let start = scanner.current_frame_id();
         assert_eq!(scanner.next_char(), Some('<'));
-        scanner.push_entity("p", ">", None, false);
+        scanner.push_entity("p", source(">"), false);
         assert_eq!(scanner.next_char(), Some('>'));
         assert_ne!(scanner.last_frame_id(), start);
     }
 
     #[test]
     fn positions_are_relative_to_the_innermost_frame() {
-        let mut scanner = Scanner::new("line1\nline2".to_owned(), None);
+        let mut scanner = Scanner::new(source("line1\nline2"));
         for _ in 0..8 {
             scanner.next_char();
         }
@@ -296,7 +385,7 @@ mod tests {
 
     #[test]
     fn take_until_stops_at_the_terminator() {
-        let mut scanner = Scanner::new("abc-->rest".to_owned(), None);
+        let mut scanner = Scanner::new(source("abc-->rest"));
         assert_eq!(scanner.take_until("-->"), Some("abc".to_owned()));
         assert_eq!(scanner.rest(), "rest");
         assert_eq!(scanner.take_until("-->"), None);
@@ -304,9 +393,9 @@ mod tests {
 
     #[test]
     fn entity_stack_lists_outermost_first() {
-        let mut scanner = Scanner::new("x".to_owned(), None);
-        scanner.push_entity("outer", "y", None, false);
-        scanner.push_entity("inner", "z", None, false);
+        let mut scanner = Scanner::new(source("x"));
+        scanner.push_entity("outer", source("y"), false);
+        scanner.push_entity("inner", source("z"), false);
         assert_eq!(scanner.entity_stack(), ["outer", "inner"]);
         assert_eq!(scanner.entity_depth(), 2);
         assert_eq!(scanner.current_entity(), Some("inner"));

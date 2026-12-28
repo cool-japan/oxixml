@@ -493,6 +493,40 @@ fn a_less_than_reached_indirectly_through_a_nested_entity_is_rejected() {
 }
 
 #[test]
+fn a_character_reference_left_in_replacement_text_is_no_less_than() {
+    // XML 1.0 §4.6 declares `lt` this way "to meet the requirement that entity replacement be
+    // well-formed": §4.5 leaves the replacement text `&#60;`, which holds no `<`.
+    let subset = r#"<!ENTITY less "&#38;#60;"><!ENTITY outer "x&less;y">"#;
+    let dtd = DtdParser::new()
+        .parse_internal_subset(subset)
+        .expect("the declarations parse");
+    let mut budget = ExpansionLimits::default().budget();
+    for (literal, value) in [("&less;", "<"), ("&outer;", "x<y")] {
+        assert_eq!(
+            dtd.normalize_attribute_value(literal, false, &mut budget)
+                .as_deref(),
+            Ok(value)
+        );
+    }
+    // Through the whole validator, and in a default value.
+    let report = oxixml_dtd::validate_str(&format!(
+        "<!DOCTYPE d [<!ELEMENT d EMPTY>{subset}\
+         <!ATTLIST d a CDATA #IMPLIED b CDATA #FIXED 'x&#60;y' c CDATA '&less;'>]>\
+         <d a='&less;' b='&outer;'/>"
+    ))
+    .expect("well formed");
+    assert!(report.is_valid(), "{:?}", report.errors());
+    assert_eq!(
+        report
+            .dtd()
+            .attributes("d")
+            .and_then(|list| list.get("c"))
+            .and_then(|declaration| declaration.default().value()),
+        Some("<")
+    );
+}
+
+#[test]
 fn a_literal_less_than_in_entity_replacement_text_is_rejected_too() {
     let dtd = DtdParser::new()
         .parse_internal_subset(r#"<!ENTITY bad "<">"#)

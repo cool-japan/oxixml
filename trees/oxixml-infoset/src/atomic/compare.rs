@@ -482,49 +482,7 @@ fn same_key_numeric(a: &AtomicData, b: &AtomicData) -> bool {
         (Dec(x), Int(y)) => return *x == Decimal::from(*y),
         _ => {}
     }
-    match (exact_key(a), exact_key(b)) {
-        (Some(x), Some(y)) => x == y,
-        _ => false,
-    }
-}
-
-/// The exact value of a numeric payload as a map key: a finite value carries its exact decimal;
-/// the two infinities are their own keys, distinct from every finite value and from each other.
-#[derive(PartialEq)]
-enum ExactKey {
-    /// A finite value, exactly.
-    Finite(BigDecimal),
-    /// Positive infinity (only an `xs:double`/`xs:float` can be).
-    PosInf,
-    /// Negative infinity.
-    NegInf,
-}
-
-/// The [`ExactKey`] of a numeric payload, or [`None`] for a non-numeric one. `NaN` must have been
-/// handled by the caller.
-fn exact_key(data: &AtomicData) -> Option<ExactKey> {
-    match data {
-        AtomicData::Integer(_) | AtomicData::Decimal(_) => {
-            Some(ExactKey::Finite(numeric_to_exact(data)?))
-        }
-        AtomicData::BigInteger(_) | AtomicData::BigDecimal(_) => {
-            Some(ExactKey::Finite(numeric_to_exact(data)?))
-        }
-        AtomicData::Double(value) => f64_exact_key(f64::from(*value)),
-        AtomicData::Float(value) => f64_exact_key(f64::from(f32::from(*value))),
-        _ => None,
-    }
-}
-
-/// The [`ExactKey`] of a finite-or-infinite `f64` (an `f32` is widened losslessly first).
-fn f64_exact_key(value: f64) -> Option<ExactKey> {
-    if value == f64::INFINITY {
-        Some(ExactKey::PosInf)
-    } else if value == f64::NEG_INFINITY {
-        Some(ExactKey::NegInf)
-    } else {
-        Some(ExactKey::Finite(BigDecimal::from_f64_exact(value)?))
-    }
+    numeric_key::same(a, b)
 }
 
 /// The key every [`same_key_hash`] in this process is computed under: drawn at random the first

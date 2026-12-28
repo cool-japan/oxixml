@@ -43,6 +43,9 @@ const UTF8_BOM: &[u8] = &[0xEF, 0xBB, 0xBF];
 /// The length of [`UTF8_BOM`], as a byte offset.
 const BOM_LEN: u64 = 3;
 
+/// How many bytes are counted one by one.
+const FEW_BYTES: usize = 7;
+
 /// The length of `bytes` as a byte offset.
 fn byte_count(bytes: &[u8]) -> u64 {
     u64::try_from(bytes.len()).unwrap_or(u64::MAX)
@@ -52,8 +55,13 @@ fn byte_count(bytes: &[u8]) -> u64 {
 /// byte (`0b10xx_xxxx`), so that a multi-byte character counts once, and invalid or partial
 /// UTF-8 is counted without failing.
 fn scalar_value_count(bytes: &[u8]) -> u64 {
-    let count = bytes.iter().filter(|&&byte| (byte & 0xC0) != 0x80).count();
+    let count = bytes.iter().filter(|&&byte| is_scalar_start(byte)).count();
     u64::try_from(count).unwrap_or(u64::MAX)
+}
+
+/// Whether `byte` begins a character in UTF-8: it is not a continuation byte.
+const fn is_scalar_start(byte: u8) -> bool {
+    (byte & 0xC0) != 0x80
 }
 
 /// A position within a text: a 0-based `line`, a 0-based `column` (in Unicode scalar values)
@@ -260,8 +268,29 @@ impl LineColTracker {
     ///
     /// Only the line breaks and what follows the last of them matter, so the bytes in between
     /// are skipped over a word at a time, and the characters after the last break are counted
-    /// in one pass.
+    /// in one pass; a few bytes, such as the pieces of markup a reader consumes one by one, are
+    /// looked at each by itself, which is quicker than setting the two passes up.
+    #[inline]
     fn count_characters(&mut self, bytes: &[u8]) {
+        if bytes.len() > FEW_BYTES {
+            return self.count_many_characters(bytes);
+        }
+        for &byte in bytes {
+            match byte {
+                // Second half of a `CRLF`: the `CR` already advanced the line.
+                LF if self.pending_cr => {}
+                CR | LF => {
+                    self.line += 1;
+                    self.column = 0;
+                }
+                _ => self.column = self.column.saturating_add(u64::from(is_scalar_start(byte))),
+            }
+            self.pending_cr = byte == CR;
+        }
+    }
+
+    /// [`count_characters`](Self::count_characters) for more bytes than a few.
+    fn count_many_characters(&mut self, bytes: &[u8]) {
         let mut rest = bytes;
         if self.pending_cr
             && let Some((&first, after)) = rest.split_first()
@@ -394,6 +423,23 @@ mod tests {
     fn lone_carriage_return() {
         let position = track(&[b"abc\rdef"]);
         assert_eq!(position, TextPosition::new(1, 3, 7));
+    }
+
+    #[test]
+    fn a_text_is_counted_alike_however_it_is_split() {
+        let text = "a\r\nb\r\r\né\u{1F600}x\n\n\rlonger than the few bytes\r\n\u{4E2D}\u{6587}\r";
+        let bytes = text.as_bytes();
+        // Line breaks: CRLF, CR, CRLF, LF, LF, CR, CRLF, CR.
+        let whole = TextPosition::new(8, 0, bytes.len() as u64);
+        for size in 1..=bytes.len() {
+            let chunks: Vec<&[u8]> = bytes.chunks(size).collect();
+            assert_eq!(track(&chunks), whole, "chunks of {size}");
+            // Where the column is not 0, too.
+            let part = &bytes[..bytes.len() - 1];
+            let chunks: Vec<&[u8]> = part.chunks(size).collect();
+            let expected = TextPosition::new(7, 2, part.len() as u64);
+            assert_eq!(track(&chunks), expected, "chunks of {size}");
+        }
     }
 
     #[test]

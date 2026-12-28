@@ -311,3 +311,18 @@ fn an_unknown_entity_in_an_attribute_value_is_named_in_any_encoding() {
         }
     }
 }
+
+/// Bytes that were transcoded to UTF-8 are read as that, whatever encoding the
+/// XML declaration still names: here one that spells `é` as two other letters.
+#[test]
+fn transcoded_bytes_are_read_as_utf8() -> Result<(), BuildError> {
+    let document = "<?xml version='1.0' encoding='ISO-8859-1'?><a>é</a>".as_bytes();
+    let options = BuilderOptions::new();
+    assert_eq!(body(&build::parse_utf8_reader(document)?), "<a>é</a>");
+    assert_eq!(
+        body(&build::parse_utf8_reader_with(document, &options)?),
+        "<a>é</a>"
+    );
+    assert_eq!(body(&build::parse_reader(document)?), "<a>Ã©</a>");
+    Ok(())
+}

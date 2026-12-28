@@ -402,3 +402,30 @@ fn built_in_entities_need_no_declaration_in_a_default() {
         Some("\"&<>'")
     );
 }
+
+#[test]
+fn defaults_are_supplied_to_an_element_with_many_attributes() {
+    // More attributes than are looked through one by one, some written and some not.
+    let count = 40;
+    let declared: String = (0..count).map(|i| format!(" a{i} CDATA '{i}'")).collect();
+    let written: Vec<(String, String)> = (0..count)
+        .filter(|i| i % 4 != 0)
+        .map(|i| (format!("a{i}"), "x".to_owned()))
+        .collect();
+    let written: Vec<(&str, &str)> = written
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_str()))
+        .collect();
+    let dtd = oxixml_dtd::DtdParser::new()
+        .parse_internal_subset(&format!("<!ELEMENT r EMPTY><!ATTLIST r{declared}>"))
+        .expect("a DTD");
+    for written in [&written[..], &written[..5]] {
+        let mut validator = oxixml_dtd::Validator::new(&dtd, ValidationOptions::default());
+        let expected: Vec<(String, String)> = (0..count)
+            .map(|i| (format!("a{i}"), i.to_string()))
+            .filter(|(name, _)| written.iter().all(|(written, _)| written != name))
+            .collect();
+        assert_eq!(validator.start_element("r", written), expected);
+        assert!(validator.errors().is_empty());
+    }
+}

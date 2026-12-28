@@ -6,6 +6,10 @@
 
 use core::fmt;
 
+use oxixml_support::pos::TextPosition;
+
+use super::DeclaredAt;
+
 /// An external identifier: a system identifier, optionally preceded by a public
 /// one.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -137,6 +141,7 @@ pub struct EntityDecl {
     definition: EntityDefinition,
     declared_externally: bool,
     base: Option<String>,
+    position: DeclaredAt,
 }
 
 impl EntityDecl {
@@ -158,7 +163,19 @@ impl EntityDecl {
             definition,
             declared_externally,
             base: None,
+            position: DeclaredAt::default(),
         }
+    }
+
+    /// Records where the declaration begins.
+    pub(crate) fn at(mut self, position: TextPosition) -> Self {
+        self.position = DeclaredAt(position);
+        self
+    }
+
+    /// Where the declaration begins.
+    pub(crate) fn position(&self) -> TextPosition {
+        self.position.0
     }
 
     /// Records the base URI in force where the declaration appeared, used to

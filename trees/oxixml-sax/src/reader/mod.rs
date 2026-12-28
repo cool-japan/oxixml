@@ -16,7 +16,9 @@ use oxixml_support::pos::TextPosition;
 use oxixml_xml::XmlVersion;
 use oxixml_xml::escape::resolve_xml_entity;
 use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
-use oxixml_xml::name::{Namespace, PrefixDeclaration, QName, ResolveResult};
+use oxixml_xml::name::{
+    DEFAULT_MAX_DECLARATIONS_PER_ELEMENT, Namespace, PrefixDeclaration, QName, ResolveResult,
+};
 use oxixml_xml::reader::{Config, NsReader};
 use oxixml_xml::{Decoder, errors::Error as XmlError};
 
@@ -61,6 +63,7 @@ pub struct XMLReader {
     xml_config: Config,
     namespaces: bool,
     namespace_prefixes: bool,
+    max_namespace_declarations: usize,
 }
 
 impl Default for XMLReader {
@@ -69,6 +72,7 @@ impl Default for XMLReader {
             xml_config: Config::default(),
             namespaces: true,
             namespace_prefixes: false,
+            max_namespace_declarations: DEFAULT_MAX_DECLARATIONS_PER_ELEMENT,
         }
     }
 }
@@ -97,6 +101,20 @@ impl XMLReader {
     /// Mutable access to the [`oxixml_xml`] parser configuration.
     pub fn xml_config_mut(&mut self) -> &mut Config {
         &mut self.xml_config
+    }
+
+    /// How many namespaces one start tag may declare.
+    #[must_use]
+    pub const fn max_namespace_declarations(&self) -> usize {
+        self.max_namespace_declarations
+    }
+
+    /// Sets how many namespaces one start tag may declare, which defaults to
+    /// [`DEFAULT_MAX_DECLARATIONS_PER_ELEMENT`]. A tag that declares more is
+    /// refused with
+    /// [`NamespaceError::TooManyDeclarations`](oxixml_xml::name::NamespaceError::TooManyDeclarations).
+    pub const fn set_max_namespace_declarations(&mut self, limit: usize) {
+        self.max_namespace_declarations = limit;
     }
 
     /// Returns whether `feature` is currently enabled.
@@ -156,6 +174,15 @@ impl XMLReader {
         )
     }
 
+    /// Parses a document read from `source`, which yields UTF-8 whatever encoding
+    /// the document declares, dispatching to `handlers`: the method for a source
+    /// that has been transcoded already, such as the output of
+    /// `oxixml_xml::encoding::DecodingReader`.
+    pub fn parse_utf8<R: BufRead>(&self, source: R, handlers: &mut Handlers<'_>) -> Result<()> {
+        let reader = NsReader::from_utf8_reader(PositionTrackingReader::new(source));
+        self.parse_with_system_id(reader, None, handlers)
+    }
+
     /// Parses a document held entirely in memory as `xml`.
     ///
     /// A string is UTF-8 whatever its XML declaration says: a document decoded
@@ -197,6 +224,9 @@ impl XMLReader {
         // SAX2 always needs a matched start/end pair, even for `<tag/>`.
         config.expand_empty_elements = true;
         *reader.config_mut() = config;
+        reader
+            .resolver_mut()
+            .set_max_declarations_per_element(self.max_namespace_declarations);
 
         let mut buf = Vec::new();
         let mut driver = Driver::new(system_id, self.namespaces, self.namespace_prefixes);
@@ -235,7 +265,7 @@ fn decode_namespace<R>(reader: &NsReader<R>, namespace: Namespace<'_>) -> Result
 /// siblings: the entity's system identifier, the XML version in effect (for
 /// end-of-line normalization), and the stack of namespace prefixes declared by
 /// each currently-open element (so that
-/// [`ContentHandler::end_prefix_mapping`] can be called in the right order).
+/// [`ContentHandler::end_prefix_mapping`](crate::ContentHandler::end_prefix_mapping) can be called in the right order).
 struct Driver {
     system_id: Option<String>,
     namespaces: bool,
@@ -365,7 +395,7 @@ impl Driver {
     }
 
     /// Reports a well-formedness violation the driver itself detected to the
-    /// installed [`ErrorHandler`] as a fatal error, and builds the
+    /// installed [`ErrorHandler`](crate::ErrorHandler) as a fatal error, and builds the
     /// [`SaxError::NotWellFormed`] the caller is expected to return.
     fn fatal_not_well_formed(
         &self,
@@ -380,7 +410,7 @@ impl Driver {
         Ok(SaxError::NotWellFormed(message))
     }
 
-    /// Reports `err` to the installed [`ErrorHandler`] as a fatal error, unless
+    /// Reports `err` to the installed [`ErrorHandler`](crate::ErrorHandler) as a fatal error, unless
     /// it originated from a handler itself (in which case the handler already
     /// knows why it aborted, and there is no useful XML-level position to report),
     /// or the driver already reported it while producing it.
@@ -516,6 +546,22 @@ impl Driver {
                     PrefixDeclaration::Named(name) => Some(decode_owned(name, decoder)?),
                 };
                 if let Some(content) = reborrow(&mut handlers.content) {
+                    content.start_prefix_mapping(prefix.as_deref(), &uri)?;
+                }
+                declared_prefixes.push(prefix);
+            }
+            // What the document type declaration supplies for the prefixes that the
+            // tag does not declare is as good as written (XML 1.0 §3.3.2).
+            for (declaration, namespace) in reader.resolver().defaults_of(start.name()) {
+                let prefix = match declaration {
+                    PrefixDeclaration::Default => None,
+                    PrefixDeclaration::Named(name) => Some(decode_owned(name, decoder)?),
+                };
+                if declared_prefixes.contains(&prefix) {
+                    continue;
+                }
+                if let Some(content) = reborrow(&mut handlers.content) {
+                    let uri = decode_namespace(reader, namespace)?;
                     content.start_prefix_mapping(prefix.as_deref(), &uri)?;
                 }
                 declared_prefixes.push(prefix);

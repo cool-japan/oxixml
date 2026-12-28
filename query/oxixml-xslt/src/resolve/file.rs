@@ -95,9 +95,9 @@ impl FileResolver {
     /// subset of its document type declaration, under the same confinement.
     ///
     /// Without it, a reference to an external entity makes the document one that is not
-    /// well-formed, and an external subset is not read. A system identifier is relative to the
-    /// document that declares it ([XML 1.0 §4.2.2]), and a single entity may hold
-    /// [`DEFAULT_MAX_ENTITY_BYTES`] octets.
+    /// well-formed, and an external subset is not read. Parameter entities count as entities here.
+    /// A system identifier is relative to the document or entity that declares it
+    /// ([XML 1.0 §4.2.2]), and a single entity may hold [`DEFAULT_MAX_ENTITY_BYTES`] octets.
     ///
     /// [XML 1.0 §4.2.2]: https://www.w3.org/TR/xml/#sec-external-ent
     #[must_use]
@@ -176,10 +176,7 @@ impl FileResolver {
         match self.external_entities {
             false => Tree::parse_str_with(&text, options),
             true => {
-                let mut entities = Entities {
-                    files: self,
-                    document: &located.uri,
-                };
+                let mut entities = Entities { files: self };
                 Tree::parse_str_with_resolver(&text, options, &mut entities)
             }
         }
@@ -218,7 +215,6 @@ impl Resolver for FileResolver {
 /// The external entities of one document, read through the resolver that read the document.
 struct Entities<'a> {
     files: &'a FileResolver,
-    document: &'a str,
 }
 
 impl ExternalEntityResolver for Entities<'_> {
@@ -230,7 +226,8 @@ impl ExternalEntityResolver for Entities<'_> {
             system_id: entity.system_id.to_owned(),
             source: std::io::Error::other(error),
         };
-        let uri = super::resolve_uri(entity.system_id, Some(self.document));
+        // A declaration in the external subset, or in a parameter entity, is relative to that.
+        let uri = super::resolve_uri(entity.system_id, entity.base_uri);
         let located = self.files.locate(&uri).map_err(failed)?;
         // No more is read than it takes to see that the entity is too large.
         let mut bytes = Vec::new();

@@ -30,8 +30,7 @@
 //! §4.3.2](https://www.w3.org/TR/xml/#wf-entities) asks only that the
 //! replacement text match the `content` production, which `<b>x</b>` does. The
 //! parser answers [`ExpandError::Markup`] by *parsing* the replacement text and
-//! splicing the nodes it yields, and [`produces_markup`] is how it knows to take
-//! that route before spending any of the budget below. Only text that is not
+//! splicing the nodes it yields. Only text that is not
 //! balanced content — `<b>` on its own, or a bare `a < b` — is finally rejected,
 //! by the sub-parse.
 //!
@@ -417,7 +416,7 @@ impl Expander {
 /// Returns `None` when `text` does not begin with a syntactically valid
 /// reference to a character `version` admits, in which case the leading `&` is
 /// data.
-fn char_reference(text: &str, version: XmlVersion) -> Option<(char, usize)> {
+pub(super) fn char_reference(text: &str, version: XmlVersion) -> Option<(char, usize)> {
     let body = text.strip_prefix("&#")?;
     let end = body.find(';')?;
     let digits = &body[..end];

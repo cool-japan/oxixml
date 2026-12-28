@@ -47,7 +47,7 @@
 
 pub(crate) mod attributes;
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashSet};
 
 use oxixml_support::pos::TextPosition;
 
@@ -74,6 +74,14 @@ pub struct ValidationOptions {
     /// reporting. Off by default: it is a compatibility requirement rather than
     /// a validity constraint, and many widely deployed DTDs violate it.
     pub report_non_deterministic_models: bool,
+    /// Whether to hold values to the names of Namespaces in XML 1.0 as well: in a
+    /// namespace-valid document "no attributes with a declared type of ID, IDREF(S), ENTITY(IES),
+    /// or NOTATION contain any colons" (§7). Off by default: `a:b` is an ordinary `Name`
+    /// of XML 1.0, and a document that uses it valid by that.
+    ///
+    /// The other rules of §7 and §8 are about well-formedness, which
+    /// [`NsReader`](oxixml_xml::reader::NsReader) checks.
+    pub namespace_valid: bool,
 }
 
 impl Default for ValidationOptions {
@@ -83,6 +91,7 @@ impl Default for ValidationOptions {
             max_errors: 0,
             report_declaration_errors: true,
             report_non_deterministic_models: false,
+            namespace_valid: false,
         }
     }
 }
@@ -97,7 +106,15 @@ impl ValidationOptions {
             max_errors: 0,
             report_declaration_errors: true,
             report_non_deterministic_models: true,
+            namespace_valid: false,
         }
+    }
+
+    /// Sets whether to check namespace validity (see [`Self::namespace_valid`]).
+    #[must_use]
+    pub fn with_namespace_valid(mut self, namespace_valid: bool) -> Self {
+        self.namespace_valid = namespace_valid;
+        self
     }
 
     /// Sets the `standalone` pseudo-attribute.
@@ -129,11 +146,6 @@ pub struct Validator<'a> {
     errors: Vec<ValidityError>,
     position: TextPosition,
     root_seen: bool,
-    /// The entities whose replacement text the validation of a document has found to match
-    /// `content`, by name: with the text found so for an external entity, which is read
-    /// again at each reference, and `None` for an internal one, whose text is that of its
-    /// declaration. A text matches `content`, or does not, wherever the entity is referred to.
-    checked_entity_texts: HashMap<String, Option<String>>,
 }
 
 impl<'a> Validator<'a> {
@@ -149,7 +161,6 @@ impl<'a> Validator<'a> {
             errors: Vec::new(),
             position: TextPosition::start(),
             root_seen: false,
-            checked_entity_texts: HashMap::new(),
         };
         if options.report_declaration_errors {
             for error in dtd.declaration_errors() {
@@ -340,10 +351,37 @@ impl<'a> Validator<'a> {
                     found: normalized.clone(),
                 });
             }
+            self.check_colons(element, name, &att_type, &normalized);
             self.record_identity(element, &att_type, &normalized);
         }
 
         self.apply_defaults(element, attributes)
+    }
+
+    /// Reports a `value` that holds a colon where a namespace-valid document has none.
+    fn check_colons(
+        &mut self,
+        element: &str,
+        attribute: &str,
+        att_type: &AttributeType,
+        value: &str,
+    ) {
+        let without_colons = matches!(
+            att_type,
+            AttributeType::Id
+                | AttributeType::IdRef
+                | AttributeType::IdRefs
+                | AttributeType::Entity
+                | AttributeType::Entities
+                | AttributeType::Notation(_)
+        );
+        if self.options.namespace_valid && without_colons && value.contains(':') {
+            self.report(ValidityErrorKind::ColonInValue {
+                element: element.to_owned(),
+                attribute: attribute.to_owned(),
+                value: value.to_owned(),
+            });
+        }
     }
 
     /// Tracks `ID` uniqueness and collects `IDREF`s for the final check.
@@ -376,12 +414,11 @@ impl<'a> Validator<'a> {
             return Vec::new();
         };
         let mut added = Vec::new();
+        let mut identities = Vec::new();
         let mut violations = Vec::new();
+        let written = Written::new(attributes);
         for declaration in list.iter() {
-            if attributes
-                .iter()
-                .any(|(name, _)| *name == declaration.name())
-            {
+            if written.contains(declaration.name()) {
                 continue;
             }
             match declaration.default() {
@@ -403,21 +440,16 @@ impl<'a> Validator<'a> {
                         });
                     }
                     added.push((declaration.name().to_owned(), value.clone()));
+                    identities.push((declaration.att_type(), declaration.name(), value.as_str()));
                 }
             }
         }
-        let identities: Vec<(AttributeType, String)> = added
-            .iter()
-            .filter_map(|(name, value)| {
-                list.get(name)
-                    .map(|declaration| (declaration.att_type().clone(), value.clone()))
-            })
-            .collect();
         for violation in violations {
             self.report(violation);
         }
-        for (att_type, value) in identities {
-            self.record_identity(element, &att_type, &value);
+        for (att_type, name, value) in identities {
+            self.check_colons(element, name, att_type, value);
+            self.record_identity(element, att_type, value);
         }
         added
     }
@@ -526,12 +558,6 @@ impl<'a> Validator<'a> {
         self.report(kind);
     }
 
-    /// The entities whose replacement text the validation of the document has found to match
-    /// `content` (see the field of the same name).
-    pub(crate) fn checked_entity_texts(&mut self) -> &mut HashMap<String, Option<String>> {
-        &mut self.checked_entity_texts
-    }
-
     /// Finishes validation, resolving `IDREF`s, and returns every violation
     /// found.
     #[must_use]
@@ -547,6 +573,31 @@ impl<'a> Validator<'a> {
             self.report(ValidityErrorKind::UnresolvedIdref { value });
         }
         self.errors
+    }
+}
+
+/// The names of the attributes written in a start tag, to look the declared ones up in.
+enum Written<'a> {
+    /// A few, which are looked through one by one: that is quicker than hashing them.
+    Few(&'a [(&'a str, &'a str)]),
+    /// Many, of which a look through all for each declared one would take quadratic time.
+    Many(HashSet<&'a str>),
+}
+
+impl<'a> Written<'a> {
+    fn new(attributes: &'a [(&'a str, &'a str)]) -> Self {
+        if attributes.len() <= 16 {
+            Self::Few(attributes)
+        } else {
+            Self::Many(attributes.iter().map(|(name, _)| *name).collect())
+        }
+    }
+
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Few(attributes) => attributes.iter().any(|(written, _)| *written == name),
+            Self::Many(names) => names.contains(name),
+        }
     }
 }
 

@@ -74,7 +74,7 @@ impl Tree {
 
     /// The unparsed (`NDATA`) general entity `name`, if the document's DTD declared one.
     ///
-    /// Unlike [`XdmNode::unparsed_entity`](crate::XdmNode::unparsed_entity), which answers for
+    /// Unlike [`XdmNode::unparsed_entity`], which answers for
     /// one *node* and is therefore `None` anywhere but the document node, this is a property of
     /// the whole tree and answers wherever the declaration exists.
     ///

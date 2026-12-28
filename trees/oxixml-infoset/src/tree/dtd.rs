@@ -21,22 +21,18 @@
 //! ([XML 1.0 §2.10](https://www.w3.org/TR/xml/#sec-white-space)) and therefore
 //! never becomes a text node.
 //!
-//! This is not a DTD parser: parameter entities are not expanded, and a content
+//! This is not a DTD parser: a content
 //! model is classified only as far as [`ContentModel`] draws the one distinction
 //! the data model needs — the particle inside it belongs to validation, which
-//! this crate does not do. The external subset is retrieved only when the caller asks
-//! for it and supplies a resolver — a non-validating processor is explicitly
-//! allowed not to read it ([XML 1.0 §5.1](https://www.w3.org/TR/xml/#proc-types))
-//! — and is then scanned by the very same walk, so a declaration means the same
-//! thing wherever it was written. Everything the scanner does not understand is
+//! this crate does not do. The walk that finds the declarations, and that expands
+//! parameter entities on the way, is [`subset`](super::subset)'s; this module
+//! reads one declaration at a time, so a declaration means the same thing
+//! wherever it was written. Everything the scanner does not understand is
 //! skipped rather than rejected; a genuine syntax error in the declaration is
 //! the reader's business, not this module's.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-
-use oxixml_xml::XmlVersion;
-
-use super::entity::replacement_text;
+use std::rc::Rc;
 
 /// An unparsed general entity: one declared with an `NDATA` clause, whose
 /// content is *not* XML and is therefore never retrieved or parsed.
@@ -149,6 +145,10 @@ pub(super) struct ExternalEntityDeclaration {
     pub(super) public_id: Option<String>,
     /// The system identifier as written.
     pub(super) system_id: String,
+    /// The URI reference the system identifier is relative to: the entity the
+    /// declaration was read from. `None` for a declaration of a document that
+    /// has no URI.
+    pub(super) base: Option<Rc<str>>,
 }
 
 /// The external identifiers a `<!NOTATION …>` declaration carries, before the
@@ -310,7 +310,7 @@ impl InternalSubset {
     /// rule §2.8 gives the internal subset over the external one, since the
     /// internal subset is scanned first. The type and the default value travel
     /// together, so the winning declaration decides both.
-    fn declare_attribute(&mut self, element: &str, declaration: AttributeDeclaration) {
+    pub(super) fn declare_attribute(&mut self, element: &str, declaration: AttributeDeclaration) {
         let declared = self
             .attribute_declarations
             .entry(element.to_owned())
@@ -341,175 +341,56 @@ impl InternalSubset {
         }
         declared.push(declaration);
     }
-}
 
-/// Collects the entities, notations and attribute defaults declared by the
-/// *internal* subset of a `<!DOCTYPE …>`.
-///
-/// `body` is the text of the declaration with `<!DOCTYPE` and the closing `>`
-/// already stripped, which is exactly what the `DocType` event carries.
-/// `version` decides which characters a character reference inside an
-/// `EntityValue` may denote.
-pub(super) fn scan_internal_subset(body: &str, version: XmlVersion) -> InternalSubset {
-    let mut subset_items = InternalSubset::default();
-    if let Some(subset) = internal_subset(body) {
-        scan_declarations(&mut subset_items, subset, version);
-    }
-    subset_items
-}
-
-/// Adds everything `declarations` declares to `subset_items`, which lets the
-/// external subset be scanned into the same collection the internal one
-/// produced. A name the internal subset already bound keeps its first
-/// declaration, as [XML 1.0 §2.8](https://www.w3.org/TR/xml/#sec-prolog-dtd)
-/// requires.
-///
-/// `subset` is a bare `markupdecl*`: the internal subset without its brackets,
-/// or the whole text of an external subset.
-pub(super) fn scan_declarations(
-    subset_items: &mut InternalSubset,
-    subset: &str,
-    version: XmlVersion,
-) {
-    let bytes = subset.as_bytes();
-    let mut cursor = 0;
-    while cursor < bytes.len() {
-        if subset[cursor..].starts_with("<!--") {
-            cursor = subset[cursor..]
-                .find("-->")
-                .map_or(bytes.len(), |offset| cursor + offset + "-->".len());
-            continue;
-        }
-        if subset[cursor..].starts_with("<?") {
-            cursor = subset[cursor..]
-                .find("?>")
-                .map_or(bytes.len(), |offset| cursor + offset + "?>".len());
-            continue;
-        }
-        // `conditionalSect ::= includeSect | ignoreSect` — only the external
-        // subset may hold one. The declarations inside an `INCLUDE` are
-        // ordinary declarations, so only the section's own delimiters are
-        // skipped; everything inside an `IGNORE` is not part of the DTD at all.
-        if subset[cursor..].starts_with("<![") {
-            cursor = conditional_section(subset, cursor);
-            continue;
-        }
-        if subset[cursor..].starts_with("]]>") {
-            cursor += "]]>".len();
-            continue;
-        }
-        if subset[cursor..].starts_with("<!ATTLIST") {
-            let (declaration, next) = read_declaration(subset, cursor + "<!ATTLIST".len());
-            if let Some((element, attributes)) = parse_attlist(declaration) {
-                for attribute in attributes {
-                    subset_items.declare_attribute(element, attribute);
-                }
-            }
-            cursor = next;
-            continue;
-        }
-        if subset[cursor..].starts_with("<!ENTITY") {
-            let (declaration, next) = read_declaration(subset, cursor + "<!ENTITY".len());
-            // XML 1.0 §4.2: when an entity is declared more than once, the
-            // *first* declaration binds — whichever kind of declaration it was,
-            // which is why each arm looks in the other general-entity map too.
-            match parse_entity(declaration) {
-                Some(EntityDeclaration::Internal { name, literal })
-                    if !subset_items.external_entities.contains_key(name) =>
-                {
-                    subset_items
-                        .entities
-                        .entry(name.to_owned())
-                        .or_insert_with(|| replacement_text(literal, version));
-                }
-                Some(EntityDeclaration::External {
-                    name,
-                    public_id,
-                    system_id,
-                }) if !subset_items.entities.contains_key(name) => {
-                    subset_items
-                        .external_entities
-                        .entry(name.to_owned())
-                        .or_insert_with(|| ExternalEntityDeclaration {
-                            public_id: public_id.map(str::to_owned),
-                            system_id: system_id.to_owned(),
-                        });
-                }
-                Some(EntityDeclaration::Unparsed {
-                    name,
-                    public_id,
-                    system_id,
-                    notation,
-                }) => {
-                    subset_items
-                        .unparsed_entities
-                        .entry(name.to_owned())
-                        .or_insert_with(|| UnparsedEntityDeclaration {
-                            public_id: public_id.map(str::to_owned),
-                            system_id: system_id.to_owned(),
-                            notation: notation.to_owned(),
-                            uri: None,
-                        });
-                }
-                // A general entity whose name the other kind of declaration already bound, a
-                // parameter entity, and a declaration this scanner does not understand.
-                Some(EntityDeclaration::Internal { .. } | EntityDeclaration::External { .. })
-                | None => {}
-            }
-            cursor = next;
-            continue;
-        }
-        if subset[cursor..].starts_with("<!ELEMENT") {
-            let (declaration, next) = read_declaration(subset, cursor + "<!ELEMENT".len());
-            if let Some((element, model)) = parse_elementdecl(declaration) {
-                // XML 1.0 VC: Unique Element Type Declaration — a second
-                // declaration of the same element type is a validity error, and
-                // a non-validating processor reports it by keeping the first.
-                subset_items
-                    .content_models
-                    .entry(element.to_owned())
-                    .or_insert(model);
-            }
-            cursor = next;
-            continue;
-        }
-        if subset[cursor..].starts_with("<!NOTATION") {
-            let (declaration, next) = read_declaration(subset, cursor + "<!NOTATION".len());
-            if let Some((name, public_id, system_id)) = parse_notation(declaration) {
-                // XML 1.0 VC: Unique Notation Name makes a second declaration a
-                // validity error, which a non-validating processor reports by
-                // keeping the first, as it does for entities.
-                subset_items
-                    .notations
-                    .entry(name.to_owned())
-                    .or_insert_with(|| NotationDeclaration {
-                        public_id: public_id.map(str::to_owned),
-                        system_id: system_id.map(str::to_owned),
-                        uri: None,
-                    });
-            }
-            cursor = next;
-            continue;
-        }
-        cursor += char_len(bytes, cursor);
+    /// Whether a declaration of any kind already bound the general entity
+    /// `name`.
+    pub(super) fn declares_entity(&self, name: &str) -> bool {
+        self.entities.contains_key(name)
+            || self.external_entities.contains_key(name)
+            || self.unparsed_entities.contains_key(name)
     }
 }
 
 /// Returns the text strictly between the internal subset's `[` and its `]`.
-fn internal_subset(body: &str) -> Option<&str> {
-    let start = body.find('[')?;
+///
+/// `body` is the text of the declaration with `<!DOCTYPE` and the closing `>`
+/// already stripped, which is exactly what the `DocType` event carries.
+pub(super) fn internal_subset(body: &str) -> Option<&str> {
+    let start = subset_start(body)?;
     let end = body.rfind(']')?;
     (end > start).then(|| &body[start + 1..end])
 }
 
+/// Where the `[` that opens the internal subset is. A system identifier may
+/// hold a `[` too, so the literals before it are passed over.
+fn subset_start(body: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    body.char_indices()
+        .find(|&(_, character)| match quote {
+            Some(open) => {
+                if character == open {
+                    quote = None;
+                }
+                false
+            }
+            None => {
+                if matches!(character, '"' | '\'') {
+                    quote = Some(character);
+                }
+                character == '['
+            }
+        })
+        .map(|(position, _)| position)
+}
+
 /// The external identifier a `<!DOCTYPE …>` gives for its external subset, if it
-/// gives one.
+/// gives one, as `(public id, system id)`.
 ///
 /// `[28] doctypedecl ::= '<!DOCTYPE' S Name (S ExternalID)? S? ('[' intSubset ']' S?)? '>'`
 /// — the identifier, when present, always precedes the internal subset, so
 /// everything from the `[` on is left out of the match.
-pub(super) fn external_subset_id(body: &str) -> Option<ExternalEntityDeclaration> {
-    let head = body.split_once('[').map_or(body, |(head, _)| head);
+pub(super) fn external_subset_id(body: &str) -> Option<(Option<&str>, &str)> {
+    let head = subset_start(body).map_or(body, |start| &body[..start]);
     let head = head.trim_start_matches(is_space);
     // The document type name is followed by white space exactly when an
     // external identifier follows it.
@@ -519,68 +400,7 @@ pub(super) fn external_subset_id(body: &str) -> Option<ExternalEntityDeclaration
     let system_id = system_id?;
     rest.trim_matches(is_space)
         .is_empty()
-        .then(|| ExternalEntityDeclaration {
-            public_id: public_id.map(str::to_owned),
-            system_id: system_id.to_owned(),
-        })
-}
-
-/// Skips the delimiters of a conditional section beginning at `cursor`,
-/// returning where scanning resumes.
-///
-/// An `INCLUDE` section contributes its declarations, so only its
-/// `<![ S? INCLUDE S? [` header is consumed and the walk carries on inside it.
-/// An `IGNORE` section contributes nothing, so the whole of it — including any
-/// sections nested within — is skipped. A header this scanner cannot classify
-/// (one written with a parameter-entity reference, which nothing here expands)
-/// is treated as `INCLUDE`, which keeps a declaration rather than losing one.
-fn conditional_section(subset: &str, cursor: usize) -> usize {
-    let after_bracket = cursor + "<![".len();
-    let keyword_start = after_bracket + count_space(&subset[after_bracket..]);
-    let header = &subset[keyword_start..];
-    let Some(after_keyword) = header.strip_prefix("IGNORE") else {
-        // `INCLUDE`, or a header this scanner does not understand: step past the
-        // `[` that opens the section and carry on scanning inside it.
-        let Some(after_keyword) = header.strip_prefix("INCLUDE") else {
-            return after_bracket;
-        };
-        let opening = keyword_start + "INCLUDE".len() + count_space(after_keyword);
-        return match subset[opening..].starts_with('[') {
-            true => opening + 1,
-            false => after_bracket,
-        };
-    };
-    let mut index = keyword_start + "IGNORE".len() + count_space(after_keyword);
-    // A header without its `[` is malformed; skipping the keyword is as far as
-    // this scanner can safely go.
-    if !subset[index..].starts_with('[') {
-        return index;
-    }
-    index += 1;
-    let mut depth = 1_usize;
-    let bytes = subset.as_bytes();
-    while index < bytes.len() {
-        if subset[index..].starts_with("<![") {
-            depth += 1;
-            index += "<![".len();
-            continue;
-        }
-        if subset[index..].starts_with("]]>") {
-            index += "]]>".len();
-            depth -= 1;
-            if depth == 0 {
-                return index;
-            }
-            continue;
-        }
-        index += char_len(bytes, index);
-    }
-    index
-}
-
-/// The number of bytes of white space at the start of `text`.
-fn count_space(text: &str) -> usize {
-    text.len() - text.trim_start_matches(is_space).len()
+        .then_some((public_id, system_id))
 }
 
 /// Parses the body of an `<!ATTLIST …>` declaration into the element name it
@@ -595,7 +415,7 @@ fn count_space(text: &str) -> usize {
 /// the definitions are positional, so a scanner that guessed its way past a
 /// malformed one would attach the *following* type and default to the wrong
 /// attribute.
-fn parse_attlist(body: &str) -> Option<(&str, Vec<AttributeDeclaration>)> {
+pub(super) fn parse_attlist(body: &str) -> Option<(&str, Vec<AttributeDeclaration>)> {
     let (element, mut rest) = split_name(body.trim_start_matches(is_space))?;
     let mut attributes = Vec::new();
     loop {
@@ -624,12 +444,11 @@ fn parse_attlist(body: &str) -> Option<(&str, Vec<AttributeDeclaration>)> {
 ///
 /// Only the *shape* of the `contentspec` matters here, not the particle inside
 /// it: a model that opens with `#PCDATA` is `Mixed` and every other
-/// parenthesized model is `children`. A specification written with a
-/// parameter-entity reference is classified as nothing at all — this scanner
-/// expands no parameter entity, so it cannot tell `(%x;)` apart from
-/// `(#PCDATA|%x;)`, and guessing would strip white space that belongs to the
-/// document.
-fn parse_elementdecl(body: &str) -> Option<(&str, ContentModel)> {
+/// parenthesized model is `children`. A specification that still holds a
+/// parameter-entity reference, which the internal subset may not write, is
+/// classified as nothing at all: guessing would strip white space that belongs
+/// to the document.
+pub(super) fn parse_elementdecl(body: &str) -> Option<(&str, ContentModel)> {
     let (element, rest) = split_name(body.trim_start_matches(is_space))?;
     let spec = rest.trim_matches(is_space);
     if spec == "EMPTY" || spec == "ANY" {
@@ -707,7 +526,7 @@ fn attribute_default(text: &str) -> Option<(Option<&str>, &str)> {
 /// Reads a markup declaration body up to the terminating `>`, honouring quoted
 /// literals so that a `>` inside one does not end it. Returns the body and the
 /// offset just past the `>`.
-fn read_declaration(text: &str, start: usize) -> (&str, usize) {
+pub(super) fn read_declaration(text: &str, start: usize) -> (&str, usize) {
     let bytes = text.as_bytes();
     let mut cursor = start;
     let mut quote: Option<u8> = None;
@@ -728,12 +547,24 @@ fn read_declaration(text: &str, start: usize) -> (&str, usize) {
 }
 
 /// What an `<!ENTITY …>` declaration the scanner understands declares.
-///
-/// A parameter entity (`% name`) is none of these: [`parse_entity`] returns
-/// `None` for it, because the data model gets nothing from a declaration this
-/// crate never expands.
 #[derive(Debug)]
-enum EntityDeclaration<'a> {
+pub(super) enum EntityDeclaration<'a> {
+    /// An internal parameter entity (`% name`), with its literal value.
+    InternalParameter {
+        /// The entity's name.
+        name: &'a str,
+        /// The literal entity value.
+        literal: &'a str,
+    },
+    /// An external parameter entity.
+    ExternalParameter {
+        /// The entity's name.
+        name: &'a str,
+        /// The public identifier, when the declaration gave one.
+        public_id: Option<&'a str>,
+        /// The system identifier.
+        system_id: &'a str,
+    },
     /// An internal general entity, with the literal entity value between the
     /// quotes of its declaration.
     Internal {
@@ -766,11 +597,12 @@ enum EntityDeclaration<'a> {
 }
 
 /// Parses the body of an `<!ENTITY …>` declaration.
-fn parse_entity(body: &str) -> Option<EntityDeclaration<'_>> {
+pub(super) fn parse_entity(body: &str) -> Option<EntityDeclaration<'_>> {
     let body = body.trim_start_matches(is_space);
-    if body.starts_with('%') {
-        return None;
-    }
+    // `PEDecl ::= '<!ENTITY' S '%' S Name S PEDef S? '>'`
+    let parameter = keyword(body, "%");
+    let body = parameter.map_or(body, |rest| rest.trim_start_matches(is_space));
+    let parameter = parameter.is_some();
     let (name, rest) = split_name(body)?;
     let rest = rest.trim_start_matches(is_space);
     if let Some(quote) = quote_of(rest) {
@@ -781,9 +613,10 @@ fn parse_entity(body: &str) -> Option<EntityDeclaration<'_>> {
         if !rest[literal_end + 1..].trim_matches(is_space).is_empty() {
             return None;
         }
-        return Some(EntityDeclaration::Internal {
-            name,
-            literal: &rest[1..literal_end],
+        let literal = &rest[1..literal_end];
+        return Some(match parameter {
+            true => EntityDeclaration::InternalParameter { name, literal },
+            false => EntityDeclaration::Internal { name, literal },
         });
     }
 
@@ -794,6 +627,15 @@ fn parse_entity(body: &str) -> Option<EntityDeclaration<'_>> {
     let (public_id, system_id, rest) = external_id(rest)?;
     let system_id = system_id?;
     let rest = rest.trim_start_matches(is_space);
+    if parameter {
+        return rest
+            .is_empty()
+            .then_some(EntityDeclaration::ExternalParameter {
+                name,
+                public_id,
+                system_id,
+            });
+    }
     let Some(rest) = keyword(rest, "NDATA") else {
         return rest.is_empty().then_some(EntityDeclaration::External {
             name,
@@ -817,7 +659,7 @@ fn parse_entity(body: &str) -> Option<EntityDeclaration<'_>> {
 ///
 /// `[82] NotationDecl ::= '<!NOTATION' S Name S (ExternalID | PublicID) S? '>'`
 /// — the `PublicID` alternative carries no system identifier.
-fn parse_notation(body: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
+pub(super) fn parse_notation(body: &str) -> Option<(&str, Option<&str>, Option<&str>)> {
     let body = body.trim_start_matches(is_space);
     let (name, rest) = split_name(body)?;
     let (public_id, system_id, rest) = external_id(rest.trim_start_matches(is_space))?;
@@ -895,7 +737,7 @@ pub(super) const fn is_space(character: char) -> bool {
 
 /// Returns the length of the UTF-8 sequence starting at `cursor`, so that byte
 /// offsets always land on character boundaries.
-fn char_len(bytes: &[u8], cursor: usize) -> usize {
+pub(super) fn char_len(bytes: &[u8], cursor: usize) -> usize {
     match bytes.get(cursor) {
         None => 1,
         Some(&byte) if byte < 0x80 => 1,
@@ -909,8 +751,23 @@ fn char_len(bytes: &[u8], cursor: usize) -> usize {
 mod tests {
     use super::*;
 
+    use crate::tree::entity::Expander;
+    use crate::tree::subset::SubsetScanner;
+    use oxixml_xml::XmlVersion;
+
+    fn scan_as(body: &str, version: XmlVersion) -> InternalSubset {
+        let mut expander = Expander::default();
+        let mut scanner = SubsetScanner::new(None, version, &mut expander, None);
+        if let Some(subset) = internal_subset(body) {
+            scanner
+                .scan_internal(subset)
+                .expect("nothing in the subset exceeds a limit");
+        }
+        scanner.finish()
+    }
+
     fn scan(body: &str) -> InternalSubset {
-        scan_internal_subset(body, XmlVersion::Implicit1_0)
+        scan_as(body, XmlVersion::Implicit1_0)
     }
 
     #[test]
@@ -933,7 +790,7 @@ mod tests {
     fn a_replacement_text_follows_the_documents_version() {
         let subset = r#"root [<!ENTITY bel "&#x7;">]"#;
         assert_eq!(
-            scan_internal_subset(subset, XmlVersion::Explicit1_1)
+            scan_as(subset, XmlVersion::Explicit1_1)
                 .entities
                 .get("bel")
                 .map(String::as_str),
@@ -1206,13 +1063,16 @@ mod tests {
     #[test]
     fn an_external_identifier_is_found_only_before_the_internal_subset() {
         let system = external_subset_id(r#"Section SYSTEM "s.dtd""#).expect("a system identifier");
-        assert_eq!(system.system_id, "s.dtd");
-        assert_eq!(system.public_id, None);
+        assert_eq!(system, (None, "s.dtd"));
 
         let public = external_subset_id(r#"r PUBLIC "-//x//DTD R//EN" "r.dtd" ["#)
             .expect("both identifiers");
-        assert_eq!(public.public_id.as_deref(), Some("-//x//DTD R//EN"));
-        assert_eq!(public.system_id, "r.dtd");
+        assert_eq!(public, (Some("-//x//DTD R//EN"), "r.dtd"));
+
+        // A `SystemLiteral` may hold any character but its own quotation mark (production [11]).
+        let bracket = r#"r SYSTEM "a[1].dtd" [<!ENTITY e "x">]"#;
+        assert_eq!(external_subset_id(bracket), Some((None, "a[1].dtd")));
+        assert_eq!(internal_subset(bracket), Some(r#"<!ENTITY e "x">"#));
 
         // A `PublicID` without a system identifier names nothing to retrieve, and neither does a
         // declaration with an internal subset and no external identifier at all.
@@ -1251,7 +1111,7 @@ mod tests {
     #[test]
     fn a_model_this_scanner_cannot_read_is_recorded_as_nothing() {
         // A content specification assembled out of parameter entities could be either kind, and
-        // nothing here expands one.
+        // the internal subset may not write one, so nothing here expands it.
         let subset = scan("doc [<!ELEMENT a (%inner;)><!ELEMENT b %model;><!ELEMENT c>]");
         assert!(
             subset.content_models.is_empty(),
@@ -1273,15 +1133,12 @@ mod tests {
 
     #[test]
     fn an_ignored_section_declares_nothing() {
-        let mut subset = InternalSubset::default();
-        scan_declarations(
-            &mut subset,
-            r#"<![ INCLUDE [ <!ENTITY kept "yes"> ]]>
+        let subset = scan(
+            r#"r [<![ INCLUDE [ <!ENTITY kept "yes"> ]]>
                <![IGNORE[ <!ENTITY dropped "no">
                  <![INCLUDE[ <!ENTITY nested "no"> ]]>
                ]]>
-               <!ENTITY after "yes">"#,
-            XmlVersion::Implicit1_0,
+               <!ENTITY after "yes">]"#,
         );
         let mut names: Vec<&str> = subset.entities.keys().map(String::as_str).collect();
         names.sort_unstable();
