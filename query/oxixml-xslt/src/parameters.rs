@@ -34,6 +34,11 @@ pub struct Parameters {
     pub(super) as_items: bool,
     /// Set when nobody will read the text of the result — see [`Self::with_serialization`].
     pub(super) skip_text: bool,
+    /// Set when the secondary results are wanted as trees as well — see
+    /// [`Self::with_secondary_trees`].
+    pub(super) keep_secondary_trees: bool,
+    /// Set when the caller states `indent` for the principal result — see [`Self::with_indent`].
+    pub(super) indent: Option<Option<bool>>,
     pub(super) cancellation: Option<Cancellation>,
     pub(super) node_limit: Option<u64>,
     pub(super) text_limit: Option<u64>,
@@ -379,6 +384,25 @@ impl Parameters {
     #[must_use]
     pub const fn with_serialization(mut self, serialize: bool) -> Self {
         self.skip_text = !serialize;
+        self
+    }
+
+    /// Keeps the trees of the secondary results beside their text, for a caller that reads them as
+    /// documents: [`Transformation::secondary_tree`](crate::Transformation::secondary_tree).
+    ///
+    /// Not an official API; it is exposed for the runner of the W3C test suite.
+    #[doc(hidden)]
+    #[must_use]
+    pub const fn with_secondary_trees(mut self) -> Self {
+        self.keep_secondary_trees = true;
+        self
+    }
+
+    /// States `indent` for the principal result, over what the unnamed `xsl:output` declaration
+    /// says; `None` asks for the default (`serialization-params` of `fn:transform`).
+    #[must_use]
+    pub(crate) const fn with_indent(mut self, indent: Option<bool>) -> Self {
+        self.indent = Some(indent);
         self
     }
 

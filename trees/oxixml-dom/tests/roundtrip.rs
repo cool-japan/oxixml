@@ -63,6 +63,14 @@ const CORPUS: &[(&str, &str)] = &[
         "<!DOCTYPE a PUBLIC \"-//EXAMPLE//DTD a//EN\" \"a.dtd\">\n<a/>",
     ),
     (
+        "doctype-system-identifier-with-a-quotation-mark",
+        "<!DOCTYPE a SYSTEM 'a\"b.dtd'>\n<a/>",
+    ),
+    (
+        "doctype-public-with-both-quotation-marks",
+        "<!DOCTYPE a PUBLIC \"-//EXAMPLE//DTD a's//EN\" 'a\"b.dtd'>\n<a/>",
+    ),
+    (
         "doctype-internal-subset",
         "<!DOCTYPE a [<!ELEMENT a (#PCDATA)><!ENTITY greeting \"hi\">]>\n<a>&greeting;</a>",
     ),

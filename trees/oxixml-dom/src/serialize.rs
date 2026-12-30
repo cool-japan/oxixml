@@ -552,14 +552,12 @@ impl Serializer<'_> {
                     (Some(public), Some(system)) => {
                         sink.push(" PUBLIC \"")?;
                         sink.push(public)?;
-                        sink.push("\" \"")?;
-                        sink.push(system)?;
-                        sink.push("\"")?;
+                        sink.push("\" ")?;
+                        write_system_literal(sink, system)?;
                     }
                     (None, Some(system)) => {
-                        sink.push(" SYSTEM \"")?;
-                        sink.push(system)?;
-                        sink.push("\"")?;
+                        sink.push(" SYSTEM ")?;
+                        write_system_literal(sink, system)?;
                     }
                     (Some(public), None) => {
                         sink.push(" PUBLIC \"")?;
@@ -847,6 +845,15 @@ impl NamespaceScopes {
         }
         None
     }
+}
+
+/// Writes a system identifier between the quotation marks that it does not hold itself: as written
+/// in a document it holds at most one kind (XML 1.0 production 11).
+fn write_system_literal<S: Sink>(sink: &mut S, system_id: &str) -> Result<(), SerializeError> {
+    let quote = if system_id.contains('"') { "'" } else { "\"" };
+    sink.push(quote)?;
+    sink.push(system_id)?;
+    sink.push(quote)
 }
 
 fn write_escaped_text<S: Sink>(

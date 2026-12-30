@@ -75,7 +75,17 @@ rdfc10_proof     : MATCH (blank-node isomorphic)
 
 The last line says that the RDF made from the document is still the same graph after Turtle, JSON-LD,
 N-Triples and HDT. The [README of the command](tools/oxixml-cli/README.md#recipes) has shorter recipes: a diff
-that sees changes of content and not of layout, the same for RDF graphs in different formats, and XML for `jq`.
+that sees changes of content and not of layout, the same for RDF graphs in different formats, a gate for a
+commit hook, and XML for `jq`.
+
+### End-to-End PDF Publishing With FOP Rust
+
+Pair `oxixml` with **[FOP Rust](https://github.com/cool-japan/fop)** to run `XML → XInclude → RNC/Schematron →
+XSLT → XSL-FO → PDF/A-2b & PDF/UA-1` alongside RDFC-1.0/HDT provenance and reverse SVG auditing, with two
+pure Rust programs and without libxml2, a JVM or Node.js.
+
+See [`examples/oxixml-fop-dag.sh`](https://github.com/cool-japan/fop/blob/0.2.1/examples/oxixml-fop-dag.sh) in
+the FOP Rust repository for the 19-stage closed-loop audit script.
 
 ## Conformance
 

@@ -455,10 +455,12 @@ fn html_output_uses_html_conventions() {
             r#"</xsl:template>"#,
         ),
         "<in/>",
-        // `include-content-type` defaults to `yes`, so the serializer states the encoding.
+        // `include-content-type` defaults to `yes`, so the serializer states the encoding, and so
+        // does `indent`: the lines end where no `br`, which is an inline element, is next to them.
         concat!(
-            r#"<html><head><meta http-equiv="Content-Type" content="text/html; charset=UTF-8">"#,
-            "<br></head><p>a &amp; b</p></html>",
+            "<html>\n   <head>\n",
+            r#"      <meta http-equiv="Content-Type" content="text/html; charset=UTF-8">"#,
+            "<br></head>\n   <p>a &amp; b</p>\n</html>\n",
         ),
     );
 }

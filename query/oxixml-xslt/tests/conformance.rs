@@ -25,7 +25,10 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use support::{Outcome, Tally, canonical, child_elements, find_child, suite_dir, text_of};
+use support::{
+    Outcome, Tally, canonical, canonical_content, canonical_fragment, child_elements, find_child,
+    suite_dir, text_of,
+};
 
 /// The test sets this harness measures.
 ///
@@ -698,8 +701,14 @@ fn check_one(
                 },
                 None => text_of(assertion),
             };
-            let actual = canonical(serialized);
-            let wanted = canonical(&expected);
+            // The catalogue defines this on "a serialization of the expression result using the
+            // default serialization parameters" (`admin/catalog-schema.xsd`): it is about the
+            // tree, and not about what `xsl:output` makes of it. An expectation that does not
+            // parse, such as one with the undeclared prefixes of XML 1.1, is compared as text.
+            let (actual, wanted) = match canonical_fragment(&expected) {
+                Some(wanted) => (canonical_content(root), wanted),
+                None => (canonical(serialized), canonical(&expected)),
+            };
             if actual == wanted {
                 Outcome::Passed
             } else {
@@ -737,13 +746,16 @@ fn check_one(
         }
         // An assertion nested in `assert-message` is made about a message: it holds when it holds
         // for one of them. A message is known here by its serialization, so it is judged as the
-        // document that parses to, or as text when it is none.
+        // document that parses to, or as the content of an element when it is none.
         "assert-message" if !child_elements(assertion).is_empty() => {
             let holds = messages.iter().any(|message| {
                 let document = Tree::parse_str(message)
-                    .or_else(|_| Tree::parse_str(&format!("<message>{message}</message>")))
-                    .map(|tree| tree.root());
-                document.is_ok_and(|document| {
+                    .map(|tree| Some(tree.root()))
+                    .or_else(|_| {
+                        Tree::parse_str(&format!("<message>{message}</message>"))
+                            .map(|tree| tree.document_element())
+                    });
+                document.ok().flatten().is_some_and(|document| {
                     child_elements(assertion).iter().all(|part| {
                         matches!(
                             check_one(part, message, &document, &[], directory),

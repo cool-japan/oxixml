@@ -3,8 +3,8 @@
 //! The suite catalog (`xmlconf.xml`, plus every vendor sub-catalog it pulls in through a
 //! `SYSTEM` general entity declared in its internal DTD subset) is parsed once with
 //! [`oxixml_xml::reader::Reader`], honouring the `xml:base` attribute every `TESTCASES` and
-//! `TESTSUITE` element may carry, into a flat list of `TestCase`s. Two independent passes then
-//! run over that same list, matching the two dimensions the suite exercises:
+//! `TESTSUITE` element may carry, into a flat list of `TestCase`s. Three independent passes then
+//! run over that same list, matching the three dimensions the suite exercises:
 //!
 //! * **`xmlconf/wellformed`** — every case, run through [`oxixml_xml`]'s pull parser. A
 //!   `not-wf` document must be rejected; a `valid` or `invalid` document must still be *accepted*
@@ -18,14 +18,22 @@
 //!   through [`oxixml_dtd::DocumentValidator`]. A `valid` document must validate cleanly; an
 //!   `invalid` one must be reported invalid (or rejected outright, which is a stricter but
 //!   acceptable response to a validity violation the suite does not distinguish here).
+//! * **`xmlconf/output`** — every case with an `OUTPUT`, the same document without a DTD, written
+//!   out by [`oxixml_dtd::DocumentExpander`]: the Canonical XML 1.0 of both must be the same. Only
+//!   documents that are not namespace-well-formed, which have no canonical form, are skipped.
 //!
-//! Both skip silently when `OXIXML_XML_SUITES_DIR` is unset or has no `xmlts*/xmlconf` layout
+//! All skip silently when `OXIXML_XML_SUITES_DIR` is unset or has no `xmlts*/xmlconf` layout
 //! under it — the date-suffixed distribution name is discovered, never hardcoded.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use oxixml_dtd::{DocumentValidator, ExpansionLimits, FilesystemResolver};
+use oxixml_c14n::c14n_1_0_document;
+use oxixml_dom::build;
+use oxixml_dtd::{
+    DocumentExpander, DocumentValidator, EntityResolver, ExpansionLimits, ExternalKind,
+    FilesystemResolver, ResolveRequest,
+};
 use oxixml_xml::XmlVersion;
 use oxixml_xml::errors::Error as XmlError;
 use oxixml_xml::events::{BytesStart, Event};
@@ -46,7 +54,16 @@ struct TestCase {
     edition: Option<String>,
     namespace: String,
     path: PathBuf,
+    output: Option<PathBuf>,
 }
+
+/// Cases whose `OUTPUT` holds a processing instruction of the document type declaration. That is no
+/// node of the document (XPath 1.0 §5.5), and so is not in its canonical form.
+const OUTPUT_ALLOWLIST: &[&str] = &[
+    "ibm-valid-P28-ibm28v02.xml",
+    "ibm-valid-P29-ibm29v01.xml",
+    "ibm-valid-P29-ibm29v02.xml",
+];
 
 /// Cases this parser knowingly accepts even though the suite marks them not well-formed, each
 /// with the reason: applying a declared attribute type (here, `NMTOKEN` normalization) is a
@@ -58,7 +75,7 @@ const NOT_WF_ALLOWLIST: &[(&str, &str)] = &[(
      needs a validating processor",
 )];
 
-/// Runs both passes over the catalog.
+/// Runs all three passes over the catalog.
 #[must_use]
 pub fn run() -> Vec<SuiteReport> {
     let Some(catalog) = find_catalog() else {
@@ -68,7 +85,8 @@ pub fn run() -> Vec<SuiteReport> {
         };
         return vec![
             SuiteReport::unavailable("xmlconf/wellformed", reason.clone()),
-            SuiteReport::unavailable("xmlconf/validity", reason),
+            SuiteReport::unavailable("xmlconf/validity", reason.clone()),
+            SuiteReport::unavailable("xmlconf/output", reason),
         ];
     };
     let root = catalog.parent().unwrap_or(Path::new(".")).to_path_buf();
@@ -79,10 +97,15 @@ pub fn run() -> Vec<SuiteReport> {
         return vec![
             report,
             SuiteReport::unavailable("xmlconf/validity", "the catalog failed to parse"),
+            SuiteReport::unavailable("xmlconf/output", "the catalog failed to parse"),
         ];
     }
 
-    vec![run_wellformed(&cases), run_validity(&root, &cases)]
+    vec![
+        run_wellformed(&cases),
+        run_validity(&root, &cases),
+        run_output(&root, &cases),
+    ]
 }
 
 // --- catalog discovery and parsing ----------------------------------------------------------
@@ -206,6 +229,7 @@ fn parse_catalog(path: &Path, base: &Path, out: &mut Vec<TestCase>) -> Result<()
                             .cloned()
                             .unwrap_or_else(|| "yes".to_owned()),
                         path: base.join(uri),
+                        output: attributes.get("OUTPUT").map(|name| base.join(name)),
                     });
                 }
             }
@@ -465,6 +489,54 @@ fn run_validity(root: &Path, cases: &[TestCase]) -> SuiteReport {
     report
 }
 
+// --- output pass -------------------------------------------------------------------------------
+
+fn run_output(root: &Path, cases: &[TestCase]) -> SuiteReport {
+    let mut report = SuiteReport::new("xmlconf/output");
+    for case in cases {
+        let Some(output) = &case.output else {
+            continue;
+        };
+        if case.namespace == "no" {
+            report.record_skip("document is not namespace-well-formed");
+        } else if OUTPUT_ALLOWLIST.contains(&case.id.as_str()) {
+            report.record_skip("the output has a processing instruction of the DTD");
+        } else {
+            match (canonical(root, &case.path), canonical(root, output)) {
+                (Ok(is), Ok(wanted)) if is == wanted => report.record_pass(),
+                (Ok(is), Ok(wanted)) => {
+                    report.record_fail(&case.id, format!("{is:?} instead of {wanted:?}"));
+                }
+                (Err(message), _) | (_, Err(message)) => report.record_fail(&case.id, message),
+            }
+        }
+    }
+    report
+}
+
+/// The Canonical XML 1.0 of the document `path`, with what its DTD declares.
+fn canonical(root: &Path, path: &Path) -> Result<String, String> {
+    let describe = |error: &dyn std::fmt::Display| format!("{}: {error}", path.display());
+    let relative = path.strip_prefix(root).unwrap_or(path);
+    // Read as an external entity would be, in the encoding it declares.
+    let document = FilesystemResolver::new(root)
+        .resolve(&ResolveRequest {
+            kind: ExternalKind::GeneralEntity,
+            name: None,
+            public_id: None,
+            system_id: &relative.to_string_lossy().replace('\\', "/"),
+            base: None,
+        })
+        .map_err(|error| describe(&error))?;
+    let expanded = DocumentExpander::new()
+        .with_resolver(Box::new(FilesystemResolver::new(root)))
+        .expand_str_with_base(&document.text, document.base.as_deref())
+        .map_err(|error| describe(&error))?;
+    let tree = build::parse_str(expanded.text()).map_err(|error| describe(&error))?;
+    let octets = c14n_1_0_document(&tree, false).map_err(|error| describe(&error))?;
+    String::from_utf8(octets).map_err(|error| describe(&error))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -533,13 +605,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// The output is the document as a processor that has read the DTD sees it.
+    #[test]
+    fn an_output_is_compared_in_canonical_form() {
+        let dir = std::env::temp_dir().join(format!(
+            "oxixml-testsuite-xmlconf-output-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        for (name, text) in [
+            ("in.xml", "<!DOCTYPE r SYSTEM 'r.dtd'><r b=' x  y '>&e;</r>"),
+            (
+                "r.dtd",
+                "<!ATTLIST r a CDATA 'd' b NMTOKENS #IMPLIED><!ENTITY e 'text'>",
+            ),
+            ("right.xml", "<r b=\"x y\" a=\"d\">text</r>"),
+            ("wrong.xml", "<r b=\"x y\">text</r>"),
+        ] {
+            std::fs::write(dir.join(name), text).expect("scratch file");
+        }
+        let catalog = dir.join("catalog.xml");
+        std::fs::write(
+            &catalog,
+            br#"<TESTCASES>
+                <TEST ID="right" TYPE="valid" URI="in.xml" OUTPUT="right.xml"/>
+                <TEST ID="wrong" TYPE="valid" URI="in.xml" OUTPUT="wrong.xml"/>
+                <TEST ID="none" TYPE="valid" URI="in.xml"/>
+            </TESTCASES>"#,
+        )
+        .expect("scratch file");
+
+        let mut cases = Vec::new();
+        parse_catalog(&catalog, &dir, &mut cases).expect("catalog parses");
+        let report = run_output(&dir, &cases);
+        assert_eq!(
+            (report.passed, report.failed),
+            (1, 1),
+            "{:?}",
+            report.failures
+        );
+        assert_eq!(report.failures.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn unavailable_when_env_is_unset() {
         if std::env::var_os(env::XML_SUITES_DIR_VAR).is_some() {
             return;
         }
         let reports = run();
-        assert_eq!(reports.len(), 2);
+        assert_eq!(reports.len(), 3);
         assert!(reports.iter().all(|report| !report.is_available()));
     }
 }

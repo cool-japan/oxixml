@@ -1,6 +1,6 @@
 //! End-to-end tests driving [`process_document`] over in-memory fixtures.
 
-use oxixml_dom::{Document, NodeKind, XML_NAMESPACE, build};
+use oxixml_dom::{BuildError, Document, NodeKind, XML_NAMESPACE, build};
 use oxixml_xinclude::{
     LoadError, MapLoader, NullLoader, ResourceLoader, XIncludeError, XIncludeOptions,
     process_document, process_document_with,
@@ -691,6 +691,62 @@ fn href_that_is_already_escaped_is_not_escaped_twice() {
     assert_eq!(
         loader.asked.borrow().as_slice(),
         ["https://example.com/my%20file.xml".to_owned()]
+    );
+}
+
+// ------------------------------------------------------------- the loader parses the document
+
+/// Stands for a loader that reads the DTD of what it loads: it declares the entity `e`.
+struct DeclaringLoader(MapLoader);
+
+impl ResourceLoader for DeclaringLoader {
+    fn load(
+        &self,
+        location: &str,
+        accept: Option<&str>,
+        accept_language: Option<&str>,
+    ) -> Result<Vec<u8>, LoadError> {
+        self.0.load(location, accept, accept_language)
+    }
+
+    fn parse_xml(&self, iri: &str, bytes: &[u8]) -> Result<Document, BuildError> {
+        let text = String::from_utf8_lossy(bytes);
+        build::parse_str(&format!("<!DOCTYPE p [<!ENTITY e '{iri}'>]>{text}"))
+    }
+}
+
+/// A loader may declare what an external DTD does, for documents only: text has no DTD.
+#[test]
+fn a_loader_can_parse_the_documents_that_are_included() {
+    let files = MapLoader::new()
+        .with_text("https://example.com/part.xml", "<p>&e;</p>")
+        .with_text("https://example.com/part.txt", "&e;");
+    let source = format!(
+        r#"<doc {XI}><xi:include href="part.xml"/><xi:include href="part.txt" parse="text"/></doc>"#
+    );
+    let loader = DeclaringLoader(files);
+    // A reference to a loader is one as well.
+    for loader in [&loader as &dyn ResourceLoader, &&loader] {
+        let mut doc = parse(&source);
+        process_document(&mut doc, "https://example.com/index.xml", loader).expect("processes");
+        let root = doc.document_element().expect("document element");
+        assert_eq!(
+            doc.text_content(root).as_deref(),
+            Some("https://example.com/part.xml&e;")
+        );
+    }
+
+    // What it cannot parse is a fatal error.
+    let mut doc = parse(&format!(
+        r#"<doc {XI}><xi:include href="bad.xml"><xi:fallback/></xi:include></doc>"#
+    ));
+    let loader =
+        DeclaringLoader(MapLoader::new().with_text("https://example.com/bad.xml", "<p>&f;</q>"));
+    let error = process_document(&mut doc, "https://example.com/index.xml", &loader);
+    assert!(
+        matches!(&error, Err(XIncludeError::MalformedXml { location, .. })
+            if location == "https://example.com/bad.xml"),
+        "{error:?}"
     );
 }
 

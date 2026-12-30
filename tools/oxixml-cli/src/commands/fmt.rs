@@ -32,7 +32,8 @@ OPTIONS:
     --xinclude          Resolve <xi:include> elements before formatting.
     --base <IRI>        The base IRI used to resolve relative references (defaults to
                          <INPUT>'s own location; has no default when reading from stdin).
-    --quiet, --verbose  Control informational output on stderr.
+    --quiet, --verbose  Control informational output on stderr; --quiet also suppresses
+                         warnings.
     -h, --help          Print this help and exit.
 
 The indentation takes the place of the white space that lays the document out already. Text stays

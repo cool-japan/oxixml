@@ -71,10 +71,9 @@ Gated against the W3C *XSLT 3.0* test suite (`xslt30-test`), filtered by an allo
 test sets whose features this processor implements, via `tests/conformance.rs` whenever
 `OXIXML_XML_SUITES_DIR` is set. A bare percentage means little without stating the allowlist it
 was measured over, so the exact pass rate is tracked in the workspace `CHANGELOG.md` rather than
-frozen here; as of this release it is **99.9%** (756 of 757 cases attempted) over the 72-set
-core-language allowlist, which now includes `xsl:context-item` (the one residual failure is
-`xsl:function cache="yes"` memoization, an honest timeout). The crate's rustdoc lists what is
-implemented and what is a documented gap.
+frozen here. The runner of the workspace judges the whole catalogue: **7,380 of 7,451** adjudicated
+cases pass, and a ledger names the others (see the workspace `README.md`). The crate's rustdoc
+lists what is implemented and what is a documented gap.
 
 ## License
 

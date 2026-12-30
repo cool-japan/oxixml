@@ -1,0 +1,31 @@
+# The program `oxixml` (tools/oxixml-cli) as a package for pip and uv. RELEASING.md says how it is published.
+[build-system]
+requires = ["maturin>=1.9.4,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "oxixml"
+# The version is that of Cargo.toml.
+dynamic = ["version"]
+description = "Command-line XML/RDF toolkit: fmt, lint, validate, transform, query, canon, convert, hdt, sparql, svg"
+readme = "tools/oxixml-cli/README.md"
+requires-python = ">=3.9"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [{ name = "COOLJAPAN OU (Team KitaSan)" }]
+keywords = ["xml", "rdf", "xslt", "validate", "cli"]
+classifiers = [
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Programming Language :: Rust",
+    "Topic :: Text Processing :: Markup :: XML",
+]
+
+[project.urls]
+Repository = "https://github.com/cool-japan/oxixml"
+Changelog = "https://github.com/cool-japan/oxixml/blob/master/CHANGELOG.md"
+
+[tool.maturin]
+bindings = "bin"
+manifest-path = "tools/oxixml-cli/Cargo.toml"
+strip = true

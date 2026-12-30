@@ -34,6 +34,9 @@ OPTIONS:
                          kind, id/reference/path counts) instead of linting.
     --pretty            Pretty-print the document to stdout and exit.
     --min               Re-serialize the document compactly and exit.
+    --deny-warnings     Exit with 3 for a warning, too. Among the warnings are misspelled
+                         attributes, invalid values and deprecated elements; a deprecated
+                         attribute is an info. For linting only, not with the modes above.
     --quiet, --verbose  Control informational output on stderr; --quiet also suppresses
                         info-severity lint findings and the summary line below.
     -h, --help          Print this help and exit.
@@ -54,7 +57,8 @@ EXIT STATUS:
     0    the document processed successfully (linting: no error-severity finding).
     1    the command line was invalid.
     2    the input could not be read, or is not a well-formed SVG document.
-    3    linting found at least one error-severity finding.
+    3    linting found at least one error-severity finding or, with --deny-warnings, a
+         warning.
 ";
 
 const SUBCOMMAND: &str = "svg";
@@ -64,6 +68,7 @@ fn flags() -> Vec<FlagSpec> {
         FlagSpec::flag("stats"),
         FlagSpec::flag("pretty"),
         FlagSpec::flag("min"),
+        FlagSpec::flag("deny-warnings"),
     ];
     specs.extend_from_slice(global::FLAGS);
     specs
@@ -89,6 +94,19 @@ pub fn run(
         Ok(globals) => globals,
         Err(error) => return report::usage_error(stderr, SUBCOMMAND, error),
     };
+    let deny_warnings = parsed.has("deny-warnings");
+    // These modes report no findings, so that the option would promise a check nobody makes.
+    if deny_warnings
+        && let Some(mode) = ["pretty", "min", "stats"]
+            .into_iter()
+            .find(|mode| parsed.has(mode))
+    {
+        return report::usage_error(
+            stderr,
+            SUBCOMMAND,
+            format!("--deny-warnings cannot be used with --{mode}, which does not lint"),
+        );
+    }
     let input = match parsed.positionals() {
         [] => io_util::STDIN,
         [single] => single.as_str(),
@@ -138,7 +156,12 @@ pub fn run(
             ),
         };
     }
-    execute_lint(&document, globals.verbosity.is_quiet(), stdout)
+    execute_lint(
+        &document,
+        globals.verbosity.is_quiet(),
+        deny_warnings,
+        stdout,
+    )
 }
 
 /// Writes `text` to stdout and reports the outcome — the shared tail of `--pretty` and `--min`.
@@ -157,8 +180,14 @@ fn write_and_exit(mut text: String, stdout: &mut dyn Write, stderr: &mut dyn Wri
 /// The default mode: runs [`Linter`] over `document` and prints its findings.
 ///
 /// `quiet` suppresses info-severity findings from the printed list *and* the trailing summary
-/// line — the exit code alone still reports the outcome in that case.
-fn execute_lint(document: &SvgDocument, quiet: bool, stdout: &mut dyn Write) -> u8 {
+/// line — the exit code alone still reports the outcome in that case. With `deny_warnings` a
+/// warning-severity finding makes it a failure, as an error-severity one does.
+fn execute_lint(
+    document: &SvgDocument,
+    quiet: bool,
+    deny_warnings: bool,
+    stdout: &mut dyn Write,
+) -> u8 {
     let diagnostics = Linter::new().lint(document.document());
     let mut errors = 0usize;
     let mut warnings = 0usize;
@@ -180,7 +209,7 @@ fn execute_lint(document: &SvgDocument, quiet: bool, stdout: &mut dyn Write) -> 
             "{errors} error(s), {warnings} warning(s), {infos} info(s)"
         );
     }
-    if errors > 0 {
+    if errors > 0 || deny_warnings && warnings > 0 {
         crate::exit::VALIDATION_FAILURE
     } else {
         crate::exit::OK

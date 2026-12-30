@@ -101,19 +101,27 @@ pub fn text_of(element: &NodeRef) -> String {
 /// declaration compare equal. Text that does not parse is compared with its whitespace
 /// collapsed, which is the best a lexical comparison can do.
 pub fn canonical(text: &str) -> String {
-    let trimmed = strip_declaration(text);
-    let wrapped = format!("<canonical-wrapper>{trimmed}</canonical-wrapper>");
-    let Ok(tree) = Tree::parse_str(&wrapped) else {
-        return trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
-    };
-    let Some(root) = tree.document_element() else {
-        return trimmed.to_owned();
-    };
+    canonical_fragment(text).unwrap_or_else(|| {
+        let words: Vec<_> = strip_declaration(text).split_whitespace().collect();
+        words.join(" ")
+    })
+}
+
+/// The canonical form of `text`, if it parses.
+pub fn canonical_fragment(text: &str) -> Option<String> {
+    let text = strip_declaration(text);
+    let wrapped = format!("<canonical-wrapper>{text}</canonical-wrapper>");
+    let wrapper = Tree::parse_str(&wrapped).ok()?.document_element()?;
+    Some(canonical_content(&wrapper))
+}
+
+/// The canonical form of what a document node or an element holds, without white space around it.
+pub fn canonical_content(parent: &NodeRef) -> String {
     let mut out = String::new();
-    for child in root.children() {
+    for child in parent.children() {
         write_canonical(&child, &mut out);
     }
-    out
+    out.trim().to_owned()
 }
 
 fn strip_declaration(text: &str) -> &str {

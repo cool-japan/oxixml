@@ -178,6 +178,7 @@ pub struct AttributeDecl {
     name: String,
     att_type: AttributeType,
     default: DefaultDecl,
+    unresolved: bool,
     external: bool,
     position: DeclaredAt,
 }
@@ -196,6 +197,7 @@ impl AttributeDecl {
             name: name.into(),
             att_type,
             default,
+            unresolved: false,
             external,
             position: DeclaredAt::default(),
         }
@@ -230,6 +232,24 @@ impl AttributeDecl {
         &self.default
     }
 
+    /// Whether the default value refers to an entity that the DTD does not declare: it is then the
+    /// value as written, references and all, and not normalized.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dtd::DtdParser;
+    ///
+    /// let dtd = DtdParser::new().parse_internal_subset("<!ATTLIST a b CDATA '&e;' c CDATA '&lt;'>")?;
+    /// let unresolved = |name| dtd.attributes("a")?.get(name).map(|a| a.has_unresolved_default());
+    /// assert_eq!((unresolved("b"), unresolved("c")), (Some(true), Some(false)));
+    /// # Ok::<(), oxixml_dtd::DtdError>(())
+    /// ```
+    #[must_use]
+    pub fn has_unresolved_default(&self) -> bool {
+        self.unresolved
+    }
+
     /// Whether the definition came from outside the internal subset.
     #[must_use]
     pub fn is_external(&self) -> bool {
@@ -243,6 +263,12 @@ impl AttributeDecl {
     /// may reference general entities that are declared further down.
     pub(crate) fn set_default(&mut self, default: DefaultDecl) {
         self.default = default;
+    }
+
+    /// Records that the default is left as written (see
+    /// [`has_unresolved_default`](Self::has_unresolved_default)).
+    pub(crate) fn leave_default_unresolved(&mut self) {
+        self.unresolved = true;
     }
 }
 

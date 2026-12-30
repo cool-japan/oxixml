@@ -182,6 +182,7 @@ fn produced(serialized: &str) -> Produced<'_> {
         serialized,
         messages: &[],
         secondary: &[],
+        secondary_roots: &[],
     }
 }
 
@@ -675,6 +676,7 @@ fn assert_result_document_checks_the_named_secondary_output() {
         serialized: "<principal/>",
         messages: &[],
         secondary: &secondary,
+        secondary_roots: &[],
     };
     for body in [
         "<assert-xml><![CDATA[<root>account</root>]]></assert-xml>",
@@ -703,6 +705,40 @@ fn assert_result_document_checks_the_named_secondary_output() {
         panic!("a missing result document is a failure, not a skip");
     };
     assert!(reason.contains("out.xml"), "{reason}");
+}
+
+/// `assert-xml` compares the tree that `xsl:result-document` built, as `result-document-1301` has
+/// it, and not the document that its text makes: the `html` method indents by default. A leaf about
+/// the text still sees the text.
+#[test]
+fn assert_result_document_compares_the_tree_and_not_its_layout() {
+    let outcome: Result<XpathValue, ErrorInfo> = Ok(XpathValue::default());
+    let page = "<html><p>a</p></html>";
+    let secondary = [(
+        "file:///suite/tests/out.html".to_owned(),
+        "<html>\n   <p>a</p>\n</html>\n".to_owned(),
+    )];
+    let built = [Some(Tree::parse_str(page).expect("well-formed").root())];
+    let verdict = |leaf: &str, secondary_roots: &[Option<NodeRef>]| {
+        let written = Produced {
+            serialized: "<principal/>",
+            messages: &[],
+            secondary: &secondary,
+            secondary_roots,
+        };
+        let tree = Tree::parse_str(&format!(
+            r#"<assert-result-document uri="out.html">{leaf}</assert-result-document>"#
+        ))
+        .expect("well-formed fixture");
+        let assertion = tree.document_element().expect("a document element");
+        check_case(&assertion, Some(written), &outcome, Path::new("."))
+    };
+    let xml = format!("<assert-xml><![CDATA[{page}]]></assert-xml>");
+    assert_eq!(verdict(&xml, &built), Outcome::Pass);
+    let text = "<serialization-matches><![CDATA[<html>\\n   <p>]]></serialization-matches>";
+    assert_eq!(verdict(text, &built), Outcome::Pass);
+    // Without a tree there is only the text to go by.
+    assert!(matches!(verdict(&xml, &[None]), Outcome::Fail(_)));
 }
 
 #[test]
@@ -1187,6 +1223,7 @@ fn a_secondary_result_document_keeps_the_uri_it_was_written_to() {
         serialized: "<principal/>",
         messages: &[],
         secondary: &secondary,
+        secondary_roots: &[],
     };
     for body in [
         r#"<assert>ends-with(base-uri(/), "/out/second.xml")</assert>"#,

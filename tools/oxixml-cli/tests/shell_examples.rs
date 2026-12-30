@@ -250,6 +250,31 @@ fn the_recipe_for_rdf_compares_graphs_over_formats() {
 }
 
 #[test]
+fn the_recipe_for_a_gate_ends_with_the_first_file_that_is_wrong() {
+    if !has("bash") {
+        return;
+    }
+    let code = recipe("A gate for files");
+    let directory = Directory::new("recipe-gate");
+    directory.file("feed.rnc", "start = element feed { element n { text }* }");
+    let icon = |attribute: &str| {
+        format!("<svg xmlns=\"http://www.w3.org/2000/svg\"><rect {attribute}=\"1\"/></svg>")
+    };
+    for (feed, attribute, expected) in [
+        ("<feed><n>1</n></feed>", "width", (0, "feed.xml: valid\n")),
+        ("<feed><n>1</feed>", "width", (3, "feed.xml:1:11: error: ")),
+        ("<feed><n>1</n></feed>", "widht", (3, "`widht`")),
+        ("<feed><m>1</m></feed>", "width", (3, "`m` is not allowed")),
+    ] {
+        directory.file("feed.xml", feed);
+        directory.file("icon.svg", &icon(attribute));
+        let (status, shown) = cook(&directory, code);
+        assert_eq!(status, Some(expected.0), "{shown}");
+        assert!(shown.contains(expected.1), "{shown}");
+    }
+}
+
+#[test]
 fn the_recipe_for_jq_gives_it_json() {
     if !has("bash") || !has("jq") {
         return;

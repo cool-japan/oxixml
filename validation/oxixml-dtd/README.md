@@ -62,6 +62,11 @@ Gated against the [W3C XML Conformance Test Suite](https://www.w3.org/XML/Test/)
 `tests/w3c_xmlconf.rs` whenever `OXIXML_XML_SUITES_DIR` points at a checkout. Last measured:
 **933/933** applicable DTD cases passed, with 0 known divergences.
 
+The suite has 432 documents with an `OUTPUT`, the same document without a DTD. What `DocumentExpander` writes has
+the canonical form of that output for 428 of them (`xmlconf/output` of `oxixml-testsuite`). Of the other four, one
+has names that namespaces do not allow, and three outputs hold a processing instruction of the DTD, which is not
+part of the canonical form.
+
 ## License
 
 Licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE) or

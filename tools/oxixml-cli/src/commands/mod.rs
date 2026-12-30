@@ -3,6 +3,7 @@
 
 pub(crate) mod canon;
 pub(crate) mod convert;
+mod declared;
 mod doc;
 pub(crate) mod fmt;
 pub(crate) mod hdt;

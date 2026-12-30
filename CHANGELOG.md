@@ -13,9 +13,34 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 - `oxixml-dom`: `SerializeOptions::with_reindent`, with which the indentation takes the place of the white
   space that lays a document out already, and `SerializeOptions::with_verbatim_element`, for elements in which
   white space is not layout. `oxixml-svg`: `SvgDocument::to_xml_pretty`.
+- `oxixml svg --deny-warnings` ends with 3 for a warning, too, for a hook or a script that has to refuse such a
+  file. Among the warnings are misspelled attributes and invalid values.
+- `oxixml-dtd`: `DocumentExpander` writes a document out as a processor that has read its DTD sees it: with the
+  default attributes, the values normalized by their type, and the entities replaced by their text.
+  `DtdParser::with_validation(false)` and `with_standalone` read a DTD as a processor that does not validate does:
+  what cannot be read is left out and recorded (`Dtd::has_left_out_entities`,
+  `AttributeDecl::has_unresolved_default`). `ExpansionLimits` bounds what the attributes add, too.
+- `oxixml-xinclude`: `ResourceLoader::parse_xml`, with which a loader can parse the included documents itself.
+- `pyproject.toml` and a workflow that build the program `oxixml` as wheels for pip and uv, on Linux (glibc and
+  musl), macOS and Windows, and run each of them. Nothing is on PyPI yet.
 
 ### Fixed
 
+- `oxixml canon`: the canonical form lacked what the DTD of the document declares: default attributes, the
+  normalization of values by their type, and entities whose text comes from a parameter entity. **The output,
+  and so the hash, of such a document changes.** It is that of `xmllint --c14n` now, and that of 428 of the 432
+  expected outputs of the W3C XML Conformance Test Suite; three of the other four hold a processing instruction
+  of the DTD, which is not part of the canonical form, and the fourth has names that namespaces do not allow. An
+  external DTD is read if `--catalog` names a file for it. Without that a warning tells that attributes may be
+  missing. With `--xinclude` the same is so for the documents that are included. A document may have more
+  than 10,000 references now, and its DTD may add up to 10 MiB and a hundred times its length.
+- `oxixml-dtd`, `oxixml validate --dtd`: an entity that is declared by the text of an internal parameter entity
+  was looked up next to the file with that text, not next to the one with the reference (XML 1.0 §4.2.2).
+- `oxixml-dtd`: of two marks U+FEFF at the start of an external entity, both were dropped. The second one
+  is a character of the entity.
+- `oxixml validate --dtd`: with `--catalog` and a `--base` that is not a file, an entity declared in a file of
+  the catalog was looked up next to the instance, not next to that file.
+- `oxixml-dom`: a system identifier with a `"` in it was written between `"`, which is not well-formed.
 - `oxixml fmt`, `oxixml svg --pretty`: a document that was laid out already kept its line breaks, and mixed two
   indentations. It gets the new layout now, and formatting it again changes nothing. Text stays as it is:
   mixed content, an element that holds white space alone, and the content of an element with
@@ -42,6 +67,22 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
     `filter`, `cursor` and `pointer-events` to `tspan` and `textPath`, `font-family` and the other
     descriptors to `font-face`, `dx`, `dy`, `rotate`, `textLength` and `lengthAdjust` to `tref`,
     `attributeName` and `attributeType` to `animateColor`, `preserveAspectRatio` to `feImage`.
+- `oxixml-xslt`, `oxixml transform`: the `html` and `xhtml` output methods indent the result when the stylesheet
+  does not say `indent`, as XSLT 1.0 §16.2, 2.0 §20 and 3.0 §26 have it, also where the result itself selects
+  the method. The default was "no" for every method. `indent="no"`, on `xsl:output` or `xsl:result-document`,
+  gives the old output. (#9)
+  - White space is no longer added next to an inline element such as `b` or `img`, nor in `pre`, `script`,
+    `style`, `title`, `textarea` and the elements that `suppress-indentation` names. The `xml` method keeps an
+    element that holds white space alone, and adds none to one that holds only comments or processing
+    instructions, since it may do so only where there are element children (Serialization 3.1 §5.1.4). No method
+    adds white space under `xml:space="preserve"`. With `build-tree="no"`, `fn:serialize` writes the result:
+    there `indent` stays "no" unless it is stated, and `indent="yes"` still breaks lines next to inline elements.
+  - Where the stylesheet names no method, a page in the XHTML namespace is written with the `xml` method, so
+    without a `meta` element for the content type, if the stylesheet has version 1.0 or the root element is not
+    `html` in lower case (XSLT 3.0 §26). The version is that of the principal module; a simplified stylesheet
+    that it includes replaced it, which `system-property('xsl:version')` showed.
+  - `fn:transform` heeds `indent` in `serialization-params`, and delivers a secondary result as the tree that was
+    built. It read the serialized text back, which failed on the `meta` element of an HTML page (`FOXT0003`).
 
 ## 0.2.0 - 2026-12-30
 

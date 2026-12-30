@@ -796,7 +796,7 @@ fn result_document(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<Instruction> {
-    env.count(compiler.ir.output.size())?;
+    env.count(compiler.ir.output.properties.size())?;
     let mut output = compiler.ir.output.clone();
     let mut deferred_format = None;
     if let Some(format) = env.shadowed_attribute(element, "format")? {
@@ -818,7 +818,7 @@ fn result_document(
                 })?;
                 match compiler.ir.named_outputs.get(&name) {
                     Some(named) => {
-                        env.count(named.size())?;
+                        env.count(named.properties.size())?;
                         output = (**named).clone();
                     }
                     None => compiler.result_document_formats.push((
@@ -879,7 +879,10 @@ fn result_document(
         }
     }
     if deferred_format.is_none() {
-        output.character_map.extend(character_map.clone());
+        output
+            .properties
+            .character_map
+            .extend(character_map.clone());
     }
     let deferred = (deferred_format.is_some() || !deferred_parameters.is_empty()).then(|| {
         Box::new(crate::compile::DeferredOutput {

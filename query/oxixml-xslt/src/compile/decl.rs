@@ -12,7 +12,7 @@ use super::{
 use crate::error::{XsltError, XsltResult};
 use crate::names::XSLT_NAMESPACE;
 use crate::names::XmlText as _;
-use crate::output::{OutputMethod, OutputProperties, Standalone};
+use crate::output::{OutputDefinition, OutputMethod, Standalone};
 use crate::pattern::Pattern;
 use oxixml_infoset::{NodeKind, NodeRef, XdmNode};
 use std::sync::Arc;
@@ -238,7 +238,6 @@ fn simplified_stylesheet(
         .or_default()
         .rules
         .push(index);
-    compiler.ir.version = root_env.version();
     Ok(())
 }
 
@@ -914,13 +913,13 @@ impl OutputNames<'_> {
 ///
 /// `XTSE1570` for an unknown method or a malformed `QName` list.
 pub(crate) fn apply_output_attributes(
-    properties: &mut OutputProperties,
+    definition: &mut OutputDefinition,
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<()> {
     for (name, value) in super::statics::effective_attributes(element, env)? {
         apply_output_attribute(
-            properties,
+            definition,
             &name,
             &value,
             &OutputNames::Static(env),
@@ -937,7 +936,7 @@ pub(crate) fn apply_output_attributes(
 /// `XTSE1570`/`SERE0022` for an unknown method, `XTSE0020`/`SEPM0016` for a value outside a
 /// parameter's lexical space, and `OXIXML0001` for one of this processor's documented gaps.
 pub(crate) fn apply_output_attribute(
-    properties: &mut OutputProperties,
+    definition: &mut OutputDefinition,
     local: &str,
     value: &str,
     names: &OutputNames<'_>,
@@ -945,6 +944,7 @@ pub(crate) fn apply_output_attribute(
 ) -> XsltResult<()> {
     let owned = value.to_owned();
     let value = value.xml_trim();
+    let OutputDefinition { properties, indent } = definition;
     match local {
         // A documented gap: `parameter-document` names a document of serialization parameters to
         // be read at run time, which this processor does not implement. It is reported under this
@@ -1038,7 +1038,7 @@ pub(crate) fn apply_output_attribute(
                 .suppress_indentation
                 .extend(resolve_output_names(&owned, names)?);
         }
-        "indent" => properties.indent = boolean_parameter("indent", value, names, version)?,
+        "indent" => *indent = Some(boolean_parameter("indent", value, names, version)?),
         "media-type" => properties.media_type = Some(owned),
         // XSLT 3.0 §26.2: "To set the parameter to absent, the `item-separator` attribute can
         // either be omitted, or set to the special value `item-separator="#absent"`; it is not
@@ -1087,6 +1087,7 @@ pub(crate) fn apply_output_attribute(
         }
         _ => {}
     }
+    definition.properties.indent = definition.indents(definition.properties.method);
     Ok(())
 }
 
@@ -1100,20 +1101,20 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
     };
     match name.clone() {
         None => {
-            let before = compiler.ir.output.size();
+            let before = compiler.ir.output.properties.size();
             apply_output_attributes(&mut compiler.ir.output, element, env)?;
-            env.count(compiler.ir.output.size().saturating_sub(before))?;
+            env.count(compiler.ir.output.properties.size().saturating_sub(before))?;
         }
         Some(name) => {
-            let mut properties = compiler
+            let mut definition = compiler
                 .ir
                 .named_outputs
                 .get(&name)
                 .map(|existing| (**existing).clone())
                 .unwrap_or_default();
-            apply_output_attributes(&mut properties, element, env)?;
-            env.count(properties.size())?;
-            compiler.ir.named_outputs.insert(name, Arc::new(properties));
+            apply_output_attributes(&mut definition, element, env)?;
+            env.count(definition.properties.size())?;
+            compiler.ir.named_outputs.insert(name, Arc::new(definition));
         }
     }
     // XSLT 3.0 §26.1 lets several `xsl:output` declarations contribute to one output

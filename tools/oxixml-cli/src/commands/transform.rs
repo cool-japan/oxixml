@@ -31,7 +31,8 @@ OPTIONS:
                            Catalog.
     --xinclude             Resolve <xi:include> elements in <INPUT> before transforming.
     --base <IRI>           The base IRI used to resolve relative references in <INPUT>.
-    --quiet, --verbose     Control informational output on stderr.
+    --quiet, --verbose     Control informational output on stderr; --quiet also suppresses
+                            warnings.
     -h, --help             Print this help and exit.
 
 EXIT STATUS:

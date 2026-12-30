@@ -169,6 +169,47 @@ fn quiet_suppresses_info_findings_and_the_summary_line() {
     assert!(!stdout.contains("error(s)"), "{stdout}");
 }
 
+/// A hook or a script needs to know of a warning by the exit code alone.
+#[test]
+fn deny_warnings_makes_a_warning_a_failure() {
+    let document = |content: &str| {
+        format!(
+            "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\">{content}</svg>"
+        )
+    };
+    for (content, plain, denied) in [
+        ("<rect widht=\"10\" height=\"1\"/>", 0, 3),
+        ("<rect width=\"ten\" height=\"1\"/>", 0, 3),
+        // A finding of info severity: the attribute is deprecated, and valid.
+        ("<rect id=\"a\"/><use xlink:href=\"#a\"/>", 0, 0),
+        ("<rect width=\"10\" height=\"1\"/>", 0, 0),
+        ("<rect id=\"a\"/><rect id=\"a\"/>", 3, 3),
+    ] {
+        let text = document(content);
+        let (status, _, _) = run(&["svg", "-"], text.as_bytes());
+        assert_eq!(status, plain, "{content}");
+        let (status, stdout, stderr) = run(&["svg", "--deny-warnings", "-"], text.as_bytes());
+        assert_eq!(
+            (status, stderr.as_str()),
+            (denied, ""),
+            "{content}: {stdout}"
+        );
+        // The findings are printed as ever, with --quiet too.
+        let (status, quiet, _) = run(&["svg", "--quiet", "--deny-warnings"], text.as_bytes());
+        assert_eq!(status, denied, "{content}");
+        assert_eq!(quiet.is_empty(), denied == 0, "{content}: {quiet}");
+    }
+}
+
+#[test]
+fn deny_warnings_with_a_mode_that_does_not_lint_is_a_usage_error() {
+    for mode in ["--pretty", "--min", "--stats"] {
+        let (status, stdout, stderr) = run(&["svg", "--deny-warnings", mode, "-"], b"<svg/>");
+        assert_eq!((status, stdout.as_str()), (1, ""), "{mode}");
+        assert!(stderr.contains(mode), "{stderr}");
+    }
+}
+
 #[test]
 fn missing_input_is_a_processing_error() {
     let (status, stdout, stderr) =

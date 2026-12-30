@@ -24,6 +24,9 @@
 //! * [`DocumentValidator`] / [`validate_str`] — the same, driven end to end
 //!   over a document with the [`oxixml_xml`] pull parser, including recursive
 //!   expansion of general entities as content.
+//! * [`DocumentExpander`] — writes a document out as one that needs no DTD:
+//!   its entities included, its default attributes added and its attribute
+//!   values normalized by their types, as Canonical XML wants them.
 //!
 //! # Safety against entity expansion
 //!
@@ -115,7 +118,9 @@ mod text_declaration;
 pub mod validate;
 
 pub use automaton::{CompiledContent, ContentAutomaton, ContentMatcher, Dfa, PositionAutomaton};
-pub use document::{DocumentValidator, ValidationReport, validate_str};
+pub use document::{
+    DocumentExpander, DocumentValidator, ExpandedDocument, ValidationReport, validate_str,
+};
 pub use error::{DtdError, DtdErrorKind, Error, ExpansionLimit, ValidityError, ValidityErrorKind};
 pub use limits::{Budget, ExpansionLimits};
 pub use model::{

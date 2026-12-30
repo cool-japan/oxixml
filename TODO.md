@@ -500,12 +500,18 @@ valid, so a finding on it that is not about a deprecated name is most likely a m
 
 ### R9 — the command `oxixml`, found while writing its recipes
 
-- [ ] `canon` leaves out attributes that the DTD of the document gives a default: `<!ATTLIST a b CDATA "x">` and
+- [x] `canon` leaves out attributes that the DTD of the document gives a default: `<!ATTLIST a b CDATA "x">` and
   `<a/>` have to become `<a b="x"></a>` (Canonical XML 1.0 §1.1; `xmllint --c14n` does so, and `query` sees the
-  attribute). `oxixml-c14n` leaves this to its caller, as its documentation says, and the command does not do it.
-  Tokenized attribute types are not normalized either. The hash of such a document is not that of other tools.
-- [ ] `svg` ends with 0 when it has warnings only, and a misspelled attribute or an invalid value is a warning. A
-  hook or a program that has to refuse such a file needs an option for it, such as `--deny-warnings`.
+  attribute). `oxixml-c14n` leaves this to its caller, as its documentation says, and the command did not do it.
+  Tokenized attribute types were not normalized either. `xmlconf/output` of the test suite compares it now.
+- [x] `svg` ends with 0 when it has warnings only, and a misspelled attribute or an invalid value is a warning. A
+  hook or a program that has to refuse such a file has the option `--deny-warnings` now. With it each mistake
+  of R8 that is a warning refuses a valid file.
+- [ ] `lint` accepts three documents that Namespaces in XML 1.0 (§3) forbids, `NE13a.xml`, `NE13b.xml` and
+  `NE13c.xml` in `eduni/namespaces/errata-1e` of the W3C XML Conformance Test Suite:
+  `http://www.w3.org/XML/1998/namespace` or `http://www.w3.org/2000/xmlns/` declared as the default namespace, and
+  an element with the prefix `xmlns`. `oxixml-dom` (`fmt`, `canon`) accepts the first, and `query` the third.
+  `xmlconf/wellformed` skips them, since it leaves out the cases of errata.
 
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·

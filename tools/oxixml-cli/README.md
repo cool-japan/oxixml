@@ -67,6 +67,11 @@ diff -u <(norm old.xml) <(norm new.xml)
 White space alone between two elements counts as layout here, and white space in text as content. Another
 prefix for the same namespace still shows, because canonical XML keeps prefixes.
 
+What the DTD of a document declares is part of its canonical form: default attributes are added, values
+normalized by their type, and entities replaced by their text, as `xmllint --c14n` does. An external DTD is read
+only if `--catalog` names a file for it. Without that a warning tells that attributes may be missing, which
+`--quiet` suppresses.
+
 Are two files the same RDF graph, whatever their formats and the names of their blank nodes?
 
 ```sh
@@ -74,6 +79,13 @@ diff <(oxixml canon --algorithm rdfc10 old.ttl) <(oxixml canon --algorithm rdfc1
 ```
 
 Literals count as they are written: `1.5` is an `xsd:decimal` in Turtle and an `xsd:double` in JSON-LD.
+
+A gate for files that a program or a language model wrote, in a commit hook for instance. The exit code tells
+whether to go on, and the diagnostics what to correct:
+
+```sh
+oxixml lint feed.xml && oxixml svg --deny-warnings icon.svg && oxixml validate --rnc feed.rnc feed.xml
+```
 
 XML for `jq`, with `serialize` of XPath 3.1:
 
@@ -83,8 +95,8 @@ oxixml query --version 3.1 --xpath 'serialize(
   map { "method": "json" })' doc.xml | jq -c '.[] | select(.count > 5)'
 ```
 
-[`examples/oxixml-10way.sh`](../../examples/oxixml-10way.sh) in the repository uses all ten subcommands in one
-audit of one document, in parallel through named pipes.
+[`examples/oxixml-10way.sh`](https://github.com/cool-japan/oxixml/blob/master/examples/oxixml-10way.sh)
+in the repository uses all ten subcommands in one audit of one document, in parallel through named pipes.
 
 ## Cargo features
 
@@ -101,7 +113,8 @@ cargo install oxixml-cli --features rdf-12
 Exit codes: `0` success, `1` the command line itself was invalid, `2` the input, schema or
 stylesheet could not be read or processed, `3` the check completed and found a problem: `lint`
 found the input not well-formed, `validate` found it not valid, `svg` found an error-severity
-problem. Run `oxixml <subcommand> --help` for a subcommand's full reference.
+problem or, with `--deny-warnings`, a warning. Run `oxixml <subcommand> --help` for a subcommand's
+full reference.
 
 For input that is not well-formed, the subcommands exit with:
 
@@ -110,7 +123,7 @@ For input that is not well-formed, the subcommands exit with:
 | `lint` | `3` | The problem is printed to stdout as `<path>:<line>:<col>: error: …`. |
 | `validate` | `2` | With every schema kind, for the instance as for an XML schema (and for a DTD that cannot be read); `3` is reserved for a well-formed instance that is not valid. |
 | `fmt`, `canon`, `query`, `transform` | `2` | Also for a stylesheet (`transform`) that is not well-formed. |
-| `svg` | `2` | In every mode; `3` is reserved for an error-severity lint finding. |
+| `svg` | `2` | In every mode; `3` is reserved for what the lint finds. |
 | `convert`, `hdt build` | `2` | For RDF/XML and TriX input. The SPARQL XML results reader of `convert --results` checks the constraints of XML 1.0 but not those of Namespaces in XML: an element with an undeclared prefix is read by its local name. |
 | `sparql`, `hdt dump`, `hdt stats` | — | They read no XML. |
 
@@ -121,5 +134,6 @@ libxslt and raptor.
 
 ## License
 
-Licensed under the Apache License, Version 2.0 ([LICENSE](../../LICENSE) or
+Licensed under the Apache License, Version 2.0
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

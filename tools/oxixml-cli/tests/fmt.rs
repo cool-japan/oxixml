@@ -115,3 +115,13 @@ fn a_missing_file_is_a_processing_error() {
     assert!(stdout.is_empty());
     assert!(!stderr.is_empty());
 }
+
+/// Only `canon` writes out what the DTD declares: this keeps the document as its author wrote it.
+#[test]
+fn what_the_dtd_declares_is_not_written_into_the_document() {
+    let document =
+        "<!DOCTYPE a [<!ATTLIST a b CDATA \"c\" t NMTOKENS #IMPLIED>]>\n<a t=\"x  y\"/>\n";
+    let (status, stdout, stderr) = run(&["fmt", "-"], document.as_bytes());
+    assert_eq!((status, stderr.as_str()), (0, ""));
+    assert_eq!(stdout, document);
+}

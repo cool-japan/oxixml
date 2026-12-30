@@ -44,9 +44,14 @@ impl Warnings {
         }
     }
 
+    /// What has been collected, which is no longer collected afterwards.
+    pub fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+
     /// Reports what has been collected to `stderr`, unless `quiet`.
     pub fn report(&self, stderr: &mut dyn Write, subcommand: &str, quiet: bool) {
-        let messages = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let messages = self.take();
         if quiet {
             return;
         }

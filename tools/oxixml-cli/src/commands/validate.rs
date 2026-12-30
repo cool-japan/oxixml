@@ -59,7 +59,8 @@ OPTIONS:
     --catalog <FILE>       Resolve external references through this OASIS XML Catalog.
     --xinclude              Resolve <xi:include> elements in <INPUT> before validating.
     --base <IRI>            The base IRI used to resolve relative references.
-    --quiet, --verbose      Control informational output on stderr.
+    --quiet, --verbose      Control informational output on stderr; --quiet also suppresses
+                             warnings.
     -h, --help              Print this help and exit.
 
 Exactly one of --xsd, --dtd, --rng, --rnc or --schematron must be given. Every failed

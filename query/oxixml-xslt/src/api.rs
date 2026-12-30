@@ -5,7 +5,7 @@ use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::message::Message;
 use crate::names::XmlText as _;
-use crate::output::OutputProperties;
+use crate::output::{OutputMethod, OutputProperties};
 use crate::parameters::Parameters;
 use crate::resolve::Resolver;
 use crate::run::{Context, Emitter, Transformer, with_runtime};
@@ -508,9 +508,13 @@ pub struct CompiledStylesheet {
 
 impl CompiledStylesheet {
     /// The serialization properties `xsl:output` set.
+    ///
+    /// A stylesheet that states no `method` leaves it to the result, and with it the default of
+    /// `indent`, which is `false` here then; [`Transformation::output_properties`] has the one that
+    /// was used.
     #[must_use]
     pub fn output_properties(&self) -> &OutputProperties {
-        &self.ir.output
+        &self.ir.output.properties
     }
 
     /// The number of template rules the stylesheet declares.
@@ -675,6 +679,9 @@ impl CompiledStylesheet {
         if parameters.node_origins {
             runtime.origins.get_or_init(Default::default);
         }
+        runtime
+            .keeps_secondary_trees
+            .set(parameters.keep_secondary_trees);
         let outcome = with_runtime(std::rc::Rc::clone(&runtime), || {
             let mut outcome = self.run(&mut transformer, source, parameters);
             // The last instruction may have made do with what a function that was stopped had so
@@ -883,7 +890,8 @@ impl CompiledStylesheet {
         // write a sequence of items, and a map is not a node and could not be put into a tree.
         // Those two collect the transformation's *raw result* and hand it to the method, exactly
         // as an `xsl:result-document` naming the same method does.
-        let builds_a_tree = crate::serialize::builds_a_tree(&self.ir.output);
+        let output = &self.ir.output.properties;
+        let builds_a_tree = crate::serialize::builds_a_tree(output);
         // A caller that asked for the result *as a sequence* is in the same position as an
         // output method that writes no tree: the items are the answer, so a map, an array or a
         // function item among them is an item to deliver rather than one to reject
@@ -898,7 +906,7 @@ impl CompiledStylesheet {
         // output URI; with none supplied, the stylesheet's own base URI is the closest thing
         // this processor knows a relative reference in the result should be read against.
         emitter.set_base_uri(self.base_uri.clone());
-        emitter.set_item_separator(self.ir.output.item_separator.as_deref());
+        emitter.set_item_separator(output.item_separator.as_deref());
         // The raw result of the transformation, kept when the entry point is a template that
         // declares what it returns — see `instantiate_entry_point`.
         let mut raw_result = None;
@@ -1012,10 +1020,7 @@ impl CompiledStylesheet {
             }
             None => tree,
         };
-        let properties = match transformer.principal_output() {
-            Some(overridden) => (*overridden).clone(),
-            None => self.ir.output.clone(),
-        };
+        let properties = self.principal_properties(transformer, &tree, parameters);
         // A destination that builds no tree carries its serialization on the tree that stands
         // for it, so the parameter checks and the serializer below need no second reading of the
         // method. A destination an `xsl:result-document` redirected already carries one.
@@ -1051,9 +1056,49 @@ impl CompiledStylesheet {
             // Whoever runs this fills them in.
             messages: Messages::new(Vec::new()),
             secondary: transformer.take_result_documents(),
+            secondary_trees: transformer.take_secondary_trees(),
             properties,
             sequence: raw_result,
         })
+    }
+
+    /// The serialization properties of the principal result `tree`: those that an
+    /// `xsl:result-document` gave it, or those of the unnamed output definition.
+    ///
+    /// What the stylesheet leaves to the result is settled in them, so that they write the same
+    /// text again.
+    fn principal_properties(
+        &self,
+        transformer: &Transformer,
+        tree: &ResultTree,
+        parameters: &Parameters,
+    ) -> OutputProperties {
+        let explicit = transformer.principal_output();
+        let mut definition = explicit.as_deref().unwrap_or(&self.ir.output).clone();
+        // What the caller states goes over the unnamed `xsl:output` declaration, and what the
+        // `xsl:result-document` states over that.
+        if let Some(indent) = parameters.indent
+            && (explicit.is_none() || definition.indent.is_none())
+        {
+            definition.indent = indent;
+        }
+        let mut method = crate::serialize::effective_method(tree, &definition.properties);
+        // XSLT 3.0 §26 on the default method: `xhtml` for an `html` element in the XHTML namespace,
+        // but "if the effective version of the outermost element of the principal stylesheet module
+        // in the top-level package has the value 1.0, and if the result tree is generated
+        // implicitly (rather than by an explicit xsl:result-document instruction), then the default
+        // output method in this situation is xml".
+        if explicit.is_none()
+            && !definition.properties.method_specified
+            && method == OutputMethod::Xhtml
+            && !self.ir.version.is_at_least_20()
+        {
+            method = OutputMethod::Xml;
+            definition.properties.method = method;
+            definition.properties.method_specified = true;
+        }
+        definition.properties.indent = definition.indents(method);
+        definition.properties
     }
 
     /// Instantiates the entry-point template at `index`, answering its *raw result* when the
@@ -1139,15 +1184,12 @@ impl CompiledStylesheet {
         let mut emitter = Emitter::final_result();
         emitter.set_document_uri(self.base_uri.clone());
         emitter.set_base_uri(self.base_uri.clone());
-        emitter.set_item_separator(self.ir.output.item_separator.as_deref());
+        emitter.set_item_separator(self.ir.output.properties.item_separator.as_deref());
         for item in result.iter() {
             emitter.item(item)?;
         }
         let (tree, _) = emitter.finish()?;
-        let properties = match transformer.principal_output() {
-            Some(overridden) => (*overridden).clone(),
-            None => self.ir.output.clone(),
-        };
+        let properties = self.principal_properties(transformer, &tree, parameters);
         let text = principal_text(&tree, &properties, parameters)?;
         Ok(Transformation {
             tree,
@@ -1155,6 +1197,7 @@ impl CompiledStylesheet {
             // Whoever runs this fills them in.
             messages: Messages::new(Vec::new()),
             secondary: transformer.take_result_documents(),
+            secondary_trees: transformer.take_secondary_trees(),
             properties,
             sequence: Some(result),
         })
@@ -1304,6 +1347,8 @@ pub struct Transformation {
     text: String,
     messages: Messages,
     secondary: Vec<(String, String)>,
+    /// The tree of each secondary result that has one, for a caller that asked for them.
+    secondary_trees: Vec<Option<ResultTree>>,
     properties: OutputProperties,
     /// The raw result sequence, kept when the transformation was started by calling an initial
     /// function, or by an initial template that declares what it returns, so that atomic values
@@ -1357,7 +1402,18 @@ impl Transformation {
         &self.secondary
     }
 
-    /// The serialization properties the principal result was written with.
+    /// The secondary result at `position` as the tree that `xsl:result-document` built, if it built
+    /// one and [the trees were kept](Parameters::with_secondary_trees).
+    ///
+    /// Not an official API; it is exposed for the runner of the W3C test suite.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn secondary_tree(&self, position: usize) -> Option<&ResultTree> {
+        self.secondary_trees.get(position)?.as_ref()
+    }
+
+    /// The serialization properties the principal result was written with, `indent` among them,
+    /// whether the stylesheet states it or it follows from the method.
     #[must_use]
     pub fn output_properties(&self) -> &OutputProperties {
         &self.properties

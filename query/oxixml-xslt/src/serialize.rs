@@ -8,12 +8,15 @@
 
 use crate::error::{XsltError, XsltResult};
 use crate::names::XmlText as _;
-use crate::output::{OutputMethod, OutputProperties, Standalone};
-use crate::tree::ResultTree;
+use crate::output::{OutputDefinition, OutputMethod, OutputProperties, Standalone};
+use crate::tree::{ResultNode, ResultTree};
+use layout::{Kept, Layout, Side};
 use oxixml_fn::function::CallLimits;
 use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{ExpandedName, NodeKind, Sequence};
 use oxixml_unicode::norm::{Form, normalize_by_pieces};
+
+mod layout;
 
 /// The HTML elements written without an end tag.
 const HTML_VOID_ELEMENTS: &[&str] = &[
@@ -60,6 +63,8 @@ const HTML_URI_ATTRIBUTES: &[(&str, &str)] = &[
 
 /// Serializes `tree` under `properties`.
 ///
+/// The result is indented if [`OutputProperties::indent`] says so, whatever the method is.
+///
 /// # Examples
 ///
 /// ```
@@ -78,6 +83,24 @@ const HTML_URI_ATTRIBUTES: &[(&str, &str)] = &[
 /// ```
 #[must_use]
 pub fn serialize(tree: &ResultTree, properties: &OutputProperties) -> String {
+    let method = effective_method(tree, properties);
+    write(tree, properties, method, properties.indent)
+}
+
+/// Serializes `tree` under the output definition of a stylesheet. Where that does not state
+/// `indent`, the default is the one of the method, which can be left to the tree as well.
+pub(crate) fn serialize_as(tree: &ResultTree, definition: &OutputDefinition) -> String {
+    let properties = &definition.properties;
+    let method = effective_method(tree, properties);
+    write(tree, properties, method, definition.indents(method))
+}
+
+fn write(
+    tree: &ResultTree,
+    properties: &OutputProperties,
+    method: OutputMethod,
+    indent: bool,
+) -> String {
     // A destination whose method builds no tree was serialized where its raw result still
     // existed, by that method's own rules. Where the raw result happened to be node-shaped the
     // tree carries a navigable view of it as well, for a caller that wants to query the result —
@@ -85,16 +108,17 @@ pub fn serialize(tree: &ResultTree, properties: &OutputProperties) -> String {
     if let Some(raw) = tree.raw_serialization() {
         return raw.to_owned();
     }
-    let method = effective_method(tree, properties);
     let mut writer = Writer {
         out: Output::default(),
+        start: 0,
         properties,
         method,
+        indent,
         scope: vec![(
             Some("xml".to_owned()),
             oxixml_qname::XML_NAMESPACE.to_owned(),
         )],
-        suppressing: false,
+        kept: Kept::default(),
     };
     writer.document(tree);
     writer.out.into_string()
@@ -502,10 +526,10 @@ fn normalize(text: &str, form: Option<&str>) -> String {
 ///
 /// [XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization) settles an unspecified
 /// `method` on the document element of the result: `html` when it is `html` (in any case) in no
-/// namespace, `xhtml` when it is `html` in the XHTML namespace, and `xml` otherwise —
-/// `output-0130` writes an XHTML page with no `xsl:output` at all and asserts both the XML
-/// declaration the `xhtml` method keeps and the `meta` element it injects.
-fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputMethod {
+/// namespace, `xhtml` when it is `html` (in lower case) in the XHTML namespace, and `xml`
+/// otherwise — `output-0130` writes an XHTML page with no `xsl:output` at all and asserts both the
+/// XML declaration the `xhtml` method keeps and the `meta` element it injects.
+pub(crate) fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputMethod {
     if properties.method_specified {
         return properties.method;
     }
@@ -523,7 +547,7 @@ fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputM
                 }
                 return match name.namespace() {
                     None => OutputMethod::Html,
-                    Some(XHTML_NAMESPACE) => OutputMethod::Xhtml,
+                    Some(XHTML_NAMESPACE) if name.local_name() == "html" => OutputMethod::Xhtml,
                     Some(_) => OutputMethod::Xml,
                 };
             }
@@ -540,14 +564,14 @@ struct OpenElement {
     children: std::vec::IntoIter<usize>,
     name: String,
     depth: usize,
-    /// Whether each child goes on a line of its own.
-    indent: bool,
+    /// How far its content is laid out, if it is not written as it is.
+    layout: Option<Layout>,
     /// How the text directly in it is written.
     text: TextStyle,
     /// How many namespace bindings were declared outside of it.
     outer: usize,
-    /// [`Writer::suppressing`] as it was outside of it.
-    suppressing: bool,
+    /// [`Writer::kept`] as it was outside of it.
+    kept: Kept,
 }
 
 /// How text is written.
@@ -576,6 +600,10 @@ impl Output {
         let _ = self.0.push(character);
     }
 
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
     fn into_string(self) -> String {
         self.0.into_string()
     }
@@ -583,14 +611,17 @@ impl Output {
 
 struct Writer<'a> {
     out: Output,
+    /// Where the result begins, which is after the byte order mark.
+    start: usize,
     properties: &'a OutputProperties,
     method: OutputMethod,
+    /// Whether the result is indented.
+    indent: bool,
     /// The namespace bindings an ancestor already declared, so that only the ones a start tag
     /// actually changes are written out.
     scope: Vec<(Option<String>, String)>,
-    /// Whether an ancestor element is named by `suppress-indentation`, which puts the whole
-    /// subtree below it out as written.
-    suppressing: bool,
+    /// Whether what is written now is within an element whose content is written as it is.
+    kept: Kept,
 }
 
 /// The namespace the `xhtml` output method treats as HTML.
@@ -601,13 +632,21 @@ impl Writer<'_> {
         if self.properties.byte_order_mark {
             self.out.push('\u{feff}');
         }
+        self.start = self.out.len();
         if self.method == OutputMethod::Text {
             self.text_only(tree);
             return;
         }
         self.declaration();
-        let children = self.visible_children(tree, 0);
-        let indent = self.properties.indent && self.indentable(tree, &children);
+        let children = tree.root_children();
+        // The XML declaration is on a line of its own like a block. Saxon and the suite's expected
+        // serializations put it and the document element on one line unless indentation was asked
+        // for.
+        let declared = self.out.len() > self.start;
+        let before = if declared { Side::Block } else { Side::Edge };
+        let mut layout = self
+            .is_laid_out(tree, &children, false, declared || !self.writes_html())
+            .then(|| Layout::new(0, before, false, TextStyle::Escaped));
         // The document type declaration goes immediately before the first element, so any
         // comment or processing instruction the result starts with precedes it.
         let first_element = children.iter().position(|index| {
@@ -615,17 +654,18 @@ impl Writer<'_> {
                 .is_some_and(|node| node.kind() == NodeKind::Element)
         });
         for (position, index) in children.iter().enumerate() {
-            if indent && position > 0 {
-                self.out.push('\n');
+            if let Some(layout) = &mut layout
+                && !self.reach(tree, layout, *index)
+            {
+                continue;
             }
             if first_element == Some(position) {
                 self.doctype(tree, *index);
             }
-            self.node(tree, *index, 0, indent);
+            self.node(tree, *index);
         }
-        if self.properties.indent && !self.out.0.is_empty() && !self.out.0.as_str().ends_with('\n')
-        {
-            self.out.push('\n');
+        if let Some(layout) = &mut layout {
+            self.gap(tree, layout, Side::Edge);
         }
     }
 
@@ -644,11 +684,6 @@ impl Writer<'_> {
             Standalone::No => self.out.push_str(" standalone=\"no\""),
         }
         self.out.push_str("?>");
-        // Saxon and the suite's expected serializations put the declaration and the document
-        // element on one line unless indentation was asked for.
-        if self.properties.indent {
-            self.out.push('\n');
-        }
     }
 
     /// Writes the document type declaration for the document element at `index`.
@@ -731,46 +766,13 @@ impl Writer<'_> {
         }
     }
 
-    /// The children that survive indentation, with whitespace-only text dropped when the
-    /// element is being indented.
-    fn visible_children(&self, tree: &ResultTree, index: usize) -> Vec<usize> {
-        let Some(node) = tree.raw(index) else {
-            return Vec::new();
-        };
-        if !self.properties.indent {
-            return node.children().collect();
-        }
-        let has_significant_text = node.children().any(|child| {
-            tree.raw(child)
-                .is_some_and(|data| data.kind() == NodeKind::Text && !data.value().is_xml_blank())
-        });
-        if has_significant_text {
-            return node.children().collect();
-        }
-        node.children()
-            .filter(|child| {
-                tree.raw(*child)
-                    .is_some_and(|data| data.kind() != NodeKind::Text)
-            })
-            .collect()
-    }
-
-    /// Whether an element's children may be laid out one per line.
-    fn indentable(&self, tree: &ResultTree, children: &[usize]) -> bool {
-        !children.is_empty()
-            && children.iter().all(|child| {
-                tree.raw(*child)
-                    .is_some_and(|data| data.kind() != NodeKind::Text)
-            })
-    }
-
-    /// Writes the node at `index` and everything below it.
+    /// Writes the node at `index`, a child of the document node, and everything below it.
     ///
     /// The tree is as deep as the stylesheet made it, so the elements that are open are kept here
     /// and not on the stack.
-    fn node(&mut self, tree: &ResultTree, index: usize, depth: usize, indented: bool) {
+    fn node(&mut self, tree: &ResultTree, index: usize) {
         let mut open: Vec<OpenElement> = Vec::new();
-        open.extend(self.start(tree, index, depth, indented));
+        open.extend(self.start(tree, index, 0, TextStyle::Escaped));
         while let Some(element) = open.last_mut() {
             // What is written of a tree is of no use once the transformation is stopped, which
             // it is told when it asks the next time.
@@ -779,44 +781,26 @@ impl Writer<'_> {
             }
             let Some(child) = element.children.next() else {
                 if let Some(element) = open.pop() {
-                    self.end_tag(&element);
+                    self.end_tag(tree, element);
                 }
                 continue;
             };
-            let (depth, indent) = (element.depth + 1, element.indent);
-            if indent {
-                self.out.push('\n');
-            }
-            let text = tree
-                .raw(child)
-                .filter(|data| data.kind() == NodeKind::Text && element.text != TextStyle::Escaped);
-            if let Some(data) = text {
-                // Serialization 3.1 §5.1.2: text written with `disable-output-escaping="yes"`
-                // is already-serialized markup, and a CDATA section escapes nothing — it only
-                // spells the escaping differently. Wrapping such text would turn the markup it
-                // carries back into character data, which is the opposite of what was asked
-                // for, so `cdata-section-elements` passes over it (`bug-3801`).
-                if element.text == TextStyle::Raw || data.unescaped() {
-                    self.out.push_str(&self.prepare_raw(data.value()));
-                } else {
-                    // Serialization 3.1 §5.1.6 applies a character map to a text node only where
-                    // the text is escaped; the content of a CDATA section is written verbatim, so
-                    // `output-0115c` asserts that the map leaves it alone.
-                    self.write_cdata(&self.normalized(data.value()));
-                }
+            if let Some(layout) = &mut element.layout
+                && !self.reach(tree, layout, child)
+            {
                 continue;
             }
-            open.extend(self.start(tree, child, depth, indent));
+            let (depth, text) = (element.depth + 1, element.text);
+            open.extend(self.start(tree, child, depth, text));
         }
     }
 
     /// Writes the end tag of an element whose content has been written.
-    fn end_tag(&mut self, element: &OpenElement) {
-        if element.indent {
-            self.out.push('\n');
-            self.push_indent(element.depth);
+    fn end_tag(&mut self, tree: &ResultTree, mut element: OpenElement) {
+        if let Some(layout) = &mut element.layout {
+            self.gap(tree, layout, Side::Edge);
         }
-        self.suppressing = element.suppressing;
+        self.kept = element.kept;
         self.out.push_str("</");
         self.out.push_str(&element.name);
         self.out.push('>');
@@ -829,21 +813,12 @@ impl Writer<'_> {
         tree: &ResultTree,
         index: usize,
         depth: usize,
-        indented: bool,
+        text: TextStyle,
     ) -> Option<OpenElement> {
         let node = tree.raw(index)?;
-        if indented {
-            self.push_indent(depth);
-        }
         match node.kind() {
             NodeKind::Element => return self.start_tag(tree, index, depth),
-            NodeKind::Text => {
-                if node.unescaped() {
-                    self.out.push_str(&self.prepare_raw(node.value()));
-                } else {
-                    self.out.push_str(&self.escape_text(node.value()));
-                }
-            }
+            NodeKind::Text => self.text(node, text),
             NodeKind::Comment => {
                 self.out.push_str("<!--");
                 self.out.push_str(node.value());
@@ -869,6 +844,25 @@ impl Writer<'_> {
             NodeKind::Document | NodeKind::Attribute | NodeKind::Namespace => {}
         }
         None
+    }
+
+    /// Writes a text node.
+    fn text(&mut self, node: ResultNode<'_>, style: TextStyle) {
+        // Serialization 3.1 §5.1.2: text written with `disable-output-escaping="yes"` is
+        // already-serialized markup, and a CDATA section escapes nothing — it only spells the
+        // escaping differently. Wrapping such text would turn the markup it carries back into
+        // character data, which is the opposite of what was asked for, so `cdata-section-elements`
+        // passes over it (`bug-3801`).
+        if style == TextStyle::Raw || node.unescaped() {
+            self.out.push_str(&self.prepare_raw(node.value()));
+        } else if style == TextStyle::Cdata {
+            // Serialization 3.1 §5.1.6 applies a character map to a text node only where the text
+            // is escaped; the content of a CDATA section is written verbatim, so `output-0115c`
+            // asserts that the map leaves it alone.
+            self.write_cdata(&self.normalized(node.value()));
+        } else {
+            self.out.push_str(&self.escape_text(node.value()));
+        }
     }
 
     /// Whether the *prefix normalization* of
@@ -901,7 +895,7 @@ impl Writer<'_> {
     fn drops_binding(
         &self,
         tree: &ResultTree,
-        node: crate::tree::ResultNode<'_>,
+        node: ResultNode<'_>,
         prefix: Option<&str>,
         namespace: &str,
         unprefixed: bool,
@@ -1112,12 +1106,17 @@ impl Writer<'_> {
 
         let html_void =
             html_element && HTML_VOID_ELEMENTS.contains(&local.to_ascii_lowercase().as_str());
-        let mut children = self.visible_children(tree, index);
+        let mut children: Vec<usize> = node.children().collect();
+        // In an indented result white space is layout, and not the content that would make an
+        // element which HTML writes without an end tag need one.
+        let is_blank = |child: &usize| tree.raw(*child).is_some_and(|node| self.is_space(node));
+        if html_void && self.indent && children.iter().all(is_blank) {
+            children.clear();
+        }
         // `include-content-type` replaces any `<meta http-equiv="Content-Type">` the stylesheet
         // wrote with one naming the encoding actually used.
-        let inject_content_type = html_element
-            && self.properties.include_content_type
-            && local.eq_ignore_ascii_case("head");
+        let in_head = html_element && local.eq_ignore_ascii_case("head");
+        let inject_content_type = in_head && self.properties.include_content_type;
         if inject_content_type {
             children.retain(|child| !self.is_content_type_meta(tree, *child));
         }
@@ -1139,9 +1138,6 @@ impl Writer<'_> {
         }
         self.out.push('>');
 
-        if inject_content_type {
-            self.content_type_meta();
-        }
         // Serialization 3.1 §7.3 gives the `html` method raw `script` and `style` content —
         // HTML parses those elements as CDATA — but §7.2 keeps the `xhtml` method's escaping
         // exactly as XML's, because an XML parser does not. `output-0107` writes an escaped
@@ -1152,26 +1148,34 @@ impl Writer<'_> {
         let cdata = node
             .name()
             .is_some_and(|name| self.properties.is_cdata_element(name));
+        let text = match (raw_text, cdata) {
+            (true, _) => TextStyle::Raw,
+            (_, true) => TextStyle::Cdata,
+            _ => TextStyle::Escaped,
+        };
         // `suppress-indentation` names an element whose *content* is laid out as written, and
         // that applies to everything below it as well: `output-0232` suppresses `p` and expects
         // the `wizard`/`cap`/`small` elements nested inside one `p` to stay on its line.
-        let enclosing_suppression = self.suppressing;
-        self.suppressing = enclosing_suppression || self.suppressed(node.name());
-        let indent =
-            self.properties.indent && self.indentable(tree, &children) && !self.suppressing;
+        let kept = self.kept;
+        self.kept = self.kept_in(tree, node);
+        let mut layout = self
+            .is_laid_out(tree, &children, in_head, inject_content_type)
+            .then(|| Layout::new(depth + 1, Side::Edge, in_head, text));
+        if inject_content_type {
+            if let Some(layout) = &mut layout {
+                self.gap(tree, layout, Side::Block);
+            }
+            self.content_type_meta();
+        }
 
         Some(OpenElement {
             children: children.into_iter(),
             name,
             depth,
-            indent,
-            text: match (raw_text, cdata) {
-                (true, _) => TextStyle::Raw,
-                (_, true) => TextStyle::Cdata,
-                _ => TextStyle::Escaped,
-            },
+            layout,
+            text,
             outer,
-            suppressing: enclosing_suppression,
+            kept,
         })
     }
 
@@ -1233,16 +1237,6 @@ impl Writer<'_> {
         } else {
             ">"
         });
-    }
-
-    fn suppressed(&self, name: Option<&ExpandedName>) -> bool {
-        name.is_some_and(|name| self.properties.suppress_indentation.contains(name))
-    }
-
-    fn push_indent(&mut self, depth: usize) {
-        for _ in 0..depth {
-            self.out.push_str("   ");
-        }
     }
 
     /// Writes a CDATA section, splitting it around any `]]>` the text contains and around any

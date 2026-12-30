@@ -12,7 +12,7 @@ use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::message::Message;
 use crate::names::XmlText as _;
-use crate::output::OutputProperties;
+use crate::output::OutputDefinition;
 use oxixml_infoset::{ExpandedName, Item};
 use oxixml_xpath::CompiledXPath;
 use std::sync::Arc;
@@ -384,7 +384,7 @@ impl Transformer {
     pub(super) fn result_document_instruction(
         &mut self,
         href: Option<&Avt>,
-        output: &Arc<OutputProperties>,
+        output: &Arc<OutputDefinition>,
         deferred: Option<&DeferredOutput>,
         content: &[Instruction],
         context: &Context,
@@ -426,6 +426,7 @@ impl Transformer {
                 .open_result_document_uris
                 .borrow_mut()
                 .push(None);
+            let output = &output.properties;
             let separator = output.item_separator.as_deref();
             let tree = self.principal_destination(content, context, output, separator);
             self.runtime.open_result_document_uris.borrow_mut().pop();
@@ -463,16 +464,17 @@ impl Transformer {
         // XSLT 3.0 §26: the `json` and `adaptive` methods build no final result tree,
         // so the body's *raw result* is what is serialized — `result-document-0303`
         // writes an `xsl:map`, which no tree could hold.
-        let separator = output.item_separator.as_deref();
-        let text = if crate::serialize::builds_a_tree(output) {
-            self.run_to_final_tree(content, context, separator)
-                .and_then(|tree| super::super::serialize(&tree, output))
+        let separator = output.properties.item_separator.as_deref();
+        let written = if crate::serialize::builds_a_tree(&output.properties) {
+            self.run_to_final_tree(content, context, separator, Some(resolved.clone()))
+                .and_then(|tree| Ok((super::super::serialize(&tree, output)?, Some(tree))))
         } else {
             self.run_to_raw_result(content, context, separator)
-                .and_then(|raw| crate::serialize::serialize_raw(&raw, output))
+                .and_then(|raw| crate::serialize::serialize_raw(&raw, &output.properties))
+                .map(|text| (text, None))
         };
         self.runtime.open_result_document_uris.borrow_mut().pop();
-        let text = text?;
+        let (text, tree) = written?;
         // XSLT 3.0 §23.1: no two final result trees may share a URI.
         if self
             .runtime
@@ -494,6 +496,9 @@ impl Transformer {
             .result_documents
             .borrow_mut()
             .push((resolved, text));
+        if self.runtime.keeps_secondary_trees.get() {
+            self.runtime.secondary_trees.borrow_mut().push(tree);
+        }
         Ok(Flow::Normal)
     }
 

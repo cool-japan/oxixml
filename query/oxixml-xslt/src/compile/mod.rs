@@ -840,12 +840,12 @@ impl Compiler {
         // two unnamed `xsl:output` elements naming two maps that disagree about `c`.
         for (format, names) in std::mem::take(&mut self.pending_character_maps) {
             let mut merged = match &format {
-                None => std::mem::take(&mut self.ir.output.character_map),
+                None => std::mem::take(&mut self.ir.output.properties.character_map),
                 Some(name) => self
                     .ir
                     .named_outputs
                     .get(name)
-                    .map(|properties| properties.character_map.clone())
+                    .map(|definition| definition.properties.character_map.clone())
                     .unwrap_or_default(),
             };
             for name in names {
@@ -856,13 +856,13 @@ impl Compiler {
                 }
             }
             match format {
-                None => self.ir.output.character_map = merged,
+                None => self.ir.output.properties.character_map = merged,
                 Some(name) => {
-                    if let Some(properties) = self.ir.named_outputs.get(&name) {
+                    if let Some(definition) = self.ir.named_outputs.get(&name) {
                         self.ir.held.add(crate::output::map_size(&merged));
                         memory::check()?;
-                        let mut updated = (**properties).clone();
-                        updated.character_map = merged;
+                        let mut updated = (**definition).clone();
+                        updated.properties.character_map = merged;
                         self.ir.named_outputs.insert(name, Arc::new(updated));
                     }
                 }
