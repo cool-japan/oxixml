@@ -1,6 +1,7 @@
 //! [`XQuery`] and [`CompiledQuery`] — the public entry points, and the module and prolog wiring
 //! behind them.
 
+use crate::bookkeeping::{self, Scopes, Tallied, TalliedVec};
 use crate::compile::{
     Compiler, XQUERY_NAMESPACE, is_reserved_annotation, is_reserved_function_namespace,
     is_reserved_prolog_binding, resolve_name, xpath_static_context,
@@ -89,6 +90,9 @@ struct ContextItemSpec {
     external: bool,
 }
 
+/// The compiled functions of a program, by name and arity.
+type DeclaredFunctions = HashMap<(Tallied<ExpandedName>, usize), Arc<UserFunction>>;
+
 /// The user-declared functions, shared with the function registry the XPath compiler resolves
 /// calls against.
 ///
@@ -97,14 +101,14 @@ struct ContextItemSpec {
 /// broken and a dropped query frees everything it owns.
 #[derive(Debug, Default)]
 pub(crate) struct FunctionStore {
-    functions: OnceLock<HashMap<(ExpandedName, usize), Arc<UserFunction>>>,
+    functions: OnceLock<DeclaredFunctions>,
 }
 
 impl FunctionStore {
     fn get(&self, name: &ExpandedName, arity: usize) -> Option<Arc<UserFunction>> {
         self.functions
             .get()?
-            .get(&(name.clone(), arity))
+            .get(&(Tallied(name.clone()), arity))
             .map(Arc::clone)
     }
 }
@@ -182,7 +186,7 @@ impl CompiledQuery {
     /// The main module's *output declarations*, as `(parameter name, declared value)` pairs in
     /// declaration order.
     ///
-    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations) writes
+    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization) writes
     /// one as `declare option output:name "value"` with `output` bound to the serialization
     /// namespace; the parameter name here is the option's *local* name, its prefix already
     /// resolved. An empty slice means the prolog declared none, which is not the same as
@@ -214,7 +218,7 @@ impl CompiledQuery {
     ///
     /// The engine never serializes a result itself, so nothing here is applied to an execution;
     /// this is what a host that *does* serialize needs in order to honour
-    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations).
+    /// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization).
     ///
     /// The parameters a declaration does not name keep their default value, and that default is
     /// `fn:serialize`'s parameter set rather than Serialization 3.1 §3's: the two agree except
@@ -324,10 +328,10 @@ impl CompiledQuery {
             for collation in self.collations.iter().chain(context.collations.iter()) {
                 merged = merged.with_collation(Arc::clone(collation));
             }
-            if merged.static_base_uri().is_none() {
-                if let Some(base) = &self.options.base_uri {
-                    merged = merged.with_static_base_uri(base.clone());
-                }
+            if merged.static_base_uri().is_none()
+                && let Some(base) = &self.options.base_uri
+            {
+                merged = merged.with_static_base_uri(base.clone());
             }
             if let Ok(updated) = merged
                 .clone()
@@ -508,14 +512,14 @@ struct Unit {
 }
 
 fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<CompiledQuery> {
-    let mut units = Vec::new();
+    let mut units = TalliedVec::default();
     load_units(query.to_owned(), &context, &mut units)?;
     check_annotations(&units)?;
     check_variable_references(&units, &context)?;
 
     // Each module's decimal formats join its own runtime options, before anything that captures
     // them — a declared function keeps the options of the module it was written in.
-    for unit in &mut units {
+    for unit in units.iter_mut_from(0) {
         let formats = unit_decimal_formats(unit)?;
         if formats.is_empty() {
             continue;
@@ -531,9 +535,10 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
     // its own private ones.
     let store = Arc::new(FunctionStore::default());
     let mut declared: HashSet<(Tallied<ExpandedName>, usize)> = HashSet::new();
-    let mut visible: TalliedVec<(usize, ExpandedName, usize)> = TalliedVec::default();
+    let mut registry = builtins();
+    let mut private: HashMap<(Tallied<ExpandedName>, usize), usize> = HashMap::new();
     for (index, unit) in units.iter().enumerate() {
-        for function in &unit.module.prolog.functions {
+        for function in unit.module.prolog.functions.iter() {
             if function.external {
                 // §4.18's rules on a declared function's *name* — no namespace is `XQST0060`, a
                 // reserved namespace is `XQST0045`, and a library module's function must be in
@@ -550,30 +555,21 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                     format!("`{}#{arity}` is declared more than once", name.0),
                 ));
             }
-            visible.push((index, name.0, arity));
+            // Private to the library module that declares it: `declared` holds the name once, so
+            // there is one such module.
+            if unit.target_namespace.is_some()
+                && function.annotations.iter().any(|note| note == "private")
+            {
+                private.insert((name.clone(), arity), index);
+            }
+            register(&mut registry, &store, name.0, arity);
         }
-    }
-    let mut registry = builtins();
-    let mut private: Vec<(usize, ExpandedName, usize)> = Vec::new();
-    for (owner, name, arity) in visible.iter() {
-        let hidden = units.get(*owner).is_some_and(|unit| {
-            unit.target_namespace.is_some()
-                && unit.module.prolog.functions.iter().any(|function| {
-                    function.parameters.len() == *arity
-                        && function.annotations.iter().any(|note| note == "private")
-                        && function_name(unit, function).is_ok_and(|declared| &declared == name)
-                })
-        });
-        if hidden {
-            private.push((*owner, name.clone(), *arity));
-        }
-        register(&mut registry, &store, name.clone(), *arity);
     }
     check_private_calls(&units, &private)?;
 
     let mut variables: TalliedVec<PrologVariable> = TalliedVec::default();
     let mut variable_names: HashSet<Tallied<ExpandedName>> = HashSet::new();
-    let mut functions: HashMap<(ExpandedName, usize), Arc<UserFunction>> = HashMap::new();
+    let mut functions = DeclaredFunctions::new();
     let mut body = None;
     let mut context_item = None;
     let mut imported_context_item_types: Vec<TypeCheck> = Vec::new();
@@ -581,7 +577,7 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
     let mut main_options = None;
     let mut output = OutputDeclarations::default();
 
-    for unit in &units {
+    for unit in units.iter() {
         // A named function reference to a declared function — `local:f#2` — is compiled by the
         // XPath engine, which finds the function in the registry but not the sequence types it
         // was declared with. A `function(…) as …` item test needs them (XQuery 3.1 §2.5.5.5),
@@ -595,7 +591,7 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
             unit.context.default_element_namespace().map(str::to_owned),
             Arc::clone(&unit.options),
         );
-        for declaration in &unit.module.prolog.variables {
+        for declaration in unit.module.prolog.variables.iter() {
             check_visibility(
                 &declaration.annotations,
                 &unit.namespaces,
@@ -611,20 +607,20 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                     ),
                 ));
             }
-            if let Some(target) = &unit.target_namespace {
-                if variable.name.namespace() != Some(target.as_str()) {
-                    return Err(XQueryError::new(
-                        XQueryErrorCode::Xqst0048,
-                        format!(
-                            "`${}` is not in the library module's target namespace",
-                            variable.name
-                        ),
-                    ));
-                }
+            if let Some(target) = &unit.target_namespace
+                && variable.name.namespace() != Some(target.as_str())
+            {
+                return Err(XQueryError::new(
+                    XQueryErrorCode::Xqst0048,
+                    format!(
+                        "`${}` is not in the library module's target namespace",
+                        variable.name
+                    ),
+                ));
             }
             variables.push(variable);
         }
-        for declaration in &unit.module.prolog.functions {
+        for declaration in unit.module.prolog.functions.iter() {
             if declaration.external {
                 continue;
             }
@@ -635,18 +631,20 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
             )?;
             let name = function_name(unit, declaration)?;
             let function = compile_function(&mut compiler, declaration, name.clone(), unit)?;
-            functions.insert((name, declaration.parameters.len()), Arc::new(function));
+            functions.insert(
+                (Tallied(name), declaration.parameters.len()),
+                Arc::new(function),
+            );
         }
-        if unit.target_namespace.is_some() {
-            if let Some(declared) = unit
+        if unit.target_namespace.is_some()
+            && let Some(declared) = unit
                 .module
                 .prolog
                 .context_item
                 .as_ref()
                 .and_then(|declaration| declaration.declared_type.as_deref())
-            {
-                imported_context_item_types.push(compiler.compile_type_match(declared)?);
-            }
+        {
+            imported_context_item_types.push(compiler.compile_type_match(declared)?);
         }
         if unit.target_namespace.is_none() {
             if let Some(declaration) = &unit.module.prolog.context_item {
@@ -667,14 +665,14 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                 XQueryError::new(XQueryErrorCode::Xpst0003, "the main module has no body")
             })?;
             body = Some(compiler.compile(expression)?);
-            main_statik = Some(Arc::new(compiler.static_context().clone()));
+            main_statik = Some(Arc::clone(compiler.static_context()));
             main_options = Some(Arc::clone(&unit.options));
             // Output declarations belong to the main module — `XQST0108` makes one in a library
             // module a static error — so only its prolog contributes them, and only its prefix
             // map resolves a QName-valued parameter.
             output = OutputDeclarations {
                 declarations: crate::serialization::output_declarations(
-                    &unit.module.prolog.options,
+                    unit.module.prolog.options.iter(),
                     &unit.namespaces,
                 ),
                 namespaces: unit.namespaces.clone(),
@@ -713,105 +711,14 @@ fn first_declaration<K: std::hash::Hash + Eq>(seen: &mut HashSet<K>, key: K) -> 
     seen.insert(key)
 }
 
-use bookkeeping::{Tallied, TalliedVec};
-
-/// A count of the work compiling a program spends on bookkeeping — duplicate checks, the lookups
-/// that decide which declarations each module sees, every comparison of two declared names and
-/// every element read from the lists of declarations — kept only in test builds.
-///
-/// Compiling a program has to cost time in proportion to its size: a library may be a chain of
-/// thousands of modules, and a step repeated for every pair of modules makes such a chain take
-/// quadratic time. The declared names are compared only through [`Tallied`], and the lists of
-/// declarations are read only through [`TalliedVec::iter`], so a scan over either is counted
-/// element by element, and a test can bound the work without a clock.
-pub(crate) mod bookkeeping {
-    use std::fmt;
-    use std::hash::{Hash, Hasher};
-
-    /// A declared name, or anything else bookkeeping compares, whose every comparison is
-    /// counted. Hashing is not counted: it looks at one value, not at the others.
-    #[derive(Clone, Debug)]
-    pub(crate) struct Tallied<T>(pub(crate) T);
-
-    impl<T: PartialEq> PartialEq for Tallied<T> {
-        fn eq(&self, other: &Self) -> bool {
-            tally(1);
-            self.0 == other.0
-        }
-    }
-
-    impl<T: Eq> Eq for Tallied<T> {}
-
-    impl<T: Hash> Hash for Tallied<T> {
-        fn hash<H: Hasher>(&self, state: &mut H) {
-            self.0.hash(state);
-        }
-    }
-
-    impl<T: fmt::Display> fmt::Display for Tallied<T> {
-        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-            self.0.fmt(f)
-        }
-    }
-
-    /// A list of declarations whose elements can only be read one by one through
-    /// [`Self::iter`], which counts each element it yields.
-    #[derive(Debug)]
-    pub(crate) struct TalliedVec<T>(Vec<T>);
-
-    impl<T> Default for TalliedVec<T> {
-        fn default() -> Self {
-            Self(Vec::new())
-        }
-    }
-
-    impl<T> TalliedVec<T> {
-        pub(crate) fn push(&mut self, value: T) {
-            self.0.push(value);
-        }
-
-        /// The elements, each counted as it is yielded.
-        pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-            self.0.iter().inspect(|_| tally(1))
-        }
-
-        /// The list itself, once bookkeeping is done with it.
-        pub(crate) fn into_vec(self) -> Vec<T> {
-            self.0
-        }
-    }
-
-    #[cfg(test)]
-    thread_local! {
-        static STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-
-    /// Records `steps` steps of bookkeeping.
-    #[cfg(test)]
-    pub(crate) fn tally(steps: usize) {
-        STEPS.with(|count| count.set(count.get().saturating_add(steps)));
-    }
-
-    /// Records nothing outside test builds.
-    #[cfg(not(test))]
-    #[inline(always)]
-    pub(crate) fn tally(_steps: usize) {}
-
-    /// The steps recorded on this thread since the last call, resetting the count.
-    #[cfg(test)]
-    pub(crate) fn take() -> usize {
-        STEPS.with(|count| count.replace(0))
-    }
-}
-
 /// Checks the annotation assertions that appeared inside sequence types.
 ///
 /// What such an assertion *means* is implementation-defined and this processor ignores it, but
 /// its name must still be a QName whose prefix is bound and which is not in a namespace the
 /// specification reserves.
-fn check_annotations(units: &[Unit]) -> XQueryResult<()> {
-    for unit in units {
-        for annotation in &unit.module.seen.type_annotations {
+fn check_annotations(units: &TalliedVec<Unit>) -> XQueryResult<()> {
+    for unit in units.iter() {
+        for annotation in unit.module.seen.type_annotations.iter() {
             let name = resolve_name(&unit.namespaces, Some(XQUERY_NAMESPACE), annotation)?;
             if is_reserved_annotation(&name) {
                 return Err(XQueryError::new(
@@ -821,7 +728,7 @@ fn check_annotations(units: &[Unit]) -> XQueryResult<()> {
             }
         }
         // An option's name is an `EQName`, so its prefix must be bound.
-        for (option, _) in &unit.module.prolog.options {
+        for (option, _) in unit.module.prolog.options.iter() {
             resolve_name(&unit.namespaces, None, option)?;
         }
         check_cast_targets(unit)?;
@@ -839,14 +746,14 @@ const XSD_NON_ATOMIC_SIMPLE_TYPES: &[&str] =
 /// Checks the target type of every `cast as` and `castable as`.
 ///
 /// XQuery names two static errors here that XPath does not.
-/// [XQuery 3.1 §3.14.2](https://www.w3.org/TR/xquery-31/#id-cast) makes it `XPST0080` to cast to
+/// [XQuery 3.1 §3.18.3](https://www.w3.org/TR/xquery-31/#id-cast) makes it `XPST0080` to cast to
 /// `xs:NOTATION`, `xs:anySimpleType` or `xs:anyAtomicType`, and `XQST0052` when the target "must
 /// be the name of a type defined in the in-scope schema types, and the {variety} of the type
 /// must be simple" — so a complex type such as `xs:anyType` or `xs:untyped`, and a name that
 /// names no type at all, are `XQST0052` rather than the `XPST0051` XPath raises. This engine has
 /// no schema, so the in-scope schema types are exactly the built-ins of the XSD namespace.
 fn check_cast_targets(unit: &Unit) -> XQueryResult<()> {
-    for (_, lexical) in &unit.module.seen.cast_targets {
+    for (_, lexical) in unit.module.seen.cast_targets.iter() {
         // Only a name whose namespace is fixed by the query text is decided here. An *unprefixed*
         // type name is in the default element/type namespace, which a namespace declaration
         // attribute changes for the whole of a constructor's content — a scope this pass does not
@@ -891,14 +798,14 @@ fn check_cast_targets(unit: &Unit) -> XQueryResult<()> {
 /// the importing module's dynamic context. It is enforced here instead, against the call names
 /// the parser recorded.
 fn check_private_calls(
-    units: &[Unit],
-    private: &[(usize, ExpandedName, usize)],
+    units: &TalliedVec<Unit>,
+    private: &HashMap<(Tallied<ExpandedName>, usize), usize>,
 ) -> XQueryResult<()> {
     if private.is_empty() {
         return Ok(());
     }
     for (index, unit) in units.iter().enumerate() {
-        for (offset, lexical, arity) in &unit.module.seen.calls {
+        for (offset, lexical, arity) in unit.module.seen.calls.iter() {
             let Ok(name) = resolve_name(
                 &unit.namespaces,
                 Some(unit.context.default_function_namespace()),
@@ -906,9 +813,10 @@ fn check_private_calls(
             ) else {
                 continue;
             };
+            let name = Tallied(name);
             if private
-                .iter()
-                .any(|(owner, hidden, at)| *owner != index && hidden == &name && at == arity)
+                .get(&(name.clone(), *arity))
+                .is_some_and(|owner| *owner != index)
             {
                 return Err(XQueryError::new(
                     XQueryErrorCode::Xpst0017,
@@ -933,15 +841,18 @@ fn check_private_calls(
 /// Visibility across modules follows XQuery 3.1 §4.16: a library module's public variables reach
 /// only the modules that import its target namespace, so a name declared in one imported module
 /// is not silently in scope in another.
-fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQueryResult<()> {
+fn check_variable_references(
+    units: &TalliedVec<Unit>,
+    context: &StaticQueryContext,
+) -> XQueryResult<()> {
     // The public declarations of each unit, paired with the namespace a module has to import to
     // see them. `None` is a main module, whose declarations no other module can see.
     // Indexed by that namespace, so that each module looks only at the declarations of the modules
     // it imports: scanning every module's declarations for every module would make a long chain
     // of imports quadratic.
     let mut published: HashMap<&str, TalliedVec<ExpandedName>> = HashMap::new();
-    for unit in units {
-        for declaration in &unit.module.prolog.variables {
+    for unit in units.iter() {
+        for declaration in unit.module.prolog.variables.iter() {
             // A `%private` variable of a library module is not visible to its importers.
             if unit.target_namespace.is_some()
                 && declaration.annotations.iter().any(|name| name == "private")
@@ -956,33 +867,56 @@ fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQ
             }
         }
     }
-    for unit in units {
-        let mut declared: HashSet<ExpandedName> =
-            context.external_variables.iter().cloned().collect();
+    for unit in units.iter() {
+        let mut declared: HashSet<Tallied<ExpandedName>> = context
+            .external_variables
+            .iter()
+            .cloned()
+            .map(Tallied)
+            .collect();
         let mut imported: HashSet<&str> = HashSet::new();
-        for import in &unit.module.prolog.module_imports {
+        for import in unit.module.prolog.module_imports.iter() {
             let namespace = import.target_namespace.as_str();
             if !imported.insert(namespace) {
                 continue;
             }
             bookkeeping::tally(1);
             if let Some(names) = published.get(namespace) {
-                declared.extend(names.iter().cloned());
+                declared.extend(names.iter().cloned().map(Tallied));
             }
         }
-        // A module always sees its own declarations, private ones included.
-        for declaration in &unit.module.prolog.variables {
+        // A module always sees its own declarations, private ones included — except each within
+        // its own initializing expression.
+        let mut initializers: HashMap<Tallied<ExpandedName>, Vec<(usize, usize)>> = HashMap::new();
+        for declaration in unit.module.prolog.variables.iter() {
             if let Ok(name) = resolve_name(&unit.namespaces, None, &declaration.name) {
-                declared.insert(name);
+                if let Some(value) = &declaration.value {
+                    initializers
+                        .entry(Tallied(name.clone()))
+                        .or_default()
+                        .push((value.start, value.end));
+                }
+                declared.insert(Tallied(name));
             }
         }
-        let mut bound: Vec<(usize, usize, ExpandedName)> = Vec::new();
-        for binding in &unit.module.seen.bindings {
+        let initializers: HashMap<Tallied<ExpandedName>, Scopes> = initializers
+            .into_iter()
+            .map(|(name, stretches)| (name, Scopes::new(stretches)))
+            .collect();
+        let mut bound: HashMap<Tallied<ExpandedName>, Vec<(usize, usize)>> = HashMap::new();
+        for binding in unit.module.seen.bindings.iter() {
             if let Ok(name) = resolve_name(&unit.namespaces, None, &binding.name) {
-                bound.push((binding.at, binding.end, name));
+                bound
+                    .entry(Tallied(name))
+                    .or_default()
+                    .push((binding.at, binding.end));
             }
         }
-        for (offset, lexical) in &unit.module.seen.references {
+        let bound: HashMap<Tallied<ExpandedName>, Scopes> = bound
+            .into_iter()
+            .map(|(name, stretches)| (name, Scopes::new(stretches)))
+            .collect();
+        for (offset, lexical) in unit.module.seen.references.iter() {
             let Ok(name) = resolve_name(&unit.namespaces, None, lexical) else {
                 // An unbound prefix is `XPST0081`, which the XPath compiler reports itself.
                 continue;
@@ -991,10 +925,8 @@ fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQ
             if name.namespace() == Some(crate::context::ERROR_NAMESPACE) {
                 continue;
             }
-            let in_scope = bound
-                .iter()
-                .any(|(at, end, bound)| bound == &name && *at <= *offset && *offset < *end);
-            if in_scope {
+            let name = Tallied(name);
+            if bound.get(&name).is_some_and(|scopes| scopes.hold(*offset)) {
                 continue;
             }
             // A prolog variable is in scope over the whole module *except* its own initializing
@@ -1003,7 +935,9 @@ fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQ
             // `K-InternalVariablesWith-15a` and `-15b` — one per language version, both amended
             // by the working group (bugs 15790 and 17272) — expect `XPST0008`, where every
             // cycle that runs through a *function* (`-16` … `-20`) expects `XQST0054`.
-            if declared.contains(&name) && !initializes_itself(unit, &name, *offset) {
+            if declared.contains(&name)
+                && !initializers.get(&name).is_some_and(|own| own.hold(*offset))
+            {
                 continue;
             }
             return Err(XQueryError::new(
@@ -1014,19 +948,6 @@ fn check_variable_references(units: &[Unit], context: &StaticQueryContext) -> XQ
         }
     }
     Ok(())
-}
-
-/// Whether `offset` falls inside the initializing expression of `unit`'s own declaration of
-/// `name` — the one place in the module where that name is not in scope.
-fn initializes_itself(unit: &Unit, name: &ExpandedName, offset: usize) -> bool {
-    unit.module.prolog.variables.iter().any(|declaration| {
-        declaration.value.as_ref().is_some_and(|value| {
-            value.start <= offset
-                && offset < value.end
-                && resolve_name(&unit.namespaces, None, &declaration.name)
-                    .is_ok_and(|declared| &declared == name)
-        })
-    })
 }
 
 /// Every name `fn:format-number` might be given for a declared decimal format: the expanded
@@ -1110,7 +1031,7 @@ fn is_absolute_uri(uri: &str) -> bool {
 
 /// Whether `zero` may be a decimal format's `zero-digit`.
 ///
-/// [XQuery 3.1 §4.13](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) requires the
+/// [XQuery 3.1 §4.10](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) requires the
 /// value to be "a character that is classified in Unicode as a decimal digit, and that has the
 /// numeric value zero" — the first of a family of ten consecutive digits, which is what
 /// `fn:format-number` then counts through. Unicode guarantees exactly that shape: every `Nd`
@@ -1173,7 +1094,7 @@ fn decimal_format(properties: &[(String, String)]) -> XQueryResult<DecimalFormat
             "pattern-separator" => format.with_pattern_separator(single()?),
             other => {
                 // `DFPropertyName` is a closed list of terminals in the grammar
-                // ([XQuery 3.1 §4.13](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl)),
+                // ([XQuery 3.1 §4.10](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl)),
                 // so a name that is not one of them does not parse at all — `XPST0003`, where
                 // `XQST0097` is reserved for a name that parses but whose *value* is wrong.
                 return Err(XQueryError::new(
@@ -1259,23 +1180,22 @@ fn function_name(unit: &Unit, declaration: &FunctionDeclaration) -> XQueryResult
             format!("`{namespace}` is reserved and may not hold a declared function"),
         ));
     }
-    if let Some(target) = &unit.target_namespace {
-        if namespace != target {
-            return Err(XQueryError::new(
-                XQueryErrorCode::Xqst0048,
-                format!("`{name}` is not in the library module's target namespace"),
-            ));
-        }
+    if let Some(target) = &unit.target_namespace
+        && namespace != target
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0048,
+            format!("`{name}` is not in the library module's target namespace"),
+        ));
     }
-    let mut seen: Vec<&String> = Vec::new();
+    let mut seen: HashSet<&String> = HashSet::new();
     for (parameter, _) in &declaration.parameters {
-        if seen.contains(&parameter) {
+        if !seen.insert(parameter) {
             return Err(XQueryError::new(
                 XQueryErrorCode::Xqst0039,
                 format!("`{name}` declares the parameter `${parameter}` twice"),
             ));
         }
-        seen.push(parameter);
     }
     Ok(name)
 }
@@ -1396,7 +1316,7 @@ enum Loading {
 fn load_units(
     source: String,
     base: &StaticQueryContext,
-    units: &mut Vec<Unit>,
+    units: &mut TalliedVec<Unit>,
 ) -> XQueryResult<()> {
     // The set of target namespaces already loaded anywhere in the program, which keeps a module
     // from being compiled twice and makes a cycle terminate. Cycles are *not* an error: XQuery
@@ -1460,23 +1380,22 @@ fn prepare_unit(
     // whoever invokes the query. This is checked before the target namespace is matched, because
     // the suite pairs the two (`prod/ContextItemDecl.xml`'s `contextDecl-052` imports a module
     // that gets *both* wrong and expects `XQST0113`).
-    if module.module_namespace.is_some() {
-        if let Some(declaration) = &module.prolog.context_item {
-            if declaration.value.is_some() {
-                return Err(XQueryError::new(
-                    XQueryErrorCode::Xqst0113,
-                    "a library module's context item declaration may not supply a value",
-                ));
-            }
-        }
+    if module.module_namespace.is_some()
+        && let Some(declaration) = &module.prolog.context_item
+        && declaration.value.is_some()
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0113,
+            "a library module's context item declaration may not supply a value",
+        ));
     }
-    if let (Some(target), Some((_, declared))) = (&target_namespace, &module.module_namespace) {
-        if declared != target {
-            return Err(XQueryError::new(
-                XQueryErrorCode::Xqst0059,
-                format!("the imported module declares `{declared}`, not `{target}`"),
-            ));
-        }
+    if let (Some(target), Some((_, declared))) = (&target_namespace, &module.module_namespace)
+        && declared != target
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0059,
+            format!("the imported module declares `{declared}`, not `{target}`"),
+        ));
     }
     let mut context = base.clone();
     let prolog = &module.prolog;
@@ -1487,9 +1406,9 @@ fn prepare_unit(
     if let Some((prefix, uri)) = &module.module_namespace {
         namespaces.insert(prefix.clone(), uri.clone());
     }
-    let mut declared_prefixes: Vec<String> = Vec::new();
-    for (prefix, uri) in &prolog.namespaces {
-        if declared_prefixes.contains(prefix) {
+    let mut declared_prefixes: HashSet<Tallied<&str>> = HashSet::new();
+    for (prefix, uri) in prolog.namespaces.iter() {
+        if !first_declaration(&mut declared_prefixes, Tallied(prefix.as_str())) {
             return Err(XQueryError::new(
                 XQueryErrorCode::Xqst0033,
                 format!("the prefix `{prefix}` is bound more than once"),
@@ -1501,7 +1420,6 @@ fn prepare_unit(
                 format!("`{prefix}` may not be bound to `{uri}`"),
             ));
         }
-        declared_prefixes.push(prefix.clone());
         namespaces.insert(prefix.clone(), uri.clone());
     }
     for import in &prolog.schema_imports {
@@ -1598,8 +1516,14 @@ fn prepare_unit(
 
     // Imports have to be loaded before this unit is pushed, so that a module is compiled after
     // everything it depends on.
+    let mut imports: HashMap<Tallied<&str>, usize> = HashMap::new();
+    for import in prolog.module_imports.iter() {
+        *imports
+            .entry(Tallied(import.target_namespace.as_str()))
+            .or_default() += 1;
+    }
     let mut pending = Vec::new();
-    for import in &prolog.module_imports {
+    for import in prolog.module_imports.iter() {
         if let Some(prefix) = &import.prefix {
             if is_reserved_prolog_binding(prefix, &import.target_namespace) {
                 return Err(XQueryError::new(
@@ -1615,12 +1539,9 @@ fn prepare_unit(
         if imported.contains(&import.target_namespace) {
             continue;
         }
-        if prolog
-            .module_imports
-            .iter()
-            .filter(|other| other.target_namespace == import.target_namespace)
-            .count()
-            > 1
+        if imports
+            .get(&Tallied(import.target_namespace.as_str()))
+            .is_some_and(|times| *times > 1)
         {
             return Err(XQueryError::new(
                 XQueryErrorCode::Xqst0047,
@@ -1694,27 +1615,26 @@ fn default_options(context: &StaticQueryContext) -> RuntimeOptions {
 
 /// Compiles the `declare decimal-format` declarations of one module's prolog.
 ///
-/// [XQuery 3.1 §4.17](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) scopes them to the
+/// [XQuery 3.1 §4.10](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) scopes them to the
 /// module, so they belong to that module's [`RuntimeOptions`] rather than to one map shared by
 /// the whole program: `decimal-format-21` imports a module that declares `df001` with a
 /// grouping separator of its own and expects each module's `fn:format-number` to read its own.
 ///
 /// `XQST0111` is likewise a constraint on *a* prolog, so the names seen are per module.
 fn unit_decimal_formats(unit: &Unit) -> XQueryResult<Vec<(Option<ExpandedName>, DecimalFormat)>> {
-    let mut names: Vec<Option<ExpandedName>> = Vec::new();
+    let mut names: HashSet<Tallied<Option<ExpandedName>>> = HashSet::new();
     let mut formats = Vec::new();
-    for declaration in &unit.module.prolog.decimal_formats {
+    for declaration in unit.module.prolog.decimal_formats.iter() {
         let name = match &declaration.name {
             Some(lexical) => Some(resolve_name(&unit.namespaces, None, lexical)?),
             None => None,
         };
-        if names.contains(&name) {
+        if !first_declaration(&mut names, Tallied(name.clone())) {
             return Err(XQueryError::new(
                 XQueryErrorCode::Xqst0111,
                 "the same decimal format is declared more than once",
             ));
         }
-        names.push(name.clone());
         let format = decimal_format(&declaration.properties)?;
         // `fn:format-number` receives its format name as a *lexical* string, which the function
         // library has no namespaces to resolve, so the format is also registered under every
@@ -1783,26 +1703,79 @@ mod tests {
     /// Compiling a chain of imports takes work in proportion to the chain.
     ///
     /// The count covers every duplicate check, every comparison of two declared names and every
-    /// element read from the lists of declarations ([`bookkeeping`]): five per module — the
-    /// duplicate checks of its function and its variable, the lookup of the module it imports
-    /// and the one variable that module publishes, and the registration of its function — plus
-    /// the odd comparison a hash collision costs. A scan over earlier declarations repeated for
-    /// every module would add a number of steps growing with the square of the length. And the
-    /// function catalogue is copied once, when the declared functions join it, however long the
-    /// chain: a copy per module would multiply it by the length.
+    /// element read from the lists of modules, declarations, references and calls
+    /// ([`bookkeeping`]). A scan over earlier declarations repeated for every module would add a
+    /// number of steps growing with the square of the length. And the function catalogue is copied
+    /// once, when the declared functions join it, however long the chain: a copy per module would
+    /// multiply it by the length.
     #[test]
     fn a_chain_of_imports_compiles_with_bookkeeping_proportional_to_its_length() -> XQueryResult<()>
     {
         let catalogue = u64::try_from(builtins().len()).unwrap_or(u64::MAX);
-        for length in [10, 250, 500, 1_000] {
+        let (at_ten, _) = bookkeeping_for_a_chain(10)?;
+        for length in [250, 500, 1_000] {
             let (steps, copied) = bookkeeping_for_a_chain(length)?;
             assert!(
-                (5 * length..=6 * length).contains(&steps),
-                "{length} modules: {steps} steps"
+                steps * 10 <= at_ten * length * 11 / 10,
+                "10 modules: {at_ten} steps, and {length} modules: {steps} steps"
             );
             assert_eq!(
                 copied, catalogue,
                 "{length} modules: {copied} entries copied"
+            );
+        }
+        Ok(())
+    }
+
+    /// Compiling one module takes work in proportion to what its prolog declares and refers to:
+    /// a private function is found private, a variable reference in scope or not, and a name
+    /// declared once, without reading the other declarations.
+    #[test]
+    fn a_long_prolog_compiles_with_bookkeeping_proportional_to_its_length() -> XQueryResult<()> {
+        let steps_for = |count: usize| -> XQueryResult<usize> {
+            let prolog: String = (0..count)
+                .map(|index| format!("declare namespace n{index} = 'urn:n:{index}';\n"))
+                .chain(
+                    (0..count)
+                        .map(|index| format!("declare decimal-format f{index} NaN = 'none';\n")),
+                )
+                .chain((0..count).map(|index| {
+                    format!(
+                        "declare %private variable $m:v{index} := {index};\n\
+                         declare %private function m:f{index}($p, $q{index}) {{\n\
+                         let $x := $p return $x + $q{index} + $m:v{index} }};\n"
+                    )
+                }))
+                .collect();
+            let library = crate::InMemoryModules::new().with_module(
+                "urn:m",
+                format!(
+                    "module namespace m = 'urn:m'; {prolog} \
+                     declare function m:last() {{ m:f{0}(1, 2) }};",
+                    count - 1
+                ),
+            );
+            let calls = vec!["m:last()"; count].join(" + ");
+            let context = StaticQueryContext::new().with_module_resolver(Arc::new(library));
+            bookkeeping::take();
+            let compiled = XQuery::compile(
+                &format!("import module namespace m = 'urn:m'; {calls}"),
+                context,
+            )?;
+            let steps = bookkeeping::take();
+            // `count` times 1 + 2 + the value of the last variable.
+            assert_eq!(
+                compiled.execute_to_string(&DynamicQueryContext::new())?,
+                (count * (count + 2)).to_string()
+            );
+            Ok(steps)
+        };
+        let at_50 = steps_for(50)?;
+        for count in [200, 400] {
+            let steps = steps_for(count)?;
+            assert!(
+                steps * 50 <= at_50 * count * 11 / 10,
+                "50 declarations of each kind: {at_50} steps, and {count}: {steps} steps"
             );
         }
         Ok(())

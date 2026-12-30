@@ -9,9 +9,10 @@
 //! | file name contains | expectation |
 //! |---|---|
 //! | `truncated40` | rejected: the `HMACOutputLength` is below [XML Signature §4.4.2]'s floor |
-//! | `x509digest` | rejected: resolving `<dsig11:X509Digest>` needs a certificate store |
-//! | `-ec`, `p256`, `p384`, `p521` | rejected as an unsupported algorithm, by design |
-//! | anything else | core valid |
+//! | `x509digest` | no key: resolving `<dsig11:X509Digest>` needs a certificate store |
+//! | `_4050` | no key: the withdrawn `<ECDSAKeyValue>` of RFC 4050 is a documented gap |
+//! | `p521` | no key: the curve is a documented gap |
+//! | anything else, ECDSA over P-256 and P-384 included | core valid |
 //!
 //! [XML Signature §4.4.2]: https://www.w3.org/TR/xmldsig-core1/#sec-HMAC
 
@@ -40,23 +41,19 @@ enum Expectation {
     Valid,
     /// Well-formed but must be rejected: `HMACOutputLength` truncates below the floor.
     TruncatedHmac,
-    /// A documented algorithm gap (ECDSA), must be reported as unsupported.
-    Unsupported,
-    /// The keying material cannot be resolved without a certificate store.
+    /// The keying material is a documented gap of `oxixml-dsig` — a certificate reference that
+    /// needs a store, a withdrawn form or an unsupported curve — and must yield no key.
     NoKey,
 }
 
 fn expectation(file_name: &str) -> Expectation {
     if file_name.contains("truncated40") {
         Expectation::TruncatedHmac
-    } else if file_name.contains("x509digest") {
-        Expectation::NoKey
-    } else if file_name.contains("-ec")
-        || file_name.contains("p256")
-        || file_name.contains("p384")
-        || file_name.contains("p521")
+    } else if ["x509digest", "_4050", "p521"]
+        .iter()
+        .any(|gap| file_name.contains(gap))
     {
-        Expectation::Unsupported
+        Expectation::NoKey
     } else {
         Expectation::Valid
     }
@@ -122,7 +119,6 @@ fn run_case(path: &Path, report: &mut SuiteReport) {
                 report.record_fail(&name, "rejected, but not for the truncation-length reason");
             }
         }
-        (Expectation::Unsupported, Err(DsigError::UnsupportedAlgorithm(_))) => report.record_pass(),
         (Expectation::NoKey, Err(DsigError::NoKey(_))) => report.record_pass(),
         (expected, actual) => {
             report.record_fail(&name, format!("expected {expected:?}, got {actual:?}"));
@@ -131,8 +127,7 @@ fn run_case(path: &Path, report: &mut SuiteReport) {
 }
 
 /// Verifies one document with whichever key selector its `SignatureMethod` calls for: the shared
-/// interop HMAC secret for the HMAC family, or no key at all (the algorithm/keying gaps this
-/// suite deliberately exercises need no key to be classified as such).
+/// interop HMAC secret for the HMAC family, or the key its own `KeyInfo` carries.
 fn verify(document: &Document) -> Result<oxixml_dsig::VerificationResult, DsigError> {
     let signature = Signature::find(document)?;
     let algorithm = signature.signed_info().signature_method().algorithm();
@@ -187,11 +182,15 @@ mod tests {
         assert_eq!(expectation("signature-x509digest.xml"), Expectation::NoKey);
         assert_eq!(
             expectation("signature-ecdsa-p256-sha256.xml"),
-            Expectation::Unsupported
+            Expectation::Valid
         );
         assert_eq!(
-            expectation("signature-ecdsa-p384-sha384.xml"),
-            Expectation::Unsupported
+            expectation("signature-ecdsa-p521-sha512.xml"),
+            Expectation::NoKey
+        );
+        assert_eq!(
+            expectation("signature-ecdsa-p256-sha256_4050.xml"),
+            Expectation::NoKey
         );
     }
 

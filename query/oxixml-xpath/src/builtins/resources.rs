@@ -1,7 +1,7 @@
 //! `fn:doc`, `fn:collection` and `fn:unparsed-text` — the functions that reach outside the
 //! query.
 //!
-//! [F&O 3.1 §14.5](https://www.w3.org/TR/xpath-functions-31/#func-doc) makes the set of
+//! [F&O 3.1 §14.6.1](https://www.w3.org/TR/xpath-functions-31/#func-doc) makes the set of
 //! *available documents* implementation-defined, and a library has no business reading the
 //! filesystem or the network on its caller's behalf. Nothing is available until the application
 //! installs a [`DocumentResolver`](crate::DocumentResolver) on the dynamic context; until then
@@ -100,16 +100,16 @@ pub(crate) fn call(
                 Some(argument) => require_text(argument, "the $encoding of fn:unparsed-text")?,
                 None => None,
             };
-            if let Some(encoding) = &encoding {
-                if !is_known_encoding(encoding) {
-                    if local == "unparsed-text-available" {
-                        return Ok(XpathValue::from(AtomicValue::boolean(false)));
-                    }
-                    return Err(XPathError::new(
-                        XPathErrorCode::Fout1190,
-                        format!("the encoding `{encoding}` is not supported"),
-                    ));
+            if let Some(encoding) = &encoding
+                && !is_known_encoding(encoding)
+            {
+                if local == "unparsed-text-available" {
+                    return Ok(XpathValue::from(AtomicValue::boolean(false)));
                 }
+                return Err(XPathError::new(
+                    XPathErrorCode::Fout1190,
+                    format!("the encoding `{encoding}` is not supported"),
+                ));
             }
             let text = retrieve_text(context, &uri, encoding.as_deref())
                 .map_err(|reason| retrieval_error(&uri, reason))
@@ -195,10 +195,15 @@ fn strip_bom(text: &str) -> String {
 }
 
 fn resolve(context: &DynamicContext, uri: &str) -> XPathResult<oxixml_infoset::NodeRef> {
-    context
-        .document_resolver()
-        .and_then(|resolver| resolver.document(uri))
-        .ok_or_else(|| unavailable(Some(uri)))
+    let Some(resolver) = context.document_resolver() else {
+        return Err(unavailable(Some(uri)));
+    };
+    resolver.document_result(uri).map_err(|error| {
+        XPathError::new(
+            XPathErrorCode::Fodc0002,
+            format!("the document `{uri}` could not be retrieved: {error}"),
+        )
+    })
 }
 
 fn optional_uri(value: &XpathValue) -> XPathResult<Option<String>> {
@@ -245,7 +250,7 @@ fn retrieve_json(context: &DynamicContext, uri: &str) -> Result<String, TextRetr
     resolver.json_text_result(uri).map(|text| strip_bom(&text))
 }
 
-/// Applies [F&O 3.1 §14.8.1](https://www.w3.org/TR/xpath-functions-31/#func-unparsed-text)'s
+/// Applies [F&O 3.1 §14.6.5](https://www.w3.org/TR/xpath-functions-31/#func-unparsed-text)'s
 /// rule that the characters a text resource decodes to must be permitted in XML.
 ///
 /// The check belongs to `fn:unparsed-text` and not to the resolver: `fn:json-doc` retrieves
@@ -277,6 +282,10 @@ fn retrieval_error(uri: &str, reason: TextRetrievalError) -> XPathError {
         TextRetrievalError::InvalidOctets => XPathError::new(
             XPathErrorCode::Fout1200,
             format!("the text resource at `{uri}` cannot be decoded in its encoding"),
+        ),
+        TextRetrievalError::Refused => XPathError::new(
+            XPathErrorCode::Fout1170,
+            format!("access to the text resource at `{uri}` was refused"),
         ),
         _ => XPathError::new(
             XPathErrorCode::Fout1170,

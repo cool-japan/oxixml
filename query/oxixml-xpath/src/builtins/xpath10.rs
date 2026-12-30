@@ -74,7 +74,7 @@ pub(crate) fn call(
     arguments: &[XpathValue],
 ) -> XPathResult<Option<XpathValue>> {
     let value = match (local, arguments.len()) {
-        ("string", 1) => string(compare::string_10(&arguments[0])?),
+        ("string", 1) => string(compare::string_10(&arguments[0], context)?),
         ("number", 1) => XpathValue::from(AtomicValue::double(compare::number_10(&arguments[0]))),
         ("boolean", 1) => XpathValue::from(AtomicValue::boolean(effective_boolean_value(
             &arguments[0],
@@ -90,7 +90,6 @@ pub(crate) fn call(
         ),
         _ => return Ok(None),
     };
-    let _ = context;
     // The naming accessors answer the empty string, not the empty sequence, for an empty
     // node-set.
     Ok(Some(if value.is_empty() {
@@ -107,6 +106,7 @@ pub(crate) fn call(
 ///
 /// Whatever `string()` raises on a function item.
 pub(crate) fn coerce(
+    context: &DynamicContext,
     local: &str,
     arguments: &[XpathValue],
 ) -> XPathResult<Option<Vec<XpathValue>>> {
@@ -122,7 +122,7 @@ pub(crate) fn coerce(
             .unwrap_or(Expected::Any);
         converted.push(match expected {
             Expected::Any => argument.clone(),
-            Expected::Text => string(compare::string_10(argument)?),
+            Expected::Text => string(compare::string_10(argument, context)?),
             Expected::Number => XpathValue::from(AtomicValue::double(compare::number_10(argument))),
             Expected::Boolean => {
                 XpathValue::from(AtomicValue::boolean(effective_boolean_value(argument)?))
@@ -167,7 +167,7 @@ mod tests {
                 .to_string(),
             "a"
         );
-        let converted = coerce("string-length", &[nodes])?.expect("a signature");
+        let converted = coerce(&context, "string-length", &[nodes])?.expect("a signature");
         assert_eq!(converted[0].to_string(), "first");
         Ok(())
     }
@@ -179,7 +179,7 @@ mod tests {
             XpathValue::from(AtomicValue::integer(2_i64)),
             XpathValue::from(AtomicValue::integer(3_i64)),
         ];
-        let converted = coerce("concat", &arguments)?.expect("a signature");
+        let converted = coerce(&context(), "concat", &arguments)?.expect("a signature");
         assert_eq!(converted.len(), 3);
         assert!(converted.iter().all(|value| {
             value
@@ -192,7 +192,7 @@ mod tests {
 
     #[test]
     fn functions_with_no_conversions_are_left_alone() -> XPathResult<()> {
-        assert!(coerce("upper-case", &[])?.is_none());
+        assert!(coerce(&context(), "upper-case", &[])?.is_none());
         assert!(call(&context(), "upper-case", &[])?.is_none());
         Ok(())
     }

@@ -85,6 +85,7 @@ mod pattern;
 mod resolver;
 mod restrict;
 mod simplify;
+mod source;
 mod tree;
 mod uri;
 mod validate;
@@ -240,17 +241,25 @@ impl RelaxNg {
     /// Returns every [`RelaxNgError`] found, each located as by
     /// [`RelaxNg::validate`], or a single [`ValidationErrorKind::NotWellFormed`]
     /// error when the input cannot be parsed, located as by
-    /// [`RelaxNg::validate`] too, or cannot be read as UTF-8 text at all, which
-    /// has no position. The input is read whole before it is parsed, so how the
-    /// reader splits it does not matter.
+    /// [`RelaxNg::validate`] too, or cannot be read or decoded at all, which has
+    /// no position.
+    ///
+    /// The document may be in any encoding of [`oxixml_encoding`], such as
+    /// UTF-16 or ISO-8859-1, as its byte order mark or its encoding declaration
+    /// says. The input is read whole before it is parsed, so how the reader
+    /// splits it does not matter.
     pub fn validate_reader<R: Read>(&self, mut reader: R) -> Result<(), Vec<RelaxNgError>> {
-        let mut text = String::new();
-        reader.read_to_string(&mut text).map_err(|error| {
-            vec![RelaxNgError::new(
-                ValidationErrorKind::NotWellFormed,
-                format!("cannot read the instance: {error}"),
-            )]
-        })?;
+        let mut bytes = Vec::new();
+        let text = reader
+            .read_to_end(&mut bytes)
+            .map_err(|error| error.to_string())
+            .and_then(|_| source::decode(bytes))
+            .map_err(|error| {
+                vec![RelaxNgError::new(
+                    ValidationErrorKind::NotWellFormed,
+                    format!("cannot read the instance: {error}"),
+                )]
+            })?;
         self.validate(&text)
     }
 

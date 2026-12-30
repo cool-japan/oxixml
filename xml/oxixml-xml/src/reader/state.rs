@@ -16,8 +16,8 @@ use crate::parser::{DtdParser, Parser, PiParser};
 use crate::reader::EncodingRef;
 use crate::reader::{BangType, Config, ParseState};
 use crate::utils::{Bytes, is_whitespace, name_len};
-use crate::wellformed::WellFormed;
 use crate::wellformed::limits::Limits;
+use crate::wellformed::{NamespaceDefault, WellFormed};
 #[cfg(feature = "encoding")]
 use oxixml_encoding::Encoding;
 
@@ -33,6 +33,9 @@ pub(super) struct ReaderState {
     /// and changing `offset` is not possible, because `Error::IllFormed` errors
     /// are recoverable.
     pub last_error_offset: u64,
+    /// Number of bytes of the byte order mark that was stripped from the start of
+    /// the source, which `offset` does not count
+    pub byte_order_mark_len: u8,
     /// Defines how to process next byte
     pub state: ParseState,
     /// User-defined settings that affect parsing
@@ -75,6 +78,10 @@ pub(super) struct ReaderState {
     #[cfg(feature = "encoding")]
     /// Reference to the encoding used to read an XML
     pub encoding: EncodingRef,
+    /// What is wrong with the encoding that the XML declaration just read names,
+    /// until the checks of its grammar have run.
+    #[cfg(feature = "encoding")]
+    encoding_error: Option<Box<WellFormedError>>,
 }
 
 /// The state of the optional well-formedness checks of a reader.
@@ -354,7 +361,12 @@ impl ReaderState {
                 // Try getting encoding from the declaration event
                 #[cfg(feature = "encoding")]
                 if self.encoding.can_be_refined() {
-                    if let Some(declared) = event.encoder() {
+                    let declared = event.encoder();
+                    self.encoding_error = match self.config.check_well_formedness {
+                        true => Self::declared_encoding_error(self.encoding, declared, &event),
+                        false => None,
+                    };
+                    if let Some(declared) = declared {
                         self.encoding = EncodingRef::XmlDetected(Self::resolve_declared_encoding(
                             self.encoding,
                             declared,
@@ -398,6 +410,11 @@ impl ReaderState {
     /// [`oxixml_encoding::SniffResult::best_effort_encoding`] resolves the
     /// same ambiguity for the standalone sniffer.
     ///
+    /// A byte-order mark of any encoding wins the same way: XML 1.0 §4.3.3 makes a
+    /// declaration that names another encoding a fatal error, which
+    /// [`Self::declared_encoding_error`] finds when the checks are on, and the
+    /// mark is the one of the two that whoever wrote the bytes put there.
+    ///
     /// Without such a signal a UTF-16 declaration is not taken up at all: the
     /// reader has just read it one byte per character, which UTF-16 never is,
     /// so the bytes it describes cannot be UTF-16 ones. They are UTF-8 that a
@@ -411,12 +428,43 @@ impl ReaderState {
     #[cfg(feature = "encoding")]
     fn resolve_declared_encoding(current: EncodingRef, declared: Encoding) -> Encoding {
         match (current, declared) {
+            (EncodingRef::BomDetected(from_bytes), _) => from_bytes,
             (
-                EncodingRef::BomDetected(from_bytes @ (Encoding::Utf16Le | Encoding::Utf16Be)),
+                EncodingRef::Guessed(from_bytes @ (Encoding::Utf16Le | Encoding::Utf16Be)),
                 Encoding::Utf16Le | Encoding::Utf16Be,
             ) => from_bytes,
             (current, Encoding::Utf16Le | Encoding::Utf16Be) => current.encoding(),
             (_, declared) => declared,
+        }
+    }
+
+    /// What XML 1.0 §4.3.3 has against the encoding that `declaration` names,
+    /// `declared` being what the name stands for: that nothing here decodes it, or
+    /// that the byte order mark, if `current` came from one, is of another. The
+    /// marks of the two UTF-16 byte orders both agree with either label.
+    #[cfg(feature = "encoding")]
+    fn declared_encoding_error(
+        current: EncodingRef,
+        declared: Option<Encoding>,
+        declaration: &BytesDecl<'_>,
+    ) -> Option<Box<WellFormedError>> {
+        let is_utf16 = |encoding| matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be);
+        // A name that cannot be read is found by the check of the declaration.
+        let written = || {
+            let name = declaration.encoding()?.ok()?;
+            Some(String::from_utf8_lossy(&name).into_owned())
+        };
+        match (current, declared) {
+            (_, None) => Some(Box::new(WellFormedError::UnsupportedEncoding(written()?))),
+            (EncodingRef::BomDetected(mark), Some(declared))
+                if mark != declared && !(is_utf16(mark) && is_utf16(declared)) =>
+            {
+                Some(Box::new(WellFormedError::ConflictingEncoding {
+                    byte_order_mark: mark.name(),
+                    declared: written()?,
+                }))
+            }
+            _ => None,
         }
     }
 
@@ -475,6 +523,12 @@ impl ReaderState {
         BytesEnd::wrap(name.into())
     }
 
+    /// How many elements have been opened and not closed yet.
+    #[inline]
+    pub fn open_elements(&self) -> usize {
+        self.opened_starts.len()
+    }
+
     /// Returns the replacement text of an internal general entity declared by
     /// the document type declaration of the document being read.
     #[inline]
@@ -482,6 +536,35 @@ impl ReaderState {
         self.checks
             .as_ref()
             .and_then(|checks| checks.well_formed.declared_entity(name))
+    }
+
+    /// The namespace declarations the attribute-list declarations of the internal
+    /// subset supply, which the well-formedness checker has read.
+    pub fn namespace_defaults(&self) -> &[NamespaceDefault] {
+        self.checks
+            .as_ref()
+            .map_or(&[], |checks| checks.well_formed.namespace_defaults())
+    }
+
+    /// Makes this the state of a reader of the text of an external parsed entity
+    /// that the document of `document` refers to where it is now.
+    ///
+    /// Nothing at the start of the text is taken for a byte order mark, which the
+    /// text does not include.
+    pub fn enter_external_entity(&mut self, document: &Self) {
+        self.config = document.config.clone();
+        self.namespace_aware = document.namespace_aware;
+        self.state = ParseState::InsideText;
+        self.checks = document.config.check_well_formedness.then(|| {
+            let well_formed = match &document.checks {
+                Some(checks) => checks.well_formed.nested(),
+                None => Checks::new(document.namespace_aware).well_formed.nested(),
+            };
+            Box::new(Checks {
+                well_formed,
+                doctype_text_start: PositionInEvent::default(),
+            })
+        });
     }
 
     /// Switches the well-formedness checker to namespace-aware mode.
@@ -534,11 +617,32 @@ impl ReaderState {
         let limits = Limits::of(&self.config);
         let checks = self.checks();
         checks.well_formed.set_limits(limits);
-        match checks.well_formed.check(event, decoder) {
+        let result = checks.well_formed.check(event, decoder);
+        // Of a declaration that breaks the grammar as well, that is reported.
+        #[cfg(feature = "encoding")]
+        let result = match (event, self.encoding_error.take()) {
+            (Event::Decl(_), Some(error)) => result.and(Err(Error::NotWellFormed(*error))),
+            _ => result,
+        };
+        match result {
             Ok(()) => Ok(()),
             Err(error) => {
+                let checks = self.checks();
                 let doctype_text_start = checks.doctype_text_start;
+                let error_offset = checks.well_formed.take_error_offset();
                 self.last_error_offset = self.offset;
+                if let Some(offset) = error_offset {
+                    // The content of the declaration ends before the `>` or the `?>`.
+                    let after_offset = match event {
+                        Event::DocType(doctype) => (doctype.len() + 1).checked_sub(offset),
+                        Event::Decl(declaration) => (declaration.len() + 2).checked_sub(offset),
+                        _ => None,
+                    };
+                    let after_offset = after_offset
+                        .and_then(|bytes| u64::try_from(bytes).ok())
+                        .unwrap_or_default();
+                    self.last_error_offset = self.offset.saturating_sub(after_offset);
+                }
                 // What the checker places in the text of a document type declaration is placed
                 // in the declaration.
                 Err(match event {
@@ -571,6 +675,7 @@ impl Default for ReaderState {
         Self {
             offset: 0,
             last_error_offset: 0,
+            byte_order_mark_len: 0,
             state: ParseState::Init,
             config: Config::default(),
             opened_buffer: Vec::new(),
@@ -581,6 +686,8 @@ impl Default for ReaderState {
 
             #[cfg(feature = "encoding")]
             encoding: EncodingRef::Implicit(oxixml_encoding::Encoding::Utf8),
+            #[cfg(feature = "encoding")]
+            encoding_error: None,
         }
     }
 }
@@ -591,6 +698,7 @@ impl Debug for ReaderState {
 
         d.field("offset", &self.offset);
         d.field("last_error_offset", &self.last_error_offset);
+        d.field("byte_order_mark_len", &self.byte_order_mark_len);
         d.field("state", &self.state);
         d.field("config", &self.config);
         d.field("opened_buffer", &Bytes(&self.opened_buffer));
@@ -624,7 +732,7 @@ mod tests {
     /// its docs), masking the very refinement step this test targets before
     /// it ever runs. Driving `ReaderState::emit_question_mark` directly
     /// exercises that exact step, since both detection routes funnel into the
-    /// identical `EncodingRef::BomDetected(Encoding::Utf16Be | Utf16Le)` state.
+    /// step.
     #[test]
     fn pattern_detected_utf16_byte_order_survives_bare_declared_label() {
         for big_endian in [true, false] {
@@ -649,7 +757,7 @@ mod tests {
             // `ParseState::Init` performs, then drive the second
             // (declaration-driven) stage directly with a bare "UTF-16" label.
             let mut state = ReaderState {
-                encoding: EncodingRef::BomDetected(detected.encoding()),
+                encoding: EncodingRef::from_signature(detected),
                 ..ReaderState::default()
             };
 

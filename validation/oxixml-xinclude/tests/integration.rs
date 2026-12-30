@@ -739,3 +739,33 @@ fn one_fallback_child_remains_legal_when_the_resource_loads() {
     let p = first_element_named(&doc, "p");
     assert_eq!(doc.text_content(p).as_deref(), Some("ok"));
 }
+
+/// XInclude 1.0 §4.2: a resource that is not well-formed XML is a fatal error, whichever
+/// constraint it breaks.
+#[test]
+fn every_well_formedness_error_of_an_included_document_is_fatal() {
+    for text in [
+        "<a b='1' b='2'/>",
+        "<a>]]></a>",
+        "<a>&undeclared;</a>",
+        "<a>\u{1}</a>",
+        "<p:a/>",
+        "<a/><b/>",
+        "<a/>text",
+        "<!DOCTYPE a [<!ELEMENT a>]><a/>",
+    ] {
+        let mut doc = parse(&format!(
+            r#"<doc {XI}><xi:include href="a.xml"><xi:fallback/></xi:include></doc>"#
+        ));
+        let loader = MapLoader::new().with_text("https://example.com/a.xml", text);
+        let result = process_document(&mut doc, "https://example.com/index.xml", &loader);
+        assert!(
+            matches!(
+                &result,
+                Err(XIncludeError::MalformedXml { location, .. })
+                    if location == "https://example.com/a.xml"
+            ),
+            "{text}: {result:?}"
+        );
+    }
+}

@@ -297,11 +297,12 @@ impl TreeBuilder<'_> {
     /// the caller should fall back to the "any other end tag" steps.
     pub(crate) fn adoption_agency(&mut self, subject: &str) -> bool {
         // Step 2.
-        if let Some(current) = self.current_node() {
-            if current.is_html(subject) && self.formatting_index_of(current.id).is_none() {
-                self.open.pop();
-                return true;
-            }
+        if let Some(current) = self.current_node()
+            && current.is_html(subject)
+            && self.formatting_index_of(current.id).is_none()
+        {
+            self.open.pop();
+            return true;
         }
 
         for _ in 0..8 {
@@ -374,14 +375,14 @@ impl TreeBuilder<'_> {
                     break;
                 }
                 let mut entry = self.formatting_index_of(node.id);
-                if inner > 3 {
-                    if let Some(index) = entry {
-                        self.formatting.remove(index);
-                        if index < bookmark {
-                            bookmark -= 1;
-                        }
-                        entry = None;
+                if inner > 3
+                    && let Some(index) = entry
+                {
+                    self.formatting.remove(index);
+                    if index < bookmark {
+                        bookmark -= 1;
                     }
+                    entry = None;
                 }
                 let Some(entry_index) = entry else {
                     self.open.remove(node_index);

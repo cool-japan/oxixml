@@ -66,6 +66,7 @@ use oxixml_support::pos::TextPosition;
 use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::Event;
 use oxixml_xml::events::attributes::Attribute;
+use oxixml_xml::name::DEFAULT_MAX_DECLARATIONS_PER_ELEMENT;
 use oxixml_xml::name::{NamespaceResolver, ResolveResult};
 use oxixml_xml::reader::{DEFAULT_MAX_ELEMENT_DEPTH, NsReader};
 use oxixml_xml::{Decoder, XmlVersion};
@@ -114,6 +115,7 @@ pub struct BuilderOptions {
     check_well_formedness: bool,
     xml_version: Option<XmlVersion>,
     max_element_depth: usize,
+    max_namespace_declarations: usize,
     record_source_positions: bool,
 }
 
@@ -127,6 +129,7 @@ impl Default for BuilderOptions {
             check_well_formedness: false,
             xml_version: None,
             max_element_depth: DEFAULT_MAX_ELEMENT_DEPTH,
+            max_namespace_declarations: DEFAULT_MAX_DECLARATIONS_PER_ELEMENT,
             record_source_positions: false,
         }
     }
@@ -204,6 +207,44 @@ impl BuilderOptions {
     #[must_use]
     pub const fn max_element_depth(&self) -> usize {
         self.max_element_depth
+    }
+
+    /// Sets how many namespaces one start tag may declare, which defaults to
+    /// [`DEFAULT_MAX_DECLARATIONS_PER_ELEMENT`]. A tag that declares more is
+    /// refused with
+    /// [`NamespaceError::TooManyDeclarations`](oxixml_xml::name::NamespaceError::TooManyDeclarations).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{BuilderOptions, build};
+    ///
+    /// let xml = "<a xmlns:p='urn:p' xmlns:q='urn:q'/>";
+    /// let options = BuilderOptions::new();
+    /// assert!(build::parse_str_with(xml, &options).is_ok());
+    /// let options = options.with_max_namespace_declarations(1);
+    /// assert!(build::parse_str_with(xml, &options).is_err());
+    /// ```
+    #[must_use]
+    pub const fn with_max_namespace_declarations(mut self, limit: usize) -> Self {
+        self.max_namespace_declarations = limit;
+        self
+    }
+
+    /// Returns how many namespaces one start tag may declare.
+    #[must_use]
+    pub const fn max_namespace_declarations(&self) -> usize {
+        self.max_namespace_declarations
+    }
+
+    /// Hands the options the reader applies itself to it.
+    fn configure<R>(&self, reader: &mut NsReader<R>) {
+        let config = reader.config_mut();
+        config.check_well_formedness = self.check_well_formedness;
+        config.max_element_depth = self.max_element_depth;
+        reader
+            .resolver_mut()
+            .set_max_declarations_per_element(self.max_namespace_declarations);
     }
 
     /// Selects whether the parsing functions of this module record where each
@@ -320,8 +361,7 @@ fn parse_str_inner(
     resolver: Option<&mut dyn ExternalEntityResolver>,
 ) -> Result<Document, BuildError> {
     let mut reader = NsReader::from_str(text);
-    reader.config_mut().check_well_formedness = options.check_well_formedness;
-    reader.config_mut().max_element_depth = options.max_element_depth;
+    options.configure(&mut reader);
     let mut builder = StreamBuilder::new(options.clone(), resolver);
     let mut cursor = options
         .record_source_positions
@@ -395,7 +435,63 @@ pub fn parse_reader_with<R: BufRead>(
     reader: R,
     options: &BuilderOptions,
 ) -> Result<Document, BuildError> {
-    parse_reader_inner(reader, options, None)
+    let reader = PositionTrackingReader::new(reader, options.record_source_positions);
+    parse_reader_inner(NsReader::from_reader(reader), options, None)
+}
+
+/// Parses a whole document from a buffered reader that yields UTF-8, whatever
+/// encoding the document declares: the function for a source that has been
+/// transcoded already, such as the output of
+/// `oxixml_xml::encoding::DecodingReader`.
+///
+/// # Errors
+///
+/// See [`parse_reader`].
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_dom::build;
+///
+/// // "é" was one byte in the document, and is two in what it was turned into.
+/// let transcoded = "<?xml version='1.0' encoding='ISO-8859-1'?><a>é</a>";
+/// let doc = build::parse_utf8_reader(transcoded.as_bytes())?;
+/// let root = doc.document_element().expect("a document element");
+/// assert_eq!(doc.text_content(root).as_deref(), Some("é"));
+/// # Ok::<(), oxixml_dom::BuildError>(())
+/// ```
+pub fn parse_utf8_reader<R: BufRead>(reader: R) -> Result<Document, BuildError> {
+    parse_utf8_reader_with(reader, &BuilderOptions::default())
+}
+
+/// Parses a whole document from a buffered reader that yields UTF-8, with
+/// explicit options. See [`parse_utf8_reader`].
+///
+/// # Errors
+///
+/// See [`parse_str_with`].
+pub fn parse_utf8_reader_with<R: BufRead>(
+    reader: R,
+    options: &BuilderOptions,
+) -> Result<Document, BuildError> {
+    let reader = PositionTrackingReader::new(reader, options.record_source_positions);
+    parse_reader_inner(NsReader::from_utf8_reader(reader), options, None)
+}
+
+/// Parses a whole document from a buffered reader that yields UTF-8, retrieving
+/// external parsed general entities through `resolver`. See
+/// [`parse_utf8_reader`].
+///
+/// # Errors
+///
+/// See [`parse_str_with_resolver`].
+pub fn parse_utf8_reader_with_resolver<R: BufRead>(
+    reader: R,
+    options: &BuilderOptions,
+    resolver: &mut dyn ExternalEntityResolver,
+) -> Result<Document, BuildError> {
+    let reader = PositionTrackingReader::new(reader, options.record_source_positions);
+    parse_reader_inner(NsReader::from_utf8_reader(reader), options, Some(resolver))
 }
 
 /// Parses a whole document from a buffered reader, retrieving external parsed
@@ -411,20 +507,16 @@ pub fn parse_reader_with_resolver<R: BufRead>(
     options: &BuilderOptions,
     resolver: &mut dyn ExternalEntityResolver,
 ) -> Result<Document, BuildError> {
-    parse_reader_inner(reader, options, Some(resolver))
+    let reader = PositionTrackingReader::new(reader, options.record_source_positions);
+    parse_reader_inner(NsReader::from_reader(reader), options, Some(resolver))
 }
 
 fn parse_reader_inner<R: BufRead>(
-    reader: R,
+    mut reader: NsReader<PositionTrackingReader<R>>,
     options: &BuilderOptions,
     resolver: Option<&mut dyn ExternalEntityResolver>,
 ) -> Result<Document, BuildError> {
-    let mut reader = NsReader::from_reader(PositionTrackingReader::new(
-        reader,
-        options.record_source_positions,
-    ));
-    reader.config_mut().check_well_formedness = options.check_well_formedness;
-    reader.config_mut().max_element_depth = options.max_element_depth;
+    options.configure(&mut reader);
     let mut builder = StreamBuilder::new(options.clone(), resolver);
     let mut buffer = Vec::new();
     loop {
@@ -1171,7 +1263,7 @@ impl<'resolver> StreamBuilder<'resolver> {
                     return Ok(true);
                 }
                 let name = decode_owned(&reference, reader.decoder())?;
-                self.push_entity(&name)?;
+                self.push_entity(reader, &name)?;
             }
         }
         Ok(true)
@@ -1185,8 +1277,12 @@ impl<'resolver> StreamBuilder<'resolver> {
     /// markup, several top-level elements or none at all. Its element and
     /// attribute names are resolved in the namespace scope of the *reference*,
     /// as [Namespaces in XML](https://www.w3.org/TR/xml-names/) requires, which
-    /// is arranged by re-declaring the bindings in force here around it.
-    fn splice_external_entity(&mut self, name: &str) -> Result<bool, BuildError> {
+    /// [`NsReader::entity_reader`] arranges.
+    fn splice_external_entity<R>(
+        &mut self,
+        reader: &NsReader<R>,
+        name: &str,
+    ) -> Result<bool, BuildError> {
         if self.resolver.is_none() {
             return Ok(false);
         }
@@ -1241,110 +1337,33 @@ impl<'resolver> StreamBuilder<'resolver> {
         // `TextDecl` may only appear at the very start of an external entity and
         // is not part of its content either.
         let content = strip_text_declaration(text.strip_prefix('\u{FEFF}').unwrap_or(&text));
-        let source = self.wrap_in_scope(content);
+        let entity = reader.entity_reader(content)?;
         self.open_external.push(name.to_owned());
-        let result = self.splice_content(&source);
+        let result = self.splice_content(entity);
         self.open_external.pop();
         result.map(|()| true)
     }
 
-    /// Wraps `content` in an element carrying every namespace binding in force
-    /// at the current position, so that the sub-parse resolves prefixes exactly
-    /// as the surrounding document would.
-    fn wrap_in_scope(&self, content: &str) -> String {
-        let mut out = String::with_capacity(content.len() + 64);
-        out.push_str("<e");
-        let mut declared: Vec<Option<String>> = Vec::new();
-        let document = self.builder.document();
-        let mut chain: Vec<NodeId> = match self.builder.current_element() {
-            Some(element) => std::iter::once(element)
-                .chain(document.ancestors(element))
-                .collect(),
-            None => Vec::new(),
-        };
-        // Innermost first, so the first binding seen for a prefix is the one in
-        // force; an outer redeclaration of the same prefix is then skipped.
-        chain.dedup();
-        for element in chain {
-            for (prefix, namespace) in document.namespace_declarations(element) {
-                let key = prefix.map(str::to_owned);
-                if declared.contains(&key) {
-                    continue;
-                }
-                out.push(' ');
-                match &key {
-                    Some(prefix) => {
-                        out.push_str("xmlns:");
-                        out.push_str(prefix);
-                    }
-                    None => out.push_str("xmlns"),
-                }
-                out.push_str("=\"");
-                push_attribute_escaped(&mut out, namespace);
-                out.push('"');
-                declared.push(key);
-            }
-        }
-        out.push('>');
-        out.push_str(content);
-        out.push_str("</e>");
-        out
-    }
-
-    /// Parses `source` — an element wrapping an entity's content — and appends
-    /// everything inside the wrapper to the tree at the current position.
-    fn splice_content(&mut self, source: &str) -> Result<(), BuildError> {
-        /// Reported for entity text that closes the wrapper this method put
-        /// around it, which no `content` production can do.
-        const UNBALANCED: BuildError = BuildError::Dom(DomError::InvalidState {
-            detail: "the replacement text of an external entity is not balanced content",
-        });
-
-        let mut reader = NsReader::from_str(source);
-        reader.config_mut().check_well_formedness = self.builder.options.check_well_formedness;
-        reader.config_mut().max_element_depth = self.builder.options.max_element_depth;
-        // `0` while the wrapper has not been opened (or after it closed), `1`
-        // inside it, deeper for each element of the entity's own content.
+    /// Appends everything `reader` reads, the content of an external entity, to
+    /// the tree at the current position.
+    fn splice_content(&mut self, mut reader: NsReader<&[u8]>) -> Result<(), BuildError> {
+        // How many elements of the entity's own content are open: the reader
+        // refuses an end tag that closes none of them.
         let mut depth = 0_usize;
-        let mut closed = false;
         loop {
             let event = reader.read_event()?;
-            if closed && !matches!(event, Event::Eof) {
-                return Err(UNBALANCED);
-            }
             match event {
                 Event::Eof => break,
-                // The wrapper itself is not content: only what it contains is.
-                Event::Start(_) if depth == 0 => depth = 1,
-                Event::End(_) if depth == 1 => {
-                    depth = 0;
-                    closed = true;
-                }
-                Event::Start(_) | Event::Empty(_) => {
-                    if !matches!(event, Event::Empty(_)) {
-                        depth += 1;
-                    }
-                    self.handle(&reader, event)?;
-                }
-                Event::End(_) => {
-                    depth = depth.checked_sub(1).ok_or(UNBALANCED)?;
-                    self.handle(&reader, event)?;
-                }
                 // A declaration or a document type declaration inside an
                 // entity is not content and must not touch the document's own.
-                Event::Decl(_) | Event::DocType(_) => {}
-                other if depth == 0 => {
-                    // Character data before the wrapper opened cannot happen:
-                    // the wrapper is the first thing written.
-                    let _ = other;
-                    return Err(UNBALANCED);
-                }
-                other => {
-                    self.handle(&reader, other)?;
-                }
+                Event::Decl(_) | Event::DocType(_) => continue,
+                Event::Start(_) => depth += 1,
+                Event::End(_) => depth = depth.saturating_sub(1),
+                _ => {}
             }
+            self.handle(&reader, event)?;
         }
-        if !closed {
+        if depth > 0 {
             return Err(BuildError::Dom(DomError::InvalidState {
                 detail: "an external entity ended while an element was still open",
             }));
@@ -1369,7 +1388,7 @@ impl<'resolver> StreamBuilder<'resolver> {
         }
     }
 
-    fn push_entity(&mut self, name: &str) -> Result<(), BuildError> {
+    fn push_entity<R>(&mut self, reader: &NsReader<R>, name: &str) -> Result<(), BuildError> {
         if let Some(text) = resolve_predefined(name) {
             self.builder.push_text(text);
             return Ok(());
@@ -1379,7 +1398,7 @@ impl<'resolver> StreamBuilder<'resolver> {
         }
         if !self.entities.contains_key(name)
             && self.external_entities.contains_key(name)
-            && self.splice_external_entity(name)?
+            && self.splice_external_entity(reader, name)?
         {
             return Ok(());
         }
@@ -1734,18 +1753,6 @@ fn strip_text_declaration(text: &str) -> &str {
     match rest.find("?>") {
         Some(end) => &rest[end + "?>".len()..],
         None => text,
-    }
-}
-
-/// Appends `value` to `out` escaped for use inside a double-quoted attribute.
-fn push_attribute_escaped(out: &mut String, value: &str) {
-    for ch in value.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '"' => out.push_str("&quot;"),
-            other => out.push(other),
-        }
     }
 }
 

@@ -75,6 +75,10 @@ pub struct ActivePatternReport {
     pub pattern_id: Option<String>,
     /// The pattern's `sch:title`, if it had one.
     pub title: Option<String>,
+    /// The IRI of the document the pattern was applied to, if the pattern has a `documents`
+    /// attribute; `None` for the document being validated. A pattern has one report for each of
+    /// its documents.
+    pub document: Option<String>,
     /// Every context node the pattern's rules fired on, in document order.
     pub fired_rules: Vec<FiredRule>,
 }
@@ -158,6 +162,9 @@ fn write_active_patterns<W: Write>(
         let mut element = writer.create_element("svrl:active-pattern");
         if let Some(id) = pattern.pattern_id.as_deref() {
             element = element.with_attribute(("id", id));
+        }
+        if let Some(document) = pattern.document.as_deref() {
+            element = element.with_attribute(("documents", document));
         }
         element.write_inner_content(|writer| write_fired_rules(writer, &pattern.fired_rules))?;
     }

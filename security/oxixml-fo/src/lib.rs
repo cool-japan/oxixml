@@ -26,8 +26,17 @@
 //!
 //! Refinement also stops short where the specification says it must: a
 //! percentage whose reference value is the geometry of an area survives into
-//! the computed value as [`property::Value::Percent`] unless the caller
+//! the computed value as [`property::Value::Percent`], or as
+//! [`property::Value::Linear`] when a length is added to it, unless the caller
 //! supplies the reference through [`property::RefineOptions`].
+//!
+//! A caller with a tree of its own can refine one object at a time with
+//! [`property::refine_element`]. Nothing outside the document is ever read:
+//! entities declared in its internal DTD subset are replaced, and a reference
+//! to an external one is an error.
+//!
+//! Notations of CSS and Apache FOP that XSL 1.1 does not have are read only if
+//! [`property::Extensions`] asks for them.
 //!
 //! # Example
 //!
@@ -111,4 +120,6 @@ pub use crate::error::{FoError, Result, SourcePosition};
 pub use crate::fo::FoElement;
 pub use crate::parse::{FO_NAMESPACE, FoDocument, ParseOptions, XML_NAMESPACE};
 pub use crate::property::{PropertyId, PropertyKey, RefineOptions, Value};
-pub use crate::tree::{FoNode, FoTree, ForeignElement, NodeId, NodeKind, ResolvedProperties};
+pub use crate::tree::{
+    FoNode, FoTree, ForeignElement, NodeId, NodeKind, PropertyIter, ResolvedProperties,
+};

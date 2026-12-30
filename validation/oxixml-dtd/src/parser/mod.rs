@@ -24,13 +24,24 @@ pub use content::{MAX_CONTENT_MODEL_DEPTH, MAX_CONTENT_MODEL_POSITIONS};
 mod scanner;
 mod subset;
 
+use oxixml_support::pos::LineColTracker;
+use oxixml_xml::XmlVersion;
+
 use crate::error::{DtdError, DtdErrorKind, ValidityError, ValidityErrorKind};
 use crate::limits::{Budget, ExpansionLimits};
 use crate::model::{DefaultDecl, Dtd};
-use crate::names::normalize_line_ends;
-use crate::resolver::{DenyExternalEntities, EntityResolver, ExternalKind};
-use scanner::Scanner;
+use crate::names::{find_restricted_char, normalize_line_ends};
+use crate::resolver::{
+    DenyExternalEntities, EntityResolver, ExternalKind, ResolveRequest, ResolvedEntity,
+    ResolverError,
+};
+use crate::text_declaration::without_text_declaration;
+use scanner::{Scanner, Source};
 use subset::{Stop, SubsetParser};
+
+/// What an error in the external subset of a document type declaration names as the entity it is
+/// in: that subset has no name of its own. SAX calls it so, too.
+const EXTERNAL_SUBSET: &str = "[dtd]";
 
 /// Reads DTD text into a [`Dtd`].
 ///
@@ -55,6 +66,9 @@ pub struct DtdParser {
     resolver: Box<dyn EntityResolver>,
     limits: ExpansionLimits,
     budget: Budget,
+    version: XmlVersion,
+    /// Whether the document is `standalone="yes"`.
+    standalone: bool,
 }
 
 impl Default for DtdParser {
@@ -80,6 +94,8 @@ impl DtdParser {
             resolver: Box::new(DenyExternalEntities),
             limits: ExpansionLimits::DEFAULT,
             budget: ExpansionLimits::DEFAULT.budget(),
+            version: XmlVersion::Implicit1_0,
+            standalone: false,
         }
     }
 
@@ -96,6 +112,49 @@ impl DtdParser {
         self.limits = limits;
         self.budget = limits.budget();
         self
+    }
+
+    /// Reads the DTD as part of a document of `version` of XML, which holds for every entity the
+    /// DTD is made of (XML 1.1 §4.3.4): XML 1.1 knows further line ends, allows a character
+    /// reference to more characters, and fewer characters written as themselves. XML 1.0 by
+    /// default. [`DocumentValidator`](crate::DocumentValidator) takes the version from the
+    /// document.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dtd::DtdParser;
+    /// use oxixml_xml::XmlVersion;
+    ///
+    /// let subset = r#"<!ENTITY bell "&#7;">"#;
+    /// assert!(DtdParser::new().parse_internal_subset(subset).is_err());
+    ///
+    /// let dtd = DtdParser::new()
+    ///     .with_xml_version(XmlVersion::Explicit1_1)
+    ///     .parse_internal_subset(subset)?;
+    /// assert_eq!(dtd.general_entity("bell").and_then(|e| e.internal_text()), Some("\u{7}"));
+    /// # Ok::<(), oxixml_dtd::DtdError>(())
+    /// ```
+    #[must_use]
+    pub fn with_xml_version(mut self, version: XmlVersion) -> Self {
+        self.version = version;
+        self
+    }
+
+    /// Sets the version of XML of the document whose declaration is read next, and whether it is
+    /// `standalone="yes"`.
+    pub(crate) fn set_document(&mut self, version: XmlVersion, standalone: bool) {
+        self.version = version;
+        self.standalone = standalone;
+    }
+
+    /// An empty DTD of the version of XML to be read, for a parse that starts with a fresh
+    /// budget.
+    fn start(&mut self) -> Dtd {
+        self.budget = self.limits.budget();
+        let mut dtd = Dtd::new();
+        dtd.set_xml_version(self.version);
+        dtd
     }
 
     /// The configured limits.
@@ -139,7 +198,9 @@ impl DtdParser {
     /// # Errors
     ///
     /// Any [`DtdError`]: a syntax error, an undeclared parameter entity, a
-    /// denied external entity, or an exhausted expansion budget.
+    /// denied external entity, or an exhausted expansion budget. The
+    /// [entity stack](DtdError::entity_stack) of an error in the external subset
+    /// begins with `[dtd]`, and its position is one in that subset.
     pub fn parse_doctype(&mut self, declaration: &str) -> Result<Dtd, DtdError> {
         self.parse_doctype_with_base(declaration, None)
     }
@@ -155,20 +216,19 @@ impl DtdParser {
         declaration: &str,
         base: Option<&str>,
     ) -> Result<Dtd, DtdError> {
-        let mut dtd = Dtd::new();
-        self.budget = self.limits.budget();
-        let text = normalize_line_ends(declaration);
+        let mut dtd = self.start();
+        let declaration = source(declaration, base.map(str::to_owned), self.version, false)?;
         let mut external_id = None;
 
         {
-            let mut parser = SubsetParser {
-                scanner: Scanner::new(text, base.map(str::to_owned)),
-                dtd: &mut dtd,
-                resolver: &mut *self.resolver,
-                budget: &mut self.budget,
-                internal: true,
-                group_nesting_error: false,
-            };
+            let mut parser = SubsetParser::new(
+                Scanner::new(declaration),
+                &mut dtd,
+                &mut *self.resolver,
+                &mut self.budget,
+                true,
+            );
+            parser.standalone = self.standalone;
             parser.skip_whitespace(false)?;
             let name = parser.read_name()?;
             parser.dtd.set_name(name);
@@ -195,26 +255,23 @@ impl DtdParser {
         }
 
         if let Some(id) = external_id {
-            let system_id = id.system_id().unwrap_or_default().to_owned();
-            let public_id = id.public_id().map(str::to_owned);
-            let (text, resolved_base) = {
-                let mut parser = SubsetParser {
-                    scanner: Scanner::new(String::new(), base.map(str::to_owned)),
-                    dtd: &mut dtd,
-                    resolver: &mut *self.resolver,
-                    budget: &mut self.budget,
-                    internal: false,
-                    group_nesting_error: false,
-                };
-                parser.fetch_external(
-                    ExternalKind::Subset,
-                    None,
-                    public_id.as_deref(),
-                    &system_id,
-                    base,
-                )?
+            let request = ResolveRequest {
+                kind: ExternalKind::Subset,
+                name: None,
+                public_id: id.public_id(),
+                system_id: id.system_id().unwrap_or_default(),
+                base,
             };
-            self.parse_subset_into(&mut dtd, &text, false, resolved_base.as_deref())?;
+            let subset = resolve(&mut *self.resolver, &request)
+                .map_err(DtdError::detached)
+                .and_then(|resolved| {
+                    source(&resolved.text, resolved.base, self.version, true)
+                        .map_err(|error| error.within(EXTERNAL_SUBSET))
+                })?;
+            self.subset_parser(&mut dtd, subset, false)
+                .of_declaration()
+                .run(Stop::Eof)
+                .map_err(|error| error.within(EXTERNAL_SUBSET))?;
             dtd.set_external_subset_read(true);
         }
 
@@ -229,9 +286,9 @@ impl DtdParser {
     ///
     /// As [`parse_doctype`](Self::parse_doctype).
     pub fn parse_internal_subset(&mut self, text: &str) -> Result<Dtd, DtdError> {
-        let mut dtd = Dtd::new();
-        self.budget = self.limits.budget();
-        self.parse_subset_into(&mut dtd, text, true, None)?;
+        let mut dtd = self.start();
+        let subset = source(text, None, self.version, false)?;
+        self.subset_parser(&mut dtd, subset, true).run(Stop::Eof)?;
         self.finish(&mut dtd)?;
         Ok(dtd)
     }
@@ -257,37 +314,31 @@ impl DtdParser {
         text: &str,
         base: Option<&str>,
     ) -> Result<Dtd, DtdError> {
-        let mut dtd = Dtd::new();
-        self.budget = self.limits.budget();
-        self.parse_subset_into(&mut dtd, text, false, base)?;
+        let mut dtd = self.start();
+        let subset = source(text, base.map(str::to_owned), self.version, true)?;
+        self.subset_parser(&mut dtd, subset, false).run(Stop::Eof)?;
         dtd.set_external_subset_read(true);
         self.finish(&mut dtd)?;
         Ok(dtd)
     }
 
-    /// Reads a subset's declarations into an existing [`Dtd`].
-    fn parse_subset_into(
-        &mut self,
-        dtd: &mut Dtd,
-        text: &str,
+    /// A parser of the declarations of a subset, which adds them to an existing [`Dtd`].
+    fn subset_parser<'a>(
+        &'a mut self,
+        dtd: &'a mut Dtd,
+        subset: Source,
         internal: bool,
-        base: Option<&str>,
-    ) -> Result<(), DtdError> {
-        let normalized = normalize_line_ends(text);
-        let body = if internal {
-            normalized.as_str()
-        } else {
-            strip_text_declaration(&normalized)
-        };
-        let mut parser = SubsetParser {
-            scanner: Scanner::new(body.to_owned(), base.map(str::to_owned)),
+    ) -> SubsetParser<'a> {
+        let standalone = self.standalone;
+        let mut parser = SubsetParser::new(
+            Scanner::new(subset),
             dtd,
-            resolver: &mut *self.resolver,
-            budget: &mut self.budget,
+            &mut *self.resolver,
+            &mut self.budget,
             internal,
-            group_nesting_error: false,
-        };
-        parser.run(Stop::Eof)
+        );
+        parser.standalone = standalone;
+        parser
     }
 
     /// Normalizes attribute defaults and runs the DTD-level validity checks.
@@ -302,12 +353,14 @@ impl DtdParser {
 /// Rewrites every attribute default into its normalized form (XML 1.0 §3.3.3),
 /// now that every entity declaration is known.
 ///
-/// A default that references an entity the DTD does not declare, or an external
-/// one, is left as written: that is a well-formedness question for the document
-/// parser, not a reason to reject the DTD. Recursion and expansion-budget
-/// failures *are* propagated — they are exactly what the guard exists for.
+/// A default that references an entity the DTD does not declare is left as written, and the
+/// violation of VC: Entity Declared (§4.1) recorded, if it was not where the default is read: when
+/// it is the replacement text of an entity that holds the reference. Every other failure is
+/// fatal: recursion, a spent budget, and what no attribute value may refer to, an external entity
+/// (§3.1, WFC: No External Entity References) or an unparsed one.
 fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<(), DtdError> {
     let mut updates: Vec<(String, String, DefaultDecl)> = Vec::new();
+    let mut undeclared = Vec::new();
     for list in dtd.attribute_lists() {
         for declaration in list.iter() {
             let tokenized = declaration.att_type().is_tokenized();
@@ -318,10 +371,19 @@ fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<()
             let normalized = match dtd.normalize_attribute_value(raw, tokenized, budget) {
                 Ok(value) => value,
                 Err(error) => match error.kind() {
-                    DtdErrorKind::UndeclaredGeneralEntity(_)
-                    | DtdErrorKind::ExternalEntityDenied { .. }
-                    | DtdErrorKind::ExternalEntityUnavailable { .. } => continue,
-                    _ => return Err(error),
+                    DtdErrorKind::UndeclaredGeneralEntity(name) => {
+                        if !raw.contains(&format!("&{name};")) {
+                            undeclared.push(ValidityError::new(
+                                ValidityErrorKind::EntityNotDeclared { name: name.clone() },
+                                declaration.position(),
+                            ));
+                        }
+                        continue;
+                    }
+                    _ => {
+                        let position = declaration.position();
+                        return Err(DtdError::new(error.into_kind(), position, Vec::new()));
+                    }
                 },
             };
             let replacement = match declaration.default() {
@@ -342,6 +404,9 @@ fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<()
             declaration.set_default(default);
         }
     }
+    for error in undeclared {
+        dtd.push_declaration_error(error);
+    }
     Ok(())
 }
 
@@ -356,13 +421,14 @@ fn check_default_values(dtd: &mut Dtd) {
             if let Some(reason) =
                 crate::validate::attributes::syntactic_error(declaration.att_type(), value)
             {
-                errors.push(ValidityError::detached(
+                errors.push(ValidityError::new(
                     ValidityErrorKind::DefaultValueInvalid {
                         element: list.element().to_owned(),
                         attribute: declaration.name().to_owned(),
                         value: value.to_owned(),
                         reason,
                     },
+                    declaration.position(),
                 ));
             }
         }
@@ -372,23 +438,63 @@ fn check_default_values(dtd: &mut Dtd) {
     }
 }
 
-/// Removes a leading `<?xml … ?>` text declaration from an external entity.
+/// Asks `resolver` for the entity `request` describes.
+pub(crate) fn resolve(
+    resolver: &mut dyn EntityResolver,
+    request: &ResolveRequest<'_>,
+) -> Result<ResolvedEntity, DtdErrorKind> {
+    let system_id = request.system_id.to_owned();
+    resolver.resolve(request).map_err(|error| match error {
+        ResolverError::Denied => DtdErrorKind::ExternalEntityDenied { system_id },
+        ResolverError::Unavailable(reason) => {
+            DtdErrorKind::ExternalEntityUnavailable { system_id, reason }
+        }
+    })
+}
+
+/// `text`, the text of a subset or of an external parsed entity whose base URI is `base`, as the
+/// scanner reads it: checked for characters that may not be written as themselves, with its line
+/// ends normalized and, when it is `external`, without its text declaration.
 ///
-/// XML 1.0 §4.3.1 allows — and for entities in a non-UTF encoding requires —
-/// external parsed entities to begin with one. It is not a processing
-/// instruction and must not be parsed as one.
-pub(crate) fn strip_text_declaration(text: &str) -> &str {
-    let Some(rest) = text.strip_prefix("<?xml") else {
-        return text;
+/// # Errors
+///
+/// What is wrong with the text, and where in it.
+fn source(
+    text: &str,
+    base: Option<String>,
+    version: XmlVersion,
+    external: bool,
+) -> Result<Source, DtdError> {
+    // As every position the scanner tells: one in the text with its line ends normalized.
+    let position = |offset: usize| {
+        let before = normalize_line_ends(text.get(..offset).unwrap_or_default(), version);
+        let mut tracker = LineColTracker::skipping_byte_order_mark();
+        tracker.advance(before.as_bytes());
+        tracker.position()
     };
-    // `<?xml-stylesheet …?>` is an ordinary processing instruction.
-    if !matches!(rest.chars().next(), Some(' ' | '\t' | '\r' | '\n')) {
-        return text;
+    if let Some((offset, c)) = find_restricted_char(text, version) {
+        return Err(DtdError::new(
+            DtdErrorKind::InvalidCharacter(c),
+            position(offset),
+            Vec::new(),
+        ));
     }
-    match rest.find("?>") {
-        Some(end) => &rest[end + 2..],
-        None => text,
-    }
+    let body = if external {
+        without_text_declaration(text, version).map_err(|reason| {
+            DtdError::new(
+                DtdErrorKind::InvalidTextDeclaration { reason },
+                position(0),
+                Vec::new(),
+            )
+        })?
+    } else {
+        text
+    };
+    Ok(Source {
+        text: normalize_line_ends(body, version).into_owned(),
+        start: position(text.len() - body.len()),
+        base,
+    })
 }
 
 #[cfg(test)]
@@ -396,18 +502,37 @@ mod tests {
     use super::*;
     use crate::model::{AttributeType, EntityDecl};
     use crate::resolver::MemoryResolver;
+    use oxixml_support::pos::TextPosition;
 
     #[test]
-    fn text_declarations_are_stripped_only_when_leading() {
-        assert_eq!(
-            strip_text_declaration("<?xml version=\"1.0\"?>rest"),
-            "rest"
-        );
-        assert_eq!(
-            strip_text_declaration("<?xml-stylesheet?>rest"),
-            "<?xml-stylesheet?>rest"
-        );
-        assert_eq!(strip_text_declaration("rest"), "rest");
+    fn a_source_begins_after_its_text_declaration() -> Result<(), crate::DtdError> {
+        let declaration = "<?xml version='1.0'\r\n encoding='UTF-8'?>";
+        for (text, external, body, start) in [
+            (
+                format!("{declaration}a\r\nb"),
+                true,
+                "a\nb",
+                TextPosition::new(1, 19, 39),
+            ),
+            (
+                format!("\u{feff}{declaration}a"),
+                true,
+                "a",
+                TextPosition::new(1, 19, 42),
+            ),
+            (
+                "<?xml-stylesheet?>rest".to_owned(),
+                true,
+                "<?xml-stylesheet?>rest",
+                TextPosition::start(),
+            ),
+            ("rest".to_owned(), true, "rest", TextPosition::start()),
+            ("rest\r".to_owned(), false, "rest\n", TextPosition::start()),
+        ] {
+            let source = source(&text, None, XmlVersion::Implicit1_0, external)?;
+            assert_eq!((source.text.as_str(), source.start), (body, start));
+        }
+        Ok(())
     }
 
     #[test]

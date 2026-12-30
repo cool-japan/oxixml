@@ -69,19 +69,19 @@ impl Parser<'_> {
 
         // A single `for` or `let` clause with plain bindings is exactly XPath's own `for` or
         // `let` expression, so it stays delegatable.
-        if clauses.len() == 1 {
-            if let Some(simple) = Self::as_simple_binding(&clauses[0]) {
-                let (kind, bindings) = simple;
-                return Ok(Some(Syntax::new(
-                    start,
-                    end,
-                    SyntaxKind::Binding {
-                        kind,
-                        bindings,
-                        body: Box::new(result),
-                    },
-                )));
-            }
+        if clauses.len() == 1
+            && let Some(simple) = Self::as_simple_binding(&clauses[0])
+        {
+            let (kind, bindings) = simple;
+            return Ok(Some(Syntax::new(
+                start,
+                end,
+                SyntaxKind::Binding {
+                    kind,
+                    bindings,
+                    body: Box::new(result),
+                },
+            )));
         }
         Ok(Some(Syntax::native(
             start,

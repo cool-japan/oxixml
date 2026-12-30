@@ -39,6 +39,7 @@
 //! # Ok::<(), oxixml_dom::BuildError>(())
 //! ```
 
+use oxixml_support::fs::{ReadError, read_within};
 use std::fmt;
 use std::path::{Component, Path, PathBuf};
 
@@ -142,7 +143,9 @@ pub const DEFAULT_MAX_ENTITY_BYTES: usize = 8 * 1024 * 1024;
 /// scheme — `http:`, `https:`, `ftp:`, … — is refused without any I/O, so a
 /// document cannot make the parser open a network connection. An absolute path,
 /// a `..` that climbs out of the base directory and a host-bearing `file://`
-/// authority are refused for the same reason.
+/// authority are refused for the same reason, and so are a symbolic link that
+/// leads out of it and anything that is not a regular file. No more than one
+/// byte past the [limit](Self::with_max_bytes) is read.
 #[derive(Debug, Clone)]
 pub struct FileEntityResolver {
     base: PathBuf,
@@ -185,9 +188,8 @@ impl FileEntityResolver {
         if candidate.is_absolute() {
             return Err("an absolute path is outside the base directory");
         }
-        // Resolve `.` and `..` textually: the result must still be *below* the
-        // base directory, and a symlink must not be able to change that answer
-        // after the fact, so no canonicalization of the target is done.
+        // `.` and `..` are resolved in the text, so that what the identifier names does not
+        // depend on the symbolic links on the way; `read_within` refuses those that lead out.
         let mut resolved = PathBuf::new();
         for component in candidate.components() {
             match component {
@@ -203,7 +205,7 @@ impl FileEntityResolver {
                 }
             }
         }
-        Ok(self.base.join(resolved))
+        Ok(resolved)
     }
 }
 
@@ -218,16 +220,30 @@ impl ExternalEntityResolver for FileEntityResolver {
                     system_id: entity.system_id.to_owned(),
                     detail,
                 })?;
-        let bytes = std::fs::read(&path).map_err(|source| ExternalEntityError::Io {
-            system_id: entity.system_id.to_owned(),
-            source,
-        })?;
-        if bytes.len() > self.max_bytes {
-            return Err(ExternalEntityError::TooLarge {
-                system_id: entity.system_id.to_owned(),
+        let system_id = || entity.system_id.to_owned();
+        let limit = u64::try_from(self.max_bytes).unwrap_or(u64::MAX);
+        let bytes = read_within(&self.base, &path, limit).map_err(|error| match error {
+            ReadError::Outside => ExternalEntityError::Refused {
+                system_id: system_id(),
+                detail: "a symbolic link leads out of the base directory",
+            },
+            ReadError::NotAFile => ExternalEntityError::Refused {
+                system_id: system_id(),
+                detail: "it is not a regular file",
+            },
+            ReadError::TooLarge(_) => ExternalEntityError::TooLarge {
+                system_id: system_id(),
                 limit: self.max_bytes,
-            });
-        }
+            },
+            ReadError::Io(source) => ExternalEntityError::Io {
+                system_id: system_id(),
+                source,
+            },
+            other => ExternalEntityError::Io {
+                system_id: system_id(),
+                source: std::io::Error::other(other),
+            },
+        })?;
         let text = String::from_utf8(bytes).map_err(|error| ExternalEntityError::Io {
             system_id: entity.system_id.to_owned(),
             source: std::io::Error::new(std::io::ErrorKind::InvalidData, error),
@@ -313,18 +329,15 @@ mod tests {
     #[test]
     fn relative_identifiers_resolve_below_the_base() {
         let resolver = FileEntityResolver::new("/base");
-        assert_eq!(resolver.locate("a.ent"), Ok(PathBuf::from("/base/a.ent")));
+        assert_eq!(resolver.locate("a.ent"), Ok(PathBuf::from("a.ent")));
         assert_eq!(
             resolver.locate("sub/./a.ent"),
-            Ok(PathBuf::from("/base/sub/a.ent"))
+            Ok(PathBuf::from("sub/a.ent"))
         );
-        assert_eq!(
-            resolver.locate("sub/../a.ent"),
-            Ok(PathBuf::from("/base/a.ent"))
-        );
+        assert_eq!(resolver.locate("sub/../a.ent"), Ok(PathBuf::from("a.ent")));
         assert_eq!(
             resolver.locate("file:a%20b.ent"),
-            Ok(PathBuf::from("/base/a b.ent"))
+            Ok(PathBuf::from("a b.ent"))
         );
     }
 

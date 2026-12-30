@@ -297,7 +297,7 @@ impl<R: BufRead> InternalTriXParser<R> {
     }
 
     fn position(&self) -> u64 {
-        self.reader.buffer_position()
+        offset(&self.reader, self.reader.buffer_position())
     }
 
     fn err(&self, message: impl Into<String>) -> TriXParseError {
@@ -373,7 +373,14 @@ impl<R: BufRead> InternalTriXParser<R> {
         };
         let (start, is_empty) = match event {
             Event::Decl(decl) => {
-                self.xml_version = decl.xml_version().map_err(|e| self.xml_err(e))?;
+                // XML 1.0 §2.8: a processor of XML 1.0 reads a document of any other version 1.x as one of
+                // version 1.0. The well-formedness check has refused what is no such number.
+                self.xml_version = match decl.xml_version() {
+                    Err(XmlError::IllFormed(IllFormedError::UnknownVersion)) => {
+                        XmlVersion::Explicit1_0
+                    }
+                    version => version.map_err(|e| self.xml_err(e))?,
+                };
                 return Ok(());
             }
             Event::Comment(_) | Event::PI(_) => return Ok(()),
@@ -629,14 +636,20 @@ fn xml_parse_error<R: BufRead>(
     } else {
         reader.error_position()
     };
-    TriXSyntaxError::xml(position, error.to_string()).into()
+    TriXSyntaxError::xml(offset(reader, position), error.to_string()).into()
+}
+
+/// `position`, one `reader` tells, as an offset into the input as it was given: with a leading byte
+/// order mark, which the reader does not count.
+fn offset<R>(reader: &NsReader<R>, position: u64) -> u64 {
+    position + reader.byte_order_mark_len()
 }
 
 /// Builds a free-form [`TriXParseError`] at `reader`'s current buffer position.
 ///
 /// See [`xml_parse_error`] for why this is a free function.
 fn syntax_error<R: BufRead>(reader: &NsReader<R>, message: impl Into<String>) -> TriXParseError {
-    TriXSyntaxError::msg(reader.buffer_position(), message).into()
+    TriXSyntaxError::msg(offset(reader, reader.buffer_position()), message).into()
 }
 
 fn is_trix_namespace(resolved: &ResolveResult<'_>) -> bool {
@@ -704,7 +717,7 @@ fn read_leaf_text<R: BufRead>(
                         Some(resolved) => out.push_str(resolved),
                         None => {
                             return Err(LeafTextError::Message(
-                                reader.buffer_position(),
+                                offset(reader, reader.buffer_position()),
                                 format!("unknown entity reference `&{name};`"),
                             ));
                         }
@@ -715,19 +728,19 @@ fn read_leaf_text<R: BufRead>(
             Event::End(_) => return Ok(out),
             Event::Start(_) | Event::Empty(_) => {
                 return Err(LeafTextError::Message(
-                    reader.buffer_position(),
+                    offset(reader, reader.buffer_position()),
                     "a TriX term element must not contain nested elements".to_owned(),
                 ));
             }
             Event::Eof => {
                 return Err(LeafTextError::Message(
-                    reader.buffer_position(),
+                    offset(reader, reader.buffer_position()),
                     "unexpected end of file inside a term element".to_owned(),
                 ));
             }
             Event::Decl(_) | Event::DocType(_) => {
                 return Err(LeafTextError::Message(
-                    reader.buffer_position(),
+                    offset(reader, reader.buffer_position()),
                     "unexpected declaration inside a term element".to_owned(),
                 ));
             }

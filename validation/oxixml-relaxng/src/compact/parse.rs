@@ -832,18 +832,21 @@ impl Parser {
     /// `datatypeName optParams ["-" leadAnnotatedPrimary]` or
     /// `datatypeName datatypeValue`.
     fn datatype(&mut self, library: String, type_name: String) -> Result<Element, SchemaError> {
+        // The datatype name: what a problem with the datatype is reported at.
+        let name_position = self.position();
         let _ = self.bump();
         if let Token::Literal(value) = self.peek().clone() {
             let mut pattern = self.element("value");
             let _ = self.bump();
-            pattern.set_attribute("datatypeLibrary", library);
-            pattern.set_attribute("type", type_name);
+            pattern.set_attribute_at("datatypeLibrary", library, name_position);
+            pattern.set_attribute_at("type", type_name, name_position);
             pattern.children.push(Child::Text(value));
             return Ok(pattern);
         }
         let mut pattern = self.element("data");
-        pattern.set_attribute("datatypeLibrary", library);
-        pattern.set_attribute("type", type_name);
+        pattern.position = name_position;
+        pattern.set_attribute_at("datatypeLibrary", library, name_position);
+        pattern.set_attribute_at("type", type_name, name_position);
         if *self.peek() == Token::LBrace {
             let _ = self.bump();
             while *self.peek() != Token::RBrace {
@@ -851,10 +854,10 @@ impl Parser {
                 if *self.peek() == Token::RBrace {
                     break;
                 }
+                let mut param = self.element("param");
                 let name = self.identifier_or_keyword()?;
                 self.expect(&Token::Equal)?;
                 let value = self.literal()?;
-                let mut param = self.element("param");
                 param.set_attribute("name", name);
                 param.children.push(Child::Text(value));
                 pattern.children.push(Child::Element(param));
@@ -862,10 +865,10 @@ impl Parser {
             self.expect(&Token::RBrace)?;
         }
         if *self.peek() == Token::Minus {
+            let mut except = self.element("except");
             let _ = self.bump();
             self.lead_annotations()?;
             let inner = self.primary()?;
-            let mut except = self.element("except");
             except.children.push(Child::Element(inner));
             pattern.children.push(Child::Element(except));
         }

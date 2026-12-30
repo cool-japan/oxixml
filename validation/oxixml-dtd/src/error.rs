@@ -87,8 +87,10 @@ pub enum DtdErrorKind {
     InvalidCharRef(String),
     /// A parameter entity was referenced but never declared.
     ///
-    /// For a validating processor this is a fatal error (XML 1.0 §4.1, WFC:
-    /// Entity Declared, plus §4.4.1).
+    /// Between the declarations of the internal subset this is a violated validity constraint
+    /// instead, [`ValidityErrorKind::ParameterEntityNotDeclared`], unless the document is
+    /// `standalone="yes"` (XML 1.0 §4.1, WFC and VC: Entity Declared). In the external subset
+    /// and within a declaration, whose text would be left incomplete, it is always fatal.
     UndeclaredParameterEntity(String),
     /// A general entity was referenced but never declared.
     UndeclaredGeneralEntity(String),
@@ -124,6 +126,16 @@ pub enum DtdErrorKind {
         /// The resolver's explanation.
         reason: String,
     },
+    /// The text declaration that starts an external entity, the external subset included, is not
+    /// one (XML 1.0 §4.3.1), or names a later version of XML than the document (XML 1.1
+    /// §4.3.4).
+    InvalidTextDeclaration {
+        /// What is wrong with it.
+        reason: String,
+    },
+    /// A character that may not be written as itself in a document of its version of XML
+    /// (XML 1.0 §2.2 `[2]`, XML 1.1 §2.2 `[2]`, `[2a]`).
+    InvalidCharacter(char),
     /// A parameter-entity reference appeared inside a markup declaration in the
     /// *internal* subset, violating the "PEs in Internal Subset" well-formedness
     /// constraint of XML 1.0 §2.8.
@@ -212,6 +224,10 @@ impl fmt::Display for DtdErrorKind {
                     "external entity `{system_id}` could not be read: {reason}"
                 )
             }
+            Self::InvalidTextDeclaration { reason } => write!(f, "{reason}"),
+            Self::InvalidCharacter(c) => {
+                write!(f, "the character U+{:04X} is not allowed", u32::from(*c))
+            }
             Self::ParameterEntityInInternalSubset(name) => write!(
                 f,
                 "parameter entity `%{name};` may not occur inside a markup declaration \
@@ -293,6 +309,21 @@ impl DtdError {
         }
     }
 
+    /// The same error, met while the entity `outermost` was being expanded around the others.
+    pub(crate) fn within(mut self, outermost: &str) -> Self {
+        self.entity_stack.insert(0, outermost.to_owned());
+        self
+    }
+
+    /// The same error at `position`, when it says nothing of where it is.
+    pub(crate) fn or_at(self, position: TextPosition) -> Self {
+        if self.position == TextPosition::start() && self.entity_stack.is_empty() {
+            Self { position, ..self }
+        } else {
+            self
+        }
+    }
+
     /// The reason the DTD could not be read.
     #[must_use]
     pub fn kind(&self) -> &DtdErrorKind {
@@ -306,6 +337,10 @@ impl DtdError {
     }
 
     /// Where in the innermost entity the error was detected.
+    ///
+    /// An error [`DocumentValidator`](crate::DocumentValidator) returns with an empty
+    /// [`entity_stack`](Self::entity_stack) is located in the document: for one met in the
+    /// replacement text of an entity referred to in content, at that reference.
     ///
     /// Its `line` and `column` are **0-based** (see [`oxixml_support::pos::TextPosition`]);
     /// only its `Display` impl renders the human-facing 1-based numbering.
@@ -441,6 +476,17 @@ pub enum ValidityErrorKind {
         /// Why it is not valid for the declared type.
         reason: String,
     },
+    /// Namespaces in XML 1.0 §7 — a value of type `ID`, `IDREF(S)`, `ENTITY`, `ENTITIES` or
+    /// `NOTATION` contains a colon. Reported only when
+    /// [`ValidationOptions::namespace_valid`](crate::ValidationOptions::namespace_valid) is set.
+    ColonInValue {
+        /// The element type.
+        element: String,
+        /// The attribute name.
+        attribute: String,
+        /// The value.
+        value: String,
+    },
     /// VC: ID (§3.3.1) — the same `ID` value appeared twice.
     DuplicateId {
         /// The duplicated value.
@@ -472,6 +518,12 @@ pub enum ValidityErrorKind {
     /// declared. (In a document with no external subset and no parameter
     /// entities this is a well-formedness error instead.)
     EntityNotDeclared {
+        /// The undeclared entity.
+        name: String,
+    },
+    /// VC: Entity Declared (§4.1) — a parameter entity is referenced but not declared before.
+    /// What it was to declare is unknown, so that other violations may follow from it.
+    ParameterEntityNotDeclared {
         /// The undeclared entity.
         name: String,
     },
@@ -642,6 +694,15 @@ impl fmt::Display for ValidityErrorKind {
                 f,
                 "value \"{value}\" of attribute `{attribute}` on `{element}` is invalid: {reason}"
             ),
+            Self::ColonInValue {
+                element,
+                attribute,
+                value,
+            } => write!(
+                f,
+                "value \"{value}\" of attribute `{attribute}` on `{element}` contains a colon, \
+                 which a namespace-valid document does not have there"
+            ),
             Self::DuplicateId { value, element } => {
                 write!(f, "ID value \"{value}\" on `{element}` is already used")
             }
@@ -657,6 +718,9 @@ impl fmt::Display for ValidityErrorKind {
             }
             Self::EntityNotDeclared { name } => {
                 write!(f, "general entity `{name}` is not declared")
+            }
+            Self::ParameterEntityNotDeclared { name } => {
+                write!(f, "parameter entity `%{name};` is not declared")
             }
             Self::UnknownUnparsedEntity { value } => {
                 write!(f, "\"{value}\" is not a declared unparsed entity")
@@ -758,6 +822,11 @@ impl ValidityError {
         &self.kind
     }
 
+    /// The position, to be replaced.
+    pub(crate) fn position_mut(&mut self) -> &mut TextPosition {
+        &mut self.position
+    }
+
     /// Consumes the error, yielding the violated constraint.
     #[must_use]
     pub fn into_kind(self) -> ValidityErrorKind {
@@ -765,6 +834,12 @@ impl ValidityError {
     }
 
     /// Where the violation was detected.
+    ///
+    /// [`DocumentValidator`](crate::DocumentValidator) locates every violation in the document:
+    /// one in the replacement text of an entity where the document refers to the entity, one in
+    /// a declaration of the external subset at the document type declaration.
+    /// [`DtdParser`](crate::DtdParser) locates those of the DTD in the text it was given in the
+    /// same way.
     ///
     /// Its `line` and `column` are **0-based** (see [`oxixml_support::pos::TextPosition`]);
     /// only its `Display` impl renders the human-facing 1-based numbering.

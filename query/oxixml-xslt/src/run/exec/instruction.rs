@@ -9,32 +9,42 @@ use super::super::{Bindings, Context, Emitter, Transformer};
 use super::Flow;
 use crate::compile::{Instruction, LiteralElement};
 use crate::error::{XsltError, XsltResult};
+use crate::location::Location;
 use crate::names::XSLT_NAMESPACE;
+use crate::names::XmlText as _;
 use crate::output::OutputProperties;
 use oxixml_infoset::{ExpandedName, Item, NodeKind, Sequence, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, XMLNS_NAMESPACE, is_ncname};
 use std::sync::Arc;
 
-/// The error a terminating `xsl:message` raises when its `error-code` is absent, cannot be
-/// resolved, or does not even lexically look like a `QName` —
-/// [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message)'s default `err:XTMM9000`.
-fn default_error_code() -> (Option<String>, String) {
-    (
-        Some(crate::error::ERROR_NAMESPACE.to_owned()),
-        "XTMM9000".to_owned(),
-    )
-}
-
-/// The string value of a sequence, as `xsl:assert` and `xsl:message` form their description.
-fn sequence_text(sequence: &Sequence) -> XsltResult<String> {
-    let mut out = String::new();
-    for item in sequence.iter() {
-        if !out.is_empty() {
-            out.push(' ');
-        }
-        out.push_str(&item.string_value()?);
+/// The namespace and the local part of the error `lexical` names, `None` when it is no `EQName` or
+/// its prefix is not among `namespaces`.
+fn expand_error_code(
+    lexical: &str,
+    namespaces: &[(String, String)],
+) -> Option<(Option<String>, String)> {
+    let name = crate::compile::trim_xml_whitespace(lexical);
+    if !crate::compile::is_eqname(name) {
+        return None;
     }
-    Ok(out)
+    if let Some((uri, local)) = name
+        .strip_prefix("Q{")
+        .and_then(|rest| rest.split_once('}'))
+    {
+        let uri = crate::compile::collapse_xml_whitespace(uri);
+        return Some(((!uri.is_empty()).then_some(uri), local.to_owned()));
+    }
+    let Some((prefix, local)) = name.split_once(':') else {
+        return Some((None, name.to_owned()));
+    };
+    let uri = match prefix {
+        "xml" => oxixml_qname::XML_NAMESPACE,
+        _ => namespaces
+            .iter()
+            .find(|(bound, _)| bound == prefix)
+            .map(|(_, uri)| uri.as_str())?,
+    };
+    Some((Some(uri.to_owned()), local.to_owned()))
 }
 
 impl Transformer {
@@ -52,18 +62,22 @@ impl Transformer {
         // second one for every located instruction would halve the recursion depth that fits on
         // a thread — the wrapper is not an instruction of the stylesheet's, and it costs nothing.
         let mut inner = instruction;
-        let mut position = None;
-        while let Instruction::Positioned {
-            position: written_at,
-            inner: nested,
-        } = inner
-        {
-            position = position.or(Some(*written_at));
-            inner = nested.as_ref();
+        let mut location = None;
+        while let Instruction::Positioned(positioned) = inner {
+            let (written_at, nested) = positioned.as_ref();
+            location = location.or(Some(written_at));
+            inner = nested;
         }
-        let outcome = self.dispatch_instruction(inner, context, out);
-        match position {
-            Some(written_at) => outcome.map_err(|error| error.at(written_at)),
+        let origins = self.runtime.origins.get().map(std::rc::Rc::clone);
+        if let Some(origins) = &origins {
+            origins.enter(location, context.item.as_ref().and_then(Item::as_node));
+        }
+        let outcome = self.dispatch_instruction(inner, location, context, out);
+        if let Some(origins) = &origins {
+            origins.leave();
+        }
+        match location {
+            Some(_) => outcome.map_err(|error| error.at(location.cloned())),
             None => outcome,
         }
     }
@@ -72,15 +86,14 @@ impl Transformer {
     fn dispatch_instruction(
         &mut self,
         instruction: &Instruction,
+        location: Option<&Location>,
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
         match instruction {
             // `run_instruction` peels the provenance wrapper before dispatching, so this arm
             // stands for exhaustiveness; delegating keeps it right whatever else arrives here.
-            Instruction::Positioned { position, inner } => self
-                .run_instruction(inner, context, out)
-                .map_err(|error| error.at(*position)),
+            Instruction::Positioned(_) => self.run_instruction(instruction, context, out),
             Instruction::Variable(_) => Ok(Flow::Normal),
             Instruction::Text {
                 text,
@@ -92,140 +105,68 @@ impl Transformer {
             Instruction::TextTemplate {
                 template,
                 disable_escaping,
-            } => {
-                let text = self.evaluate_avt(template, context)?;
-                out.text(&text, *disable_escaping && self.escaping_may_be_disabled());
-                Ok(Flow::Normal)
-            }
+            } => self.text_template_instruction(template, *disable_escaping, context, out),
             Instruction::Literal(literal) => self.literal_element(literal, context, out),
             Instruction::ValueOf {
                 select,
                 content,
                 separator,
                 disable_escaping,
-            } => {
-                let separator = match separator {
-                    Some(avt) => self.evaluate_avt(avt, context)?,
-                    None if select.is_some()
-                        && self.ir().version != crate::compile::XsltVersion::V10 =>
-                    {
-                        " ".to_owned()
-                    }
-                    None => String::new(),
-                };
-                let text = match select {
-                    Some(select) => self.evaluate_string(select, context, &separator)?,
-                    None => self.run_to_simple_content(content, context, &separator)?,
-                };
-                out.text_node(&text, *disable_escaping && self.escaping_may_be_disabled());
-                Ok(Flow::Normal)
-            }
+            } => self.value_of_instruction(
+                select.as_ref(),
+                content,
+                separator.as_ref(),
+                *disable_escaping,
+                context,
+                out,
+            ),
             Instruction::Sequence { select, content } => {
-                match select {
-                    Some(select) => {
-                        let value = self.evaluate(select, context)?;
-                        let sequence = value.into_sequence()?;
-                        for item in sequence.iter() {
-                            out.item(item)?;
-                        }
-                    }
-                    None => {
-                        let (_, sequence) = self.run_to_sequence(content, None, context)?;
-                        for item in sequence.iter() {
-                            out.item(item)?;
-                        }
-                    }
-                }
-                Ok(Flow::Normal)
+                self.sequence_instruction(select.as_ref(), content, context, out)
             }
             Instruction::CopyOf {
                 select,
                 copy_namespaces,
-            } => {
-                let value = self.evaluate(select, context)?;
-                for item in value.into_sequence()?.iter() {
-                    match item {
-                        Item::Node(node) => out.copy_node_with(node, *copy_namespaces)?,
-                        other => out.item(other)?,
-                    }
-                }
-                Ok(Flow::Normal)
-            }
+            } => self.copy_of_instruction(select, *copy_namespaces, context, out),
             Instruction::Copy {
                 select,
                 content,
                 use_attribute_sets,
                 copy_namespaces,
                 inherit_namespaces,
-            } => {
-                let scoped = match select {
-                    Some(select) => {
-                        let value = self.evaluate(select, context)?;
-                        // XSLT 3.0 §11.9.1: the `select` expression of `xsl:copy` must yield
-                        // at most one item.
-                        if value.len() > 1 {
-                            return Err(XsltError::dynamic(
-                                "XTTE3180",
-                                "the select expression of xsl:copy produced more than one item",
-                            ));
-                        }
-                        let Some(item) = value.first().and_then(|item| item.as_item().cloned())
-                        else {
-                            // An empty `select` copies nothing at all.
-                            return Ok(Flow::Normal);
-                        };
-                        let mut scoped = context.clone();
-                        scoped.item = Some(item);
-                        scoped.position = 1;
-                        scoped.size = 1;
-                        // XSLT 3.0 §5.5: an instruction that changes the focus leaves the
-                        // current template rule absent, so an `xsl:next-match` inside is
-                        // `XTDE0560`.
-                        scoped.rule = None;
-                        scoped
-                    }
-                    None => context.clone(),
-                };
-                self.copy(
-                    content,
-                    use_attribute_sets,
-                    *copy_namespaces,
-                    *inherit_namespaces,
-                    &scoped,
-                    out,
-                )
-            }
+            } => self.shallow_copy_instruction(
+                select.as_ref(),
+                content,
+                use_attribute_sets,
+                *copy_namespaces,
+                *inherit_namespaces,
+                context,
+                out,
+            ),
             Instruction::ApplyTemplates {
                 select,
                 mode,
                 sort,
                 params,
-            } => self.apply_templates(select.as_ref(), mode, sort, params, context, out),
+                tail,
+            } => {
+                let flow =
+                    self.apply_templates(select.as_ref(), mode, sort, params, *tail, context, out)?;
+                Ok(flow.called_from(location))
+            }
             Instruction::ApplyImports { params } => self.apply_next(params, context, out, true),
             Instruction::NextMatch { params } => self.apply_next(params, context, out, false),
-            Instruction::CallTemplate { name, params } => {
-                self.call_template(name, params, context, out)
+            Instruction::CallTemplate { name, params, tail } => {
+                let call = self.template_call(name, params, context)?;
+                if *tail {
+                    return Ok(Flow::TailCall(call).called_from(location));
+                }
+                self.invoke(call, out)
             }
             Instruction::ForEach {
                 select,
                 sort,
                 content,
-            } => {
-                let value = self.evaluate(select, context)?;
-                let mut items: Vec<Item> = value.into_sequence()?.into_items();
-                if !sort.is_empty() {
-                    items = self.sort_items(items, sort, context)?;
-                }
-                let size = items.len();
-                for (offset, item) in items.into_iter().enumerate() {
-                    let scoped = context.with_focus(item, offset + 1, size);
-                    let flow = self.run_sequence(content, &scoped, out)?;
-                    if !flow.is_normal() {
-                        return Ok(flow);
-                    }
-                }
-                Ok(Flow::Normal)
-            }
+            } => self.for_each_instruction(select, sort, content, context, out),
             Instruction::ForEachGroup {
                 select,
                 grouping,
@@ -268,20 +209,16 @@ impl Transformer {
                 use_attribute_sets,
                 inherit_namespaces,
                 content,
-            } => {
-                let lexical = self.evaluate_avt(name, context)?;
-                let namespace = match namespace {
-                    Some(avt) => Some(self.evaluate_avt(avt, context)?),
-                    None => None,
-                };
-                let (expanded, prefix) =
-                    resolve_computed_name(&lexical, namespace.as_deref(), prefixes, false)?;
-                out.start_element_with(expanded, prefix, *inherit_namespaces);
-                self.apply_attribute_sets(use_attribute_sets, context, out)?;
-                let flow = self.run_sequence(content, context, out)?;
-                out.end_element()?;
-                Ok(flow)
-            }
+            } => self.element_instruction(
+                name,
+                namespace.as_ref(),
+                prefixes,
+                use_attribute_sets,
+                *inherit_namespaces,
+                content,
+                context,
+                out,
+            ),
             Instruction::Attribute {
                 name,
                 namespace,
@@ -289,93 +226,36 @@ impl Transformer {
                 select,
                 separator,
                 content,
-            } => {
-                let lexical = self.evaluate_avt(name, context)?;
-                let namespace = match namespace {
-                    Some(avt) => Some(self.evaluate_avt(avt, context)?),
-                    None => None,
-                };
-                let (expanded, prefix) =
-                    resolve_computed_name(&lexical, namespace.as_deref(), prefixes, true)?;
-                let separator = match separator {
-                    Some(avt) => self.evaluate_avt(avt, context)?,
-                    None if select.is_some() => " ".to_owned(),
-                    None => String::new(),
-                };
-                let value = match select {
-                    Some(select) => self.evaluate_string(select, context, &separator)?,
-                    None => self.run_to_simple_content(content, context, &separator)?,
-                };
-                out.attribute(expanded, prefix, value)?;
-                Ok(Flow::Normal)
-            }
+            } => self.attribute_instruction(
+                name,
+                namespace.as_ref(),
+                prefixes,
+                select.as_ref(),
+                separator.as_ref(),
+                content,
+                context,
+                out,
+            ),
             Instruction::Namespace {
                 name,
                 select,
                 content,
-            } => {
-                let prefix = self.evaluate_avt(name, context)?;
-                // XSLT 3.0 §5.7.2: instructions without a `separator` attribute always use
-                // a single space, whether the content came from `select` or from a sequence
-                // constructor.
-                let uri = match select {
-                    Some(select) => self.evaluate_string(select, context, " ")?,
-                    None => self.run_to_simple_content(content, context, " ")?,
-                };
-                check_namespace_instruction(&prefix, &uri)?;
-                out.namespace((!prefix.is_empty()).then_some(prefix), &uri)?;
-                Ok(Flow::Normal)
-            }
+            } => self.namespace_instruction(name, select.as_ref(), content, context, out),
             Instruction::Comment { select, content } => {
-                let text = match select {
-                    Some(select) => self.evaluate_string(select, context, " ")?,
-                    None => self.run_to_simple_content(content, context, " ")?,
-                };
-                // XSLT 3.0 §11.8 replaced the 2.0 error with a recovery: "the processor must
-                // insert a space after each hyphen that is followed by another hyphen or that
-                // ends the comment".
-                out.comment(&space_out_hyphens(&text));
-                Ok(Flow::Normal)
+                self.comment_instruction(select.as_ref(), content, context, out)
             }
             Instruction::ProcessingInstruction {
                 name,
                 select,
                 content,
-            } => {
-                let target = self.evaluate_avt(name, context)?;
-                // XSLT 3.0 §11.8: the effective name must be both an `NCName` and a
-                // `PITarget`, and XML 1.0 §2.6 excludes the three case variations of `xml`
-                // from `PITarget`. The `NCName` half is checked where the node is built; this
-                // is the half that is about the target's spelling alone.
-                if target.eq_ignore_ascii_case("xml") {
-                    return Err(XsltError::dynamic(
-                        "XTDE0890",
-                        format!("`{target}` is not a usable processing-instruction target"),
-                    ));
-                }
-                let text = match select {
-                    Some(select) => self.evaluate_string(select, context, " ")?,
-                    None => self.run_to_simple_content(content, context, " ")?,
-                };
-                // XSLT 3.0 §11.9: a `?>` in the content is repaired by inserting a space
-                // between the two characters, rather than reported.
-                let text = text.replace("?>", "? >");
-                // The whitespace the content begins with is not part of it. XML 1.0 §2.6 spells
-                // a processing instruction `<?target S content?>`, and XML Infoset §2.6 defines
-                // the `[content]` property as "the content of the PI, excluding the target and
-                // any white space immediately following it" — so leading whitespace could not
-                // survive a serialization and could not be read back. `construct-node-021` and
-                // `seqtor-037a`/`-037c`/`-037d` assert exactly that.
-                out.processing_instruction(&target, text.trim_start())?;
-                Ok(Flow::Normal)
-            }
-            Instruction::Document { content } => {
-                // XSLT 3.0 §11.9: the instruction constructs a document node, which at the
-                // top level of a sequence is itself the item.
-                let tree = self.run_to_tree(content, None, context)?;
-                out.append_node(&tree.root())?;
-                Ok(Flow::Normal)
-            }
+            } => self.processing_instruction_instruction(
+                name,
+                select.as_ref(),
+                content,
+                context,
+                out,
+            ),
+            Instruction::Document { content } => self.document_instruction(content, context, out),
             Instruction::Number(spec) => {
                 let text = self.format_number_instruction(spec, context)?;
                 out.text(&text, false);
@@ -386,51 +266,14 @@ impl Transformer {
                 content,
                 terminate,
                 error_code,
-            } => {
-                // XSLT 3.0 §23.1 (suite: bug 30283 — "the XSLT 3.0 spec is clear that the
-                // transformation must not fail"): a dynamic error evaluating the message's own
-                // `select` or content — dividing by zero, or a sequence `xsl:value-of`'s string
-                // reduction cannot convert, such as a map, an array or a function item — must
-                // not abort the transformation. The instruction recovers, treating the message
-                // text as unavailable ("the message content is undefined", as the suite's own
-                // map/function-item cases put it), rather than propagating the failure.
-                //
-                // The message is *both* a string, which is what a message sink receives, and a
-                // sequence, which [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch)
-                // hands a catching `xsl:catch` as `$err:value` — message-0501 reads an element
-                // with a comment child back out of it, so the nodes have to be kept alongside
-                // the string rather than replaced by it.
-                let produced = self.message_content(select.as_ref(), content, context);
-                let (text, value) = produced.unwrap_or_default();
-                self.runtime.messages.borrow_mut().push(text.clone());
-                let terminate = self.evaluate_avt(terminate, context)?;
-                // XSLT 3.0 §3.7: an attribute written as an attribute value template must
-                // still produce one of the values the attribute permits; anything else is
-                // `XTDE0030`.
-                let terminate = match terminate.trim() {
-                    "yes" | "true" | "1" => true,
-                    "no" | "false" | "0" => false,
-                    other => {
-                        return Err(XsltError::dynamic(
-                            "XTDE0030",
-                            format!("`{other}` is not a value the `terminate` attribute permits"),
-                        ));
-                    }
-                };
-                if !terminate {
-                    return Ok(Flow::Normal);
-                }
-                // [XSLT 3.0 §23.1](https://www.w3.org/TR/xslt-30/#element-message): a
-                // terminating message raises `XTMM9000` unless `error-code` names another error
-                // — and falls back to `XTMM9000` too when `error-code` cannot be resolved at
-                // all, for the same "must not abort" reason as above.
-                let (namespace, local) = match error_code {
-                    Some(code) => self.resolve_error_code(code, context),
-                    None => Ok(default_error_code()),
-                }
-                .unwrap_or_else(|_| default_error_code());
-                Err(XsltError::named(namespace, local, text).with_value(value))
-            }
+            } => self.message_instruction(
+                select.as_ref(),
+                content,
+                terminate,
+                error_code.as_ref(),
+                context,
+                location,
+            ),
             Instruction::AnalyzeString {
                 select,
                 regex,
@@ -442,129 +285,19 @@ impl Transformer {
                 select,
                 sort,
                 content,
-            } => {
-                let items = match select {
-                    Some(select) => self
-                        .evaluate(select, context)?
-                        .into_sequence()?
-                        .into_items(),
-                    None => self.run_to_sequence(content, None, context)?.1.into_items(),
-                };
-                let sorted = self.sort_items(items, sort, context)?;
-                for item in &sorted {
-                    out.item(item)?;
-                }
-                Ok(Flow::Normal)
-            }
+            } => self.perform_sort_instruction(select.as_ref(), sort, content, context, out),
             Instruction::ResultDocument {
                 href,
                 output,
                 deferred,
                 content,
-            } => {
-                let settled;
-                let output = match deferred {
-                    None => output,
-                    Some(deferred) => {
-                        settled = self.settle_output(output, deferred, context)?;
-                        &settled
-                    }
-                };
-                // XSLT 3.0 §23.1: the instruction may not be evaluated in temporary output
-                // state.
-                if self.runtime.temporary_output.get() > 0 {
-                    return Err(XsltError::dynamic(
-                        "XTDE1480",
-                        "xsl:result-document was evaluated in temporary output state",
-                    ));
-                }
-                let href = match href {
-                    Some(avt) => self.evaluate_avt(avt, context)?,
-                    None => String::new(),
-                };
-                if href.is_empty() {
-                    // `href=""` — and no `href` at all — names the principal result. XSLT 3.0
-                    // §25.1 makes that a final result tree of its own, not content of whatever
-                    // tree is being built around the instruction, so a second claim on the
-                    // destination — by another such instruction, or by the transformation
-                    // writing to the principal result directly — is `XTDE1490`.
-                    if self.runtime.principal_claimed.replace(true) {
-                        return Err(XsltError::dynamic(
-                            "XTDE1490",
-                            "two result documents were written to the principal result destination",
-                        ));
-                    }
-                    *self.runtime.principal_output.borrow_mut() = Some(Arc::clone(output));
-                    self.runtime
-                        .open_result_document_uris
-                        .borrow_mut()
-                        .push(None);
-                    let separator = output.item_separator.as_deref();
-                    let tree = self.principal_destination(content, context, output, separator);
-                    self.runtime.open_result_document_uris.borrow_mut().pop();
-                    *self.runtime.principal_result.borrow_mut() = Some(tree?);
-                    return Ok(Flow::Normal);
-                }
-                // XSLT 3.0 §23.1: "the href attribute is interpreted as a relative URI
-                // reference, which is resolved against the base output URI". A caller that
-                // declared none leaves the stylesheet's own base URI as the only thing to
-                // resolve against — which locates the file the stylesheet meant, and is what
-                // this processor did before a base output URI could be declared at all.
-                let base = self
-                    .runtime
-                    .base_output_uri()
-                    .or_else(|| self.runtime.base_uri.clone());
-                let resolved = match &base {
-                    Some(base) => crate::resolve::resolve_uri(&href, Some(base)),
-                    None => href,
-                };
-                // XSLT 3.0 §23.1: a transformation may not write a final result tree to a URI
-                // it also reads a document from.
-                if self.runtime.documents_read.was_read(&resolved) {
-                    return Err(XsltError::dynamic(
-                        "XTDE1500",
-                        format!("`{resolved}` is both read and written by this transformation"),
-                    ));
-                }
-                // XSLT 3.0 §18.9: `fn:current-output-uri()` reports this destination while
-                // the instruction's content is being evaluated; pop it again — even on
-                // failure — so a sibling or an enclosing instruction does not inherit it.
-                self.runtime
-                    .open_result_document_uris
-                    .borrow_mut()
-                    .push(Some(resolved.clone()));
-                // XSLT 3.0 §26: the `json` and `adaptive` methods build no final result tree,
-                // so the body's *raw result* is what is serialized — `result-document-0303`
-                // writes an `xsl:map`, which no tree could hold.
-                let separator = output.item_separator.as_deref();
-                let text = if crate::serialize::builds_a_tree(output) {
-                    self.run_to_final_tree(content, context, separator)
-                        .and_then(|tree| super::super::serialize(&tree, output))
-                } else {
-                    self.run_to_raw_result(content, context, separator)
-                        .and_then(|raw| crate::serialize::serialize_raw(&raw, output))
-                };
-                self.runtime.open_result_document_uris.borrow_mut().pop();
-                let text = text?;
-                // XSLT 3.0 §23.1: no two final result trees may share a URI.
-                if self
-                    .runtime
-                    .result_documents
-                    .borrow()
-                    .iter()
-                    .any(|(existing, _)| *existing == resolved)
-                {
-                    return Err(XsltError::dynamic(
-                        "XTDE1490",
-                        format!("two result documents were written to `{resolved}`"),
-                    ));
-                }
-                self.runtime
-                    .result_documents
-                    .borrow_mut()
-                    .push((resolved, text));
-                Ok(Flow::Normal)
-            }
+            } => self.result_document_instruction(
+                href.as_ref(),
+                output,
+                deferred.as_deref(),
+                content,
+                context,
+            ),
             Instruction::Try {
                 select,
                 content,
@@ -575,36 +308,14 @@ impl Transformer {
                 select,
                 content,
                 error_code,
-            } => {
-                if self
-                    .evaluate(test, context)?
-                    .into_sequence()?
-                    .effective_boolean_value()?
-                {
-                    return Ok(Flow::Normal);
-                }
-                let (namespace, local) = match error_code {
-                    Some(code) => self.resolve_error_code(code, context)?,
-                    // [XSLT 3.0 §23.2](https://www.w3.org/TR/xslt-30/#element-assert) makes
-                    // `XTMM9001` the default code of a failed assertion.
-                    None => (
-                        Some(crate::error::ERROR_NAMESPACE.to_owned()),
-                        "XTMM9001".to_owned(),
-                    ),
-                };
-                let description = match (select, content.is_empty()) {
-                    (Some(select), _) => {
-                        let value = self.evaluate(select, context)?.into_sequence()?;
-                        sequence_text(&value)?
-                    }
-                    (None, false) => {
-                        let (_, items) = self.run_to_sequence(content, None, context)?;
-                        sequence_text(&items)?
-                    }
-                    (None, true) => "an xsl:assert test was not satisfied".to_owned(),
-                };
-                Err(XsltError::named(namespace, local, description))
-            }
+            } => self.assert_instruction(
+                test,
+                select.as_ref(),
+                content,
+                error_code.as_ref(),
+                context,
+                location,
+            ),
             Instruction::Iterate {
                 select,
                 params,
@@ -612,18 +323,10 @@ impl Transformer {
                 on_completion,
             } => self.iterate(select, params, content, on_completion, context, out),
             Instruction::NextIteration { params } => {
-                let mut values = Vec::with_capacity(params.len());
-                for param in params {
-                    values.push((param.name.clone(), self.with_param_value(param, context)?));
-                }
-                Ok(Flow::NextIteration(values))
+                self.next_iteration_instruction(params, context)
             }
             Instruction::Break { select, content } => {
-                let value = match select {
-                    Some(select) => self.evaluate(select, context)?.into_sequence()?,
-                    None => self.run_to_sequence(content, None, context)?.1,
-                };
-                Ok(Flow::Break(value))
+                self.break_iteration_instruction(select.as_ref(), content, context)
             }
             Instruction::OnEmpty {
                 select, content, ..
@@ -633,19 +336,7 @@ impl Transformer {
                 self.emit_selected(select.as_ref(), content, context, out)
             }
             Instruction::WherePopulated { select, content } => {
-                // The operand is judged as the *sequence* XSLT 3.0 §8.4.1 describes, not as a
-                // tree: its `deemed-empty` predicate is defined over items, and a map or an
-                // array is one of the item kinds it names — which a tree-shaped probe could not
-                // even hold (`XTDE0450`). The suite's coco-103 is exactly that case.
-                let mut probe = Emitter::sequence();
-                let quiet = self.runtime.messages.borrow().len();
-                self.emit_selected(select.as_ref(), content, context, &mut probe)?;
-                self.runtime.messages.borrow_mut().truncate(quiet);
-                let (_, items) = probe.finish()?;
-                if super::super::populated::is_populated(&items) {
-                    return self.emit_selected(select.as_ref(), content, context, out);
-                }
-                Ok(Flow::Normal)
+                self.where_populated_instruction(select.as_ref(), content, context, out)
             }
             Instruction::Map { content } => {
                 let map = self.evaluate_map(content, context)?;
@@ -700,7 +391,7 @@ impl Transformer {
     /// Whatever the expression or the constructor raises. The caller recovers from it: §23.1 (and
     /// the suite's bug 30283) require a message whose own content fails not to abort the
     /// transformation.
-    fn message_content(
+    pub(super) fn message_content(
         &mut self,
         select: Option<&oxixml_xpath::CompiledXPath>,
         content: &[Instruction],
@@ -709,7 +400,7 @@ impl Transformer {
         match select {
             Some(select) => {
                 let value = self.evaluate(select, context)?;
-                let text = self.simple_content_of(&value, " ")?;
+                let text = crate::run::simple_content_of(select, value.clone(), " ")?;
                 Ok((text, value.into_sequence()?))
             }
             None => {
@@ -719,6 +410,21 @@ impl Transformer {
                 Ok((root.string_value(), Sequence::from_items(items)))
             }
         }
+    }
+
+    /// The same for a message, which an error in its content leaves empty (XSLT 3.0 §23.1). The
+    /// error is done with here, so it is not to be taken for a later one that is equal to it.
+    pub(super) fn message_content_or_nothing(
+        &mut self,
+        select: Option<&oxixml_xpath::CompiledXPath>,
+        content: &[Instruction],
+        context: &Context,
+    ) -> (String, Sequence) {
+        self.message_content(select, content, context)
+            .unwrap_or_else(|_| {
+                self.runtime.global_failure.take();
+                Default::default()
+            })
     }
 
     /// Settles the serialization parameters of an `xsl:result-document` whose `format` or whose
@@ -741,7 +447,7 @@ impl Transformer {
     /// several-hundred-byte temporary in its frame costs every nested instruction that much
     /// native stack.
     #[inline(never)]
-    fn settle_output(
+    pub(super) fn settle_output(
         &mut self,
         compiled: &OutputProperties,
         deferred: &crate::compile::DeferredOutput,
@@ -801,7 +507,7 @@ impl Transformer {
     ///
     /// Any dynamic error the body raises, plus the serialization errors the method raises over
     /// the raw result.
-    fn principal_destination(
+    pub(super) fn principal_destination(
         &mut self,
         content: &[crate::compile::Instruction],
         context: &Context,
@@ -826,6 +532,8 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
+        // A failure an expression before this one met and did without is no concern of this body.
+        self.runtime.global_failure.take();
         let attempt = match select {
             Some(select) => self
                 .evaluate(select, context)
@@ -855,6 +563,14 @@ impl Transformer {
         if error.is("OXIXML0001") {
             return Err(error);
         }
+        // What is caught "does not include errors that occur while evaluating references to
+        // variables whose declaration and initialization is outside the xsl:try" (XSLT 3.0 §8.3),
+        // which is where every global is declared (`try-028`).
+        if let Some(failure) = crate::run::global_failure(&error) {
+            return Err(failure);
+        }
+        // One that something in the body did without is not to be taken for a later equal error.
+        self.runtime.global_failure.take();
         let namespace = error.namespace().map(str::to_owned);
         let local = error.code().unwrap_or_default().to_owned();
         for clause in catches {
@@ -913,7 +629,13 @@ impl Transformer {
         bindings = bind(
             bindings,
             "module",
-            oxixml_infoset::AtomicValue::string(self.runtime.base_uri.clone().unwrap_or_default()),
+            oxixml_infoset::AtomicValue::string(
+                error
+                    .location()
+                    .and_then(Location::system_id)
+                    .or(self.runtime.base_uri.as_deref())
+                    .unwrap_or_default(),
+            ),
         );
         // §8.3 declares `$err:line-number` and `$err:column-number` as `xs:integer?`: "the value
         // will be an empty sequence if the information is not available". It is available when
@@ -921,10 +643,10 @@ impl Transformer {
         // an instruction the compiler located; otherwise the *empty* sequence says so, where a
         // sentinel such as `-1` would be read as a real line number (`try-002` accepts the line
         // only as `17` or as nothing at all).
-        let position = error.position();
+        let location = error.location();
         for (local, coordinate) in [
-            ("line-number", position.map(|at| at.line)),
-            ("column-number", position.map(|at| at.column)),
+            ("line-number", location.and_then(Location::line)),
+            ("column-number", location.and_then(Location::column)),
         ] {
             let value = match coordinate {
                 Some(number) => {
@@ -957,47 +679,28 @@ impl Transformer {
     /// is `t` in `urn:p`; a prefix is resolved against the namespaces in scope where the
     /// attribute was written, and an unprefixed name is in no namespace.
     ///
-    /// # Errors
-    ///
-    /// `XTDE0030` when a prefix is not bound.
-    fn resolve_error_code(
+    /// A name that cannot be had at all, because the value template raises an error or a prefix is
+    /// not bound, is no valid `EQName` either: a message "must not" make the transformation fail
+    /// in a way of its own.
+    pub(super) fn error_name(
         &self,
-        code: &crate::compile::ErrorCode,
+        code: Option<&crate::compile::ErrorCode>,
+        absent: &str,
         context: &Context,
-    ) -> XsltResult<(Option<String>, String)> {
-        let lexical = self.evaluate_avt(&code.template, context)?;
-        let trimmed = crate::compile::trim_xml_whitespace(&lexical);
-        if !crate::compile::is_eqname(trimmed) {
-            return Ok(default_error_code());
-        }
-        if let Some(rest) = trimmed.strip_prefix("Q{")
-            && let Some((uri, local)) = rest.split_once('}')
-        {
-            let uri = crate::compile::collapse_xml_whitespace(uri);
-            return Ok(((!uri.is_empty()).then_some(uri), local.to_owned()));
-        }
-        match trimmed.split_once(':') {
-            None => Ok((None, trimmed.to_owned())),
-            Some((prefix, local)) => {
-                if prefix == "xml" {
-                    return Ok((
-                        Some(oxixml_qname::XML_NAMESPACE.to_owned()),
-                        local.to_owned(),
-                    ));
-                }
-                match code
-                    .namespaces
-                    .iter()
-                    .find(|(bound, _)| bound == prefix)
-                    .map(|(_, uri)| uri.clone())
-                {
-                    Some(uri) => Ok((Some(uri), local.to_owned())),
-                    None => Err(XsltError::dynamic(
-                        "XTDE0030",
-                        format!("the prefix `{prefix}` of an error code is not bound"),
-                    )),
-                }
-            }
+    ) -> (Option<String>, String) {
+        let specification = |local: &str| {
+            (
+                Some(crate::error::ERROR_NAMESPACE.to_owned()),
+                local.to_owned(),
+            )
+        };
+        match code {
+            None => specification(absent),
+            Some(code) => self
+                .evaluate_avt(&code.template, context)
+                .ok()
+                .and_then(|lexical| expand_error_code(&lexical, &code.namespaces))
+                .unwrap_or_else(|| specification("XTMM9000")),
         }
     }
 
@@ -1092,7 +795,7 @@ impl Transformer {
         best.map_or_else(|| namespace.to_owned(), |(_, to)| to.to_owned())
     }
 
-    fn copy(
+    pub(super) fn copy(
         &mut self,
         content: &[Instruction],
         use_attribute_sets: &[ExpandedName],
@@ -1174,7 +877,7 @@ impl Transformer {
         }
     }
 
-    fn apply_attribute_sets(
+    pub(super) fn apply_attribute_sets(
         &mut self,
         names: &[ExpandedName],
         context: &Context,
@@ -1297,7 +1000,7 @@ pub(crate) fn resolve_computed_name(
 /// empty URI is `XTDE0930`; a URI outside the lexical space of `xs:anyURI`, or the reserved
 /// `http://www.w3.org/2000/xmlns/`, is `XTDE0905`; and binding the `xml` prefix to anything but
 /// the XML namespace — or that namespace to anything but `xml` — is `XTDE0925`.
-fn check_namespace_instruction(prefix: &str, uri: &str) -> XsltResult<()> {
+pub(super) fn check_namespace_instruction(prefix: &str, uri: &str) -> XsltResult<()> {
     if prefix == "xmlns" || (!prefix.is_empty() && !oxixml_qname::is_ncname(prefix)) {
         return Err(XsltError::dynamic(
             "XTDE0920",
@@ -1325,7 +1028,7 @@ fn check_namespace_instruction(prefix: &str, uri: &str) -> XsltResult<()> {
     // good `xs:anyURI` (`snapshot-0103` binds a namespace to `http://www.example.com/"` and
     // expects it to be accepted). Asking the atomic type settles it the same way every cast to
     // `xs:anyURI` in this workspace does, rather than a second, stricter rule written here.
-    let candidate = uri.trim();
+    let candidate = uri.xml_trim();
     if uri == "http://www.w3.org/2000/xmlns/"
         || (!candidate.is_empty()
             && oxixml_infoset::AtomicValue::parse(oxixml_infoset::AtomicType::AnyUri, candidate)
@@ -1342,7 +1045,7 @@ fn check_namespace_instruction(prefix: &str, uri: &str) -> XsltResult<()> {
 /// Inserts a space after every hyphen that is followed by another hyphen or that ends the
 /// string, which [XSLT 3.0 §11.8](https://www.w3.org/TR/xslt-30/#creating-comments) requires of
 /// the content of a comment.
-fn space_out_hyphens(text: &str) -> String {
+pub(super) fn space_out_hyphens(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
     while let Some(character) = characters.next() {

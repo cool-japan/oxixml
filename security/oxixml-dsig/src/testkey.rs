@@ -54,7 +54,7 @@ pub(crate) fn hex(text: &str) -> Vec<u8> {
         })
         .collect();
     assert!(
-        digits.len() % 2 == 0,
+        digits.len().is_multiple_of(2),
         "a hexadecimal vector has an even number of digits"
     );
     digits

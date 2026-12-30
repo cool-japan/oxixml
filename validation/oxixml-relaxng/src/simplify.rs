@@ -17,7 +17,7 @@ use std::rc::Rc;
 use crate::datatype::Libraries;
 use crate::error::{SchemaError, grammar, resource, simplify};
 use crate::resolver::SchemaResolver;
-use crate::tree::{Child, Element, INFOSET_XMLNS_NS};
+use crate::tree::{Attribute, Child, Element, INFOSET_XMLNS_NS};
 use crate::uri::xlink_escape;
 
 /// Runs rules 4.3 to 4.17 over `root`.
@@ -26,7 +26,7 @@ pub(crate) fn run(
     resolver: &dyn SchemaResolver,
     libraries: &Libraries,
 ) -> Result<(), SchemaError> {
-    rule_datatype_library(root, "");
+    rule_datatype_library(root, &no_library());
     rule_value_type(root);
     let mut loader = Loader {
         resolver,
@@ -50,16 +50,26 @@ pub(crate) fn run(
 // 4.3 datatypeLibrary attribute
 // ---------------------------------------------------------------------------
 
-fn rule_datatype_library(element: &mut Element, inherited: &str) {
-    let current = match element.remove_attribute("datatypeLibrary") {
-        Some(value) => xlink_escape(&value),
-        None => inherited.to_owned(),
+/// The `datatypeLibrary` of a schema that names none.
+fn no_library() -> Attribute {
+    Attribute::new("datatypeLibrary", "")
+}
+
+/// `inherited` is the attribute in force, so that a problem with the library is reported where the
+/// schema names it.
+fn rule_datatype_library(element: &mut Element, inherited: &Attribute) {
+    let current = match element.take_attribute("datatypeLibrary") {
+        Some(mut attribute) => {
+            attribute.value = xlink_escape(&attribute.value);
+            attribute
+        }
+        None => inherited.clone(),
     };
     for child in element.child_elements_mut() {
         rule_datatype_library(child, &current);
     }
     if matches!(element.name.as_str(), "data" | "value") {
-        element.set_attribute("datatypeLibrary", current);
+        element.attributes.push(current);
     }
 }
 
@@ -142,13 +152,13 @@ impl Loader<'_> {
                         "4.5",
                         format!("`{escaped}` is not a URI reference: {error}"),
                     )
-                    .at_element(element)
+                    .at_attribute(element, "href")
                 })?;
                 base.resolve(&reference)
                     .map(oxixml_iri::Iri::into_inner)
                     .map_err(|error| {
                         resource("4.5", format!("cannot resolve `{escaped}`: {error}"))
-                            .at_element(element)
+                            .at_attribute(element, "href")
                     })
             }
             None => {
@@ -161,7 +171,7 @@ impl Loader<'_> {
                             "`{escaped}` is a relative URI reference but the schema has no base URI"
                         ),
                     )
-                    .at_element(element))
+                    .at_attribute(element, "href"))
                 }
             }
         }
@@ -194,7 +204,7 @@ impl Loader<'_> {
         // at any of its elements, which remember where they were read from.
         let mut element = parsed.map_err(|error| error.in_resource(uri))?;
         element.mark_resource(&Rc::from(uri));
-        rule_datatype_library(&mut element, "");
+        rule_datatype_library(&mut element, &no_library());
         rule_value_type(&mut element);
         self.stack.push(uri.to_owned());
         let result = self.resolve_root(&mut element);
@@ -212,7 +222,7 @@ impl Loader<'_> {
                     "the externalRef element must not have a `{}` attribute",
                     attribute.local
                 ))
-                .at_element(element));
+                .at_attribute(element, &attribute.local));
             }
         }
         let uri = self.href(element)?;
@@ -317,10 +327,12 @@ fn rule_name_attribute(element: &mut Element) {
     if !matches!(element.name.as_str(), "element" | "attribute") {
         return;
     }
+    let position = element.attribute_position("name");
     let Some(name) = element.remove_attribute("name") else {
         return;
     };
     let mut name_element = Element::like(element, "name");
+    name_element.position = position;
     name_element.children.push(Child::Text(name));
     if element.name == "attribute" && element.attribute("ns").is_none() {
         name_element.set_attribute("ns", "");

@@ -99,12 +99,13 @@ pub fn from_rdf_quads(
             ensure_node(&mut graph_map, &graph_name, object_id);
         }
         // 5.7.5)
-        if property == RDF_TYPE && !options.use_rdf_type {
-            if let Some(object_id) = &object_id {
-                let node = node_mut(&mut graph_map, &graph_name, &subject);
-                add_unique(node, "@type", JsonValue::String(object_id.clone()));
-                continue;
-            }
+        if property == RDF_TYPE
+            && !options.use_rdf_type
+            && let Some(object_id) = &object_id
+        {
+            let node = node_mut(&mut graph_map, &graph_name, &subject);
+            add_unique(node, "@type", JsonValue::String(object_id.clone()));
+            continue;
         }
         // 5.7.6-5.7.8)
         let value = rdf_to_object(&quad.object, options)?;
@@ -184,10 +185,10 @@ pub fn from_rdf_quads(
             }
             let mut nodes = Vec::new();
             for inner in inner_subjects {
-                if let Some(inner_node) = graph.get(&inner).and_then(JsonValue::as_object) {
-                    if !is_bare_reference(inner_node) {
-                        nodes.push(JsonValue::Object(inner_node.clone()));
-                    }
+                if let Some(inner_node) = graph.get(&inner).and_then(JsonValue::as_object)
+                    && !is_bare_reference(inner_node)
+                {
+                    nodes.push(JsonValue::Object(inner_node.clone()));
                 }
             }
             node.insert("@graph", JsonValue::Array(nodes));
@@ -278,12 +279,11 @@ fn rebuild_lists(
         let mut list_object = JsonObject::new();
         list_object.insert("@list", JsonValue::Array(list));
         let head = conversion.head.clone();
-        if let Some(node) = get_node_mut(graph_map, graph_name, &head.node) {
-            if let Some(JsonValue::Array(values)) = node.get_mut(&head.property) {
-                if let Some(slot) = values.get_mut(head.value_index) {
-                    *slot = JsonValue::Object(list_object);
-                }
-            }
+        if let Some(node) = get_node_mut(graph_map, graph_name, &head.node)
+            && let Some(JsonValue::Array(values)) = node.get_mut(&head.property)
+            && let Some(slot) = values.get_mut(head.value_index)
+        {
+            *slot = JsonValue::Object(list_object);
         }
         removals.extend(conversion.nodes.iter().cloned());
     }
@@ -372,21 +372,21 @@ fn rebuild_compound_literal(
     let literal = first_value(compound_node, RDF_VALUE);
     let language = first_value(compound_node, RDF_LANGUAGE);
     let direction = first_value(compound_node, RDF_DIRECTION);
-    if let Some(direction) = &direction {
-        if !matches!(direction.as_str(), "ltr" | "rtl") {
-            return Err(JsonLdSyntaxError::msg(
-                format!("{direction} is not a valid base direction"),
-                JsonLdErrorCode::InvalidBaseDirection,
-            ));
-        }
+    if let Some(direction) = &direction
+        && !matches!(direction.as_str(), "ltr" | "rtl")
+    {
+        return Err(JsonLdSyntaxError::msg(
+            format!("{direction} is not a valid base direction"),
+            JsonLdErrorCode::InvalidBaseDirection,
+        ));
     }
-    if let Some(language) = &language {
-        if Literal::new_language_tagged_literal("x", language.clone()).is_err() {
-            return Err(JsonLdSyntaxError::msg(
-                format!("{language} is not a well-formed language tag"),
-                JsonLdErrorCode::InvalidLanguageTaggedString,
-            ));
-        }
+    if let Some(language) = &language
+        && Literal::new_language_tagged_literal("x", language.clone()).is_err()
+    {
+        return Err(JsonLdSyntaxError::msg(
+            format!("{language} is not a well-formed language tag"),
+            JsonLdErrorCode::InvalidLanguageTaggedString,
+        ));
     }
     let Some(node) = get_node_mut(graph_map, graph_name, &usage.node) else {
         return Ok(());
@@ -633,12 +633,12 @@ fn ensure_graph(graph_map: &mut JsonObject, graph: &str) {
 
 fn ensure_node(graph_map: &mut JsonObject, graph: &str, subject: &str) {
     ensure_graph(graph_map, graph);
-    if let Some(JsonValue::Object(nodes)) = graph_map.get_mut(graph) {
-        if !nodes.contains_key(subject) {
-            let mut node = JsonObject::new();
-            node.insert("@id", JsonValue::String(subject.to_owned()));
-            nodes.insert(subject.to_owned(), JsonValue::Object(node));
-        }
+    if let Some(JsonValue::Object(nodes)) = graph_map.get_mut(graph)
+        && !nodes.contains_key(subject)
+    {
+        let mut node = JsonObject::new();
+        node.insert("@id", JsonValue::String(subject.to_owned()));
+        nodes.insert(subject.to_owned(), JsonValue::Object(node));
     }
 }
 

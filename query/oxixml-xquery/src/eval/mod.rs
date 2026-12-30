@@ -60,7 +60,7 @@ pub(crate) struct RuntimeOptions {
     /// The decimal formats this module's prolog declared, under every spelling
     /// `fn:format-number`'s `$decimal-format-name` could name them by.
     ///
-    /// [XQuery 3.1 §4.17](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) makes a
+    /// [XQuery 3.1 §4.10](https://www.w3.org/TR/xquery-31/#id-decimal-format-decl) makes a
     /// decimal format a component of the *static context of the module it is declared in*, and a
     /// module import does not import one. A same-named declaration in another module of the same
     /// program therefore does not displace it, which is what `decimal-format-21` checks.
@@ -356,7 +356,7 @@ pub(crate) fn apply_type_check(
 
 /// Carries a function's name across function coercion.
 ///
-/// [XQuery 3.1 §3.1.5.2](https://www.w3.org/TR/xquery-31/#id-function-coercion) wraps a function
+/// [XQuery 3.1 §3.1.5.3](https://www.w3.org/TR/xquery-31/#id-function-coercion) wraps a function
 /// item that does not match the expected signature in one that does, and says of the wrapper
 /// that it "has the same name and arity" as the function it wraps. The wrapper is written here
 /// as an inline function expression, which the grammar gives no name, so the name is put back
@@ -863,7 +863,7 @@ fn single_atomic(value: &XpathValue) -> XQueryResult<Option<AtomicValue>> {
 
 /// Compares a `switch` operand with a case operand.
 ///
-/// [XQuery 3.1 §3.14](https://www.w3.org/TR/xquery-31/#id-switch) compares the two *atomized*
+/// [XQuery 3.1 §3.15](https://www.w3.org/TR/xquery-31/#id-switch) compares the two *atomized*
 /// values with `fn:deep-equal`, not with the `eq` operator — which is why `switch (xs:double
 /// 'NaN') case xs:float('NaN')` matches, even though `NaN eq NaN` is false.
 fn switch_equal(left: Option<&AtomicValue>, right: Option<&AtomicValue>) -> XQueryResult<bool> {

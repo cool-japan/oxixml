@@ -198,8 +198,8 @@ fn a_whole_tree_selection_is_evaluated_once_per_tree() {
 /// `(/list/item | x)[1]` matched against the first item and the list element of a list of `n`
 /// items: the alternative is evaluated over the whole tree once, from the one node that stands
 /// for every node without an `x` child — not from each of the `n + 2` nodes, which read the `n`
-/// items each time. So is `[last()]`. Where every item has an `x` child, it is evaluated from each
-/// of them, and that is still quadratic.
+/// items each time. So is `[last()]`. Where every item has an `x` child, what `/list/item` selects
+/// is still read twice only: from the root, and once for all the items.
 #[test]
 fn a_whole_tree_selection_is_evaluated_from_the_nodes_its_steps_start_from() {
     let applied = |pattern: &str| {
@@ -227,7 +227,7 @@ fn a_whole_tree_selection_is_evaluated_from_the_nodes_its_steps_start_from() {
         );
         let (_, everywhere) =
             counting(Counted::Start, &stylesheet, &list(200, "<item><x/></item>"));
-        assert_eq!(everywhere, 201, "{pattern}");
+        assert_eq!(everywhere, 2, "{pattern}");
     }
 }
 
@@ -313,6 +313,34 @@ fn nested_parenthesized_steps_are_written_a_bounded_number_of_times() {
                 shape(2)
             );
             assert!(compiling(Counted::Writing, &stylesheet(number, &shape(24))) <= at_24);
+        }
+    }
+}
+
+/// A predicate that counts positions looks at each sibling once over all the matches of a
+/// transformation, where every match used to look at the siblings before the node, or at all of
+/// them: twice as many siblings cost twice as many evaluations.
+#[test]
+fn a_predicate_that_counts_positions_looks_at_each_sibling_once() {
+    let list = |count: usize| format!("<list>{}</list>", "<item k=\"2\"/>".repeat(count));
+    for (pattern, evaluations, matched) in [
+        // Each match tests its own node, and the search every other node once.
+        ("item[@k = 2][3]", 2, 3),
+        ("item[@k = 2][last()]", 2, 0),
+        ("item[@k = 2][position() = 3]", 3, 3),
+        ("item[position() > 0][@k = 2][3]", 5, 3),
+    ] {
+        let stylesheet = matching_every_element(pattern);
+        for count in [200, 400] {
+            let (output, evaluated) = counting(Counted::Predicate, &stylesheet, &list(count));
+            let at = if matched == 0 { count } else { matched };
+            // The first digit is that of the list element.
+            let expected = format!("{}1{}", "0".repeat(at), "0".repeat(count - at));
+            assert_eq!(output, expected, "{pattern}");
+            assert!(
+                evaluated <= evaluations * count,
+                "{pattern}: {evaluated} evaluations for {count} items"
+            );
         }
     }
 }

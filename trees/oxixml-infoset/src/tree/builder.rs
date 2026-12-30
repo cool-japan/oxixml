@@ -32,9 +32,9 @@ const INDEX_ALL_AT: usize = 4 * SMALL_ATTRIBUTE_COUNT;
 ///
 /// A non-validating tree leaves every field at its default, which is what
 /// [`TreeBuilder::start_element`] and [`TreeBuilder::attribute`] do. A schema-aware caller
-/// supplies the annotations it computed, and [`XdmNode::typed_value`](crate::XdmNode::typed_value),
-/// [`XdmNode::type_name`](crate::XdmNode::type_name), [`XdmNode::nilled`](crate::XdmNode::nilled),
-/// [`XdmNode::is_id`](crate::XdmNode::is_id) and [`XdmNode::is_idref`](crate::XdmNode::is_idref)
+/// supplies the annotations it computed, and [`XdmNode::typed_value`],
+/// [`XdmNode::type_name`], [`XdmNode::nilled`],
+/// [`XdmNode::is_id`] and [`XdmNode::is_idref`]
 /// report them.
 ///
 /// # Examples
@@ -447,13 +447,19 @@ impl TreeBuilder {
             self.positions.insert(index, position);
         }
         // The node begins spliced content when its parent does not already stand in the same
-        // external entity — which is exactly the case the base URI has to be recorded for.
-        let begins_entity = match self.entity_base.as_deref() {
-            Some(base) if self.entity_bases.get(&parent).map(String::as_str) != Some(base) => {
-                Some(base.to_owned())
-            }
-            _ => None,
-        };
+        // external entity — which is exactly the case the base URI has to be recorded for. The
+        // innermost open element that began spliced content tells which entity that is.
+        let begins_entity = self
+            .entity_base
+            .as_deref()
+            .filter(|base| {
+                self.open
+                    .iter()
+                    .rev()
+                    .find_map(|open| self.entity_bases.get(open))
+                    .is_none_or(|within| within != base)
+            })
+            .map(str::to_owned);
         if let Some(base) = begins_entity {
             self.entity_bases.insert(index, base);
         }
@@ -775,7 +781,7 @@ impl TreeBuilder {
     /// The declaration becomes part of the document node's `unparsed-entities` property
     /// ([XDM 3.1 §6.1](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode)), which
     /// [`Tree::unparsed_entity`](crate::Tree::unparsed_entity) and
-    /// [`XdmNode::unparsed_entity`](crate::XdmNode::unparsed_entity) read back. `system_id` is
+    /// [`XdmNode::unparsed_entity`] read back. `system_id` is
     /// resolved against the tree's document URI by [`build`](TreeBuilder::build), so it may be
     /// the relative reference the declaration wrote.
     ///
@@ -831,6 +837,18 @@ impl TreeBuilder {
                 uri: None,
             });
         Ok(self)
+    }
+
+    /// Records the declarations scanned from a document type declaration, each of which already
+    /// carries the absolute URI its system identifier resolves to where it was declared — which
+    /// need not be the document — if it has one.
+    pub(super) fn declare_scanned(
+        &mut self,
+        unparsed_entities: BTreeMap<String, UnparsedEntityDeclaration>,
+        notations: BTreeMap<String, NotationDeclaration>,
+    ) {
+        self.unparsed_entities.extend(unparsed_entities);
+        self.notations.extend(notations);
     }
 
     /// Carries the `[unparsed entities]` and `[notations]` of the document `source` belongs to

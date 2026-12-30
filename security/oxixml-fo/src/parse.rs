@@ -1,13 +1,19 @@
 //! Building an [`FoTree`] from an XSL-FO source document.
 
+use oxixml_dtd::entity::builtin_entity;
+use oxixml_dtd::{
+    Budget, Dtd, DtdParser, EntityResolver, ResolveRequest, ResolvedEntity, ResolverError,
+};
+use oxixml_xml::XmlVersion;
+use oxixml_xml::errors::{Error, IllFormedError};
 use oxixml_xml::events::attributes::Attribute;
-use oxixml_xml::events::{BytesStart, Event};
+use oxixml_xml::events::{BytesRef, BytesStart, Event};
 use oxixml_xml::name::ResolveResult;
 use oxixml_xml::reader::NsReader;
 
 use crate::error::{FoError, Result, SourcePosition};
 use crate::fo::{Category, ContentModel, FoElement};
-use crate::property::{PropertyKey, RefineOptions, refine};
+use crate::property::{PropertyId, PropertyKey, RefineOptions, refine};
 use crate::tree::{FoNode, FoTree, ForeignElement, NodeId, NodeKind, ResolvedProperties};
 
 /// The XSL-FO namespace, `http://www.w3.org/1999/XSL/Format`.
@@ -115,6 +121,32 @@ struct Builder<'a> {
     stack: Vec<Frame>,
     root: Option<NodeId>,
     element_order: Vec<NodeId>,
+    /// Character data not yet in the tree, and where it begins. Comments,
+    /// CDATA sections and references divide the source text but not the
+    /// character data of the element, so nothing is added before the next tag.
+    pending_text: String,
+    pending_position: usize,
+    /// The length of the byte order mark the document starts with.
+    mark: usize,
+    /// The version the XML declaration names.
+    version: XmlVersion,
+    /// The declarations of the internal DTD subset.
+    dtd: Dtd,
+    /// What the expansion of its entities may still cost.
+    budget: Budget,
+}
+
+/// Leaves out the external parts of a DTD: this crate reads no other resource
+/// than the document it is given.
+struct SkipExternal;
+
+impl EntityResolver for SkipExternal {
+    fn resolve(
+        &mut self,
+        _: &ResolveRequest<'_>,
+    ) -> core::result::Result<ResolvedEntity, ResolverError> {
+        Ok(ResolvedEntity::new(""))
+    }
 }
 
 impl<'a> Builder<'a> {
@@ -125,6 +157,12 @@ impl<'a> Builder<'a> {
             stack: Vec::new(),
             root: None,
             element_order: Vec::new(),
+            pending_text: String::new(),
+            pending_position: 0,
+            mark: 0,
+            version: XmlVersion::Implicit1_0,
+            dtd: Dtd::new(),
+            budget: Budget::default(),
         }
     }
 
@@ -155,47 +193,227 @@ impl<'a> Builder<'a> {
     fn run(&mut self, xml: &str) -> Result<()> {
         let mut reader = NsReader::from_str(xml);
         reader.config_mut().check_well_formedness = true;
+        // The reader does not count the byte order mark, which is part of the text it was given.
+        if xml.starts_with('\u{feff}') {
+            self.mark = '\u{feff}'.len_utf8();
+        }
         loop {
-            let position = reader.buffer_position() as usize;
+            let start = reader.buffer_position() as usize;
+            let position = start + self.mark;
+            let (namespace, event) = match reader.read_resolved_event() {
+                Ok((namespace, event)) => (bound(namespace), event),
+                Err(error) => {
+                    // An error inside a declaration has a place of its own; one of a whole tag or
+                    // of character data is reported where that begins.
+                    let inside = reader.error_position() as usize;
+                    let end = reader.buffer_position() as usize;
+                    let position = if start < inside && inside < end {
+                        inside + self.mark
+                    } else {
+                        position
+                    };
+                    return Err(FoError::xml(&error, position));
+                }
+            };
+            if matches!(event, Event::Eof) {
+                return self.flush_text();
+            }
+            self.event(&reader, namespace.as_deref(), &event, position, 0)?;
+        }
+    }
+
+    /// Adds one event to the tree. `entities` is the number of entities whose
+    /// replacement text the event is in.
+    fn event<R>(
+        &mut self,
+        reader: &NsReader<R>,
+        namespace: Option<&[u8]>,
+        event: &Event<'_>,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        match event {
+            Event::Start(start) => {
+                self.flush_text()?;
+                self.start_element(reader, namespace, start, position, false)?;
+            }
+            Event::Empty(start) => {
+                self.flush_text()?;
+                self.start_element(reader, namespace, start, position, true)?;
+            }
+            Event::End(_) => {
+                self.flush_text()?;
+                self.end_element(position)?;
+            }
+            Event::Text(text) => {
+                let decoded = text
+                    .xml_content(self.version)
+                    .map_err(|error| xml(error.to_string()))?;
+                self.append_text(&decoded, position);
+            }
+            Event::CData(cdata) => {
+                let decoded = cdata
+                    .xml_content(self.version)
+                    .map_err(|error| xml(error.to_string()))?;
+                self.append_text(&decoded, position);
+            }
+            Event::GeneralRef(reference) => {
+                self.reference(reader, reference, position, entities)?;
+            }
+            Event::Decl(declaration) => {
+                // XML 1.0 §2.8: a processor of XML 1.0 reads a document of any other version 1.x as one of
+                // version 1.0. The well-formedness check has refused what is no such number.
+                self.version = match declaration.xml_version() {
+                    Err(Error::IllFormed(IllFormedError::UnknownVersion)) => {
+                        XmlVersion::Explicit1_0
+                    }
+                    version => version.map_err(|error| FoError::xml(&error, position))?,
+                };
+            }
+            Event::DocType(doctype) => {
+                let declaration = doctype.decode().map_err(|error| xml(error.to_string()))?;
+                let mut parser = DtdParser::new()
+                    .with_xml_version(self.version)
+                    .with_resolver(Box::new(SkipExternal));
+                self.dtd = parser.parse_doctype(&declaration).map_err(|error| {
+                    let within = usize::try_from(error.position().offset).unwrap_or_default();
+                    let position = if within > 0 && error.entity_stack().is_empty() {
+                        // The text of the declaration ends at its `>`, behind which the reader
+                        // stands.
+                        let end = reader.buffer_position() as usize + self.mark;
+                        end.saturating_sub(declaration.len() + 1)
+                            + written_offset(&declaration, within, self.version)
+                    } else {
+                        // Of the declaration as a whole, or inside the text of an entity.
+                        position
+                    };
+                    FoError::Xml {
+                        message: match error.entity_stack() {
+                            [] => error.kind().to_string(),
+                            _ => error.to_string(),
+                        },
+                        position: SourcePosition::new(position),
+                    }
+                })?;
+                self.budget = parser.budget();
+            }
+            // Comments, processing instructions and the XML declaration carry
+            // no formatting semantics.
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Replaces a character or general entity reference in content.
+    fn reference<R>(
+        &mut self,
+        reader: &NsReader<R>,
+        reference: &BytesRef<'_>,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        if let Some(character) = reference
+            .resolve_char_ref()
+            .map_err(|error| FoError::xml(&error, position))?
+        {
+            self.append_text(character.encode_utf8(&mut [0; 4]), position);
+            return Ok(());
+        }
+        let name = reference.decode().map_err(|error| xml(error.to_string()))?;
+        if let Some(text) = builtin_entity(&name) {
+            self.append_text(text, position);
+            return Ok(());
+        }
+        let entity = self.dtd.general_entity(&name).ok_or_else(|| {
+            xml(format!(
+                "the entity `{name}` is not declared in the document"
+            ))
+        })?;
+        let text = entity
+            .internal_text()
+            .ok_or_else(|| xml(format!("the external entity `{name}` is not read")))?
+            .to_owned();
+        self.budget
+            .check_depth(entities + 1)
+            .and_then(|()| self.budget.charge_expansion(text.chars().count()))
+            .map_err(|error| xml(error.to_string()))?;
+        if text.contains(['<', '&']) {
+            self.markup_entity(reader, &text, position, entities + 1)
+        } else {
+            self.append_text(&text, position);
+            Ok(())
+        }
+    }
+
+    /// Reads replacement text that contains markup or further references.
+    ///
+    /// The bindings in force at the reference and the declarations of the document
+    /// apply to it (Namespaces in XML 1.0 §6), and it is checked as the document is.
+    fn markup_entity<R>(
+        &mut self,
+        outer: &NsReader<R>,
+        text: &str,
+        position: usize,
+        entities: usize,
+    ) -> Result<()> {
+        let mut reader = outer
+            .entity_reader(text)
+            .map_err(|error| FoError::xml(&error, position))?;
+        loop {
             let (namespace, event) = reader
                 .read_resolved_event()
                 .map_err(|error| FoError::xml(&error, position))?;
-            let namespace = match namespace {
-                ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_vec()),
-                _ => None,
-            };
-            match event {
-                Event::Start(start) => {
-                    self.start_element(&reader, namespace.as_deref(), &start, position, false)?;
-                }
-                Event::Empty(start) => {
-                    self.start_element(&reader, namespace.as_deref(), &start, position, true)?;
-                }
-                Event::End(_) => self.end_element(position)?,
-                Event::Text(text) => {
-                    let decoded = text
-                        .xml_content(oxixml_xml::XmlVersion::Explicit1_0)
-                        .map_err(|error| FoError::Xml {
-                            message: error.to_string(),
-                            position: SourcePosition::new(position),
-                        })?;
-                    self.text(&decoded, position)?;
-                }
-                Event::CData(cdata) => {
-                    let decoded = cdata.decode().map_err(|error| FoError::Xml {
-                        message: error.to_string(),
-                        position: SourcePosition::new(position),
-                    })?;
-                    self.text(&decoded, position)?;
-                }
-                Event::Eof => break,
-                // Comments, processing instructions, the XML declaration, the
-                // doctype and general entity references carry no formatting
-                // semantics.
-                _ => {}
+            let namespace = bound(namespace);
+            if matches!(event, Event::Eof) {
+                return Ok(());
             }
+            self.event(&reader, namespace.as_deref(), &event, position, entities)?;
         }
-        Ok(())
+    }
+
+    fn append_text(&mut self, text: &str, position: usize) {
+        if self.pending_text.is_empty() {
+            self.pending_position = position;
+        }
+        self.pending_text.push_str(text);
+    }
+
+    fn flush_text(&mut self) -> Result<()> {
+        if self.pending_text.is_empty() {
+            return Ok(());
+        }
+        let text = core::mem::take(&mut self.pending_text);
+        self.text(text, self.pending_position)
+    }
+
+    /// The normalized value of an attribute, with its references replaced.
+    fn attribute_value(&mut self, attribute: &Attribute<'_>, position: usize) -> Result<String> {
+        let xml = |message: String| FoError::Xml {
+            message,
+            position: SourcePosition::new(position),
+        };
+        let has_entities = self.dtd.general_entities().next().is_some();
+        if has_entities && attribute.value.contains(&b'&') {
+            let raw = core::str::from_utf8(&attribute.value)
+                .map_err(|error| xml(error.to_string()))?
+                .replace("\r\n", "\n");
+            return self
+                .dtd
+                .normalize_attribute_value(&raw, false, &mut self.budget)
+                .map_err(|error| xml(error.to_string()));
+        }
+        attribute
+            .normalized_value(self.version)
+            .map(std::borrow::Cow::into_owned)
+            .map_err(|error| xml(error.to_string()))
     }
 
     fn start_element<R>(
@@ -255,19 +473,18 @@ impl<'a> Builder<'a> {
         if !inside_foreign
             && self.options.validate_content_model
             && !self.current_model().is_some_and(|model| model.foreign)
+            && let Some(parent) = self.stack.last().and_then(|frame| frame.element)
         {
-            if let Some(parent) = self.stack.last().and_then(|frame| frame.element) {
-                return Err(FoError::ContentModel {
-                    parent,
-                    expected: format!(
-                        "{} does not allow elements outside the XSL-FO namespace",
-                        parent.content_model().describe()
-                    ),
-                    position: SourcePosition::new(position),
-                });
-            }
+            return Err(FoError::ContentModel {
+                parent,
+                expected: format!(
+                    "{} does not allow elements outside the XSL-FO namespace",
+                    parent.content_model().describe()
+                ),
+                position: SourcePosition::new(position),
+            });
         }
-        let foreign = self.read_foreign(reader, &local_name, namespace, start)?;
+        let foreign = self.read_foreign(reader, &local_name, namespace, start, position)?;
         let id = self.push_node(NodeKind::Foreign(foreign));
         self.stack.push(Frame {
             id,
@@ -282,17 +499,18 @@ impl<'a> Builder<'a> {
     }
 
     fn read_foreign<R>(
-        &self,
+        &mut self,
         reader: &NsReader<R>,
         local_name: &str,
         namespace: Option<&[u8]>,
         start: &BytesStart<'_>,
+        position: usize,
     ) -> Result<ForeignElement> {
         let mut attributes = Vec::new();
         for attribute in start.attributes() {
             let attribute = attribute.map_err(|error| FoError::Xml {
                 message: error.to_string(),
-                position: SourcePosition::default(),
+                position: SourcePosition::new(position),
             })?;
             if is_namespace_declaration(&attribute) {
                 continue;
@@ -307,7 +525,7 @@ impl<'a> Builder<'a> {
             attributes.push((
                 namespace,
                 String::from_utf8_lossy(local.as_ref()).into_owned(),
-                decode_attribute(&attribute)?,
+                self.attribute_value(&attribute, position)?,
             ));
         }
         Ok(ForeignElement {
@@ -335,7 +553,7 @@ impl<'a> Builder<'a> {
             }
             let (resolved, local) = reader.resolve_attribute(attribute.key);
             let local_name = String::from_utf8_lossy(local.as_ref()).into_owned();
-            let value = decode_attribute(&attribute)?;
+            let value = self.attribute_value(&attribute, position)?;
             let key = match resolved {
                 ResolveResult::Unbound => PropertyKey::parse(&local_name),
                 ResolveResult::Bound(namespace)
@@ -350,6 +568,8 @@ impl<'a> Builder<'a> {
                 Some(key) => {
                     if self.options.refine.validate_applicability
                         && !element.accepts_property(key.id)
+                        && !(key.id == PropertyId::TextDecoration
+                            && self.options.refine.extensions.text_decoration_everywhere)
                     {
                         return Err(FoError::InapplicableProperty {
                             fo: element,
@@ -402,14 +622,14 @@ impl<'a> Builder<'a> {
         })
     }
 
-    fn text(&mut self, text: &str, position: usize) -> Result<()> {
+    fn text(&mut self, text: String, position: usize) -> Result<()> {
         let Some(frame) = self.stack.last() else {
             // Whitespace around the document element.
             return Ok(());
         };
         let parent = frame.element;
         let allows_text = parent.is_none_or(|element| element.content_model().text);
-        let blank = text.trim().is_empty();
+        let blank = is_blank(&text);
         if !allows_text {
             if blank && self.options.ignore_structural_whitespace {
                 return Ok(());
@@ -424,7 +644,7 @@ impl<'a> Builder<'a> {
         if let Some(frame) = self.stack.last_mut() {
             frame.saw_text |= !blank;
         }
-        self.push_node(NodeKind::Text(text.to_owned()));
+        self.push_node(NodeKind::Text(text));
         Ok(())
     }
 
@@ -448,6 +668,7 @@ impl<'a> Builder<'a> {
             nodes: self.nodes,
             root,
             element_order: self.element_order,
+            warnings: Vec::new(),
         })
     }
 }
@@ -457,14 +678,39 @@ fn is_namespace_declaration(attribute: &Attribute<'_>) -> bool {
     key == b"xmlns" || key.starts_with(b"xmlns:")
 }
 
-fn decode_attribute(attribute: &Attribute<'_>) -> Result<String> {
-    attribute
-        .normalized_value(oxixml_xml::XmlVersion::Explicit1_0)
-        .map(std::borrow::Cow::into_owned)
-        .map_err(|error| FoError::Xml {
-            message: error.to_string(),
-            position: SourcePosition::default(),
-        })
+fn bound(namespace: ResolveResult<'_>) -> Option<Vec<u8>> {
+    match namespace {
+        ResolveResult::Bound(namespace) => Some(namespace.as_ref().to_vec()),
+        _ => None,
+    }
+}
+
+/// Where in `text` the byte `normalized` of the text with its line ends normalized (XML 1.0 and
+/// 1.1 §2.11) stands.
+fn written_offset(text: &str, normalized: usize, version: XmlVersion) -> usize {
+    let xml_11 = version == XmlVersion::Explicit1_1;
+    let mut read = 0;
+    let mut characters = text.char_indices().peekable();
+    while let Some((offset, character)) = characters.next() {
+        if read >= normalized {
+            return offset;
+        }
+        let next = characters.peek().map(|(_, next)| *next);
+        read += match (character, next) {
+            ('\r', Some('\n')) => 0,
+            ('\r', Some('\u{85}')) if xml_11 => 0,
+            ('\u{85}' | '\u{2028}', _) if xml_11 => 1,
+            _ => character.len_utf8(),
+        };
+    }
+    text.len()
+}
+
+/// Whether `text` is white space as XML defines it. A no-break or ideographic
+/// space is content.
+fn is_blank(text: &str) -> bool {
+    text.bytes()
+        .all(|byte| matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
 }
 
 /// Checks the children of a finished element against its content model.

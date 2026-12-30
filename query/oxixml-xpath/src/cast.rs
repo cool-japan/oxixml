@@ -121,13 +121,14 @@ pub(crate) fn cast_with(
             }
             // A prefix that is not in scope is `FONS0004`, the "no namespace found for prefix"
             // condition, rather than the lexical `FORG0001` the data model would report.
-            if let Some((prefix, _)) = lexical.trim().split_once(':') {
-                if !prefix.is_empty() && context.namespace(prefix).is_none() {
-                    return Err(XPathError::new(
-                        XPathErrorCode::Fons0004,
-                        format!("no namespace is bound to the prefix `{prefix}` of `{lexical}`"),
-                    ));
-                }
+            if let Some((prefix, _)) = lexical.trim().split_once(':')
+                && !prefix.is_empty()
+                && context.namespace(prefix).is_none()
+            {
+                return Err(XPathError::new(
+                    XPathErrorCode::Fons0004,
+                    format!("no namespace is bound to the prefix `{prefix}` of `{lexical}`"),
+                ));
             }
             return AtomicValue::parse_qname(target, lexical, |prefix| match prefix {
                 None => context.default_element_namespace().map(str::to_owned),

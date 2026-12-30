@@ -4,7 +4,9 @@
 mod checks;
 mod document;
 mod licensing;
+mod locate;
 mod particles;
+mod register;
 mod restriction;
 mod subsume;
 mod types;
@@ -16,19 +18,20 @@ use oxixml_dom::{Document, NodeId};
 use oxixml_qname::ExpandedName;
 
 use crate::components::{
-    AttrGroupId, AttributeDeclaration, AttributeGroupDefinition, AttributeId, DerivationSet,
-    ElementDeclaration, ElementId, Facets, GroupId, ModelGroupDefinition, NotationDeclaration,
-    NotationId, SimpleTypeInfo, TypeDefinition, TypeId, TypeKind, ValueConstraint, Variety,
+    AttrGroupId, AttributeId, DerivationSet, ElementId, Facets, GroupId, NotationId,
+    SimpleTypeInfo, TypeDefinition, TypeId, TypeKind, ValueConstraint, Variety,
 };
 use crate::error::SchemaError;
 use crate::names::XsdVersion;
 use crate::parse::{
-    attr, attr_token, child_elements, derivation_set, node_path, parse_document, resolve_qname,
-    xsd_name,
+    NodePath, attr, attr_token, child_elements, derivation_set, node_path, parse_document,
+    resolve_qname, xsd_name,
 };
 use crate::resolver::{FileSystemResolver, SchemaResolver};
 use crate::schema::Schema;
 use crate::{builtins, simple};
+
+use locate::Component;
 
 /// How far a component has got through assembly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -300,6 +303,7 @@ impl SchemaSet {
             overridden: HashSet::new(),
             redefine_restrictions: Vec::new(),
             locations: self.locations,
+            origins: locate::Origins::default(),
             idc_ref_pending: Vec::new(),
             chain_depth: 0,
             attr_group_edges: Vec::new(),
@@ -372,24 +376,27 @@ impl SchemaSet {
                     "the elements of `{uri}` nest deeper than the maximum of {} elements",
                     Self::MAX_DEPTH
                 ),
-            ));
+            )
+            .within(&doc, root, &uri));
         }
         // Conditional inclusion runs before anything else looks at the
         // document: a guarded element that this version does not want must not
         // even be checked against the schema for schemas.
         let mut disabled = false;
         if let Some(root) = doc.document_element() {
-            disabled = !crate::versioning::prune(&mut doc, root, self.version)?;
+            disabled = !crate::versioning::prune(&mut doc, root, self.version)
+                .map_err(|error| error.within(&doc, root, &uri))?;
         }
         let doc = doc;
         let root = doc.document_element().ok_or_else(|| {
             SchemaError::new("src-schema", format!("`{uri}` has no document element"))
         })?;
+        let locate = |error: SchemaError| error.within(&doc, root, &uri);
         if xsd_name(&doc, root) != Some("schema") {
-            return Err(SchemaError::new(
+            return Err(locate(SchemaError::new(
                 "src-schema",
                 format!("the document element of `{uri}` is not `xs:schema`"),
-            ));
+            )));
         }
         let declared_namespace = attr(&doc, root, "targetNamespace").map(str::to_owned);
         let chameleon = declared_namespace.is_none() && chameleon_namespace.is_some();
@@ -399,7 +406,8 @@ impl SchemaSet {
                 text,
                 &["extension", "restriction", "substitution"],
                 "blockDefault",
-            )?,
+            )
+            .map_err(locate)?,
             None => DerivationSet::empty(),
         };
         let final_default = match attr(&doc, root, "finalDefault") {
@@ -407,11 +415,12 @@ impl SchemaSet {
                 text,
                 &["extension", "restriction", "list", "union"],
                 "finalDefault",
-            )?,
+            )
+            .map_err(locate)?,
             None => DerivationSet::empty(),
         };
-        crate::represent::check_document(&doc, root, self.version)?;
-        document::check(&doc, root)?;
+        crate::represent::check_document(&doc, root, self.version).map_err(locate)?;
+        document::check(&doc, root).map_err(locate)?;
         let element_form_qualified =
             attr_token(&doc, root, "elementFormDefault").as_deref() == Some("qualified");
         let attribute_form_qualified =
@@ -449,6 +458,7 @@ impl SchemaSet {
                 let Some(name) = xsd_name(&info.doc, child) else {
                     continue;
                 };
+                let locate = |error: SchemaError| info.locate(error, child);
                 let importing = name == "import";
                 let chameleon = match name {
                     "include" | "redefine" | "override" => info.target_namespace.clone(),
@@ -461,18 +471,16 @@ impl SchemaSet {
                 // `targetNamespace` of its own
                 // (`msData/additional/test65472`).
                 if importing && imported_namespace.is_none() && info.target_namespace.is_none() {
-                    return Err(SchemaError::new(
+                    return Err(locate(SchemaError::new(
                         "src-import.1.2",
-                        "an `xs:import` without a `namespace` needs the importing document to                          have a `targetNamespace`",
-                    )
-                    .at(node_path(&info.doc, child)));
+                        "an `xs:import` without a `namespace` needs the importing document to have a `targetNamespace`",
+                    )));
                 }
                 if importing && imported_namespace.as_deref() == info.target_namespace.as_deref() {
-                    return Err(SchemaError::new(
+                    return Err(locate(SchemaError::new(
                         "src-import.1.1",
-                        "an `xs:import` may not name the importing document's own target                          namespace",
-                    )
-                    .at(node_path(&info.doc, child)));
+                        "an `xs:import` may not name the importing document's own target namespace",
+                    )));
                 }
                 let Some(location) = attr_token(&info.doc, child, "schemaLocation") else {
                     continue;
@@ -482,7 +490,7 @@ impl SchemaSet {
                 } else {
                     Some(info.uri.as_str())
                 };
-                let Some(resolved) = self.resolver.resolve(&location, base)? else {
+                let Some(resolved) = self.resolver.resolve(&location, base).map_err(locate)? else {
                     continue;
                 };
                 if !importing {
@@ -497,7 +505,7 @@ impl SchemaSet {
                     // and no `targetNamespace` at all when the import names
                     // none.
                     if importing && self.docs[added].target_namespace != imported_namespace {
-                        return Err(SchemaError::new(
+                        return Err(locate(SchemaError::new(
                             "src-import.3.1",
                             format!(
                                 "`{}` has target namespace {} but is imported for {}",
@@ -505,7 +513,7 @@ impl SchemaSet {
                                 describe_namespace(self.docs[added].target_namespace.as_deref()),
                                 describe_namespace(imported_namespace.as_deref())
                             ),
-                        ));
+                        )));
                     }
                     // §4.2.1 *src-include.2.1*: what an `xs:include`,
                     // `xs:redefine` or `xs:override` finds must have either the
@@ -515,7 +523,7 @@ impl SchemaSet {
                         && !self.docs[added].chameleon
                         && self.docs[added].target_namespace != info.target_namespace
                     {
-                        return Err(SchemaError::new(
+                        return Err(locate(SchemaError::new(
                             "src-include.2.1",
                             format!(
                                 "`{}` has target namespace {}, which is not the including \
@@ -524,7 +532,7 @@ impl SchemaSet {
                                 describe_namespace(self.docs[added].target_namespace.as_deref()),
                                 describe_namespace(info.target_namespace.as_deref())
                             ),
-                        ));
+                        )));
                     }
                     queue.push(added);
                 }
@@ -532,6 +540,11 @@ impl SchemaSet {
         }
         Ok(())
     }
+}
+
+/// The identifier of the component at `index` of its arena.
+fn as_id(index: usize) -> u32 {
+    u32::try_from(index).unwrap_or(u32::MAX)
 }
 
 /// The keys of a source map in identifier order — which, since identifiers are
@@ -588,6 +601,8 @@ pub(crate) struct Compiler {
     pub redefine_restrictions: Vec<(RedefineKind, ExpandedName, ExpandedName)>,
     /// See [`SchemaSet::locations`].
     pub locations: HashMap<(usize, NodeId), String>,
+    /// Where the components that no source map lists are written.
+    pub origins: locate::Origins,
     /// `<xs:key ref="…"/>` and its siblings, as `(element, name, location)`.
     /// The referent may be written after the reference, so they are resolved
     /// once every declaration is built.
@@ -595,7 +610,7 @@ pub(crate) struct Compiler {
         ElementId,
         ExpandedName,
         crate::components::IdcCategory,
-        String,
+        NodePath,
     )>,
     /// How many named definitions are being built inside one another right
     /// now — the length of the chain of `ref`s and `base`s that reached the
@@ -755,7 +770,7 @@ impl Compiler {
                 "src-resolve",
                 licensing::message(name.namespace(), &info.uri),
             )
-            .at(node_path(&info.doc, node)));
+            .at_node(node_path(&info.doc, node)));
         }
         Ok(name)
     }
@@ -792,807 +807,6 @@ impl Compiler {
             return Ok(redefine.hidden.clone());
         }
         Ok(name)
-    }
-
-    fn register_globals(&mut self) -> Result<(), SchemaError> {
-        for index in 0..self.docs.len() {
-            let info = self.info(index);
-            if info.disabled {
-                continue;
-            }
-            for child in child_elements(&info.doc, info.root) {
-                let Some(name) = xsd_name(&info.doc, child) else {
-                    continue;
-                };
-                match name {
-                    "simpleType" | "complexType" => {
-                        self.register_type(&info, index, child, None)?;
-                    }
-                    "element" => self.register_element(&info, index, child)?,
-                    "attribute" => self.register_attribute(&info, index, child)?,
-                    "group" => {
-                        self.register_group(&info, index, child, None)?;
-                    }
-                    "attributeGroup" => {
-                        self.register_attribute_group(&info, index, child, None)?;
-                    }
-                    "notation" => self.register_notation(&info, index, child)?,
-                    "annotation" | "include" | "import" | "redefine" | "override"
-                    | "defaultOpenContent" => {}
-                    other => {
-                        return Err(SchemaError::new(
-                            "src-schema",
-                            format!("`xs:{other}` may not appear at the top level"),
-                        )
-                        .at(node_path(&info.doc, child)));
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    fn global_name(
-        &self,
-        info: &DocInfo,
-        doc: &Document,
-        node: NodeId,
-    ) -> Result<ExpandedName, SchemaError> {
-        let local = attr_token(doc, node, "name").ok_or_else(|| {
-            SchemaError::new("src-element", "a top-level definition needs a `name`")
-                .at(node_path(doc, node))
-        })?;
-        if !crate::value::is_xml_ncname(&local) {
-            return Err(
-                SchemaError::new("src-element", format!("`{local}` is not an NCName"))
-                    .at(node_path(doc, node)),
-            );
-        }
-        Ok(ExpandedName::new(info.target_namespace.as_deref(), local))
-    }
-
-    fn register_type(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-        redefine: Option<Redefine>,
-    ) -> Result<TypeId, SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        if redefine.is_none() && self.schema.global_types.contains_key(&name) {
-            return Err(SchemaError::new(
-                "sch-props-correct.2",
-                format!("`{name}` is defined more than once"),
-            )
-            .at(node_path(&doc, node)));
-        }
-        let id = self.push_type_stub(Some(name.clone()));
-        self.schema.global_types.insert(name, id);
-        self.type_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine,
-            },
-        );
-        self.type_state[id.index()] = BuildState::NotBuilt;
-        Ok(id)
-    }
-
-    fn register_element(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-    ) -> Result<(), SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        if self.schema.global_elements.contains_key(&name) {
-            return Err(SchemaError::new(
-                "sch-props-correct.2",
-                format!("the element `{name}` is declared more than once"),
-            )
-            .at(node_path(&doc, node)));
-        }
-        let id = ElementId(self.next_index(self.schema.elements.len())?);
-        self.schema.elements.push(ElementDeclaration {
-            name: name.clone(),
-            type_id: self.schema.any_type,
-            global: true,
-            nillable: false,
-            abstract_: false,
-            value_constraint: None,
-            identity_constraints: Vec::new(),
-            substitution_group: Vec::new(),
-            block: DerivationSet::empty(),
-            final_: DerivationSet::empty(),
-            substitutable_by: Vec::new(),
-            alternatives: Vec::new(),
-        });
-        self.schema.global_elements.insert(name, id);
-        self.element_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine: None,
-            },
-        );
-        Ok(())
-    }
-
-    fn register_attribute(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-    ) -> Result<(), SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        // §3.2.6 *no-xsi*: the XSI namespace is reserved for the four
-        // attributes the Recommendation itself defines, so a schema document
-        // may not declare an attribute in it
-        // (`saxonData/Wild/wild041.bad`).
-        if name.namespace() == Some(crate::names::XSI_NS) {
-            return Err(SchemaError::new(
-                "no-xsi",
-                format!("`{name}` is in the XSI namespace, which is reserved"),
-            )
-            .at(node_path(&doc, node)));
-        }
-        if let Some(existing) = self.schema.global_attributes.get(&name).copied() {
-            // A schema may re-declare the attributes of the XML namespace that
-            // this crate provides out of the box; its declaration wins.
-            if self.attribute_source.contains_key(&existing.0) {
-                return Err(SchemaError::new(
-                    "sch-props-correct.2",
-                    format!("the attribute `{name}` is declared more than once"),
-                )
-                .at(node_path(&doc, node)));
-            }
-        }
-        let id = AttributeId(self.next_index(self.schema.attributes.len())?);
-        self.schema.attributes.push(AttributeDeclaration {
-            name: name.clone(),
-            type_id: self.schema.any_simple_type,
-            global: true,
-            value_constraint: None,
-            inheritable: false,
-        });
-        self.schema.global_attributes.insert(name, id);
-        self.attribute_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine: None,
-            },
-        );
-        Ok(())
-    }
-
-    fn register_group(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-        redefine: Option<Redefine>,
-    ) -> Result<GroupId, SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        if redefine.is_none() && self.schema.global_groups.contains_key(&name) {
-            return Err(SchemaError::new(
-                "sch-props-correct.2",
-                format!("the group `{name}` is defined more than once"),
-            )
-            .at(node_path(&doc, node)));
-        }
-        let id = GroupId(self.next_index(self.schema.groups.len())?);
-        self.schema.groups.push(ModelGroupDefinition {
-            name: name.clone(),
-            model_group: None,
-        });
-        self.group_state.push(BuildState::NotBuilt);
-        self.schema.global_groups.insert(name, id);
-        self.group_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine,
-            },
-        );
-        Ok(id)
-    }
-
-    fn register_attribute_group(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-        redefine: Option<Redefine>,
-    ) -> Result<AttrGroupId, SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        if redefine.is_none()
-            && let Some(existing) = self.schema.global_attribute_groups.get(&name).copied()
-        {
-            // A schema may supply its own definitions for the XML namespace,
-            // whose components — `xml:lang`, `xml:space`, `xml:base`, `xml:id`
-            // and the `xml:specialAttrs` group — this crate provides out of the
-            // box so that a schema referring to them need not import anything.
-            // Those built-ins have no source document, and a real declaration
-            // replaces them rather than colliding with them
-            // (`msData/additional/addB187`, `addB188`, where the user's schema
-            // for the XML namespace adds `xml:blah` to `xml:specialAttrs`).
-            // `register_attribute` says the same thing about the attributes.
-            if self.attr_group_source.contains_key(&existing.0) {
-                return Err(SchemaError::new(
-                    "sch-props-correct.2",
-                    format!("the attribute group `{name}` is defined more than once"),
-                )
-                .at(node_path(&doc, node)));
-            }
-        }
-        let id = AttrGroupId(self.next_index(self.schema.attribute_groups.len())?);
-        self.schema.attribute_groups.push(AttributeGroupDefinition {
-            name: Some(name.clone()),
-            ..AttributeGroupDefinition::default()
-        });
-        self.attr_group_state.push(BuildState::NotBuilt);
-        self.schema.global_attribute_groups.insert(name, id);
-        self.attr_group_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine,
-            },
-        );
-        Ok(id)
-    }
-
-    fn register_notation(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-    ) -> Result<(), SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        if self.schema.global_notations.contains_key(&name) {
-            return Err(SchemaError::new(
-                "sch-props-correct.2",
-                format!("the notation `{name}` is declared more than once"),
-            )
-            .at(node_path(&doc, node)));
-        }
-        let id = NotationId(self.next_index(self.schema.notations.len())?);
-        self.schema.notations.push(NotationDeclaration {
-            name: name.clone(),
-            public_id: None,
-            system_id: None,
-        });
-        self.schema.global_notations.insert(name, id);
-        self.notation_source.insert(
-            id.0,
-            Source {
-                doc: index,
-                node,
-                redefine: None,
-            },
-        );
-        Ok(())
-    }
-
-    /// The order [`register_redefinitions`](Self::register_redefinitions)
-    /// visits the documents in.
-    ///
-    /// §4.2.2 gives an `xs:redefine` the components of *the document its
-    /// `schemaLocation` names*, so when redefinitions are chained — a document
-    /// redefining a document that itself redefines a third — each level must
-    /// see the level below it already redefined. Load order is the opposite of
-    /// that: the outermost document is read first and the document it names
-    /// second, so processing in load order would give the outer redefinition
-    /// the *original* component and the inner one the outer's replacement, and
-    /// the chain would come out inside-out
-    /// (`msData/simpleType/stZ033`, `stZ034`, where three documents redefine
-    /// one enumeration in turn).
-    ///
-    /// The visit order is therefore a topological sort over the `xs:redefine`
-    /// edges, so that a redefined document is always visited before the
-    /// document redefining it, with ties broken by load order so that
-    /// everything else is visited exactly as before. A cycle among redefines
-    /// leaves its documents unordered, and they are appended in load order
-    /// rather than dropped.
-    ///
-    /// `xs:override` is deliberately not an edge here: §F.2 clause 4.1 wants
-    /// the *outer* override applied first, which is what load order already
-    /// gives.
-    fn redefinition_order(&self) -> Vec<usize> {
-        let count = self.docs.len();
-        let mut by_uri: HashMap<&str, usize> = HashMap::new();
-        for (index, info) in self.docs.iter().enumerate() {
-            by_uri.entry(info.uri.as_str()).or_insert(index);
-        }
-        let mut successors: Vec<Vec<usize>> = vec![Vec::new(); count];
-        let mut waiting = vec![0_usize; count];
-        for ((source, node), uri) in &self.locations {
-            let Some(&target) = by_uri.get(uri.as_str()) else {
-                continue;
-            };
-            if target == *source || *source >= count {
-                continue;
-            }
-            let info = &self.docs[*source];
-            if xsd_name(&info.doc, *node) != Some("redefine") {
-                continue;
-            }
-            successors[target].push(*source);
-            waiting[*source] += 1;
-        }
-        let mut ready: Vec<usize> = (0..count).filter(|index| waiting[*index] == 0).collect();
-        let mut order = Vec::with_capacity(count);
-        while !ready.is_empty() {
-            ready.sort_unstable();
-            let next = ready.remove(0);
-            order.push(next);
-            for successor in successors[next].clone() {
-                waiting[successor] -= 1;
-                if waiting[successor] == 0 {
-                    ready.push(successor);
-                }
-            }
-        }
-        // Whatever a cycle left behind, in load order.
-        let leftover: Vec<usize> = (0..count).filter(|index| !order.contains(index)).collect();
-        order.extend(leftover);
-        order
-    }
-
-    /// Processes `xs:redefine` (and, in 1.1, `xs:override`) once every ordinary
-    /// global name is registered: the original component is re-registered under
-    /// a hidden name so that the redefinition can refer to it as its base.
-    fn register_redefinitions(&mut self) -> Result<(), SchemaError> {
-        for index in self.redefinition_order() {
-            let info = self.info(index);
-            if info.disabled {
-                continue;
-            }
-            // §4.2.5 *src-override.1*: one schema document may not override the
-            // same component twice — neither twice inside one `xs:override`
-            // nor from two of them — because the result would depend on the
-            // order they were read in (`saxonData/Override/over021.bad`,
-            // `over022.bad`).
-            let mut overridden: HashSet<(String, String)> = HashSet::new();
-            for child in child_elements(&info.doc, info.root) {
-                let overriding = match xsd_name(&info.doc, child) {
-                    Some("redefine") => false,
-                    Some("override") => true,
-                    _ => continue,
-                };
-                let mut redefined: Vec<(&str, ExpandedName)> = Vec::new();
-                let mut pending_restrictions: Vec<(RedefineKind, ExpandedName)> = Vec::new();
-                // §4.2.2 *src-redefine.1*: what a redefinition redefines must
-                // be a component of the document the `schemaLocation` points
-                // at — or of one that document includes — and not merely a
-                // component of the same namespace
-                // (`msData/schema/schS1`).
-                let provenance = self.redefine_provenance(index, child);
-                for member in child_elements(&info.doc, child) {
-                    let Some(kind_name) = xsd_name(&info.doc, member) else {
-                        continue;
-                    };
-                    if overriding
-                        && kind_name != "annotation"
-                        && let Some(local) = attr(&info.doc, member, "name")
-                        && !overridden.insert((kind_name.to_owned(), local.to_owned()))
-                    {
-                        return Err(SchemaError::new(
-                            "src-override.1",
-                            format!("`{local}` is overridden more than once"),
-                        )
-                        .at(node_path(&info.doc, member)));
-                    }
-                    if !overriding
-                        && matches!(
-                            kind_name,
-                            "simpleType" | "complexType" | "group" | "attributeGroup"
-                        )
-                    {
-                        let name = self.global_name(&info, &Rc::clone(&info.doc), member)?;
-                        let family = if kind_name.ends_with("Type") {
-                            "type"
-                        } else {
-                            kind_name
-                        };
-                        // §4.2.2 *src-redefine.2*: one `xs:redefine` may hold
-                        // at most one redefinition of any one component
-                        // (`msData/schema/schT2`).
-                        if redefined
-                            .iter()
-                            .any(|(seen, seen_name)| *seen == family && *seen_name == name)
-                        {
-                            return Err(SchemaError::new(
-                                "src-redefine.2",
-                                format!("`{name}` is redefined twice in one `xs:redefine`"),
-                            )
-                            .at(node_path(&info.doc, member)));
-                        }
-                        redefined.push((family, name.clone()));
-                        if let Some(provenance) = &provenance
-                            && !provenance
-                                .iter()
-                                .any(|(seen, seen_name)| seen == family && *seen_name == name)
-                        {
-                            return Err(SchemaError::new(
-                                "src-redefine.1",
-                                format!(
-                                    "`{name}` is redefined, but the document the `xs:redefine` \
-                                     names does not define it"
-                                ),
-                            )
-                            .at(node_path(&info.doc, member)));
-                        }
-                        if !self.check_redefinition_shape(&info, member, kind_name)? {
-                            let kind = if kind_name == "group" {
-                                RedefineKind::Group
-                            } else {
-                                RedefineKind::AttributeGroup
-                            };
-                            pending_restrictions.push((kind, name));
-                        }
-                    }
-                    match kind_name {
-                        "simpleType" | "complexType" => {
-                            self.redefine_component(
-                                &info,
-                                index,
-                                member,
-                                RedefineKind::Type,
-                                overriding,
-                            )?;
-                        }
-                        "group" => {
-                            let hidden = self.redefine_component(
-                                &info,
-                                index,
-                                member,
-                                RedefineKind::Group,
-                                overriding,
-                            )?;
-                            record_pending(
-                                &mut self.redefine_restrictions,
-                                &pending_restrictions,
-                                RedefineKind::Group,
-                                hidden,
-                            );
-                        }
-                        "attributeGroup" => {
-                            let hidden = self.redefine_component(
-                                &info,
-                                index,
-                                member,
-                                RedefineKind::AttributeGroup,
-                                overriding,
-                            )?;
-                            record_pending(
-                                &mut self.redefine_restrictions,
-                                &pending_restrictions,
-                                RedefineKind::AttributeGroup,
-                                hidden,
-                            );
-                        }
-                        "annotation" => {}
-                        "element" | "attribute" | "notation" if overriding => {
-                            // 1.1 `override` may replace these outright; the
-                            // original was registered already, so replace its
-                            // source and rebuild it from here.
-                            self.override_declaration(&info, index, member, kind_name)?;
-                        }
-                        other => {
-                            return Err(SchemaError::new(
-                                "src-redefine",
-                                format!("`xs:{other}` may not appear inside `xs:redefine`"),
-                            )
-                            .at(node_path(&info.doc, member)));
-                        }
-                    }
-                }
-            }
-        }
-        Ok(())
-    }
-
-    /// The top-level `(family, name)` pairs the document an `xs:redefine`
-    /// points at defines, transitively through its own `xs:include`s.
-    ///
-    /// Returns [`None`] when the document cannot be identified — an
-    /// `xs:redefine` with no `schemaLocation`, or one whose resolver returned
-    /// nothing — in which case *src-redefine.1* is not checked rather than
-    /// guessed at.
-    fn redefine_provenance(
-        &self,
-        index: usize,
-        node: NodeId,
-    ) -> Option<Vec<(String, ExpandedName)>> {
-        let start = self.document_at(index, node)?;
-        let mut names: Vec<(String, ExpandedName)> = Vec::new();
-        let mut seen = vec![start];
-        let mut queue = vec![start];
-        while let Some(current) = queue.pop() {
-            let doc = &self.docs[current];
-            for child in child_elements(&doc.doc, doc.root) {
-                match xsd_name(&doc.doc, child) {
-                    Some(kind @ ("simpleType" | "complexType" | "group" | "attributeGroup")) => {
-                        let Some(local) = attr_token(&doc.doc, child, "name") else {
-                            continue;
-                        };
-                        let family = if kind.ends_with("Type") { "type" } else { kind };
-                        names.push((
-                            family.to_owned(),
-                            ExpandedName::new(doc.target_namespace.as_deref(), local),
-                        ));
-                    }
-                    // An `xs:include` brings the included document's names in,
-                    // and a nested `xs:redefine` both includes and defines.
-                    Some("include" | "redefine" | "override") => {
-                        if let Some(next) = self.document_at(current, child)
-                            && !seen.contains(&next)
-                        {
-                            seen.push(next);
-                            queue.push(next);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        Some(names)
-    }
-
-    /// The document index the `xs:include`/`xs:redefine`/`xs:override` written
-    /// at `node` of document `index` resolved to.
-    fn document_at(&self, index: usize, node: NodeId) -> Option<usize> {
-        let uri = self.locations.get(&(index, node))?;
-        self.docs.iter().position(|doc| doc.uri == *uri)
-    }
-
-    /// The shape rules a redefinition must have, from §4.2.2.
-    ///
-    /// * *src-redefine.5*: a `<simpleType>` or `<complexType>` inside an
-    ///   `xs:redefine` must derive from *itself* — its `<restriction>` or
-    ///   `<extension>` must name the very component being redefined
-    ///   (`msData/schema/schJ2`, `msData/schema/schP3`).
-    /// * *src-redefine.6.1.1* and *6.1.2*: a `<group>` may contain at most one
-    ///   reference to itself, and that reference must have
-    ///   `minOccurs = maxOccurs = 1` (`msData/schema/schR3`).
-    /// * *src-redefine.7.1*: an `<attributeGroup>` may likewise contain at
-    ///   most one reference to itself.
-    fn check_redefinition_shape(
-        &self,
-        info: &DocInfo,
-        node: NodeId,
-        kind_name: &str,
-    ) -> Result<bool, SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        match kind_name {
-            "simpleType" | "complexType" => {
-                let derivation = find_self_derivation(&doc, node);
-                let Some(derivation) = derivation else {
-                    return Err(SchemaError::new(
-                        "src-redefine.5",
-                        format!("the redefinition of `{name}` does not derive from anything"),
-                    )
-                    .at(node_path(&doc, node)));
-                };
-                let base = attr(&doc, derivation, "base").unwrap_or_default();
-                let resolved =
-                    self.unchecked_reference(info, derivation, base, None, RedefineKind::Type)?;
-                if resolved != name {
-                    return Err(SchemaError::new(
-                        "src-redefine.5",
-                        format!(
-                            "the redefinition of `{name}` derives from `{resolved}` rather than \
-                             from `{name}` itself"
-                        ),
-                    )
-                    .at(node_path(&doc, derivation)));
-                }
-                return Ok(true);
-            }
-            "group" | "attributeGroup" => {
-                let kind = if kind_name == "group" {
-                    RedefineKind::Group
-                } else {
-                    RedefineKind::AttributeGroup
-                };
-                let mut count = 0;
-                for reference in self_references(&doc, node, kind_name) {
-                    let Some(text) = attr(&doc, reference, "ref") else {
-                        continue;
-                    };
-                    if self.unchecked_reference(info, reference, text, None, kind)? != name {
-                        continue;
-                    }
-                    count += 1;
-                    if count > 1 {
-                        return Err(SchemaError::new(
-                            "src-redefine.6.1.1",
-                            format!("the redefinition of `{name}` refers to itself twice"),
-                        )
-                        .at(node_path(&doc, reference)));
-                    }
-                    if kind == RedefineKind::Group
-                        && (attr_token(&doc, reference, "minOccurs")
-                            .as_deref()
-                            .unwrap_or("1")
-                            != "1"
-                            || attr_token(&doc, reference, "maxOccurs")
-                                .as_deref()
-                                .unwrap_or("1")
-                                != "1")
-                    {
-                        return Err(SchemaError::new(
-                            "src-redefine.6.1.2",
-                            format!(
-                                "the self-reference in the redefinition of `{name}` must occur \
-                                 exactly once"
-                            ),
-                        )
-                        .at(node_path(&doc, reference)));
-                    }
-                }
-                return Ok(count > 0);
-            }
-            _ => {}
-        }
-        Ok(true)
-    }
-
-    fn redefine_component(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-        kind: RedefineKind,
-        overriding: bool,
-    ) -> Result<Option<(ExpandedName, ExpandedName)>, SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let real = self.global_name(info, &doc, node)?;
-        // §F.2 clause 4.1: an outer `xs:override` wins over one nested in the
-        // document it names, and the outer document is visited first.
-        if overriding && !self.overridden.insert((format!("{kind:?}"), real.clone())) {
-            return Ok(None);
-        }
-        self.hidden_counter += 1;
-        let hidden = ExpandedName::new(
-            real.namespace(),
-            format!("{}#redefined{}", real.local_name(), self.hidden_counter),
-        );
-        let redefine = if overriding {
-            None
-        } else {
-            Some(Redefine {
-                kind,
-                real: real.clone(),
-                hidden: hidden.clone(),
-            })
-        };
-        // §F.2 (*Transformation for xs:override*) replaces an element of the
-        // overridden document only when `O1` has "a child … with the same
-        // element type and the same value for its `name` attribute"; a child
-        // of the `xs:override` that matches nothing is copied nowhere, so it
-        // simply has no effect. That is what `saxonData/Override/over007`'s
-        // own comment says of its second group: "the following declaration
-        // overrides nothing, so it is ignored". `xs:redefine` is the
-        // opposite — §4.2.2 *src-redefine.1* requires the redefined component
-        // to exist.
-        match kind {
-            RedefineKind::Type => {
-                let Some(original) = self.schema.global_types.remove(&real) else {
-                    if overriding {
-                        return Ok(None);
-                    }
-                    return Err(SchemaError::new(
-                        "src-redefine.1",
-                        format!("`{real}` is redefined but never defined"),
-                    )
-                    .at(node_path(&doc, node)));
-                };
-                if !overriding {
-                    self.schema.global_types.insert(hidden.clone(), original);
-                }
-                self.register_type(info, index, node, redefine)?;
-            }
-            RedefineKind::Group => {
-                let Some(original) = self.schema.global_groups.remove(&real) else {
-                    if overriding {
-                        return Ok(None);
-                    }
-                    return Err(SchemaError::new(
-                        "src-redefine.1",
-                        format!("the group `{real}` is redefined but never defined"),
-                    )
-                    .at(node_path(&doc, node)));
-                };
-                if !overriding {
-                    self.schema.global_groups.insert(hidden.clone(), original);
-                }
-                self.register_group(info, index, node, redefine)?;
-            }
-            RedefineKind::AttributeGroup => {
-                let Some(original) = self.schema.global_attribute_groups.remove(&real) else {
-                    if overriding {
-                        return Ok(None);
-                    }
-                    return Err(SchemaError::new(
-                        "src-redefine.1",
-                        format!("the attribute group `{real}` is redefined but never defined"),
-                    )
-                    .at(node_path(&doc, node)));
-                };
-                if !overriding {
-                    self.schema
-                        .global_attribute_groups
-                        .insert(hidden.clone(), original);
-                }
-                self.register_attribute_group(info, index, node, redefine)?;
-            }
-        }
-        Ok(if overriding {
-            None
-        } else {
-            Some((real, hidden))
-        })
-    }
-
-    fn override_declaration(
-        &mut self,
-        info: &DocInfo,
-        index: usize,
-        node: NodeId,
-        kind: &str,
-    ) -> Result<(), SchemaError> {
-        let doc = Rc::clone(&info.doc);
-        let name = self.global_name(info, &doc, node)?;
-        // §F.2 clause 4.1, as in `redefine_component`: the first override of a
-        // component is the outermost one, and it wins.
-        if !self.overridden.insert((kind.to_owned(), name.clone())) {
-            return Ok(());
-        }
-        let source = Source {
-            doc: index,
-            node,
-            redefine: None,
-        };
-        match kind {
-            "element" => {
-                if let Some(id) = self.schema.global_elements.get(&name).copied() {
-                    self.element_source.insert(id.0, source);
-                } else {
-                    self.register_element(info, index, node)?;
-                }
-            }
-            "attribute" => {
-                if let Some(id) = self.schema.global_attributes.get(&name).copied() {
-                    self.attribute_source.insert(id.0, source);
-                } else {
-                    self.register_attribute(info, index, node)?;
-                }
-            }
-            _ => {
-                if let Some(id) = self.schema.global_notations.get(&name).copied() {
-                    self.notation_source.insert(id.0, source);
-                } else {
-                    self.register_notation(info, index, node)?;
-                }
-            }
-        }
-        Ok(())
     }
 
     pub(crate) fn push_type_stub(&mut self, name: Option<ExpandedName>) -> TypeId {
@@ -1686,7 +900,7 @@ impl Compiler {
                         "src-resolve",
                         format!("the identity constraint `{name}` is not defined"),
                     )
-                    .at(location.clone())
+                    .at_node(location.clone())
                 })?;
             // §3.11.3 clause 5: "If `ref` is present, then the
             // {identity-constraint category} of the identity-constraint
@@ -1701,7 +915,7 @@ impl Compiler {
                     "src-identity-constraint.5",
                     format!("`{name}` is not the kind of identity constraint this reference names"),
                 )
-                .at(location));
+                .at_node(location));
             }
             let constraints = &mut self.schema.elements[element.index()].identity_constraints;
             if !constraints.contains(&target) {
@@ -1714,6 +928,7 @@ impl Compiler {
     fn resolve_keyrefs(&mut self) -> Result<(), SchemaError> {
         let pending = std::mem::take(&mut self.keyref_pending);
         for (id, name) in pending {
+            let locate = |error| self.locate(error, Component::Constraint(id));
             let target = self
                 .schema
                 .global_identity_constraints
@@ -1724,23 +939,24 @@ impl Compiler {
                         "src-resolve",
                         format!("the key `{name}` referred to by a `keyref` is not defined"),
                     )
-                })?;
+                })
+                .map_err(locate)?;
             let target_category = self.schema.identity_constraints[target.index()].category;
             if target_category == crate::components::IdcCategory::KeyRef {
-                return Err(SchemaError::new(
+                return Err(locate(SchemaError::new(
                     "c-props-correct.1",
                     format!("`{name}` is a `keyref`, so a `keyref` may not refer to it"),
-                ));
+                )));
             }
             let expected = self.schema.identity_constraints[target.index()]
                 .fields
                 .len();
             let actual = self.schema.identity_constraints[id.index()].fields.len();
             if expected != actual {
-                return Err(SchemaError::new(
+                return Err(locate(SchemaError::new(
                     "c-props-correct.2",
                     format!("the `keyref` has {actual} fields but `{name}` has {expected}"),
-                ));
+                )));
             }
             self.schema.identity_constraints[id.index()].refer = Some(target);
         }
@@ -1766,26 +982,28 @@ impl Compiler {
             if self.schema.elements[index].value_constraint.is_some()
                 && self.is_id_typed(self.schema.elements[index].type_id)
             {
-                return Err(SchemaError::new(
+                let error = SchemaError::new(
                     "e-props-correct.4",
                     format!(
                         "`{}` is of type `xs:ID`, so it may have no `default` or `fixed`",
                         self.schema.elements[index].name
                     ),
-                ));
+                );
+                return Err(self.locate(error, Component::Element(ElementId(as_id(index)))));
             }
         }
         for index in 0..self.schema.attributes.len() {
             if self.schema.attributes[index].value_constraint.is_some()
                 && self.is_id_typed(self.schema.attributes[index].type_id)
             {
-                return Err(SchemaError::new(
+                let error = SchemaError::new(
                     "a-props-correct.3",
                     format!(
                         "`{}` is of type `xs:ID`, so it may have no `default` or `fixed`",
                         self.schema.attributes[index].name
                     ),
-                ));
+                );
+                return Err(self.locate(error, Component::Attribute(AttributeId(as_id(index)))));
             }
         }
         for index in 0..self.schema.elements.len() {
@@ -1793,7 +1011,9 @@ impl Compiler {
                 continue;
             };
             let type_id = self.schema.elements[index].type_id;
-            let resolved = self.evaluate_constraint(type_id, constraint, "e-props-correct.2")?;
+            let resolved = self
+                .evaluate_constraint(type_id, constraint, "e-props-correct.2")
+                .map_err(|error| self.locate(error, Component::Element(ElementId(as_id(index)))))?;
             self.schema.elements[index].value_constraint = Some(resolved);
         }
         for index in 0..self.schema.attributes.len() {
@@ -1801,7 +1021,11 @@ impl Compiler {
                 continue;
             };
             let type_id = self.schema.attributes[index].type_id;
-            let resolved = self.evaluate_constraint(type_id, constraint, "a-props-correct.2")?;
+            let resolved = self
+                .evaluate_constraint(type_id, constraint, "a-props-correct.2")
+                .map_err(|error| {
+                    self.locate(error, Component::Attribute(AttributeId(as_id(index))))
+                })?;
             self.schema.attributes[index].value_constraint = Some(resolved);
         }
         for index in 0..self.schema.types.len() {
@@ -1813,8 +1037,12 @@ impl Compiler {
             for mut use_ in uses {
                 if let Some(constraint) = use_.value_constraint.take() {
                     let type_id = self.schema.attributes[use_.attribute.index()].type_id;
-                    use_.value_constraint =
-                        Some(self.evaluate_constraint(type_id, constraint, "a-props-correct.2")?);
+                    use_.value_constraint = Some(
+                        self.evaluate_constraint(type_id, constraint, "a-props-correct.2")
+                            .map_err(|error| {
+                                self.locate(error, Component::Attribute(use_.attribute))
+                            })?,
+                    );
                 }
                 resolved_uses.push(use_);
             }

@@ -21,15 +21,12 @@
 //!
 //! **Compiled once, as written.** A `context` is compiled as written, once, against the schema's
 //! own static context — its namespaces, its default element namespace and the function library
-//! the binding gives a context ([`AsWrittenContext`]) — and that compile is where its static
+//! the binding gives a context ([`RuleContextScope`]) — and that compile is where its static
 //! errors come from, wherever they stand: a part the rewriting leaves out, such as the `D` of
 //! `I except D`, is checked as well as any other. The variables the pattern refers to without
 //! binding them itself are read off that compile's syntax tree ([`syntax::free_variables`]); one
-//! that names no `let` the context sees is an error, `XPST0008`. Two other static errors do not
-//! come from that compile: a `||` outside brackets is an error before it, and a part read as 0.1.2
-//! read it, whose value cannot hold a node, is written as 0.1.2 wrote it, and that text may not
-//! compile where the context as written does — the `- a` of `- a | b` is written `//- a` — which is
-//! then the context's error, as it was 0.1.2's.
+//! that names no `let` the context sees is an error, `XPST0008`. One other static error does not
+//! come from that compile: a `||` outside brackets is an error before it.
 //!
 //! **Selecting expressions.** The pattern is then rewritten into the selecting expressions of its
 //! alternatives, which, evaluated from the root of a tree rooted at a document node, select what
@@ -48,18 +45,12 @@
 //! and for a leading `.` off its first token, so a comment, which may stand wherever white space
 //! may, changes nothing.
 //!
-//! **Each part on its own.** Each part of the rewriting is compiled from its text against the
-//! schema's default element namespace and the schema's binding of the prefixes its text writes
-//! ([`PatternCompiler::compile_part`]). A syntax tree holds the namespace of each name, not the
-//! prefix it was written with, so the namespaces of the names of the subtrees of the pattern the
-//! part was taken from ([`rewrite::Shape::namespaces`]) settle the prefix where the schema binds
-//! one to the namespace; where it binds several, the XPath parser's report of a prefix it cannot
-//! resolve, or the names of a compile against a context that binds each such prefix to a
-//! namespace of its own, tell which the text writes. Every binding is the schema's, so the part
-//! reads every name as the pattern as written does. Its compiled tree is then checked to have the
-//! shape the rewriting gives it, in terms of those subtrees ([`rewrite::Shape`]): should one not,
-//! the pattern's text was split where its grammar does not split it, and the whole pattern is
-//! matched from every node, as the definition does.
+//! **Each part on its own.** Each part of the rewriting is compiled from its text, against the same
+//! static context as the pattern as written, which all of them share, so the part reads every name
+//! as that does ([`PatternCompiler::compile_part`]). Its compiled tree is then checked to have the
+//! shape the rewriting gives it, in terms of the subtrees of the pattern it was taken from
+//! ([`rewrite::Shape`]): should one not, the pattern's text was split where its grammar does not
+//! split it, and the whole pattern is matched from every node, as the definition does.
 //!
 //! **Evaluated once.** An alternative that does not call `current()` selects the same nodes
 //! whichever node it is matched against, so its selecting expression is evaluated once, from the
@@ -120,22 +111,12 @@
 //! raised by `treat as` included. Under the other bindings every error is reported, and so is
 //! every error in an assertion, `let` or message under every binding.
 //!
-//! **Cost.** With the exceptions named below, compiling a `context` costs in proportion to its
-//! text, whatever the size of the schema: it is compiled as written once, against the schema's
-//! static context, which is lent to
-//! the compile rather than copied ([`AsWrittenContext`]); each part is compiled against a static
-//! context that holds the schema's bindings of the prefixes its text writes, however many prefixes
-//! the schema binds, to one namespace or to many; a part that writes prefixes sharing a namespace
-//! with others costs a compile of its text for each the parser reports, and one more against a
-//! context lent to it that shows the rest — but prefixes of XML Schema's namespace and prefixes a
-//! function reference is written through are found only by reports, so a part that writes many of
-//! them costs a compile of its text for each, and binding every prefix of such a namespace at once,
-//! which spares that, copies over the whole schema at most four times the prefixes it declares
-//! ([`PatternCompiler::compile_part`]); what the parts of a pattern's contexts compile against is
-//! made once for the schema and shared ([`RuleContextScope`]); and the syntax trees of the parts
-//! are read off the pattern's own. No syntax tree is copied, and none is compared or taken apart
-//! further than a fixed depth (see [`syntax::MAX_DEPTH`]); the XPath parser itself follows a
-//! pattern's nesting on the native stack (see the crate documentation).
+//! **Cost.** Compiling a `context` costs in proportion to its text, whatever the size of the
+//! schema: it is compiled as written once and each part of it once or twice, all against the one
+//! static context of the schema, which is shared and never copied ([`RuleContextScope`]). No
+//! syntax tree is copied, and none is compared or taken apart further than a fixed depth (see
+//! [`syntax::MAX_DEPTH`]); the XPath parser itself follows a pattern's nesting on the native stack
+//! (see the crate documentation).
 //!
 //! A node that an earlier rule of the same pattern matches is not tested again by an alternative
 //! matched node by node: a node goes to the first rule of the pattern whose context matches it
@@ -151,17 +132,16 @@ mod syntax;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 use oxixml_infoset::{Axis, ExpandedName, NodeKind, NodeRef, XdmNode, descendant_or_self};
-use oxixml_xpath::ast::{AxisStep, BinaryOp, Expr, NodeTest};
+use oxixml_xpath::ast::{BinaryOp, Expr, NodeTest};
 use oxixml_xpath::{
-    CompiledXPath, DynamicContext, Focus, StaticContext, UnknownFunctionFallback, XPath,
-    XPathError, XPathErrorCode, XPathVersion, XSD_NAMESPACE, XpathValue,
+    CompiledXPath, DynamicContext, Focus, StaticContext, XPath, XPathError, XPathErrorCode,
+    XPathVersion, XpathValue,
 };
 
 use crate::current;
@@ -260,6 +240,8 @@ pub(crate) struct RuleContext {
     /// The names of the variables the pattern refers to without binding them itself (see
     /// [`syntax::free_variables`]), each once.
     variables: Vec<String>,
+    /// The alternatives, as written, whose value cannot hold a node.
+    unmatchable: Vec<String>,
 }
 
 /// One alternative of a [`RuleContext`]: one part of its selecting expression.
@@ -364,344 +346,60 @@ struct Plan {
     right: Vec<(BinaryOp, Expression)>,
 }
 
-/// What a prefix that shares its namespace with another prefix of the schema is bound to in the
-/// context that shows which of them a text writes ([`SchemaScope::reveal`]): the prefix itself,
-/// after a character that no namespace name of a schema can hold, as XML does not allow it.
-const REVEALED: char = '\u{0}';
-
-/// How many prefixes the compiles of one part may report unbound, one after another, before the
-/// part is compiled against [`SchemaScope::reveal`]'s context to find the others at once.
-const FEW_UNBOUND: usize = 2;
-
-/// How many times, whatever the number of a schema's parts, [`SchemaScope::reveal`]'s context may
-/// be made for it — once, and again after a compile that failed took it — and how many times the
-/// prefixes the schema binds beyond [`SchemaScope::part_base`] may be copied, all together, into
-/// the contexts parts get with every prefix of the namespaces they share
-/// ([`SchemaScope::sharing`]): a part keeps the context it is compiled against, so that context
-/// cannot be lent to it and taken back.
-const SCHEMA_COPIES: usize = 4;
-
-/// What the parts of a schema's rule `context`s compile against, made once for the schema and
-/// shared by the [`RuleContextScope`] of every pattern.
-#[derive(Debug)]
-pub(crate) struct SchemaScope {
-    /// What a part of a context compiles against before the schema's bindings of the prefixes it
-    /// writes are added ([`PatternCompiler::compile_part`]): the function library the binding
-    /// gives a context, the schema's default element namespace, the schema's binding of each
-    /// prefix every XPath expression has — `xs`, `fn`, `math` and the others, which a schema may
-    /// bind to other namespaces — and any variable allowed, since whether one is in scope is
-    /// checked once, on the context as written.
-    part_base: StaticContext,
-    /// For each namespace, the prefixes the schema binds to it that `part_base` does not.
-    others: HashMap<String, Vec<String>>,
-    /// The namespace the schema binds each prefix to.
-    bindings: HashMap<String, String>,
-    /// Whether two prefixes among `others` share a namespace other than XML Schema's, so that the
-    /// names of a part's syntax tree cannot say which of them its text writes and
-    /// [`Self::reveal`] can.
-    shared: bool,
-    /// While it is not lent to a compile ([`Self::reveal`]): `part_base` with each prefix among
-    /// `others` bound — one that shares a namespace other than XML Schema's with another to a
-    /// namespace of its own ([`REVEALED`]), any other one as the schema binds it — and a call to
-    /// a function that is not in scope taken as declared, so that a call through such a prefix
-    /// compiles there too. It is made when first needed, and only a schema with `shared` prefixes
-    /// needs it.
-    revealing: Mutex<Option<StaticContext>>,
-    /// How many more times `revealing` may be made: [`SCHEMA_COPIES`] in all.
-    builds: AtomicUsize,
-    /// How many more of the prefixes among `others` may be copied into contexts parts keep, with
-    /// every prefix of the namespaces they share: [`SCHEMA_COPIES`] times their number in all.
-    copies: AtomicUsize,
-    /// The names of the schema's and the active phase's `let`s.
-    globals: HashSet<String>,
-}
-
-impl SchemaScope {
-    /// The scope of a schema whose rule contexts compile as written against `schema`, which is
-    /// `bare` — the plain function library under the binding, with `fn:current#0` if it offers
-    /// it — with the schema's namespaces; `globals` are the names of the schema's and the active
-    /// phase's `let`s.
-    pub(crate) fn new(
-        schema: &StaticContext,
-        bare: StaticContext,
-        globals: impl IntoIterator<Item = String>,
-    ) -> Self {
-        let mut part_base = bare;
-        if let Some(uri) = schema.default_element_namespace() {
-            part_base = part_base.with_default_element_namespace(uri);
-        }
-        let rebound: Vec<(String, String)> = part_base
-            .namespaces()
-            .filter_map(|(prefix, uri)| {
-                schema
-                    .namespace(prefix)
-                    .filter(|bound| *bound != uri)
-                    .map(|bound| (prefix.to_owned(), bound.to_owned()))
-            })
-            .collect();
-        for (prefix, uri) in rebound {
-            part_base = part_base.with_namespace(prefix, uri);
-        }
-        let mut others: HashMap<String, Vec<String>> = HashMap::new();
-        let mut bindings = HashMap::new();
-        for (prefix, uri) in schema.namespaces() {
-            if part_base.namespace(prefix) != Some(uri) {
-                others
-                    .entry(uri.to_owned())
-                    .or_default()
-                    .push(prefix.to_owned());
-            }
-            bindings.insert(prefix.to_owned(), uri.to_owned());
-        }
-        let shared = others
-            .iter()
-            .any(|(uri, prefixes)| prefixes.len() > 1 && uri != XSD_NAMESPACE);
-        let count: usize = others.values().map(Vec::len).sum();
-        Self {
-            part_base: part_base.with_undeclared_variables(),
-            others,
-            bindings,
-            shared,
-            revealing: Mutex::new(None),
-            builds: AtomicUsize::new(SCHEMA_COPIES),
-            copies: AtomicUsize::new(SCHEMA_COPIES * count.max(1)),
-            globals: globals.into_iter().collect(),
-        }
-    }
-
-    /// Whether `count` more of `budget` may be spent, which is then taken from it.
-    fn spend(budget: &AtomicUsize, count: usize) -> bool {
-        budget
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                left.checked_sub(count)
-            })
-            .is_ok()
-    }
-
-    /// Whether `count` more prefixes may be copied into a context a part keeps (see
-    /// [`Self::copies`]), which are then counted.
-    fn copy(&self, count: usize) -> bool {
-        Self::spend(&self.copies, count)
-    }
-
-    /// The schema's binding of each prefix among `others` that is the only one the schema binds
-    /// to a namespace in `names`: of a namespace that several share, the names cannot say which
-    /// prefix wrote them.
-    fn settled<'s>(&'s self, names: &BTreeSet<String>) -> BTreeMap<&'s str, &'s str> {
-        let mut bound = BTreeMap::new();
-        for name in names {
-            if let Some((uri, prefixes)) = self.others.get_key_value(name.as_str()) {
-                if let [prefix] = prefixes.as_slice() {
-                    bound.insert(prefix.as_str(), uri.as_str());
-                }
-            }
-        }
-        bound
-    }
-
-    /// `part_base` with the bindings `bound`, each the schema's.
-    fn part_context(&self, bound: &BTreeMap<&str, &str>) -> StaticContext {
-        #[cfg(test)]
-        counted::copied(self.part_base.namespaces().count() + bound.len());
-        bound
-            .iter()
-            .fold(self.part_base.clone(), |context, (prefix, uri)| {
-                context.with_namespace(*prefix, *uri)
-            })
-    }
-
-    /// The schema's binding of the prefix that `error`, an `XPST0081` the XPath parser raised,
-    /// reports unbound: it names the prefix it could not resolve as "the namespace prefix `p` is
-    /// not bound".
-    fn reported<'s>(&'s self, error: &XPathError) -> Option<(&'s str, &'s str)> {
-        let message = error.message();
-        let start = message.find('`')? + 1;
-        let length = message.get(start..)?.find('`')?;
-        let prefix = message.get(start..start + length)?;
-        self.bindings
-            .get_key_value(prefix)
-            .map(|(prefix, uri)| (prefix.as_str(), uri.as_str()))
-    }
-
-    /// The schema's binding of each prefix that `text` writes and that shares a namespace other
-    /// than XML Schema's with another prefix: `text` compiled under `version` against a context
-    /// that binds each such prefix to a namespace of its own and every other prefix as the schema
-    /// does, whose names then say which of those prefixes wrote them. The context is lent to the
-    /// compile and taken back, so that it is made for the schema, not for each text. `None` when
-    /// the schema has no such prefixes, when `text` does not compile there — a function reference
-    /// or partial application through such a prefix does not, and a compile that fails takes the
-    /// context with it — or when it would have to be made more often than [`Self::builds`] allows.
-    fn reveal<'s>(&'s self, text: &str, version: XPathVersion) -> Option<Vec<(&'s str, &'s str)>> {
-        if !self.shared {
-            return None;
-        }
-        let lent = self.revealing.lock().ok().and_then(|mut slot| slot.take());
-        let context = match lent {
-            Some(context) => context,
-            None if Self::spend(&self.builds, 1) => self.revealing_context(),
-            None => return None,
-        };
-        #[cfg(test)]
-        counted::compiled(text.len());
-        let compiled = XPath::compile(text, version, context).ok()?;
-        let mut names = BTreeSet::new();
-        syntax::namespaces_in(compiled.syntax_tree(), &mut names);
-        let found = names
-            .iter()
-            .filter_map(|name| name.strip_prefix(REVEALED))
-            .filter_map(|prefix| self.bindings.get_key_value(prefix))
-            .map(|(prefix, uri)| (prefix.as_str(), uri.as_str()))
-            .collect();
-        let shared = Arc::clone(compiled.static_context());
-        drop(compiled);
-        if let (Ok(context), Ok(mut slot)) = (Arc::try_unwrap(shared), self.revealing.lock()) {
-            if slot.is_none() {
-                *slot = Some(context);
-            }
-        }
-        Some(found)
-    }
-
-    /// How many prefixes among `others` share a namespace in `names` with another.
-    fn sharing_count(&self, names: &BTreeSet<String>) -> usize {
-        names
-            .iter()
-            .filter_map(|name| self.others.get(name.as_str()))
-            .filter(|prefixes| prefixes.len() > 1)
-            .map(Vec::len)
-            .sum()
-    }
-
-    /// Every prefix among `others` that shares a namespace in `names` with another, with the
-    /// schema's binding of it.
-    fn sharing<'s>(&'s self, names: &BTreeSet<String>) -> Vec<(&'s str, &'s str)> {
-        names
-            .iter()
-            .filter_map(|name| self.others.get_key_value(name.as_str()))
-            .filter(|(_, prefixes)| prefixes.len() > 1)
-            .flat_map(|(uri, prefixes)| {
-                prefixes
-                    .iter()
-                    .map(move |prefix| (prefix.as_str(), uri.as_str()))
-            })
-            .collect()
-    }
-
-    /// The context [`Self::reveal`] compiles against (see [`Self::revealing`]).
-    fn revealing_context(&self) -> StaticContext {
-        let taken: UnknownFunctionFallback = Arc::new(|_: &ExpandedName, _: usize| {
-            Some(XPathError::new(
-                XPathErrorCode::Xpst0017,
-                "a call taken as declared, to read which prefixes a text writes",
-            ))
-        });
-        let mut context = self.part_base.clone().with_unknown_function_fallback(taken);
-        for (uri, prefixes) in &self.others {
-            let shares = prefixes.len() > 1 && uri != XSD_NAMESPACE;
-            for prefix in prefixes {
-                context = if shares {
-                    context.with_namespace(prefix.clone(), format!("{REVEALED}{prefix}"))
-                } else {
-                    context.with_namespace(prefix.clone(), uri.clone())
-                };
-            }
-        }
-        #[cfg(test)]
-        counted::copied(context.namespaces().count());
-        context
-    }
-}
-
-/// What the `context`s of one pattern's rules compile against: the schema's [`SchemaScope`],
-/// shared, and the names of the pattern's own `let`s, which its rules' contexts may refer to
-/// beside those of the schema and of the active phase.
+/// What the `context`s of one pattern's rules compile against.
 ///
-/// It is made once for the pattern, and copying it copies no static context.
+/// The static context is the schema's own, made once and shared by every context, every part of
+/// one and the expressions compiled from them, so what compiling a `context` costs does not
+/// depend on how many namespaces the schema declares.
 #[derive(Debug, Clone)]
 pub(crate) struct RuleContextScope {
-    schema: Arc<SchemaScope>,
+    /// The schema's namespaces, its default element namespace and the function library the binding
+    /// gives a context, with any variable allowed: whether one is in scope is read off the syntax
+    /// tree of the context (see [`compile_rule_context`]).
+    context: Arc<StaticContext>,
+    /// The same with no variable declared, for the error of one that is not in scope.
+    strict: Arc<StaticContext>,
+    /// The names of the schema's and the active phase's `let`s.
+    globals: Arc<HashSet<String>>,
+    /// The names of the pattern's own `let`s.
     pattern: Arc<HashSet<String>>,
 }
 
 impl RuleContextScope {
-    /// The scope of a pattern of the schema whose scope is `schema`, whose `let`s are named
-    /// `pattern`.
-    pub(crate) fn new(schema: Arc<SchemaScope>, pattern: impl IntoIterator<Item = String>) -> Self {
+    /// The scope of a schema whose rule contexts see `schema`, and whose `let`s, with those of the
+    /// active phase, are named `globals`.
+    pub(crate) fn new(schema: StaticContext, globals: impl IntoIterator<Item = String>) -> Self {
         Self {
-            schema,
-            pattern: Arc::new(pattern.into_iter().collect()),
+            context: Arc::new(schema.clone().with_undeclared_variables()),
+            strict: Arc::new(schema),
+            globals: Arc::new(globals.into_iter().collect()),
+            pattern: Arc::default(),
+        }
+    }
+
+    /// The scope of a pattern of the schema whose own `let`s are named `names`.
+    pub(crate) fn for_pattern(&self, names: impl IntoIterator<Item = String>) -> Self {
+        Self {
+            pattern: Arc::new(names.into_iter().collect()),
+            ..self.clone()
         }
     }
 
     /// Whether a rule's `context` sees a `let` named `name`.
     fn sees(&self, name: &str) -> bool {
-        self.schema.globals.contains(name) || self.pattern.contains(name)
+        self.globals.contains(name) || self.pattern.contains(name)
     }
 }
 
-/// The static context a rule's `context` is compiled against as written: the schema's own — its
-/// namespaces, its default element namespace and the function library the binding gives a
-/// context — with any variable allowed, since the variables a context refers to are checked on
-/// its syntax tree (see [`compile_rule_context`]).
+/// Compiles a rule's `context` attribute, `source`, in `scope`.
 ///
-/// The context is lent to each compile and taken back from the compiled expression once that is
-/// done with, rather than copied for each, so what compiling a `context` copies is in proportion
-/// to its text however many namespaces the schema binds.
-pub(crate) struct AsWrittenContext {
-    /// The context as the schema has it, no variable declared.
-    schema: StaticContext,
-    /// The same with any variable allowed, while it is not lent.
-    lent: Option<StaticContext>,
-}
-
-impl AsWrittenContext {
-    /// The context for a schema whose rule contexts see `schema`.
-    pub(crate) fn new(schema: StaticContext) -> Self {
-        let lent = Some(schema.clone().with_undeclared_variables());
-        Self { schema, lent }
-    }
-
-    /// `source` compiled against the context, lent to the compile.
-    fn compile(
-        &mut self,
-        source: &str,
-        version: XPathVersion,
-    ) -> Result<CompiledXPath, XPathError> {
-        let context = self.lent.take().unwrap_or_else(|| {
-            #[cfg(test)]
-            counted::copied(self.schema.namespaces().count());
-            self.schema.clone().with_undeclared_variables()
-        });
-        #[cfg(test)]
-        counted::compiled(source.len());
-        XPath::compile(source, version, context)
-    }
-
-    /// Takes the context back from `compiled`, which [`Self::compile`] made: once `compiled` is
-    /// dropped, nothing else holds it. Should something still hold it, the next compile is given
-    /// a copy.
-    fn give_back(&mut self, compiled: CompiledXPath) {
-        let shared = Arc::clone(compiled.static_context());
-        drop(compiled);
-        if let Ok(context) = Arc::try_unwrap(shared) {
-            self.lent = Some(context);
-        }
-    }
-}
-
-/// Compiles a rule's `context` attribute, `source`, against `scope`, as written against the
-/// schema's static context, `as_written`.
-///
-/// The pattern is compiled once, as written, against the schema's own static context, and that
-/// compile is the source of its static errors, wherever they stand — in a part of the pattern the
-/// rewriting leaves out, such as the `D` of `I except D`, too — but for two: a `||` at its top
-/// level, which is an error before it is compiled ([`concatenation_error`]), and the text 0.1.2
-/// wrote for a part it reads as 0.1.2 did, which may not compile, as `//- a` for the `- a` of
-/// `- a | b` does not: that is then the pattern's error, as it was 0.1.2's. A variable it refers
-/// to without binding it itself must name a `let` the context sees
-/// ([`PatternCompiler::rule_context`]). It is then rewritten into the selecting expressions of
-/// its alternatives ([`PatternCompiler::selecting_parts`]), read off that compile's syntax tree,
-/// and each is compiled on its own ([`PatternCompiler::alternatives`]).
+/// The pattern is compiled once, as written, and that compile is the source of its static errors,
+/// wherever they stand — in a part of the pattern the rewriting leaves out, such as the `D` of
+/// `I except D`, too — but for a `||` at its top level, which is an error before it is compiled
+/// ([`concatenation_error`]). A variable it refers to without binding it itself must name a `let`
+/// the context sees ([`PatternCompiler::rule_context`]). It is then rewritten into the selecting
+/// expressions of its alternatives ([`PatternCompiler::selecting_parts`]), read off that compile's
+/// syntax tree, and each is compiled on its own ([`PatternCompiler::alternatives`]).
 ///
 /// # Errors
 ///
@@ -711,7 +409,6 @@ impl AsWrittenContext {
 pub(crate) fn compile_rule_context(
     source: &str,
     scope: &RuleContextScope,
-    as_written: &mut AsWrittenContext,
     version: XPathVersion,
     rules: &ContextRules,
 ) -> SchematronResult<RuleContext> {
@@ -723,18 +420,11 @@ pub(crate) fn compile_rule_context(
         version,
         rules,
     };
-    let whole = match as_written.compile(source, version) {
-        Ok(whole) => whole,
-        Err(failure) => {
-            return Err(rejected(
-                source,
-                compiler.explained(source, failure, as_written),
-            ));
-        }
-    };
-    let compiled = compiler.rule_context(source, whole.syntax_tree(), as_written);
-    as_written.give_back(whole);
-    compiled
+    #[cfg(test)]
+    counted::compiled(source.len());
+    let whole = XPath::compile_shared(source, version, Arc::clone(&scope.context))
+        .map_err(|failure| rejected(source, compiler.explained(source, failure)))?;
+    compiler.rule_context(source, whole.syntax_tree())
 }
 
 /// The error for `error`, raised by compiling `expression`, a rule's `context` or a part of it.
@@ -775,11 +465,10 @@ fn joined_parts(parts: &[Part<'_>]) -> String {
 /// that compile not read them. Every variable and every function the pattern calls is taken as
 /// declared. See [`crate::compile::context_selecting_expression`].
 ///
-/// The prefixes bound are those a scan of the text proposes ([`syntax::prefixes`]) and any the
-/// XPath parser then finds unbound, at the offset of the name it was written in. A pattern that
-/// still does not compile is split at its top-level `|` and left as written.
+/// The prefixes bound are those the XPath parser finds unbound. A pattern that still does not
+/// compile is split at its top-level `|` and left as written.
 pub(crate) fn standalone_selecting_expression(source: &str) -> String {
-    let bare = current::with_current(StaticContext::new().with_unknown_function_fallback(
+    let mut schema = current::with_current(StaticContext::new().with_unknown_function_fallback(
         Arc::new(|name: &ExpandedName, _arity: usize| {
             Some(XPathError::new(
                 XPathErrorCode::Xpst0017,
@@ -787,34 +476,25 @@ pub(crate) fn standalone_selecting_expression(source: &str) -> String {
             ))
         }),
     ));
-    let mut schema = bare.clone();
-    for prefix in syntax::prefixes(source) {
-        if schema.namespace(prefix).is_none() {
-            schema = schema.with_namespace(prefix, format!("urn:x-prefix:{prefix}"));
-        }
-    }
-    let whole = loop {
-        match XPath::compile(
+    let compile = |schema: &StaticContext| {
+        XPath::compile(
             source,
-            XPathVersion::XPath30,
+            XPathVersion::XPath31,
             schema.clone().with_undeclared_variables(),
-        ) {
-            Ok(whole) => break Some(whole),
-            Err(error) if error.code() == Some(XPathErrorCode::Xpst0081) => {
-                match error
-                    .offset()
-                    .and_then(|offset| syntax::prefix_at(source, offset))
-                {
-                    Some(prefix) if schema.namespace(prefix).is_none() => {
-                        schema = schema.with_namespace(prefix, format!("urn:x-prefix:{prefix}"));
-                    }
-                    _ => break None,
-                }
-            }
-            Err(_) => break None,
-        }
+        )
     };
-    let Some(whole) = whole else {
+    let whole = compile(&schema).or_else(|error| {
+        if error.unbound_prefixes().is_empty() {
+            return Err(error);
+        }
+        for prefix in error.unbound_prefixes() {
+            schema = schema
+                .clone()
+                .with_namespace(prefix, format!("urn:x-prefix:{prefix}"));
+        }
+        compile(&schema)
+    });
+    let Ok(whole) = whole else {
         return syntax::split_alternatives(source).map_or_else(
             || source.trim().to_owned(),
             |pieces| {
@@ -826,16 +506,16 @@ pub(crate) fn standalone_selecting_expression(source: &str) -> String {
             },
         );
     };
-    let scope = RuleContextScope::new(Arc::new(SchemaScope::new(&schema, bare, [])), []);
+    let scope = RuleContextScope::new(schema, []);
     let compiler = PatternCompiler {
         scope: &scope,
-        version: XPathVersion::XPath30,
+        version: XPathVersion::XPath31,
         rules: &ContextRules::Xslt3,
     };
     let tree = whole.syntax_tree();
     let parts = compiler.selecting_parts(source, tree);
     let joined = joined_parts(&parts);
-    if compiler.joined_conforms(&joined, &parts, schema.with_undeclared_variables()) {
+    if compiler.joined_conforms(&joined, &parts) {
         return joined;
     }
     if matches!(compiler.alternatives(&parts, true), Err(Unsettled::Misread)) {
@@ -889,8 +569,8 @@ enum Unsettled {
     /// A part does not compile to the shape the rewriting gives it, or does not compile when it
     /// should: the text was split where the grammar does not split it.
     Misread,
-    /// A part that may fail to compile, read as before, does not: the pattern's own error, with
-    /// the text that raised it.
+    /// A pattern matched whole does not compile when compiled again: its error, with the text that
+    /// raised it.
     Rejected(String, Box<XPathError>),
 }
 
@@ -906,19 +586,13 @@ impl PatternCompiler<'_> {
     /// `failure`, raised by compiling the pattern `source` as written — with a message saying why
     /// for a call to `current()` under an XSLT 1.0 binding, where the pattern compiles with
     /// `current()` in scope.
-    fn explained(
-        &self,
-        source: &str,
-        failure: XPathError,
-        as_written: &AsWrittenContext,
-    ) -> XPathError {
-        if failure.code() == Some(XPathErrorCode::Xpst0017) {
-            if let ContextRules::Xslt1(binding) = self.rules {
-                let with_current =
-                    current::with_current(as_written.schema.clone()).with_undeclared_variables();
-                if XPath::compile(source, self.version, with_current).is_ok() {
-                    return current_forbidden_in_pattern(binding, &failure);
-                }
+    fn explained(&self, source: &str, failure: XPathError) -> XPathError {
+        if failure.code() == Some(XPathErrorCode::Xpst0017)
+            && let ContextRules::Xslt1(binding) = self.rules
+        {
+            let with_current = current::with_current(StaticContext::clone(&self.scope.context));
+            if XPath::compile(source, self.version, with_current).is_ok() {
+                return current_forbidden_in_pattern(binding, &failure);
             }
         }
         failure
@@ -931,12 +605,7 @@ impl PatternCompiler<'_> {
     /// of its rewriting is then compiled; should one not have the shape the rewriting gives it,
     /// the pattern is matched whole, from every node, as the definition matches it
     /// ([`PatternCompiler::whole_part`]).
-    fn rule_context(
-        &self,
-        source: &str,
-        tree: &Expr,
-        as_written: &AsWrittenContext,
-    ) -> SchematronResult<RuleContext> {
+    fn rule_context(&self, source: &str, tree: &Expr) -> SchematronResult<RuleContext> {
         let free = syntax::free_variables(tree);
         if let Some(&missing) = free
             .iter()
@@ -944,7 +613,7 @@ impl PatternCompiler<'_> {
         {
             return Err(rejected(
                 source,
-                self.variable_error(source, &free, missing, as_written),
+                self.variable_error(source, &free, missing),
             ));
         }
         let variables: Vec<String> = free
@@ -958,12 +627,7 @@ impl PatternCompiler<'_> {
             && syntax::is_predicate_pattern(source, tree)
         {
             let expression = self
-                .compile_shaped(
-                    source.trim(),
-                    &Shape::Edited(tree, Edit::AsWritten),
-                    false,
-                    true,
-                )
+                .compile_shaped(source.trim(), &Shape::Edited(tree, Edit::AsWritten), false)
                 .map_err(|unsettled| unsettled.into_error(source))?;
             return Ok(RuleContext {
                 alternatives: vec![Alternative::NodeByNode {
@@ -973,6 +637,7 @@ impl PatternCompiler<'_> {
                 union: false,
                 needs_document_root: false,
                 variables,
+                unmatchable: Vec::new(),
             });
         }
         let mut parts = self.selecting_parts(source, tree);
@@ -991,6 +656,7 @@ impl PatternCompiler<'_> {
             union: parts.len() > 1,
             needs_document_root: parts.iter().any(|part| part.needs_document_root),
             variables,
+            unmatchable: self.unmatchable(source, tree),
         })
     }
 
@@ -1003,12 +669,11 @@ impl PatternCompiler<'_> {
         source: &str,
         free: &[&ExpandedName],
         missing: &ExpandedName,
-        as_written: &AsWrittenContext,
     ) -> XPathError {
         let strict = free
             .iter()
             .filter(|name| name.namespace().is_none() && self.scope.sees(name.local_name()))
-            .fold(as_written.schema.clone(), |context, name| {
+            .fold(StaticContext::clone(&self.scope.strict), |context, name| {
                 context.with_variable(name.local_name())
             });
         match XPath::compile(source, self.version, strict) {
@@ -1022,117 +687,30 @@ impl PatternCompiler<'_> {
         }
     }
 
-    /// `text`, a part of a pattern whose names are in the namespaces `names`, compiled against
-    /// [`SchemaScope::part_base`] with the schema's binding of each prefix the part writes.
-    ///
-    /// A part's syntax tree holds the namespace of each name, not the prefix it was written with.
-    /// Where the schema binds one prefix to a namespace in `names`, that is the prefix, and it is
-    /// bound from the start ([`SchemaScope::settled`]). Where it binds several, the XPath parser
-    /// says which: it reports a prefix of the text that is not bound, `XPST0081`, naming it, and
-    /// the part is compiled again with the schema's binding of that prefix added. From the second
-    /// such report on, once the reports have taken as much text as there are prefixes of the
-    /// namespaces in `names` that several share, all of those are bound at once
-    /// ([`SchemaScope::sharing`]) — while the schema's budget of such copies lasts
-    /// ([`SchemaScope::copy`]): all the parts of a schema together copy that way at most
-    /// [`SCHEMA_COPIES`] times the prefixes it declares. Otherwise, at the second report, the text
-    /// is compiled once against a context made for the schema and lent, which binds each prefix
-    /// sharing a namespace with another to a namespace of its own, so that its names show every
-    /// such prefix the text writes at once ([`SchemaScope::reveal`]) — but for those of XML
-    /// Schema's namespace, as a type name in any other namespace does not compile, and those a
-    /// function reference or partial application is written through, which do not compile there
-    /// either: those are found one report at a time. Every binding the part sees is the schema's,
-    /// so it reads each name as the pattern as written does; what its static context holds is in
-    /// proportion to its own text, but for the budgeted copies, and what it costs is one compile of
-    /// its text for each prefix the parser reports.
-    fn compile_part(
-        &self,
-        text: &str,
-        names: &BTreeSet<String>,
-    ) -> Result<CompiledXPath, XPathError> {
-        let schema = &self.scope.schema;
-        let mut bound = schema.settled(names);
-        let mut reported = 0usize;
-        // How many prefixes binding all of those of the namespaces `names` shares would add.
-        let mut sharing = Some(schema.sharing_count(names));
-        loop {
-            #[cfg(test)]
-            counted::compiled(text.len());
-            let error = match XPath::compile(text, self.version, schema.part_context(&bound)) {
-                Err(error) if error.code() == Some(XPathErrorCode::Xpst0081) => error,
-                compiled => return compiled,
-            };
-            // A prefix the schema does not bind, or one bound already, cannot be bound now: the
-            // error is the part's own.
-            let Some((prefix, uri)) = schema
-                .reported(&error)
-                .filter(|(prefix, _)| !bound.contains_key(prefix))
-            else {
-                return Err(error);
-            };
-            bound.insert(prefix, uri);
-            reported += 1;
-            if reported < FEW_UNBOUND {
-                continue;
-            }
-            // Binding every prefix of the shared namespaces, where the reports have already cost
-            // as much and the schema's budget allows it; otherwise, once, the revealing compile.
-            if let Some(count) = sharing.filter(|count| reported * text.len() >= *count) {
-                sharing = None;
-                if schema.copy(count) {
-                    bound.extend(schema.sharing(names));
-                    continue;
-                }
-            }
-            if reported == FEW_UNBOUND {
-                bound.extend(schema.reveal(text, self.version).unwrap_or_default());
-            }
-        }
+    /// `text`, a part of a pattern, compiled against the schema's static context, which reads every
+    /// name in it as the pattern as written does. Under XPath 1.0 it may have the parenthesized
+    /// step after `//` that a pattern has no other way to be evaluated with
+    /// ([`XPath::compile_derived`]).
+    pub(super) fn compile_part(&self, text: &str) -> Result<CompiledXPath, XPathError> {
+        #[cfg(test)]
+        counted::compiled(text.len());
+        XPath::compile_derived(text, self.version, Arc::clone(&self.scope.context))
     }
 
-    /// `text`, a piece of a part of a pattern whose syntax tree should be `tree`, compiled with
-    /// the schema's binding of the prefixes it writes, the namespaces of `tree`'s names settling
-    /// those they can (see [`Self::compile_part`]). A piece taken from text that does not hold
-    /// that tree compiles to another, or fails, and is then not taken apart.
-    pub(super) fn compile_for(&self, text: &str, tree: &Expr) -> Result<CompiledXPath, XPathError> {
-        let mut names = BTreeSet::new();
-        syntax::namespaces_in(tree, &mut names);
-        self.compile_part(text, &names)
-    }
-
-    /// The same for a piece that should be the axis step `step`.
-    pub(super) fn compile_for_step(
-        &self,
-        text: &str,
-        step: &AxisStep,
-    ) -> Result<CompiledXPath, XPathError> {
-        let mut names = BTreeSet::new();
-        syntax::namespaces_in_step(step, &mut names);
-        self.compile_part(text, &names)
-    }
-
-    /// `text`, a part of a pattern of the shape `shape`, compiled with the schema's binding of the
-    /// prefixes it writes ([`Self::compile_part`]) — and, when `check` says so, checked to have
-    /// that shape. A part that does not
-    /// compile, or has another shape, was misread, but for one that may fail to compile, as one
-    /// read as before may (`may_fail`), whose error is the pattern's.
+    /// `text`, a part of a pattern of the shape `shape`, compiled and, when `check` says so,
+    /// checked to have that shape. A part that does not compile, or has another shape, was misread.
     fn compile_shaped(
         &self,
         text: &str,
         shape: &Shape<'_>,
         check: bool,
-        may_fail: bool,
     ) -> Result<Expression, Unsettled> {
-        let mut names = BTreeSet::new();
-        shape.namespaces(&mut names);
-        match self.compile_part(text, &names) {
+        match self.compile_part(text) {
             Ok(compiled) if !check || shape.conforms(compiled.syntax_tree()) => {
                 Ok(Expression::new(compiled))
             }
-            Ok(_) => Err(Unsettled::Misread),
-            Err(error) if may_fail || !check => {
-                Err(Unsettled::Rejected(text.to_owned(), Box::new(error)))
-            }
-            Err(_) => Err(Unsettled::Misread),
+            Err(error) if !check => Err(Unsettled::Rejected(text.to_owned(), Box::new(error))),
+            _ => Err(Unsettled::Misread),
         }
     }
 
@@ -1149,9 +727,9 @@ impl PatternCompiler<'_> {
         let mut alternatives = Vec::with_capacity(parts.len());
         for part in parts {
             let expression = match &part.evaluation {
-                Evaluation::Once(shape) => self.compile_shaped(&part.text, shape, check, false)?,
+                Evaluation::Once(shape) => self.compile_shaped(&part.text, shape, check)?,
                 Evaluation::AsBefore(shape, checked) => {
-                    self.compile_shaped(&part.text, shape, check && *checked, true)?
+                    self.compile_shaped(&part.text, shape, check && *checked)?
                 }
                 Evaluation::EveryNode(every) => {
                     let plan = self.plan(every, check)?;
@@ -1180,13 +758,13 @@ impl PatternCompiler<'_> {
         Ok(alternatives)
     }
 
-    /// Whether `joined`, the selecting expression of `parts` joined by `|`, compiles against
-    /// `context` to the union of the parts, each with the shape the rewriting gives it: what
-    /// compiling each part on its own and checking its shape finds, in one compile of the text
-    /// for the whole pattern. The unions down the left side of its syntax tree, one per `|`
-    /// joining two parts, give the parts' trees right to left. Only parts compiled whole — those
-    /// evaluated once or read as before — are read this way; a pattern with another is not.
-    fn joined_conforms(&self, joined: &str, parts: &[Part<'_>], context: StaticContext) -> bool {
+    /// Whether `joined`, the selecting expression of `parts` joined by `|`, compiles to the union
+    /// of the parts, each with the shape the rewriting gives it: what compiling each part on its
+    /// own and checking its shape finds, in one compile of the text for the whole pattern. The
+    /// unions down the left side of its syntax tree, one per `|` joining two parts, give the
+    /// parts' trees right to left. Only parts compiled whole — those evaluated once or read as
+    /// before — are read this way; a pattern with another is not.
+    fn joined_conforms(&self, joined: &str, parts: &[Part<'_>]) -> bool {
         let mut shapes = Vec::with_capacity(parts.len());
         for part in parts {
             match &part.evaluation {
@@ -1196,7 +774,7 @@ impl PatternCompiler<'_> {
                 Evaluation::EveryNode(_) => return false,
             }
         }
-        let Ok(compiled) = XPath::compile(joined, self.version, context) else {
+        let Ok(compiled) = self.compile_part(joined) else {
             return false;
         };
         let mut trees: Vec<&Expr> = Vec::with_capacity(shapes.len());
@@ -1223,8 +801,7 @@ impl PatternCompiler<'_> {
 
     /// `every`, a part evaluated from every node, compiled.
     fn plan(&self, every: &EveryNode<'_>, check: bool) -> Result<Plan, Unsettled> {
-        let compile =
-            |text: &str, shape: &Shape<'_>| self.compile_shaped(text, shape, check, false);
+        let compile = |text: &str, shape: &Shape<'_>| self.compile_shaped(text, shape, check);
         Ok(Plan {
             left: every
                 .left
@@ -1315,6 +892,11 @@ impl RuleContext {
             alternative.match_into(&matching, claimed, &mut matched)?;
         }
         Ok(matched.into_iter().collect())
+    }
+
+    /// The alternatives, as written, that match no node of any document.
+    pub(crate) fn unmatchable(&self) -> &[String] {
+        &self.unmatchable
     }
 
     /// Whether the pattern refers to a variable named in `names` that it does not bind itself.

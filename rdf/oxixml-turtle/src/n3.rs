@@ -10,6 +10,8 @@ use crate::toolkit::{
     TokenOrLineJump, TurtleSyntaxError,
 };
 use crate::{DEFAULT_MAX_BUFFER_SIZE, MIN_BUFFER_SIZE, TurtleParseError};
+#[cfg(feature = "rdf-12")]
+use crate::{MAX_TRIPLE_TERM_NESTING, TRIPLE_TERM_NESTING_ERROR};
 use oxixml_iri::{Iri, IriParseError};
 #[cfg(feature = "rdf-12")]
 use oxixml_model::Triple;
@@ -1083,6 +1085,7 @@ impl RuleRecognizer for N3Recognizer {
                     self.stack.push(N3State::PathFollowUp);
                 }
                 // [18]  pathItem               ::=  iri | blankNode | quickVar | collection | blankNodePropertyList | iriPropertyList | literal | formula
+                //                              | tripleTerm (with the feature `rdf-12`)
                 // [19]  literal                ::=  rdfLiteral | numericLiteral | BOOLEAN_LITERAL
                 // [20]  blankNodePropertyList  ::=  "[" predicateObjectList "]"
                 // [21]  iriPropertyList        ::=  IPLSTART iri predicateObjectList "]"
@@ -1152,8 +1155,98 @@ impl RuleRecognizer for N3Recognizer {
                             self.stack.push(N3State::FormulaContent);
                             self
                         }
+                        #[cfg(feature = "rdf-12")]
+                        N3Token::Punctuation("<<(") => {
+                            // Nothing but a triple term can be around one inside a triple term.
+                            let around = self.stack.iter().rev();
+                            if around
+                                .take_while(|state| matches!(state, N3State::TripleTermEnd))
+                                .count()
+                                >= MAX_TRIPLE_TERM_NESTING
+                            {
+                                return self.error(errors, TRIPLE_TERM_NESTING_ERROR);
+                            }
+                            self.expect_triple_term();
+                            self
+                        }
                         _ =>
                             self.error(errors, "TOKEN is not a valid RDF value")
+                    }
+                }
+                // The triple terms of the RDF 1.2 Turtle Working Draft of 18 December 2026:
+                // tripleTerm  ::=  '<<(' ttSubject verb ttObject ')>>'
+                // ttSubject   ::=  iri | BlankNode
+                // verb        ::=  iri | 'a'
+                // ttObject    ::=  iri | BlankNode | literal | tripleTerm
+                #[cfg(feature = "rdf-12")]
+                N3State::TripleTermItem(item) => {
+                    return match (&token, item) {
+                        (N3Token::PlainKeyword("a"), TripleTermItem::Predicate) => {
+                            self.terms.push(rdf::TYPE.into());
+                            self
+                        }
+                        (N3Token::IriRef(_) | N3Token::PrefixedName { .. }, _)
+                        | (
+                            N3Token::BlankNodeLabel(_),
+                            TripleTermItem::Subject | TripleTermItem::Object,
+                        )
+                        | (
+                            N3Token::String(_)
+                            | N3Token::LongString(_)
+                            | N3Token::Integer(_)
+                            | N3Token::Decimal(_)
+                            | N3Token::Double(_)
+                            | N3Token::PlainKeyword("true" | "false")
+                            | N3Token::Punctuation("<<("),
+                            TripleTermItem::Object,
+                        ) => {
+                            self.stack.push(N3State::PathItem);
+                            self.recognize_next(TokenOrLineJump::Token(token), context, results, errors)
+                        }
+                        (N3Token::Punctuation("["), TripleTermItem::Subject | TripleTermItem::Object) => {
+                            self.stack.push(N3State::TripleTermAnonEnd);
+                            self
+                        }
+                        (N3Token::Variable(_), _) => {
+                            self.error(errors, "TOKEN: a triple term holds RDF terms, and no variable")
+                        }
+                        (_, TripleTermItem::Subject) => {
+                            self.error(errors, "TOKEN is not a valid subject of a triple term")
+                        }
+                        (_, TripleTermItem::Predicate) => {
+                            self.error(errors, "TOKEN is not a valid predicate of a triple term")
+                        }
+                        (_, TripleTermItem::Object) => {
+                            self.error(errors, "TOKEN is not a valid object of a triple term")
+                        }
+                    }
+                }
+                #[cfg(feature = "rdf-12")]
+                N3State::TripleTermAnonEnd => {
+                    return if token == N3Token::Punctuation("]") {
+                        self.terms.push(BlankNode::default().into());
+                        self
+                    } else {
+                        self.error(errors, "A blank node of a triple term may not have a property list")
+                    }
+                }
+                #[cfg(feature = "rdf-12")]
+                N3State::TripleTermEnd => {
+                    let object = self.terms.pop();
+                    let predicate = self.terms.pop();
+                    let subject = self.terms.pop();
+                    let triple = match (subject, predicate, object) {
+                        (Some(subject), Some(predicate), Some(object)) => {
+                            triple_term(subject, predicate, object)
+                        }
+                        _ => None,
+                    };
+                    return match triple {
+                        Some(triple) if token == N3Token::Punctuation(")>>") => {
+                            self.terms.push(triple.into());
+                            self
+                        }
+                        _ => self.error(errors, "Expecting ')>>' at the end of a triple term, found TOKEN"),
                     }
                 }
                 N3State::PropertyListMiddle => match token {
@@ -1372,6 +1465,13 @@ impl RuleRecognizer for N3Recognizer {
             ] => {
                 errors.push("a blank node property list '[' was not closed with ']'".into());
             }
+            #[cfg(feature = "rdf-12")]
+            [
+                ..,
+                N3State::TripleTermItem(_) | N3State::TripleTermAnonEnd | N3State::TripleTermEnd,
+            ] => {
+                errors.push("a triple term '<<(' was not closed with ')>>'".into());
+            }
             [.., N3State::Verb | N3State::AfterVerbIs] => {
                 errors.push("expected a predicate, found the end of the file".into());
             }
@@ -1417,6 +1517,19 @@ impl N3Recognizer {
         )
     }
 
+    /// What follows the `<<(` that begins a triple term.
+    #[cfg(feature = "rdf-12")]
+    fn expect_triple_term(&mut self) {
+        self.stack.push(N3State::TripleTermEnd);
+        for item in [
+            TripleTermItem::Object,
+            TripleTermItem::Predicate,
+            TripleTermItem::Subject,
+        ] {
+            self.stack.push(N3State::TripleTermItem(item));
+        }
+    }
+
     #[must_use]
     fn error(
         mut self,
@@ -1446,13 +1559,45 @@ impl N3Recognizer {
     }
 }
 
+/// The triple of a triple term, whose parts are RDF terms: nothing else is accepted inside `<<(`.
+#[cfg(feature = "rdf-12")]
+fn triple_term(subject: N3Term, predicate: N3Term, object: N3Term) -> Option<Triple> {
+    let subject: NamedOrBlankNode = match subject {
+        N3Term::NamedNode(node) => node.into(),
+        N3Term::BlankNode(node) => node.into(),
+        _ => return None,
+    };
+    let N3Term::NamedNode(predicate) = predicate else {
+        return None;
+    };
+    let object: Term = match object {
+        N3Term::NamedNode(node) => node.into(),
+        N3Term::BlankNode(node) => node.into(),
+        N3Term::Literal(literal) => literal.into(),
+        N3Term::Triple(triple) => Term::Triple(triple),
+        N3Term::Variable(_) => return None,
+    };
+    Some(Triple::new(subject, predicate, object))
+}
+
+/// A part of a triple term.
+#[cfg(feature = "rdf-12")]
+#[derive(Debug, Clone, Copy)]
+enum TripleTermItem {
+    Subject,
+    Predicate,
+    Object,
+}
+
 #[derive(Debug)]
 enum N3State {
     N3Doc,
     N3DocExpectDot,
     BaseExpectIri,
     PrefixExpectPrefix,
-    PrefixExpectIri { name: OxString },
+    PrefixExpectIri {
+        name: OxString,
+    },
     Triples,
     TriplesMiddle,
     TriplesEnd,
@@ -1467,17 +1612,29 @@ enum N3State {
     AfterVerbIs,
     Path,
     PathFollowUp,
-    PathAfterIndicator { is_inverse: bool },
+    PathAfterIndicator {
+        is_inverse: bool,
+    },
     PathItem,
     PropertyListMiddle,
     PropertyListEnd,
     IriPropertyList,
     CollectionBeginning,
     CollectionPossibleEnd,
-    LiteralPossibleSuffix { value: OxString },
-    LiteralExpectDatatype { value: OxString },
+    LiteralPossibleSuffix {
+        value: OxString,
+    },
+    LiteralExpectDatatype {
+        value: OxString,
+    },
     FormulaContent,
     FormulaContentExpectDot,
+    #[cfg(feature = "rdf-12")]
+    TripleTermItem(TripleTermItem),
+    #[cfg(feature = "rdf-12")]
+    TripleTermAnonEnd,
+    #[cfg(feature = "rdf-12")]
+    TripleTermEnd,
 }
 
 /// Iterator on the file prefixes.
@@ -1541,6 +1698,129 @@ mod tests {
                 !message.contains("Unexpected end"),
                 "{input:?} -> {message:?} still uses the generic message"
             );
+        }
+    }
+
+    #[cfg(feature = "rdf-12")]
+    mod triple_terms {
+        use super::super::*;
+
+        const PREFIXES: &str = "PREFIX : <http://example.com/>\n";
+
+        fn parse(statement: &str) -> Result<Vec<N3Quad>, Vec<String>> {
+            let mut quads = Vec::new();
+            let mut errors = Vec::new();
+            for result in N3Parser::new().for_slice(&format!("{PREFIXES}{statement}")) {
+                match result {
+                    Ok(quad) => quads.push(quad),
+                    Err(error) => errors.push(error.to_string()),
+                }
+            }
+            if errors.is_empty() {
+                Ok(quads)
+            } else {
+                Err(errors)
+            }
+        }
+
+        fn iri(local: &str) -> NamedNode {
+            NamedNode::new_unchecked(format!("http://example.com/{local}"))
+        }
+
+        /// Everywhere an expression may stand, with every kind of RDF term inside.
+        #[test]
+        fn a_triple_term_is_an_expression() {
+            let term = |object: Term| N3Term::from(Triple::new(iri("a"), iri("b"), object));
+            let integer = Literal::new_typed_literal("1", xsd::INTEGER);
+            for (written, object) in [
+                (":c", Term::from(iri("c"))),
+                ("_:c", BlankNode::new_unchecked("c").into()),
+                ("1", integer.clone().into()),
+                (
+                    "true",
+                    Literal::new_typed_literal("true", xsd::BOOLEAN).into(),
+                ),
+                ("'x'", Literal::new_simple_literal("x").into()),
+                ("\"\"\"x\"\"\"", Literal::new_simple_literal("x").into()),
+                (
+                    "'x'@en",
+                    Literal::new_language_tagged_literal_unchecked("x", "en").into(),
+                ),
+                ("'x'^^:t", Literal::new_typed_literal("x", iri("t")).into()),
+                (
+                    "<<( _:s a 1 )>>",
+                    Triple::new(BlankNode::new_unchecked("s"), rdf::TYPE, integer.clone()).into(),
+                ),
+            ] {
+                let quads = parse(&format!(
+                    ":s :p <<( :a :b {written} )>>, :o .\n<<(:a :b {written})>> :p :o ."
+                ))
+                .expect(written);
+                let term = term(object);
+                let quad = |subject: N3Term, object: N3Term| N3Quad {
+                    subject,
+                    predicate: iri("p").into(),
+                    object,
+                    graph_name: GraphName::DefaultGraph,
+                };
+                assert_eq!(
+                    quads,
+                    [
+                        quad(iri("s").into(), term.clone()),
+                        quad(iri("s").into(), iri("o").into()),
+                        quad(term, iri("o").into()),
+                    ],
+                    "{written}"
+                );
+            }
+            // In a formula and a collection.
+            let quads = parse("{ :s :p ( <<( [] :b [ ] )>> ) } :q :o .").expect("valid");
+            assert_eq!(quads.len(), 4, "{quads:?}");
+            assert_eq!(
+                quads
+                    .iter()
+                    .filter(|quad| matches!(&quad.object, N3Term::Triple(triple)
+                        if triple.subject.is_blank_node() && triple.object.is_blank_node()))
+                    .count(),
+                1
+            );
+        }
+
+        /// The grammar admits less inside than N3 does outside.
+        #[test]
+        fn what_is_no_rdf_triple_is_refused() {
+            for (statement, message) in [
+                (":s :p <<( ?x :b :c )>> .", "no variable"),
+                (":s :p <<( :a ?x :c )>> .", "no variable"),
+                (":s :p <<( :a :b ?x )>> .", "no variable"),
+                (":s :p <<( 1 :b :c )>> .", "not a valid subject"),
+                (
+                    ":s :p <<( <<( :a :b :c )>> :b :c )>> .",
+                    "not a valid subject",
+                ),
+                (":s :p <<( :a _:b :c )>> .", "not a valid predicate"),
+                (":s :p <<( :a :b { :c :d :e } )>> .", "not a valid object"),
+                (":s :p <<( :a :b (:c) )>> .", "not a valid object"),
+                (
+                    ":s :p <<( :a :b [ :c :d ] )>> .",
+                    "may not have a property list",
+                ),
+                (":s :p <<( :a :b :c :d )>> .", "Expecting ')>>'"),
+                (":s :p <<( :a :b :c", "was not closed with ')>>'"),
+                (":s :p <<( :a :b", "was not closed with ')>>'"),
+                // The reified triples of Turtle are not part of it.
+                (":s :p << :a :b :c >> .", "is not a valid RDF value"),
+            ] {
+                let errors = parse(statement).expect_err(statement);
+                assert!(errors[0].contains(message), "{statement}: {errors:?}");
+            }
+            // The statement after the error is read.
+            let mut parser = N3Parser::new().for_slice(
+                "<http://e/s> <http://e/p> <<( 1 <http://e/b> 2 )>> .\n<http://e/s> <http://e/p> 1 .",
+            );
+            assert!(parser.next().is_some_and(|result| result.is_err()));
+            assert!(parser.next().is_some_and(|result| result.is_ok()));
+            assert!(parser.next().is_none());
         }
     }
 }

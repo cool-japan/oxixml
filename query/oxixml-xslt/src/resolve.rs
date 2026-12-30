@@ -6,13 +6,17 @@
 //! application installs a resolver.
 //!
 //! Two are supplied: [`MemoryResolver`], which serves documents an application registered by
-//! URI, and [`FileResolver`], which an application can opt into to read from a directory.
+//! URI, and [`FileResolver`], which an application can opt into to read from one directory.
 
 use oxixml_infoset::{NodeRef, ParseOptions, Tree, XdmNode};
+use oxixml_xpath::{ResourceError, TextRetrievalError};
 use std::collections::HashMap;
 use std::fmt;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+
+mod file;
+
+pub use file::FileResolver;
 
 /// Supplies documents and text to a transformation.
 ///
@@ -38,6 +42,51 @@ pub trait Resolver: fmt::Debug + Send + Sync {
     fn unparsed_text(&self, uri: &str, encoding: Option<&str>) -> Option<String> {
         let _ = (uri, encoding);
         None
+    }
+
+    /// The same retrieval as [`Resolver::document`], but saying *why* it failed.
+    ///
+    /// The processor calls this method, and the reason ends up in the message of the error it
+    /// raises. The default implementation delegates to [`Resolver::document`] and reports
+    /// [`ResourceError::NotFound`], so a resolver written without it keeps working; one that can
+    /// tell a missing document from one it refuses, or from one that is not well-formed,
+    /// overrides it. `document` is then best written as `self.document_result(uri).ok()`.
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no document.
+    fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        self.document(uri).ok_or(ResourceError::NotFound)
+    }
+
+    /// The same retrieval as [`Resolver::stylesheet`], but saying *why* it failed; `xsl:include`,
+    /// `xsl:import` and `fn:transform` go through it.
+    ///
+    /// The default implementation delegates to [`Resolver::stylesheet`]. A resolver that
+    /// overrides [`Resolver::document_result`] and serves modules the same way overrides this
+    /// one too, to call it.
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no module.
+    fn stylesheet_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        self.stylesheet(uri).ok_or(ResourceError::NotFound)
+    }
+
+    /// The same retrieval as [`Resolver::unparsed_text`], but saying *why* it failed, which
+    /// selects between `FOUT1170`, `FOUT1190` and `FOUT1200`
+    /// ([F&O 3.1 §14.6.5](https://www.w3.org/TR/xpath-functions-31/#func-unparsed-text)).
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no text.
+    fn unparsed_text_result(
+        &self,
+        uri: &str,
+        encoding: Option<&str>,
+    ) -> Result<String, ResourceError> {
+        self.unparsed_text(uri, encoding)
+            .ok_or(ResourceError::NotFound)
     }
 
     /// The nodes `fn:collection(uri)` returns.
@@ -74,7 +123,7 @@ pub fn resolve_uri(href: &str, base: Option<&str>) -> String {
 /// A resolver serving documents an application registered up front.
 #[derive(Debug, Default)]
 pub struct MemoryResolver {
-    documents: Mutex<HashMap<String, Tree>>,
+    documents: Mutex<HashMap<String, Result<Tree, ResourceError>>>,
     texts: Mutex<HashMap<String, String>>,
 }
 
@@ -85,15 +134,20 @@ impl MemoryResolver {
         Self::default()
     }
 
-    /// Registers `xml` under `uri`, ignoring a document that does not parse.
+    /// Registers `xml` under `uri`.
+    ///
+    /// Text that is not well-formed XML is no document: retrieving it reports
+    /// [`ResourceError::NotWellFormed`].
     #[must_use]
     pub fn with_document(self, uri: impl Into<String>, xml: &str) -> Self {
         let uri = uri.into();
-        if let Ok(tree) =
-            Tree::parse_str_with(xml, ParseOptions::default().document_uri(uri.clone()))
-            && let Ok(mut documents) = self.documents.lock()
-        {
-            documents.insert(uri, tree);
+        let options = ParseOptions::default()
+            .document_uri(uri.clone())
+            .record_source_positions(true);
+        let parsed = Tree::parse_str_with(xml, options)
+            .map_err(|error| ResourceError::not_well_formed(&*uri, &error));
+        if let Ok(mut documents) = self.documents.lock() {
+            documents.insert(uri, parsed);
         }
         self
     }
@@ -110,108 +164,33 @@ impl MemoryResolver {
     /// Registers an already-parsed tree.
     pub fn insert_tree(&self, uri: impl Into<String>, tree: Tree) {
         if let Ok(mut documents) = self.documents.lock() {
-            documents.insert(uri.into(), tree);
+            documents.insert(uri.into(), Ok(tree));
         }
     }
 }
 
 impl Resolver for MemoryResolver {
     fn document(&self, uri: &str) -> Option<NodeRef> {
-        let documents = self.documents.lock().ok()?;
-        documents.get(uri).map(Tree::root)
+        self.document_result(uri).ok()
+    }
+
+    fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        let documents = self.documents.lock().map_err(|_| ResourceError::NotFound)?;
+        match documents.get(uri) {
+            Some(Ok(tree)) => Ok(tree.root()),
+            Some(Err(error)) => Err(error.clone()),
+            None => Err(ResourceError::NotFound),
+        }
+    }
+
+    fn stylesheet_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        self.document_result(uri)
     }
 
     fn unparsed_text(&self, uri: &str, _encoding: Option<&str>) -> Option<String> {
         let texts = self.texts.lock().ok()?;
         texts.get(uri).cloned()
     }
-}
-
-/// A resolver that reads from a directory on the local filesystem.
-///
-/// An application opts into filesystem access by constructing one; nothing in this crate does
-/// so on its own.
-#[derive(Debug)]
-pub struct FileResolver {
-    root: PathBuf,
-    cache: Mutex<HashMap<String, Option<Tree>>>,
-}
-
-impl FileResolver {
-    /// A resolver rooted at `directory`. A `file:` URI or a relative path is resolved beneath
-    /// it; an absolute path outside it is rejected.
-    #[must_use]
-    pub fn new(directory: impl Into<PathBuf>) -> Self {
-        Self {
-            root: directory.into(),
-            cache: Mutex::new(HashMap::new()),
-        }
-    }
-
-    fn path_for(&self, uri: &str) -> Option<PathBuf> {
-        let trimmed = uri.strip_prefix("file://").unwrap_or(uri);
-        let trimmed = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
-        let decoded = percent_decode(trimmed);
-        let candidate = Path::new(&decoded);
-        let path = if candidate.is_absolute() {
-            candidate.to_path_buf()
-        } else {
-            self.root.join(candidate)
-        };
-        path.exists().then_some(path)
-    }
-
-    fn tree_for(&self, uri: &str) -> Option<Tree> {
-        if let Ok(cache) = self.cache.lock()
-            && let Some(entry) = cache.get(uri)
-        {
-            return entry.clone();
-        }
-        let parsed = self.path_for(uri).and_then(|path| {
-            let text = std::fs::read_to_string(&path).ok()?;
-            Tree::parse_str_with(
-                &text,
-                ParseOptions::default().document_uri(format!("file://{}", path.display())),
-            )
-            .ok()
-        });
-        if let Ok(mut cache) = self.cache.lock() {
-            cache.insert(uri.to_owned(), parsed.clone());
-        }
-        parsed
-    }
-}
-
-impl Resolver for FileResolver {
-    fn document(&self, uri: &str) -> Option<NodeRef> {
-        self.tree_for(uri).map(|tree| tree.root())
-    }
-
-    fn unparsed_text(&self, uri: &str, _encoding: Option<&str>) -> Option<String> {
-        let path = self.path_for(uri)?;
-        std::fs::read_to_string(path).ok()
-    }
-}
-
-/// Undoes the percent-encoding a `file:` URI applies to a path.
-fn percent_decode(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let high = (bytes[index + 1] as char).to_digit(16);
-            let low = (bytes[index + 2] as char).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low) {
-                out.push((high * 16 + low) as u8);
-                index += 3;
-                continue;
-            }
-        }
-        out.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Applies the stylesheet's whitespace-stripping rules to every source document a
@@ -270,14 +249,47 @@ pub(crate) struct XPathResolver {
     pub(crate) stripper: Arc<DocumentStripper>,
 }
 
+impl XPathResolver {
+    /// Retrieves what `reference` names, resolved against the base URI or, failing that, as it
+    /// is written — a resolver may key its resources on either.
+    fn retrieve<T>(
+        &self,
+        reference: &str,
+        get: impl Fn(&dyn Resolver, &str) -> Result<T, ResourceError>,
+    ) -> Result<(String, T), ResourceError> {
+        let resolved = self.inner.resolve_uri(reference, self.base.as_deref());
+        retrieve_either(&resolved, reference, |uri| get(&*self.inner, uri))
+            .map(|found| (resolved, found))
+    }
+}
+
+/// Retrieves `resolved`, or `written` when that fails and is another name.
+///
+/// When neither names anything, the reason that says more is reported: that `resolved` was not
+/// found is no news when `written` was found and is not well-formed.
+pub(crate) fn retrieve_either<T>(
+    resolved: &str,
+    written: &str,
+    get: impl Fn(&str) -> Result<T, ResourceError>,
+) -> Result<T, ResourceError> {
+    match get(resolved) {
+        Err(first) if resolved != written => get(written).map_err(|second| match first {
+            ResourceError::NotFound => second,
+            first => first,
+        }),
+        outcome => outcome,
+    }
+}
+
 impl oxixml_xpath::DocumentResolver for XPathResolver {
     fn document(&self, uri: &str) -> Option<NodeRef> {
-        let resolved = self.inner.resolve_uri(uri, self.base.as_deref());
-        let found = self
-            .inner
-            .document(&resolved)
-            .or_else(|| self.inner.document(uri))?;
-        Some(self.stripper.apply(&resolved, found))
+        self.document_result(uri).ok()
+    }
+
+    fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        let (resolved, found) =
+            self.retrieve(uri, |resolver, uri| resolver.document_result(uri))?;
+        Ok(self.stripper.apply(&resolved, found))
     }
 
     fn collection(&self, uri: Option<&str>) -> Option<Vec<NodeRef>> {
@@ -285,10 +297,19 @@ impl oxixml_xpath::DocumentResolver for XPathResolver {
     }
 
     fn unparsed_text(&self, uri: &str, encoding: Option<&str>) -> Option<String> {
-        let resolved = self.inner.resolve_uri(uri, self.base.as_deref());
-        self.inner
-            .unparsed_text(&resolved, encoding)
-            .or_else(|| self.inner.unparsed_text(uri, encoding))
+        self.unparsed_text_result(uri, encoding).ok()
+    }
+
+    fn unparsed_text_result(
+        &self,
+        uri: &str,
+        encoding: Option<&str>,
+    ) -> Result<String, TextRetrievalError> {
+        self.retrieve(uri, |resolver, uri| {
+            resolver.unparsed_text_result(uri, encoding)
+        })
+        .map(|(_, text)| text)
+        .map_err(|error| TextRetrievalError::from(&error))
     }
 }
 
@@ -316,11 +337,5 @@ mod tests {
             "http://example.com/a/b.xml"
         );
         assert_eq!(resolve_uri("b.xml", None), "b.xml");
-    }
-
-    #[test]
-    fn percent_escapes_are_decoded() {
-        assert_eq!(percent_decode("a%20b"), "a b");
-        assert_eq!(percent_decode("a%zzb"), "a%zzb");
     }
 }

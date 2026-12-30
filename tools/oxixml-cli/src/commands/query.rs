@@ -207,8 +207,7 @@ fn load_context(
         let document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
         document.to_xml()
     } else {
-        io_util::read_string(input, stdin)
-            .map_err(|error| format!("cannot read `{}`: {error}", io_util::display_path(input)))?
+        doc::read_document_text(input, stdin)?
     };
     let mut options = ParseOptions::default();
     if let Some(base) = base {

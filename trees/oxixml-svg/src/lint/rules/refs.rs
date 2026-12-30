@@ -207,10 +207,10 @@ mod tests {
         let doc = parse_str(svg).expect("fixture is well-formed XML");
         let mut table = HashMap::new();
         for node in doc.descendants(doc.root()) {
-            if doc.kind(node) == Some(oxixml_dom::NodeKind::Element) {
-                if let Some(id) = doc.get_attribute(node, "id") {
-                    table.entry(Box::from(id)).or_insert(node);
-                }
+            if doc.kind(node) == Some(oxixml_dom::NodeKind::Element)
+                && let Some(id) = doc.get_attribute(node, "id")
+            {
+                table.entry(Box::from(id)).or_insert(node);
             }
         }
         (doc, table)

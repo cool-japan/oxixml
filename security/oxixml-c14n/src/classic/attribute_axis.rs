@@ -123,10 +123,10 @@ impl Engine<'_> {
                     continue;
                 }
                 let local = data.local_name();
-                if let Some(allowed) = only {
-                    if !allowed.contains(&local) {
-                        continue;
-                    }
+                if let Some(allowed) = only
+                    && !allowed.contains(&local)
+                {
+                    continue;
                 }
                 inherited
                     .entry(local.to_owned())
@@ -142,10 +142,10 @@ impl Engine<'_> {
         // "From this list of attributes, remove any that are in E's attribute
         // axis (whether or not they are in the node-set)."
         for attribute in self.document.attributes(element) {
-            if let Some(data) = self.document.attr(attribute) {
-                if data.namespace_uri() == Some(XML_NAMESPACE) {
-                    inherited.remove(data.local_name());
-                }
+            if let Some(data) = self.document.attr(attribute)
+                && data.namespace_uri() == Some(XML_NAMESPACE)
+            {
+                inherited.remove(data.local_name());
             }
         }
 

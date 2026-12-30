@@ -21,11 +21,13 @@
 //! something reads it, which a non-validating processor is allowed not to do
 //! ([XML 1.0 §5.1](https://www.w3.org/TR/xml/#proc-types)) and this parser does not do on its
 //! own. [`Tree::parse_str_with_resolver`] takes the
-//! [`ExternalEntityResolver`](crate::ExternalEntityResolver) that opts in; without one, such an
+//! [`ExternalEntityResolver`] that opts in; without one, such an
 //! entity — like one that is not declared at all, or one that is recursive — leaves the document
-//! rejected with [`ErrorCode::Fodc0006`](crate::ErrorCode::Fodc0006) rather than silently losing
-//! content. The external *subset* of a document type declaration is never retrieved at all, so
-//! an entity declared only there is undeclared as far as this parser is concerned.
+//! rejected with [`ErrorCode::Fodc0006`] rather than silently losing
+//! content. The external *subset* of a document type declaration, and the external parameter
+//! entities either subset refers to, are retrieved only when
+//! [`ParseOptions::read_external_subset`] asks for them too; otherwise an entity declared only
+//! there is undeclared as far as this parser is concerned.
 //!
 //! Which characters a reference may denote follows the version the XML declaration gives, in the
 //! replacement text of an entity as well as in content: [XML 1.1](https://www.w3.org/TR/xml11/)
@@ -43,8 +45,9 @@
 //! ([XML 1.0 §3.3.2](https://www.w3.org/TR/xml/#sec-attr-defaults)), and its declared types
 //! decide both how a value is normalized ([§3.3.3](https://www.w3.org/TR/xml/#AVNormalize)) and
 //! which attributes carry the `is-id` and `is-idref` properties `fn:id` and `fn:idref` read.
-//! Nothing else in the declaration — element declarations, parameter entities — reaches the data
-//! model, which is what a non-validating processor is required to keep.
+//! Parameter entities are expanded wherever XML 1.0 §4.4 recognizes them, and an element
+//! declaration only decides which white space is element content white space. Nothing else in the
+//! declaration reaches the data model.
 //!
 //! Because this parser always runs the full well-formedness checker of [`oxixml_xml`], the
 //! ceiling that checker places on entity expansion applies here too, and it is the lower of the
@@ -64,11 +67,12 @@ use super::builder::{Annotation, TreeBuilder, resolve_system_id};
 use super::declared::{DeclaredAttributes, declared_type_of, defaulted_attributes};
 use super::dtd::{
     AttributeDeclaration, ContentModel, DeclaredType, ExternalEntityDeclaration, InternalSubset,
-    external_subset_id, is_space, scan_declarations, scan_internal_subset,
+    external_subset_id, internal_subset, is_space,
 };
 use super::entity::{ExpandError, Expander, MAX_ENTITY_DEPTH, is_char};
-use super::external::{EXTERNAL_SUBSET_NAME, ExternalEntity, ExternalEntityResolver};
+use super::external::{ExternalEntity, ExternalEntityResolver};
 use super::position::{PositionCursor, SourcePosition};
+use super::subset::SubsetScanner;
 use super::tree_impl::Tree;
 use crate::error::{ErrorCode, XdmError};
 use oxixml_qname::{ExpandedName, NameContext, NamespaceStack, NamespacesVersion, XML_NAMESPACE};
@@ -134,8 +138,12 @@ impl ParseOptions {
         self
     }
 
-    /// Selects the version of Namespaces in XML whose rules apply. Defaults to
-    /// [`NamespacesVersion::default`].
+    /// Selects the version of Namespaces in XML whose rules apply.
+    ///
+    /// Without a choice the document decides, since [Namespaces in XML
+    /// 1.1](https://www.w3.org/TR/xml-names11/) is the edition for XML 1.1 documents: one
+    /// that declares `version="1.1"` may undeclare a prefix with `xmlns:p=""`, and any other
+    /// document may not.
     #[must_use]
     pub const fn namespaces_version(mut self, version: NamespacesVersion) -> Self {
         self.namespaces_version = Some(version);
@@ -177,8 +185,9 @@ impl ParseOptions {
         self
     }
 
-    /// Retrieves and scans the *external subset* of the document type declaration, when the
-    /// document has one and parsing was given a resolver to retrieve it with.
+    /// Retrieves and scans the *external subset* of the document type declaration, and the
+    /// *external parameter entities* referenced in either subset, when parsing was given a
+    /// resolver to retrieve them with.
     ///
     /// Off by default, and it has no effect at all unless the tree is built through
     /// [`Tree::parse_str_with_resolver`]: reading the external subset means reading whatever the
@@ -195,8 +204,39 @@ impl ParseOptions {
     /// the behaviour the specification permits; a resolver that *fails* rejects the document,
     /// because the caller asked for the subset and cannot be told it was skipped otherwise.
     ///
-    /// Parameter entities are still not expanded, so a declaration assembled out of `%name;`
-    /// references is not one this parser can see.
+    /// An external parameter entity (`<!ENTITY % ext SYSTEM "entity.ent"> %ext;`) is requested
+    /// under its name with a `%` before it, the first time it is referenced, and on the same
+    /// terms. An *internal* parameter entity needs no retrieval and is expanded in every parse.
+    ///
+    /// A system identifier is relative to the entity it is declared in, which
+    /// [`ExternalEntity::base_uri`](crate::ExternalEntity::base_uri) tells the resolver.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::{
+    ///     ExternalEntity, ExternalEntityError, ExternalEntityResolver, ParseOptions, Tree,
+    ///     XdmNode,
+    /// };
+    ///
+    /// struct Common;
+    /// impl ExternalEntityResolver for Common {
+    ///     fn resolve(
+    ///         &mut self,
+    ///         entity: &ExternalEntity<'_>,
+    ///     ) -> Result<Option<String>, ExternalEntityError> {
+    ///         Ok((entity.name == "%common").then(|| "<!ENTITY nbsp '&#160;'>".to_owned()))
+    ///     }
+    /// }
+    ///
+    /// let tree = Tree::parse_str_with_resolver(
+    ///     r#"<!DOCTYPE r [<!ENTITY % common SYSTEM "common.ent"> %common;]><r>&nbsp;</r>"#,
+    ///     ParseOptions::default().read_external_subset(true),
+    ///     &mut Common,
+    /// )?;
+    /// assert_eq!(tree.document_element().expect("root").string_value(), "\u{a0}");
+    /// # Ok::<(), oxixml_infoset::XdmError>(())
+    /// ```
     #[must_use]
     pub const fn read_external_subset(mut self, read: bool) -> Self {
         self.read_external_subset = read;
@@ -339,7 +379,7 @@ impl Tree {
     }
 }
 
-fn malformed(message: impl Into<String>) -> XdmError {
+pub(super) fn malformed(message: impl Into<String>) -> XdmError {
     XdmError::new(ErrorCode::Fodc0006, message)
 }
 
@@ -391,6 +431,20 @@ fn strip_text_declaration(text: &str) -> &str {
         Some(end) => &rest[end + "?>".len()..],
         None => text,
     }
+}
+
+/// The text of an external subset or an external parameter entity as the declarations in it are
+/// read: `retrieved` without the byte-order mark, which is an encoding signature, and without the
+/// `TextDecl`, which declares the entity's own version and encoding, and with its line endings
+/// normalized. `what` names the retrieved thing in an error.
+pub(super) fn external_text(
+    retrieved: &str,
+    version: XmlVersion,
+    what: &str,
+) -> Result<String, XdmError> {
+    check_characters(retrieved, version, what)?;
+    let content = strip_text_declaration(retrieved.strip_prefix('\u{FEFF}').unwrap_or(retrieved));
+    Ok(normalize_line_endings(content, version))
 }
 
 /// Rejects a character the document's XML version does not admit.
@@ -508,6 +562,8 @@ struct Parser<'a> {
     /// Turns the reader's byte offsets into line and column numbers. `None` unless the caller
     /// asked for source positions, so a parse that does not want them counts no line ends.
     cursor: Option<PositionCursor>,
+    /// The byte the event now being handled begins at, which is where an error found in it is.
+    event_start: u64,
     /// Where the event now being handled began, when positions are being recorded.
     event_position: Option<SourcePosition>,
     /// Where the text accumulated in `pending_text` began — the position of its *first*
@@ -547,6 +603,7 @@ impl<'a> Parser<'a> {
             open_entities: Vec::new(),
             expander: Expander::default(),
             cursor,
+            event_start: 0,
             event_position: None,
             pending_position: None,
         }
@@ -554,6 +611,23 @@ impl<'a> Parser<'a> {
 
     fn run(mut self) -> Result<Tree, XdmError> {
         let mut reader = Reader::from_str(self.xml);
+        let parsed = self.parse(&mut reader);
+        let text = self.xml.strip_prefix('\u{feff}').unwrap_or(self.xml);
+        // An error the reader reports has a place of its own, except that it reports a reference
+        // once it is behind it; any other was found in the event that began at `event_start`,
+        // which is the end of the document once that was reached.
+        let start = usize::try_from(self.event_start).unwrap_or(usize::MAX);
+        let offset = match usize::try_from(reader.error_position()).unwrap_or(usize::MAX) {
+            0 => start,
+            _ if text.as_bytes().get(start) == Some(&b'&') => start,
+            offset => offset,
+        };
+        parsed.and_then(|()| self.builder.build()).map_err(|error| {
+            error.or_position(|| PositionCursor::default().position_at(text, offset))
+        })
+    }
+
+    fn parse(&mut self, reader: &mut Reader<&[u8]>) -> Result<(), XdmError> {
         reader.config_mut().check_well_formedness = true;
         reader.config_mut().expand_empty_elements = false;
         // The reader skips a byte order mark without counting it, so its offsets index the text
@@ -563,6 +637,7 @@ impl<'a> Parser<'a> {
             // The reader's events cover the document without gaps, so where the previous one
             // ended is where this one begins.
             let start = reader.buffer_position();
+            self.event_start = start;
             let event = reader
                 .read_event()
                 .map_err(|error| malformed(error.to_string()))?;
@@ -576,7 +651,7 @@ impl<'a> Parser<'a> {
         if self.depth != 0 {
             return Err(malformed("the document ends with unclosed elements"));
         }
-        self.builder.build()
+        Ok(())
     }
 
     /// Adds one event to the tree being built. Returns whether any event follows.
@@ -639,6 +714,12 @@ impl<'a> Parser<'a> {
                 // including the ones inside an entity's replacement text, so the expander
                 // never has to reinterpret what it already resolved.
                 self.expander.set_version(self.xml_version);
+                // No element is open yet, so no binding is lost with the stack replaced.
+                if self.options.namespaces_version.is_none()
+                    && matches!(self.xml_version, XmlVersion::Explicit1_1)
+                {
+                    self.namespaces = NamespaceStack::new(NamespacesVersion::V1_1);
+                }
             }
             Event::DocType(doctype) => {
                 self.flush_text()?;
@@ -653,8 +734,7 @@ impl<'a> Parser<'a> {
                 let decoded = doctype
                     .decode()
                     .map_err(|error| malformed(error.to_string()))?;
-                let mut subset = scan_internal_subset(&decoded, self.xml_version);
-                self.read_external_subset(&decoded, &mut subset)?;
+                let subset = self.read_subsets(&decoded)?;
                 self.entities = subset.entities;
                 self.external_entities = subset.external_entities;
                 self.attribute_declarations = subset
@@ -665,21 +745,8 @@ impl<'a> Parser<'a> {
                     })
                     .collect();
                 self.content_models = subset.content_models;
-                for (name, declaration) in subset.unparsed_entities {
-                    self.builder.declare_unparsed_entity(
-                        name,
-                        declaration.public_id.as_deref(),
-                        declaration.system_id,
-                        declaration.notation,
-                    )?;
-                }
-                for (name, declaration) in subset.notations {
-                    self.builder.declare_notation(
-                        name,
-                        declaration.public_id.as_deref(),
-                        declaration.system_id.as_deref(),
-                    )?;
-                }
+                self.builder
+                    .declare_scanned(subset.unparsed_entities, subset.notations);
             }
             Event::Eof => {
                 self.flush_text()?;
@@ -907,50 +974,29 @@ impl<'a> Parser<'a> {
         Ok(tokenize(value, declared_type))
     }
 
-    /// Retrieves and scans the external subset the document type declaration names, when the
-    /// caller asked for it and supplied a resolver to retrieve it with.
-    fn read_external_subset(
-        &mut self,
-        doctype: &str,
-        subset: &mut InternalSubset,
-    ) -> Result<(), XdmError> {
-        if !self.options.read_external_subset {
-            return Ok(());
+    /// Scans the internal subset of the document type declaration, and the external one it names
+    /// when the caller asked for that and supplied a resolver to retrieve it with.
+    ///
+    /// The same condition governs external parameter entities: the external subset is itself a
+    /// special external parameter entity ([XML 1.0
+    /// §4.2.2](https://www.w3.org/TR/xml/#sec-external-ent)), and a caller that did not ask for
+    /// the one did not ask for the others.
+    fn read_subsets(&mut self, doctype: &str) -> Result<InternalSubset, XdmError> {
+        let document_uri = self.options.document_uri.as_deref();
+        let resolver: Option<&mut dyn ExternalEntityResolver> = match &mut self.resolver {
+            Some(resolver) if self.options.read_external_subset => Some(&mut **resolver),
+            _ => None,
+        };
+        let mut scanner =
+            SubsetScanner::new(document_uri, self.xml_version, &mut self.expander, resolver);
+        // The internal subset is read first, so what it declares binds.
+        if let Some(subset) = internal_subset(doctype) {
+            scanner.scan_internal(subset)?;
         }
-        let (Some(declaration), Some(resolver)) =
-            (external_subset_id(doctype), self.resolver.as_mut())
-        else {
-            return Ok(());
-        };
-        let request = ExternalEntity {
-            name: EXTERNAL_SUBSET_NAME,
-            public_id: declaration.public_id.as_deref(),
-            system_id: &declaration.system_id,
-        };
-        let retrieved = resolver.resolve(&request).map_err(|error| {
-            malformed(format!(
-                "the external subset declared with the system identifier {:?} could not be \
-                 retrieved: {error}",
-                declaration.system_id
-            ))
-        })?;
-        // Declining is not a failure: a non-validating processor is allowed not to read the
-        // external subset at all, so a resolver that will not produce it leaves the document
-        // exactly as it would have been without the request.
-        let Some(text) = retrieved else {
-            return Ok(());
-        };
-        check_characters(
-            &text,
-            self.xml_version,
-            "the external subset of the document type declaration",
-        )?;
-        // A byte-order mark is an encoding signature and the `TextDecl` declares the subset's own
-        // version and encoding; neither is a markup declaration.
-        let content = strip_text_declaration(text.strip_prefix('\u{FEFF}').unwrap_or(&text));
-        let content = normalize_line_endings(content, self.xml_version);
-        scan_declarations(subset, &content, self.xml_version);
-        Ok(())
+        if let Some((public_id, system_id)) = external_subset_id(doctype) {
+            scanner.read_external(public_id, system_id)?;
+        }
+        Ok(scanner.finish())
     }
 
     fn close_element(&mut self) -> Result<(), XdmError> {
@@ -1044,10 +1090,13 @@ impl<'a> Parser<'a> {
         // back.
         let public_id = declaration.public_id.clone();
         let system_id = declaration.system_id.clone();
+        let declared_in = declaration.base.clone();
         let request = ExternalEntity {
             name,
             public_id: public_id.as_deref(),
             system_id: &system_id,
+            base_uri: declared_in.as_deref(),
+            document_uri: self.options.document_uri.as_deref(),
         };
         let retrieved = match self.resolver.as_mut() {
             Some(resolver) => resolver.resolve(&request).map_err(|error| {
@@ -1064,7 +1113,11 @@ impl<'a> Parser<'a> {
                     self.xml_version,
                     "the replacement text of an external general entity",
                 )?;
-                let entity_base = self.entity_base_uri(&system_id);
+                // The absolute URI the content was retrieved from becomes its base URI. XML 1.0
+                // §4.2.2 resolves the system identifier against the entity the *declaration*
+                // appears in. Without an absolute URI to give the content, it keeps the base URI
+                // of the reference point.
+                let entity_base = resolve_system_id(declared_in.as_deref(), &system_id);
                 self.splice(name, &text, entity_base)
             }
             None => Err(malformed(format!(
@@ -1073,19 +1126,6 @@ impl<'a> Parser<'a> {
                  through the resolver `Tree::parse_str_with_resolver` takes"
             ))),
         }
-    }
-
-    /// The absolute URI an external parsed general entity was retrieved from, which becomes the
-    /// base URI of the content it contributes.
-    ///
-    /// [XML 1.0 §4.2.2](https://www.w3.org/TR/xml/#sec-external-ent) resolves the system
-    /// identifier against the base URI of the entity the *declaration* appears in, which for a
-    /// declaration in the internal subset is the document itself. `None` when the identifier is
-    /// relative and the document has no URI to resolve it against: there is then no absolute URI
-    /// to give the content, and it keeps the base URI of the reference point, as it did before
-    /// any of this was recorded.
-    fn entity_base_uri(&self, system_id: &str) -> Option<String> {
-        resolve_system_id(self.options.document_uri.as_deref(), system_id)
     }
 
     /// Parses `text` — the replacement text of the general entity `name` — as `content` and

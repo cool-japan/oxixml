@@ -92,10 +92,8 @@ impl IdIndex {
                     }
                 }
                 count => {
-                    if allow_duplicates {
-                        if let Some(node) = nodes.first() {
-                            unique.insert(id.clone(), *node);
-                        }
+                    if allow_duplicates && let Some(node) = nodes.first() {
+                        unique.insert(id.clone(), *node);
                     }
                     ambiguous.insert(id, count);
                 }

@@ -5,6 +5,7 @@
 //! [XSLT and XQuery Serialization 3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/).
 //! Everything here is a plain value: nothing is computed until a tree is written.
 
+use crate::names::XmlText as _;
 use oxixml_infoset::ExpandedName;
 use std::collections::BTreeMap;
 
@@ -33,11 +34,11 @@ pub enum OutputMethod {
     /// Text: only the string values of the text nodes.
     Text,
     /// JSON, as
-    /// [Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+    /// [Serialization 3.1 §9](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
     /// defines it: the result must be a single map, array, or atomic value.
     Json,
     /// The adaptive method of
-    /// [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output),
+    /// [Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output),
     /// which writes every item in the sequence in a form that reflects its own kind.
     Adaptive,
 }
@@ -157,7 +158,7 @@ pub struct OutputProperties {
     pub html_version: Option<String>,
     /// `json-node-output-method` — the method a node *inside* a JSON value is serialized with
     /// before its lexical form is written as a JSON string
-    /// ([Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)).
+    /// ([Serialization 3.1 §9](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)).
     /// It has no effect unless [`method`](Self::method) is `json`.
     pub json_node_output_method: OutputMethod,
     /// `allow-duplicate-names` — whether the `json` method accepts two map entries whose keys
@@ -228,7 +229,7 @@ impl OutputProperties {
             value
                 .split('.')
                 .next()
-                .and_then(|major| major.trim().parse::<u32>().ok())
+                .and_then(|major| major.xml_trim().parse::<u32>().ok())
                 .is_some_and(|major| major >= 5)
         })
     }

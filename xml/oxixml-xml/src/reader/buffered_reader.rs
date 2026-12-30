@@ -23,7 +23,7 @@ use crate::utils::is_whitespace;
 /// (`tokio`'s `AsyncBufRead`).
 ///
 /// This single definition is reused by both the synchronous implementation
-/// below and the asynchronous implementation in [`async_tokio`](super::async_tokio),
+/// below and the asynchronous implementation in `async_tokio`,
 /// so the byte-level scanning logic (searching for `<`, `&`, `>`, comment/CDATA
 /// terminators, …) lives in exactly one place.
 ///

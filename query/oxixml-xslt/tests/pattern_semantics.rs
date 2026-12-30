@@ -514,7 +514,7 @@ fn a_circularity_a_static_error_and_a_limit_are_still_reported() -> Result<(), X
 /// predicate: a global that failed is not "in progress", so reading it is no circularity. Only a
 /// chain of globals that leads back to itself is `XTDE0640`
 /// ([XSLT 3.0 §9.11](https://www.w3.org/TR/xslt-30/#circularity)), and of a circularity and a
-/// failure in one stylesheet, the first declaration's is reported. Every failing case used to
+/// failure in one stylesheet, the one that is met first is reported. Every failing case used to
 /// report `XTDE0640`.
 #[test]
 fn a_global_that_fails_reports_its_own_error_and_not_a_circularity() {
@@ -584,9 +584,16 @@ fn a_global_that_fails_reports_its_own_error_and_not_a_circularity() {
             "XTDE0640",
         ),
         (
-            "a failure declared before a circularity",
+            "a circularity after a failure that nothing refers to",
             format!(
                 r#"{failing}<xsl:variable name="g" select="$i"/><xsl:variable name="i" select="$g"/>"#
+            ),
+            "XTDE0640",
+        ),
+        (
+            "a failure met before a circularity",
+            format!(
+                r#"{failing}<xsl:variable name="g" select="$h, $i"/><xsl:variable name="i" select="$g"/>"#
             ),
             "FORG0001",
         ),
@@ -921,4 +928,106 @@ fn the_name_given_to_key_in_a_pattern_is_expanded_where_the_pattern_is_written()
         }
     }
     Ok(())
+}
+
+/// The elements of `source` a rule matching `pattern` selects, by their `n` attribute, in document
+/// order.
+fn matched(pattern: &str, source: &str) -> String {
+    let text = stylesheet(
+        "",
+        &format!(
+            r#"<xsl:template match="/"><xsl:apply-templates select="//*" mode="m"/></xsl:template>
+               <xsl:template match="*" mode="m" priority="-5"/>
+               <xsl:template match="{pattern}" mode="m" priority="5"><xsl:value-of select="@n, ''"/></xsl:template>"#
+        ),
+    );
+    match run(&text, source) {
+        Ok(text) => text.trim_end().to_owned(),
+        Err(error) => error.to_string(),
+    }
+}
+
+/// XSLT 3.0 §5.5.3: a node matches when it is in `root(.)//(EE)`, which evaluates the pattern from
+/// every node of the tree. A call written with the prefix `fn` may have arguments that read that
+/// node, its position among them and their number.
+#[test]
+fn a_call_that_reads_the_node_it_is_evaluated_from_is_evaluated_from_every_node() {
+    // `root(.)//.` is the document node, `r`, the four elements and the text node: seven.
+    let source = r#"<!DOCTYPE r [<!ATTLIST e id ID #IMPLIED>]><r><e n="1" id="p1"/><e n="5" id="p5"/><e n="7" id="p7"/><b n="b" ref="p5">x</b></r>"#;
+    for (pattern, expected) in [
+        ("fn:id(string(@ref))", "5"),
+        ("fn:id(string(@ref))/self::e", "5"),
+        ("(fn:id(string(@ref)))[1]", "5"),
+        ("fn:id(string(@ref)) except b", "5"),
+        // Seven positions, and so `p1`, `p5` and `p7`.
+        ("fn:id(concat('p', position()))", "1 5 7"),
+        ("(fn:id(concat('p', position())) | x)[1]", "1 5 7"),
+        ("fn:id(concat('p', last()))", "7"),
+        // From any other node the call raises an error, which leaves what `b` selects.
+        ("(fn:id(if (@ref) then string(@ref) else error()))[1]", "5"),
+        // The root of the tree is the same from everywhere.
+        ("fn:root(.)/r/e[2]", "5"),
+    ] {
+        assert_eq!(matched(pattern, source), expected, "{pattern}");
+    }
+}
+
+/// A predicate of a step counts the nodes the step selects from the context node, however many
+/// they are and in whatever order they are matched. The expected value is the definition's:
+/// `//item[@k = 3][2]` in a `select`.
+#[test]
+fn positions_are_counted_alike_among_few_and_many_siblings() {
+    let list = |start: usize, count: usize| -> String {
+        let items: String = (start..start + count)
+            .map(|n| format!(r#"<item n="{n}" k="{}"/>"#, n % 4))
+            .collect();
+        format!("<list>{items}</list>")
+    };
+    let source = format!("<r>{}{}{}</r>", list(1, 40), list(101, 8), list(201, 25));
+    for (pattern, expected) in [
+        // 3, 7, 11 …; 103, 107; 203, 207 …
+        ("item[@k = 3][2]", "7 107 207"),
+        ("item[@k = 3][last()]", "39 107 223"),
+        ("item[@k = 3][last() - 1]", "35 103 219"),
+        ("item[@k = 3][position() = 10]", "39"),
+        ("item[position() > 4][@k = 3][1]", "7 107 207"),
+        ("item[20]", "20 220"),
+        ("item[1.5]", ""),
+        ("item[@k = 9][1]", ""),
+        ("list/descendant::item[@k = 0][last()]", "40 108 224"),
+        ("list[2]/item[last()]", "108"),
+        ("descendant::item[@k = 0][last()]", "40 108 224"),
+        // An error drops the sibling that raises it from the count (§5.5.4).
+        ("item[if (@n = 3) then error() else @k = 3][1]", "7 103 203"),
+    ] {
+        assert_eq!(matched(pattern, &source), expected, "{pattern}");
+    }
+}
+
+/// A union with positional predicates counts what each of its operands selects from the node the
+/// union is evaluated from, whether an operand starts from that node or not.
+#[test]
+fn a_union_of_a_rooted_and_a_relative_path_counts_both() {
+    // From each `g` the union holds the three `/r/e` and the `x` children of that `g`.
+    let source = r#"<r><g n="g1"><x n="1"/></g><e n="2" k="1"/><g n="g2"><x n="3"/><x n="4" k="1"/></g><e n="5"/><e n="6" k="1"/><g n="g3"><x n="7" k="1"/></g></r>"#;
+    for (pattern, expected) in [
+        // From a node without an `x`: 2 5 6. From g1: 1 2 5 6; from g2: 2 3 4 5 6; from g3:
+        // 2 5 6 7.
+        ("(/r/e | x)[1]", "1 2"),
+        ("(/r/e | x)[2]", "2 3 5"),
+        ("(/r/e | x)[3]", "4 5 6"),
+        ("(/r/e | x)[4]", "5 6 7"),
+        ("(/r/e | x)[5]", "6"),
+        ("(/r/e | x)[6]", ""),
+        ("(/r/e | x)[last()]", "6 7"),
+        // Of those with a `k`: 2 6; g1: 2 6; g2: 2 4 6; g3: 2 6 7.
+        ("(/r/e | x)[@k][2]", "4 6"),
+        ("(/r/e | x)[@k][last()][self::x]", "7"),
+        ("(/r/e | x)[@k]", "2 4 6 7"),
+        // Everywhere 2 4 5 6 7, with 1 from g1 and 3 from g2.
+        ("(x | /r/e | /r/g/x[@k])[2]", "2 3 4"),
+        ("(/r/e | x)[position() = 2]", "2 3 5"),
+    ] {
+        assert_eq!(matched(pattern, source), expected, "{pattern}");
+    }
 }

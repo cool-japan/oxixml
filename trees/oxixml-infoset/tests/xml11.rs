@@ -22,7 +22,7 @@
 //! than being built into a tree. Where the two therefore disagree, the case below says so and
 //! asserts what a conforming non-validating processor must do.
 
-use oxixml_infoset::{Tree, XdmError, XdmNode};
+use oxixml_infoset::{NamespacesVersion, ParseOptions, Tree, XdmError, XdmNode};
 
 const DECL_1_1: &str = "<?xml version=\"1.1\"?>";
 const DECL_1_0: &str = "<?xml version=\"1.0\"?>";
@@ -258,6 +258,45 @@ fn a_literal_restricted_character_in_the_internal_subset_is_rejected() -> Result
         "a\u{7}b"
     );
     Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Undeclaring a prefix
+// ---------------------------------------------------------------------------
+
+/// Namespaces in XML 1.1 §5 lets `xmlns:p=""` undeclare a prefix; Namespaces in XML 1.0 §2.2
+/// makes the same attribute an error. The version the document declares says which one applies.
+#[test]
+fn a_prefix_is_undeclared_in_xml11_only() -> Result<(), XdmError> {
+    let body = r#"<d xmlns:a="u"><p xmlns:a=""/></d>"#;
+    let tree = Tree::parse_str(&format!("{DECL_1_1}{body}"))?;
+    let outer = tree.document_element().expect("a document element");
+    let inner = outer.children().remove(0);
+    // The `xml` binding is in scope everywhere.
+    assert_eq!(outer.namespaces().len(), 2);
+    assert_eq!(inner.namespaces().len(), 1);
+    for source in [body.to_owned(), format!("{DECL_1_0}{body}")] {
+        assert!(Tree::parse_str(&source).is_err(), "{source}");
+    }
+    // Using the prefix where it is undeclared is an error under both.
+    assert!(
+        Tree::parse_str(&format!(
+            r#"{DECL_1_1}<d xmlns:a="u"><p xmlns:a=""><a:q/></p></d>"#
+        ))
+        .is_err()
+    );
+    Ok(())
+}
+
+/// A caller that names an edition gets it, whatever the document declares.
+#[test]
+fn the_namespaces_version_of_the_caller_goes_first() {
+    let body = r#"<d xmlns:a="u"><p xmlns:a=""/></d>"#;
+    let with = |version| ParseOptions::default().namespaces_version(version);
+    assert!(
+        Tree::parse_str_with(&format!("{DECL_1_1}{body}"), with(NamespacesVersion::V1_0)).is_err()
+    );
+    assert!(Tree::parse_str_with(body, with(NamespacesVersion::V1_1)).is_ok());
 }
 
 // ---------------------------------------------------------------------------

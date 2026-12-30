@@ -11,6 +11,7 @@ use super::{
 };
 use crate::error::{XsltError, XsltResult};
 use crate::names::XSLT_NAMESPACE;
+use crate::names::XmlText as _;
 use crate::output::{OutputMethod, OutputProperties, Standalone};
 use crate::pattern::Pattern;
 use oxixml_infoset::{NodeKind, NodeRef, XdmNode};
@@ -174,7 +175,7 @@ fn check_use_package(element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
             let token = token.split('#').next().unwrap_or(token);
             let expanded = env.resolve_attribute_name(token)?.to_string();
             if overridden.iter().any(|(kind, name)| {
-                *name == expanded && (component.trim() == "*" || component.trim() == *kind)
+                *name == expanded && (component.xml_trim() == "*" || component.xml_trim() == *kind)
             }) {
                 return Err(XsltError::stat1c(
                     "XTSE3051",
@@ -218,6 +219,7 @@ fn simplified_stylesheet(
     let priority = pattern.default_priority();
     let index = compiler.ir.templates.len();
     compiler.ir.templates.push(Template {
+        location: env.locate(element),
         pattern: Some(Arc::new(pattern)),
         as_type: None,
         alternative: 0,
@@ -227,6 +229,7 @@ fn simplified_stylesheet(
         params: Arc::new(Vec::new()),
         context_item: None,
         content: Arc::new(body),
+        references: Arc::default(),
     });
     compiler
         .ir
@@ -268,7 +271,7 @@ fn context_item(element: &NodeRef, env: &StaticEnv) -> XsltResult<Option<Context
     let usage = match env
         .shadowed_attribute(&declaration, "use")?
         .as_deref()
-        .map(str::trim)
+        .map(crate::names::XmlText::xml_trim)
     {
         None | Some("optional") => ContextItemUse::Optional,
         Some("required") => ContextItemUse::Required,
@@ -339,7 +342,7 @@ fn global_context_item(
     let usage = match env
         .shadowed_attribute(element, "use")?
         .as_deref()
-        .map(str::trim)
+        .map(crate::names::XmlText::xml_trim)
     {
         None | Some("optional") => ContextItemUse::Optional,
         Some("required") => ContextItemUse::Required,
@@ -381,7 +384,7 @@ fn global_context_item(
     // [ERR XTSE3087] It is a static error if a stylesheet module contains more than one
     // xsl:global-context-item declaration, or if two modules of one package declare different
     // ones. Two modules that agree are explicitly allowed.
-    let written = (usage, text.map(|text| text.trim().to_owned()));
+    let written = (usage, text.map(|text| text.xml_trim().to_owned()));
     if let Some((previous, precedence)) = compiler.global_context_items.last()
         && (previous != &written || *precedence == compiler.precedence)
     {
@@ -398,6 +401,7 @@ fn global_context_item(
 }
 
 fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResult<()> {
+    let env = &recording(env);
     let context_item = context_item(element, env)?.map(Arc::new);
     let (params, content) = params_and_body(compiler, element, env)?;
     let as_type = super::instr::required_type(element, env)?;
@@ -419,7 +423,7 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
     let explicit_priority = match env.shadowed_attribute(element, "priority")? {
         Some(text) => {
             // The value space is `xs:decimal`, which has no exponent.
-            let trimmed = text.trim();
+            let trimmed = text.xml_trim();
             let digits = trimmed.strip_prefix(['+', '-']).unwrap_or(trimmed);
             let decimal = !digits.is_empty()
                 && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -438,6 +442,11 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
         None => None,
     };
     let (modes, all_modes) = template_modes(element, env)?;
+    // The result of a template with `as` is converted once the body is done.
+    let mut content = content;
+    if as_type.is_none() {
+        super::mark_tail_calls(&mut content);
+    }
     let content = Arc::new(content);
     let params = Arc::new(params);
 
@@ -454,9 +463,11 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
             };
             let priorities = pattern.alternative_priorities();
             let pattern = Arc::new(pattern);
+            let references = Arc::new(env.variables().references());
             for (alternative, default) in priorities.into_iter().enumerate() {
                 let index = compiler.ir.templates.len();
                 compiler.ir.templates.push(Template {
+                    location: env.locate(element),
                     pattern: Some(Arc::clone(&pattern)),
                     as_type: as_type.clone(),
                     alternative,
@@ -466,6 +477,7 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
                     params: Arc::clone(&params),
                     context_item: context_item.clone(),
                     content: Arc::clone(&content),
+                    references: Arc::clone(&references),
                 });
                 for mode in &modes {
                     compiler
@@ -503,9 +515,15 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
                     ));
                 }
             }
-            compiler.declare("XTSE0660", "template", name.to_string());
+            compiler.declare(
+                "XTSE0660",
+                "template",
+                name.to_string(),
+                env.locate(element),
+            );
             let index = compiler.ir.templates.len();
             compiler.ir.templates.push(Template {
+                location: env.locate(element),
                 pattern: None,
                 as_type: as_type.clone(),
                 alternative: 0,
@@ -515,6 +533,7 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
                 params: Arc::clone(&params),
                 context_item,
                 content: Arc::clone(&content),
+                references: Arc::new(env.variables().references()),
             });
             let replace = compiler
                 .ir
@@ -579,6 +598,13 @@ fn template_modes(element: &NodeRef, env: &StaticEnv) -> XsltResult<(Vec<ModeKey
     Ok((modes, all))
 }
 
+/// `env` for the declaration of a function or a template, recording what that refers to.
+fn recording(env: &StaticEnv) -> StaticEnv {
+    let mut inner = env.clone();
+    inner.variables_mut().record_references();
+    inner
+}
+
 fn global_variable(
     compiler: &mut Compiler,
     element: &NodeRef,
@@ -587,16 +613,22 @@ fn global_variable(
 ) -> XsltResult<()> {
     let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
     let precedence = compiler.precedence;
-    compiler.declare("XTSE0630", "global", name.to_string());
+    compiler.declare("XTSE0630", "global", name.to_string(), env.locate(element));
+    // XSLT 3.0 §9.9: a global variable is visible everywhere "except within the `xsl:variable` or
+    // `xsl:param` element itself". A declaration that names itself refers to a variable that is
+    // not in scope, the *static* error `XPST0008`, and not to a circular one, which §9.11 makes
+    // the dynamic `XTDE0640`. Variable-0120, an overriding global that tries to read the one it
+    // overrides, requires `XPST0008`, and error-0640b accepts either code, its catalogue entry
+    // calling `XPST0008` "arguably preferable".
+    let mut inner = env.clone();
+    inner.variables_mut().declare_global(name.clone());
+    let is_static = yes(&env.shadowed_attribute(element, "static")?);
+    if is_static {
+        inner = inner.without_xslt10_behavior().into_owned();
+    }
+    let env = &inner;
     let required = is_parameter && yes(&env.shadowed_attribute(element, "required")?);
     let select = optional_expression(element, "select", env)?;
-    // Kept for `Compiler::check_global_self_reference`, which can only judge the scope of this
-    // declaration's own `select` once every global name in the package is known.
-    if let Some(text) = env.shadowed_attribute(element, "select")? {
-        compiler
-            .global_selects
-            .push((name.clone(), text, env.clone()));
-    }
     let content = sequence_constructor(compiler, element, env)?;
     // As `super::instr::parameter` for a template's own `xsl:param`: a global parameter
     // declared `required="yes"` must not also carry a default (param-0111/param-0113's rule
@@ -608,16 +640,19 @@ fn global_variable(
              non-empty sequence constructor",
         ));
     }
+    let as_type = super::instr::required_type(element, env)?;
     let declaration = GlobalVariable {
         name: name.clone(),
+        references: env.variables().references(),
         select,
         content,
         is_parameter,
-        is_static: yes(&env.shadowed_attribute(element, "static")?),
+        is_static,
         required,
-        as_type: super::instr::required_type(element, env)?,
+        as_type,
         import_precedence: precedence,
         base_uri: env.base_uri().map(Arc::from),
+        location: env.locate(element),
     };
     match compiler
         .ir
@@ -640,7 +675,7 @@ fn key(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResul
     // XSLT 3.0 §17.1: the collation of an `xsl:key` must be one the processor recognizes.
     let collation = match env.shadowed_attribute(element, "collation")? {
         Some(uri) => {
-            let uri = uri.trim().to_owned();
+            let uri = uri.xml_trim().to_owned();
             if !crate::run::is_recognized_collation(&uri) {
                 return Err(XsltError::stat1c(
                     "XTSE1210",
@@ -678,6 +713,8 @@ fn key(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResul
         content,
         collation,
         composite,
+        xslt10_behavior: env.xslt10_behavior(),
+        module_is_xslt10: env.module_is_xslt10(),
     });
     Ok(())
 }
@@ -697,7 +734,7 @@ fn boolean_parameter(
     // XSLT 2.0 admits only `yes` and `no`; XSLT 3.0 widened these attributes to the whole
     // `xs:boolean` lexical space.
     let extended = version >= XsltVersion::V30;
-    match value.trim() {
+    match value.xml_trim() {
         "yes" => Ok(true),
         "no" => Ok(false),
         "true" | "1" if extended => Ok(true),
@@ -777,7 +814,8 @@ impl OutputNames<'_> {
     ///
     /// # Errors
     ///
-    /// `XTSE0020` (statically) or `SEPM0016` (dynamically) when the value is not an `EQName` —
+    /// `XTSE0020` (statically) or `XTDE0030` (dynamically,
+    /// [XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation)) when the value is not an `EQName` —
     /// trimmed of XML white space only, as the type's `collapse` facet has it — and `XTSE0280`
     /// (statically) or `SEPM0017` (dynamically) when the prefix is not bound.
     fn resolve(&self, lexical: &str) -> XsltResult<oxixml_infoset::ExpandedName> {
@@ -787,7 +825,7 @@ impl OutputNames<'_> {
                 let lexical = trim_xml_whitespace(lexical);
                 if !is_eqname(lexical) {
                     return Err(XsltError::dynamic(
-                        "SEPM0016",
+                        "XTDE0030",
                         format!("`{lexical}` is not an EQName"),
                     ));
                 }
@@ -877,17 +915,11 @@ pub(crate) fn apply_output_attributes(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<()> {
-    for attribute_node in element.attributes() {
-        let Some(name) = attribute_node.node_name() else {
-            continue;
-        };
-        if name.namespace().is_some() {
-            continue;
-        }
+    for (name, value) in super::statics::effective_attributes(element, env)? {
         apply_output_attribute(
             properties,
-            name.local_name(),
-            &attribute_node.string_value(),
+            &name,
+            &value,
             &OutputNames::Static(env),
             env.version(),
         )?;
@@ -909,7 +941,7 @@ pub(crate) fn apply_output_attribute(
     version: XsltVersion,
 ) -> XsltResult<()> {
     let owned = value.to_owned();
-    let value = value.trim();
+    let value = value.xml_trim();
     match local {
         // A documented gap: `parameter-document` names a document of serialization parameters to
         // be read at run time, which this processor does not implement. It is reported under this
@@ -1082,19 +1114,12 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
     }
     // XSLT 3.0 §26.1 lets several `xsl:output` declarations contribute to one output
     // definition, but not disagree; the judgement waits until every module is compiled.
-    for attribute_node in element.attributes() {
-        let Some(attribute_name) = attribute_node.node_name() else {
-            continue;
-        };
-        if attribute_name.namespace().is_some() || attribute_name.local_name() == "name" {
-            continue;
+    for (parameter, value) in super::statics::effective_attributes(element, env)? {
+        if parameter != "name" {
+            compiler
+                .output_attributes
+                .push((name.clone(), parameter, value, compiler.precedence));
         }
-        compiler.output_attributes.push((
-            name.clone(),
-            attribute_name.local_name().to_owned(),
-            attribute_node.string_value(),
-            compiler.precedence,
-        ));
     }
     // `use-character-maps` is resolved after all character maps have been seen.
     if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {
@@ -1331,7 +1356,7 @@ fn attribute_set(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
     };
     compiler
         .attribute_set_references
-        .extend(uses.iter().cloned());
+        .extend(uses.iter().map(|name| (name.clone(), env.locate(element))));
     let content = sequence_constructor(compiler, element, env)?;
     compiler
         .ir
@@ -1364,6 +1389,7 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
             format!("`{name}` is in a namespace a stylesheet may not declare a name in"),
         ));
     }
+    let env = &recording(env);
     let (params, content) = params_and_body(compiler, element, env)?;
     let arity = params.len();
     let precedence = compiler.precedence;
@@ -1374,7 +1400,12 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
     let cache = super::instr::yes(&env.shadowed_attribute(element, "cache")?)
         || super::instr::no(&env.shadowed_attribute(element, "new-each-time")?);
     let overrides_extension = overrides_extension_function(element, env)?;
-    compiler.declare("XTSE0770", "function", format!("{name}#{arity}"));
+    compiler.declare(
+        "XTSE0770",
+        "function",
+        format!("{name}#{arity}"),
+        env.locate(element),
+    );
     let existing_precedence = compiler
         .ir
         .functions
@@ -1384,12 +1415,14 @@ fn function(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
         compiler.ir.functions.insert(
             (name, arity),
             UserFunction {
+                location: env.locate(element),
                 as_type: super::instr::required_type(element, env)?,
                 params,
                 content,
                 import_precedence: precedence,
                 cache,
                 overrides_extension,
+                references: env.variables().references(),
             },
         );
     }
@@ -1429,8 +1462,8 @@ fn namespace_alias(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) 
         })
     };
     compiler.ir.namespace_aliases.push((
-        resolve(&stylesheet)?,
-        resolve(&result)?,
+        resolve(stylesheet.xml_trim())?,
+        resolve(result.xml_trim())?,
         compiler.precedence,
     ));
     Ok(())
@@ -1447,7 +1480,7 @@ fn mode(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResu
     // stylesheet (as opposed to a package's `xsl:expose`) may be abstract.
     let mut private = false;
     if let Some(visibility) = env.shadowed_attribute(element, "visibility")? {
-        let visibility = visibility.trim().to_owned();
+        let visibility = visibility.xml_trim().to_owned();
         if visibility == "abstract" {
             return Err(XsltError::stat1c(
                 "XTSE0020",
@@ -1483,7 +1516,7 @@ fn mode(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltResu
     if env
         .shadowed_attribute(element, "on-multiple-match")?
         .as_deref()
-        .map(str::trim)
+        .map(crate::names::XmlText::xml_trim)
         == Some("fail")
     {
         entry.declaration.on_multiple_match_fails = true;
@@ -1498,7 +1531,12 @@ fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
     // Unprefixed, the name is in no namespace, as a `use-character-maps` naming it is
     // ([`crate::compile::resolve_names`]).
     let name = env.resolve_attribute_name(&required_setting(element, "name", env)?)?;
-    compiler.declare("XTSE1580", "character-map", name.to_string());
+    compiler.declare(
+        "XTSE1580",
+        "character-map",
+        name.to_string(),
+        env.locate(element),
+    );
     let mut map = std::collections::BTreeMap::new();
     for child in super::exclusion::children(element) {
         if child.node_kind() != NodeKind::Element
@@ -1523,11 +1561,13 @@ fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
             }
         }
     }
-    if let Some(value) = env.shadowed_attribute(element, "use-character-maps")? {
-        compiler
-            .pending_character_map_uses
-            .push((name.clone(), resolve_names(&value, env, "XTSE1590")?));
-    }
+    let used = match env.shadowed_attribute(element, "use-character-maps")? {
+        Some(value) => resolve_names(&value, env, "XTSE1590")?,
+        None => Vec::new(),
+    };
+    compiler
+        .pending_character_map_uses
+        .push((name.clone(), used));
     compiler.character_maps.insert(name, map);
     Ok(())
 }

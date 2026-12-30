@@ -85,14 +85,14 @@ impl TreeBuilder<'_> {
         let last_template = self.open.iter().rposition(|node| node.is_html("template"));
         let last_table = self.open.iter().rposition(|node| node.is_html("table"));
 
-        if let Some(template_index) = last_template {
-            if last_table.is_none_or(|table_index| template_index > table_index) {
-                let template = self.open[template_index].id;
-                return InsertionPoint {
-                    parent: self.content_of(template),
-                    before: None,
-                };
-            }
+        if let Some(template_index) = last_template
+            && last_table.is_none_or(|table_index| template_index > table_index)
+        {
+            let template = self.open[template_index].id;
+            return InsertionPoint {
+                parent: self.content_of(template),
+                before: None,
+            };
         }
 
         let Some(table_index) = last_table else {
@@ -181,9 +181,8 @@ impl TreeBuilder<'_> {
 
     /// Gives `element` one attribute of its token. `names`, when the token
     /// has many attributes, holds the qualified names of the attributes
-    /// `element` has been given so far, as the DOM spells them (see
-    /// [`Self::note_attribute_name`]); without it they are looked for among
-    /// the element's attributes.
+    /// `element` has been given so far; without it they are looked for among the
+    /// element's attributes.
     fn set_adjusted_attribute(
         &mut self,
         element: NodeId,
@@ -203,10 +202,9 @@ impl TreeBuilder<'_> {
                     &attribute.qualified_name,
                     value.into_owned(),
                 )
-                .map(|node| {
+                .map(|_| {
                     if let Some(names) = names {
-                        let given = Cow::Borrowed(attribute.qualified_name.as_str());
-                        self.note_attribute_name(names, given, node);
+                        names.insert(attribute.qualified_name.clone());
                     }
                 }),
             None => {
@@ -240,7 +238,7 @@ impl TreeBuilder<'_> {
                             self.record_original(node, &attribute.qualified_name);
                         }
                         if let Some(names) = names {
-                            self.note_attribute_name(names, name, node);
+                            names.insert(name.into_owned());
                         }
                         Ok(())
                     }
@@ -251,38 +249,6 @@ impl TreeBuilder<'_> {
         if result.is_err() {
             self.error(codes::UNREPRESENTABLE_NAME);
         }
-    }
-
-    /// Adds to `names` the qualified name the DOM gives the attribute node
-    /// `attribute`, which was given the name `given`. Looking a later name up
-    /// among these names then gives the answer
-    /// [`Document::has_attribute`](oxixml_dom::Document::has_attribute) gives,
-    /// for it compares the name with the same qualified names.
-    ///
-    /// The DOM splits a name at its first colon into a prefix and a local
-    /// name, and leaves an empty prefix out of the qualified name, so the
-    /// attribute given the name `:a` is `a` there, and `::a` is `:a`. The two
-    /// spellings differ only for a name that begins with a colon, so only for
-    /// such a name is the DOM asked for its spelling; any other name is kept
-    /// as it was given.
-    pub(crate) fn note_attribute_name(
-        &self,
-        names: &mut HashSet<String>,
-        given: Cow<'_, str>,
-        attribute: NodeId,
-    ) {
-        if given.starts_with(':') {
-            if let Some(name) = self.document.node_name(attribute) {
-                names.insert(name);
-            }
-            return;
-        }
-        debug_assert!(
-            self.document.node_name(attribute).as_deref() == Some(given.as_ref()),
-            "a name that does not begin with a colon has no empty prefix to leave \
-             out, so the DOM spells it as it was given: {given:?}"
-        );
-        names.insert(given.into_owned());
     }
 
     /// Remembers the HTML spelling of a name or of character data that had to
@@ -435,18 +401,18 @@ impl TreeBuilder<'_> {
             Some(reference) => self.document.previous_sibling(reference),
             None => self.document.last_child(point.parent),
         };
-        if let Some(previous) = previous {
-            if self.document.kind(previous) == Some(NodeKind::Text) {
-                let result = self.document.append_data(previous, &clean);
-                debug_assert!(
-                    result.is_ok(),
-                    "`previous` was just confirmed to be a Text node above, which always \
+        if let Some(previous) = previous
+            && self.document.kind(previous) == Some(NodeKind::Text)
+        {
+            let result = self.document.append_data(previous, &clean);
+            debug_assert!(
+                result.is_ok(),
+                "`previous` was just confirmed to be a Text node above, which always \
                      accepts more character data, and `clean` already passed through \
                      dom::character_data, so it is made only of characters the XML Char \
                      production allows: {result:?}"
-                );
-                return;
-            }
+            );
+            return;
         }
         let Ok(node) = self.document.create_text_node(clean.into_owned()) else {
             self.error(codes::UNREPRESENTABLE_CHARACTER_DATA);

@@ -102,7 +102,7 @@ impl StepMatcher {
                 if syntax::calls_current(origin_tree) {
                     return None;
                 }
-                let expression = compiler.compile_for(head, origin_tree).ok()?;
+                let expression = compiler.compile_part(head).ok()?;
                 if !syntax::same_tree(expression.syntax_tree(), origin_tree) {
                     return None;
                 }
@@ -375,10 +375,8 @@ impl StepMatcher {
             .get(index)
             .is_some_and(|step| !step.calls_current);
         let key = (index, context_node.clone());
-        if shared {
-            if let Some(selected) = run.positional.get(&key) {
-                return Ok(selected.contains(node));
-            }
+        if shared && let Some(selected) = run.positional.get(&key) {
+            return Ok(selected.contains(node));
         }
         let selected: HashSet<NodeRef> =
             match expression.evaluate_to_nodes_in(&matching.focus(context_node, current)) {
@@ -441,7 +439,7 @@ impl MatchStep {
             if step.predicates.iter().all(syntax::is_position_independent) {
                 StepFilter::Independent(predicates?)
             } else {
-                let whole = compiler.compile_for_step(text, step).ok()?;
+                let whole = compiler.compile_part(text).ok()?;
                 if !matches!(whole.syntax_tree(), Expr::Step(compiled) if **compiled == *step) {
                     return None;
                 }
@@ -537,7 +535,7 @@ fn compile_predicates(
         .into_iter()
         .zip(&step.predicates)
         .map(|(text, expected)| {
-            let compiled = compiler.compile_for(text, expected).ok()?;
+            let compiled = compiler.compile_part(text).ok()?;
             (compiled.syntax_tree() == expected).then(|| Expression::new(compiled))
         })
         .collect()

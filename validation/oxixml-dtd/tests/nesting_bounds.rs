@@ -185,26 +185,114 @@ fn entities_nested_far_beyond_the_depth_limit_are_refused_at_it() {
 }
 
 #[test]
-fn entities_nested_as_deep_as_a_small_stack_held_before_are_expanded() {
-    // A level of entities expanded one inside another takes about 1.1 KiB of stack in a release
-    // build, so that a 2 MiB thread holds the 1,600 it held before; a debug build takes about four
-    // times as much a level, and holds 400.
-    #[cfg(debug_assertions)]
-    const LEVELS: usize = 400;
-    #[cfg(not(debug_assertions))]
-    const LEVELS: usize = 1_600;
-    let expanded = on_a_small_stack(|| {
-        let mut validator = DocumentValidator::new().with_limits(ExpansionLimits {
-            max_depth: 2_000,
-            ..ExpansionLimits::RELAXED
-        });
+fn entities_nested_deeper_than_any_stack_holds_are_expanded() {
+    // The entities being expanded are kept on the heap: with `max_depth` raised far beyond what
+    // 2 MiB of stack would hold at a frame a level, the texts are read to the end.
+    let limits = ExpansionLimits {
+        max_depth: DEEP,
+        max_expansions: 10 * DEEP,
+        ..ExpansionLimits::DEFAULT
+    };
+    // Internal entities of the internal subset, which the well-formedness check follows as well.
+    let internal = on_a_small_stack(move || {
+        let chain = general_chain(4_000);
+        let mut validator = DocumentValidator::new().with_limits(limits);
         outcome(
             &mut validator,
             &format!(
-                "<!DOCTYPE r [<!ELEMENT r (#PCDATA)>{}]><r>&e1;</r>",
-                general_chain(LEVELS)
+                "<!DOCTYPE r [<!ELEMENT r (#PCDATA)><!ATTLIST r a CDATA #IMPLIED>{chain}]>\
+                 <r a='&e1;'>&e1;</r>"
             ),
         )
     });
-    assert_eq!(expanded, Ok(()));
+    assert_eq!(internal, Ok(()));
+    // Internal entities of the external subset, in content, in an attribute and in a default.
+    let external_subset = on_a_small_stack(move || {
+        let subset = format!(
+            "<!ELEMENT r (#PCDATA)>{}<!ATTLIST r a CDATA #IMPLIED b CDATA '&e1;'>",
+            general_chain(DEEP)
+        );
+        let mut validator = DocumentValidator::new()
+            .with_limits(limits)
+            .with_resolver(Box::new(MemoryResolver::new().with("ext.dtd", subset)));
+        outcome(
+            &mut validator,
+            "<!DOCTYPE r SYSTEM 'ext.dtd'><r a='&e1;'>&e1;</r>",
+        )
+    });
+    assert_eq!(external_subset, Ok(()));
+    // External entities, each of whose texts refers to the next.
+    let external_entities = on_a_small_stack(move || {
+        let count = 20_000;
+        let mut resolver = MemoryResolver::new();
+        let mut subset = String::from("<!ELEMENT r (#PCDATA)>");
+        for i in 1..=count {
+            subset.push_str(&format!("<!ENTITY e{i} SYSTEM 'e{i}.ent'>"));
+            let text = if i == count {
+                "x".to_owned()
+            } else {
+                format!("&e{};", i + 1)
+            };
+            resolver = resolver.with(format!("e{i}.ent"), text);
+        }
+        let mut validator = DocumentValidator::new()
+            .with_limits(limits)
+            .with_resolver(Box::new(resolver));
+        outcome(
+            &mut validator,
+            &format!("<!DOCTYPE r [{subset}]><r>&e1;</r>"),
+        )
+    });
+    assert_eq!(external_entities, Ok(()));
+    // Parameter entities.
+    let parameter = on_a_small_stack(move || {
+        let mut validator = DocumentValidator::new()
+            .with_limits(limits)
+            .with_resolver(Box::new(
+                MemoryResolver::new().with("ext.dtd", parameter_chain(4_000)),
+            ));
+        outcome(&mut validator, "<!DOCTYPE r SYSTEM 'ext.dtd'><r/>")
+    });
+    assert_eq!(parameter, Ok(()));
+}
+
+#[test]
+fn a_bomb_is_refused_however_deep_entities_may_nest() {
+    // The other two limits do not depend on the depth: 10^12 expansions, 14 entities deep.
+    let limits = ExpansionLimits {
+        max_depth: usize::MAX,
+        ..ExpansionLimits::DEFAULT
+    };
+    let mut bomb = String::from("<!ENTITY b0 'x'>");
+    for i in 1..13 {
+        bomb.push_str(&format!(
+            "<!ENTITY b{i} '{}'>",
+            format!("&b{};", i - 1).repeat(10)
+        ));
+    }
+    let subset = format!("<!ELEMENT r (#PCDATA)><!ATTLIST r a CDATA #IMPLIED>{bomb}");
+    let refusals = on_a_small_stack(move || {
+        ["<r>&b12;</r>", "<r a='&b12;'/>"].map(|root| {
+            let mut validator =
+                DocumentValidator::new()
+                    .with_limits(limits)
+                    .with_resolver(Box::new(
+                        MemoryResolver::new().with("ext.dtd", subset.as_str()),
+                    ));
+            [
+                outcome(&mut validator, &format!("<!DOCTYPE r [{subset}]>{root}")),
+                outcome(
+                    &mut validator,
+                    &format!("<!DOCTYPE r SYSTEM 'ext.dtd'>{root}"),
+                ),
+            ]
+        })
+    });
+    let refused = Err(format!(
+        "{:?}",
+        DtdErrorKind::EntityExpansionLimit(ExpansionLimit::Count(limits.max_expansions))
+    ));
+    for refusal in refusals.into_iter().flatten() {
+        assert_eq!(refusal, refused);
+    }
 }

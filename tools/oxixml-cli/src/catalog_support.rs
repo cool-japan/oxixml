@@ -26,7 +26,7 @@ use crate::io_util;
 /// A human-readable message when the file cannot be read or is not a well-formed catalog
 /// document.
 pub fn load(path: &str, stdin: &mut dyn Read) -> Result<Catalog, String> {
-    let text = io_util::read_string(path, stdin)
+    let text = io_util::read_xml_text(path, stdin)
         .map_err(|error| format!("cannot read catalog `{path}`: {error}"))?;
     let base = io_util::file_base_uri(path).unwrap_or_else(|| "file:///catalog.xml".to_owned());
     Catalog::parse(&text, &base).map_err(|error| format!("invalid catalog `{path}`: {error}"))
@@ -55,8 +55,11 @@ fn percent_decode(value: &str) -> String {
 
 /// Turns a `file:` URI or a plain (possibly relative) path into a filesystem path, joining a
 /// relative one against `base_dir`.
-fn uri_to_path(uri: &str, base_dir: &Path) -> PathBuf {
-    let trimmed = uri.strip_prefix("file://").unwrap_or(uri);
+pub fn uri_to_path(uri: &str, base_dir: &Path) -> PathBuf {
+    let trimmed = uri
+        .strip_prefix("file://")
+        .or_else(|| uri.strip_prefix("file:"))
+        .unwrap_or(uri);
     let trimmed = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
     let decoded = percent_decode(trimmed);
     let candidate = Path::new(&decoded);
@@ -137,11 +140,8 @@ impl oxixml_relaxng::SchemaResolver for RelaxNgCatalogResolver {
             read_via_catalog(self.catalog.as_ref(), uri, Path::new(".")).map_err(|error| {
                 oxixml_relaxng::ResolveError::new(format!("cannot read `{uri}`: {error}"))
             })?;
-        String::from_utf8(bytes).map_err(|error| {
-            oxixml_relaxng::ResolveError::new(format!(
-                "`{}` is not valid UTF-8: {error}",
-                path.display()
-            ))
+        io_util::xml_text(bytes).map_err(|error| {
+            oxixml_relaxng::ResolveError::new(format!("cannot read `{}`: {error}", path.display()))
         })
     }
 }
@@ -176,10 +176,10 @@ impl oxixml_schema::SchemaResolver for SchemaCatalogResolver {
         {
             let path = uri_to_path(&rewritten, Path::new("."));
             if let Ok(bytes) = fs::read(&path) {
-                let text = String::from_utf8(bytes).map_err(|error| {
+                let text = io_util::xml_text(bytes).map_err(|error| {
                     oxixml_schema::SchemaError::new(
                         "src-include",
-                        format!("`{}` is not valid UTF-8: {error}", path.display()),
+                        format!("cannot read `{}`: {error}", path.display()),
                     )
                 })?;
                 return Ok(Some(oxixml_schema::ResolvedSchema {
@@ -202,11 +202,14 @@ pub struct XsltCatalogResolver {
 
 impl XsltCatalogResolver {
     /// Builds a resolver rooted at `directory`, with or without a catalog.
+    ///
+    /// The files it serves are not confined to `directory`: the command runs with the authority
+    /// of whoever typed it, and a stylesheet in `styles/fo` includes `../common/names.xsl`.
     #[must_use]
     pub fn new(catalog: Option<Catalog>, directory: impl Into<PathBuf>) -> Self {
         Self {
             catalog,
-            fallback: oxixml_xslt::FileResolver::new(directory),
+            fallback: oxixml_xslt::FileResolver::unconfined(directory),
         }
     }
 
@@ -222,7 +225,7 @@ impl XsltCatalogResolver {
 impl oxixml_xslt::Resolver for XsltCatalogResolver {
     fn document(&self, uri: &str) -> Option<oxixml_infoset::NodeRef> {
         if let Some((path, bytes)) = self.via_catalog(uri) {
-            let text = String::from_utf8(bytes).ok()?;
+            let text = io_util::xml_text(bytes).ok()?;
             let tree = oxixml_infoset::Tree::parse_str_with(
                 &text,
                 oxixml_infoset::ParseOptions::default()
@@ -236,7 +239,7 @@ impl oxixml_xslt::Resolver for XsltCatalogResolver {
 
     fn unparsed_text(&self, uri: &str, encoding: Option<&str>) -> Option<String> {
         if let Some((_, bytes)) = self.via_catalog(uri) {
-            return String::from_utf8(bytes).ok();
+            return io_util::plain_text(&bytes, encoding).ok();
         }
         self.fallback.unparsed_text(uri, encoding)
     }

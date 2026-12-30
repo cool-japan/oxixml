@@ -127,8 +127,7 @@ fn execute(
 ) -> Result<(), String> {
     let catalog = doc::load_catalog(globals, stdin)?;
 
-    let xsl_text = io_util::read_string(xsl_path, stdin)
-        .map_err(|error| format!("cannot read `{}`: {error}", io_util::display_path(xsl_path)))?;
+    let xsl_text = doc::read_document_text(xsl_path, stdin)?;
     let stylesheet_dir = io_util::parent_dir(xsl_path);
     let resolver = Arc::new(catalog_support::XsltCatalogResolver::new(
         catalog.clone(),
@@ -154,8 +153,7 @@ fn execute(
         Tree::parse_str_with(&document.to_xml(), options)
             .map_err(|error| format!("cannot re-parse the XInclude-processed source: {error}"))?
     } else {
-        let source_text = io_util::read_string(input, stdin)
-            .map_err(|error| format!("cannot read `{}`: {error}", io_util::display_path(input)))?;
+        let source_text = doc::read_document_text(input, stdin)?;
         let mut options = ParseOptions::default();
         if let Some(base) = &source_base {
             options = options.document_uri(base.clone());

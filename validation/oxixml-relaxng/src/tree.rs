@@ -121,6 +121,9 @@ pub(crate) struct Attribute {
     pub local: String,
     /// The normalized value.
     pub value: String,
+    /// Where the attribute is in its source, for diagnostics: that of its name, or
+    /// [`Position::UNKNOWN`] for one that simplification made.
+    pub position: Position,
 }
 
 impl Attribute {
@@ -129,7 +132,14 @@ impl Attribute {
             namespace: String::new(),
             local: local.into(),
             value: value.into(),
+            position: Position::UNKNOWN,
         }
+    }
+
+    /// The attribute, at `position`.
+    pub(crate) fn at(mut self, position: Position) -> Self {
+        self.position = position;
+        self
     }
 }
 
@@ -205,6 +215,28 @@ impl Element {
             .map(|attribute| attribute.value.as_str())
     }
 
+    /// Where the unprefixed attribute `local` is, or where the element is when that is not known.
+    pub(crate) fn attribute_position(&self, local: &str) -> Position {
+        self.attributes
+            .iter()
+            .find(|attribute| attribute.namespace.is_empty() && attribute.local == local)
+            .map(|attribute| attribute.position)
+            .filter(|position| !position.is_unknown())
+            .unwrap_or(self.position)
+    }
+
+    /// Sets (or adds) the unprefixed attribute `local`, a value that comes from `position`.
+    pub(crate) fn set_attribute_at(
+        &mut self,
+        local: &str,
+        value: impl Into<String>,
+        position: Position,
+    ) {
+        let _ = self.take_attribute(local);
+        self.attributes
+            .push(Attribute::new(local, value).at(position));
+    }
+
     /// Sets (or adds) the unprefixed attribute `local`.
     pub(crate) fn set_attribute(&mut self, local: &str, value: impl Into<String>) {
         let value = value.into();
@@ -221,11 +253,16 @@ impl Element {
 
     /// Removes the unprefixed attribute `local`, returning its value.
     pub(crate) fn remove_attribute(&mut self, local: &str) -> Option<String> {
+        self.take_attribute(local).map(|attribute| attribute.value)
+    }
+
+    /// Removes the unprefixed attribute `local`, returning it.
+    pub(crate) fn take_attribute(&mut self, local: &str) -> Option<Attribute> {
         let index = self
             .attributes
             .iter()
             .position(|attribute| attribute.namespace.is_empty() && attribute.local == local)?;
-        Some(self.attributes.remove(index).value)
+        Some(self.attributes.remove(index))
     }
 
     /// Iterates over the child elements, skipping strings.

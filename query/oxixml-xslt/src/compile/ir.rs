@@ -6,10 +6,12 @@
 //! to re-inspect the source tree.
 
 use crate::compile::env::{Avt, XsltVersion};
+use crate::compile::scope::Referent;
+use crate::location::Location;
 use crate::output::OutputProperties;
 use crate::pattern::Pattern;
 use crate::typing::RequiredType;
-use oxixml_infoset::{ExpandedName, SourcePosition};
+use oxixml_infoset::ExpandedName;
 use oxixml_xpath::{CompiledXPath, SequenceType};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -94,6 +96,8 @@ pub(crate) struct WithParam {
     pub(crate) as_type: Option<Arc<RequiredType>>,
     /// The static base URI of the binding element — see [`VariableDecl::base_uri`].
     pub(crate) base_uri: Option<Arc<str>>,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
 }
 
 /// One `xsl:param` on a template, function or `xsl:iterate`.
@@ -107,6 +111,8 @@ pub(crate) struct ParamDecl {
     pub(crate) as_type: Option<Arc<RequiredType>>,
     /// The static base URI of the binding element — see [`VariableDecl::base_uri`].
     pub(crate) base_uri: Option<Arc<str>>,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
 }
 
 impl ParamDecl {
@@ -154,6 +160,9 @@ pub(crate) struct SortKey {
     /// the stylesheet-wide one the runtime carries.
     pub(crate) default_collation: Option<String>,
     pub(crate) stable: bool,
+    /// Whether the `xsl:sort` is processed with XSLT 1.0 behavior: of a sort key value of several
+    /// items the first one counts (XSLT 3.0 §13.1.2).
+    pub(crate) xslt10_behavior: bool,
 }
 
 /// How `xsl:for-each-group` forms its groups.
@@ -224,6 +233,8 @@ pub(crate) struct VariableDecl {
     /// its sequence constructor builds — [XSLT 3.0
     /// §9.4](https://www.w3.org/TR/xslt-30/#temporary-trees).
     pub(crate) base_uri: Option<Arc<str>>,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
 }
 
 /// One executable instruction.
@@ -280,6 +291,8 @@ pub(crate) enum Instruction {
         mode: ModeRef,
         sort: Vec<SortKey>,
         params: Vec<WithParam>,
+        /// Whether nothing is left to do in the template once this is done.
+        tail: bool,
     },
     /// `xsl:apply-imports`.
     ApplyImports { params: Vec<WithParam> },
@@ -289,6 +302,8 @@ pub(crate) enum Instruction {
     CallTemplate {
         name: ExpandedName,
         params: Vec<WithParam>,
+        /// Whether nothing is left to do in the template once this is done.
+        tail: bool,
     },
     /// `xsl:for-each`.
     ForEach {
@@ -451,14 +466,9 @@ pub(crate) enum Instruction {
     ///
     /// [XSLT 3.0 §8.3](https://www.w3.org/TR/xslt-30/#element-catch) gives an `xsl:catch` body
     /// `$err:line-number` and `$err:column-number`, and only an instruction that carries its
-    /// own provenance can answer them. Wrapping the few instructions that raise from their own
-    /// evaluation — rather than giving every variant a field — keeps the provenance out of the
-    /// instructions that never need it, and the wrapper is built only when the stylesheet was
-    /// parsed with [`oxixml_infoset::ParseOptions::record_source_positions`].
-    Positioned {
-        position: SourcePosition,
-        inner: Box<Instruction>,
-    },
+    /// own provenance can answer them. The wrapper is not built when neither the module nor the
+    /// position is known.
+    Positioned(Box<(Location, Instruction)>),
     /// `xsl:fallback`, which runs only when its parent instruction is unknown.
     Fallback,
     /// An instruction this processor does not implement: its `xsl:fallback` children run, and
@@ -475,6 +485,41 @@ pub(crate) enum Instruction {
         has_fallback: bool,
         fallback: Vec<Instruction>,
     },
+}
+
+/// Marks the calls that are the last thing the body of a template does.
+///
+/// The body is `content`, or a branch of an `xsl:if` or `xsl:choose` that stands last in it. The
+/// interpreter leaves the calling template before it makes such a call, so that a template that
+/// goes through a list by calling itself does not use the stack up.
+///
+/// A sequence constructor with `xsl:on-empty` or `xsl:on-non-empty` is left alone: whether its
+/// other instructions produce anything has to be known within it.
+pub(crate) fn mark_tail_calls(content: &mut [Instruction]) {
+    if content
+        .iter()
+        .any(|instruction| matches!(instruction, Instruction::OnEmpty { .. }))
+    {
+        return;
+    }
+    let Some(mut last) = content.last_mut() else {
+        return;
+    };
+    while let Instruction::Positioned(positioned) = last {
+        last = &mut positioned.1;
+    }
+    match last {
+        Instruction::CallTemplate { tail, .. } | Instruction::ApplyTemplates { tail, .. } => {
+            *tail = true;
+        }
+        Instruction::If { content, .. } => mark_tail_calls(content),
+        Instruction::Choose { branches } => {
+            for (_, content) in branches {
+                mark_tail_calls(content);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// What `xsl:context-item/@use` asks of the caller —
@@ -516,6 +561,10 @@ pub(crate) struct Template {
     /// The `xsl:context-item` child, when the template declares one.
     pub(crate) context_item: Option<Arc<ContextItemDecl>>,
     pub(crate) content: Arc<Vec<Instruction>>,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
+    /// What its declaration refers to, its match pattern included.
+    pub(crate) references: Arc<Vec<Referent>>,
 }
 
 /// What the compiler publishes about one `xsl:function` before any expression is compiled.
@@ -569,6 +618,10 @@ pub(crate) struct UserFunction {
     /// Whether this function is preferred to a host function of the same name and arity — see
     /// [`FunctionSignature::displaced_by`].
     pub(crate) overrides_extension: bool,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
+    /// What its declaration refers to.
+    pub(crate) references: Vec<Referent>,
 }
 
 impl UserFunction {
@@ -605,6 +658,11 @@ pub(crate) struct KeyDefinition {
     pub(crate) collation: Option<String>,
     /// `composite="yes"`, which every declaration of one key name must share.
     pub(crate) composite: bool,
+    /// Whether the declaration is processed with XSLT 1.0 behavior.
+    pub(crate) xslt10_behavior: bool,
+    /// Whether it is written in a module of XSLT 1.0, where a number becomes the string of XPath
+    /// 1.0.
+    pub(crate) module_is_xslt10: bool,
 }
 
 /// A compiled `xsl:attribute-set`.
@@ -630,6 +688,10 @@ pub(crate) struct GlobalVariable {
     pub(crate) import_precedence: usize,
     /// The static base URI of the declaration — see [`VariableDecl::base_uri`].
     pub(crate) base_uri: Option<Arc<str>>,
+    /// Where it is written, which an error in it is reported at.
+    pub(crate) location: Option<Location>,
+    /// What its declaration refers to.
+    pub(crate) references: Vec<Referent>,
 }
 
 impl GlobalVariable {
@@ -764,6 +826,9 @@ pub(crate) struct StylesheetIr {
     pub(crate) decimal_formats: HashMap<Option<ExpandedName>, oxixml_fn::numeric::DecimalFormat>,
     pub(crate) namespace_aliases: super::Examined<(String, String, usize)>,
     pub(crate) strips_any_space: bool,
+    /// The mode the principal module's `default-mode` names, which is the initial mode of an
+    /// invocation that names none ([XSLT 3.0 §2.3.3](https://www.w3.org/TR/xslt-30/#invoking-initial-mode)).
+    pub(crate) default_mode: ModeKey,
     pub(crate) default_collation: Option<String>,
     /// The `xsl:global-context-item` declaration, which constrains the item the global
     /// variables and parameters are evaluated with.
@@ -789,9 +854,10 @@ pub(crate) struct StylesheetIr {
 }
 
 /// The key a mode is looked up under.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
 pub(crate) enum ModeKey {
     /// The unnamed mode.
+    #[default]
     Default,
     /// A named mode.
     Named(ExpandedName),

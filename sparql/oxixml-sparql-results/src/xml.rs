@@ -9,16 +9,16 @@ use oxixml_model::{BlankNode, Literal, NamedNode, OxString, Term, Variable};
 use oxixml_model::{NamedOrBlankNode, Triple};
 use oxixml_xml::errors::Error;
 use oxixml_xml::escape::{EscapeError, resolve_xml_entity};
+use oxixml_xml::events::attributes::Attribute;
 use oxixml_xml::events::{BytesDecl, BytesEnd, BytesRef, BytesStart, BytesText, Event};
 use oxixml_xml::name::{PrefixDeclaration, QName};
-use oxixml_xml::reader::Reader;
+use oxixml_xml::reader::{Config, Reader};
 use oxixml_xml::writer::Writer;
 use oxixml_xml::{Decoder, XmlVersion};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{self, BufReader, Read, Write};
 use std::mem::take;
-use std::sync::Arc;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, AsyncWrite, BufReader as AsyncBufReader};
 
@@ -302,6 +302,15 @@ impl<W: AsyncWrite + Unpin> TokioAsyncWriterXmlSolutionsSerializer<W> {
     }
 }
 
+/// How a results document is read: held to the well-formedness constraints of XML 1.0, with every
+/// empty element expanded into its two tags.
+///
+/// The constraints of Namespaces in XML are not checked: see [`PrefixScopes`].
+fn configure(config: &mut Config) {
+    config.check_well_formedness = true;
+    config.expand_empty_elements = true;
+}
+
 /// The result of reading a SPARQL Results XML document from a [`Read`] implementation.
 #[allow(clippy::large_enum_variant)]
 pub enum ReaderXmlQueryResultsParserOutput<R: Read> {
@@ -319,7 +328,7 @@ pub enum ReaderXmlQueryResultsParserOutput<R: Read> {
 impl<R: Read> ReaderXmlQueryResultsParserOutput<R> {
     pub(crate) fn read(reader: R) -> Result<Self, QueryResultsParseError> {
         let mut reader = Reader::from_reader(BufReader::new(reader));
-        reader.config_mut().expand_empty_elements = true;
+        configure(reader.config_mut());
         let mut reader_buffer = Vec::new();
         let mut inner = XmlInnerQueryResultsParser {
             state: ResultsState::Start,
@@ -332,6 +341,7 @@ impl<R: Read> ReaderXmlQueryResultsParserOutput<R> {
         loop {
             reader_buffer.clear();
             let event = reader.read_event_into(&mut reader_buffer)?;
+            inner.decoder = reader.decoder();
             if let Some(result) = inner.read_event(event)? {
                 return Ok(match result {
                     XmlInnerQueryResults::Solutions {
@@ -345,7 +355,14 @@ impl<R: Read> ReaderXmlQueryResultsParserOutput<R> {
                             reader_buffer,
                         },
                     },
-                    XmlInnerQueryResults::Boolean(value) => Self::Boolean(value),
+                    XmlInnerQueryResults::Boolean(value) => {
+                        // The rest of the document has to be well-formed as well.
+                        reader_buffer.clear();
+                        while reader.read_event_into(&mut reader_buffer)? != Event::Eof {
+                            reader_buffer.clear();
+                        }
+                        Self::Boolean(value)
+                    }
                 });
             }
         }
@@ -395,7 +412,7 @@ pub enum TokioAsyncReaderXmlQueryResultsParserOutput<R: AsyncRead + Unpin> {
 impl<R: AsyncRead + Unpin> TokioAsyncReaderXmlQueryResultsParserOutput<R> {
     pub(crate) async fn read(reader: R) -> Result<Self, QueryResultsParseError> {
         let mut reader = Reader::from_reader(AsyncBufReader::new(reader));
-        reader.config_mut().expand_empty_elements = true;
+        configure(reader.config_mut());
         let mut reader_buffer = Vec::new();
         let mut inner = XmlInnerQueryResultsParser {
             state: ResultsState::Start,
@@ -408,6 +425,7 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderXmlQueryResultsParserOutput<R> {
         loop {
             reader_buffer.clear();
             let event = reader.read_event_into_async(&mut reader_buffer).await?;
+            inner.decoder = reader.decoder();
             if let Some(result) = inner.read_event(event)? {
                 return Ok(match result {
                     XmlInnerQueryResults::Solutions {
@@ -421,7 +439,15 @@ impl<R: AsyncRead + Unpin> TokioAsyncReaderXmlQueryResultsParserOutput<R> {
                             reader_buffer,
                         },
                     },
-                    XmlInnerQueryResults::Boolean(value) => Self::Boolean(value),
+                    XmlInnerQueryResults::Boolean(value) => {
+                        // The rest of the document has to be well-formed as well.
+                        reader_buffer.clear();
+                        while reader.read_event_into_async(&mut reader_buffer).await? != Event::Eof
+                        {
+                            reader_buffer.clear();
+                        }
+                        Self::Boolean(value)
+                    }
                 });
             }
         }
@@ -483,7 +509,7 @@ impl<'a> SliceXmlQueryResultsParserOutput<'a> {
 
     fn do_read(slice: &'a [u8]) -> Result<Self, QueryResultsParseError> {
         let mut reader = Reader::from_reader(slice);
-        reader.config_mut().expand_empty_elements = true;
+        configure(reader.config_mut());
         let mut reader_buffer = Vec::new();
         let mut inner = XmlInnerQueryResultsParser {
             state: ResultsState::Start,
@@ -496,6 +522,7 @@ impl<'a> SliceXmlQueryResultsParserOutput<'a> {
         loop {
             reader_buffer.clear();
             let event = reader.read_event_into(&mut reader_buffer)?;
+            inner.decoder = reader.decoder();
             if let Some(result) = inner.read_event(event)? {
                 return Ok(match result {
                     XmlInnerQueryResults::Solutions {
@@ -509,7 +536,14 @@ impl<'a> SliceXmlQueryResultsParserOutput<'a> {
                             reader_buffer,
                         },
                     },
-                    XmlInnerQueryResults::Boolean(value) => Self::Boolean(value),
+                    XmlInnerQueryResults::Boolean(value) => {
+                        // The rest of the document has to be well-formed as well.
+                        reader_buffer.clear();
+                        while reader.read_event_into(&mut reader_buffer)? != Event::Eof {
+                            reader_buffer.clear();
+                        }
+                        Self::Boolean(value)
+                    }
                 });
             }
         }
@@ -832,17 +866,35 @@ enum PrefixBinding {
 /// so that a document breaking them is read as it always was; only a prefixed `dir` attribute on
 /// `<literal>` is ever resolved. A start tag that declares no prefix only moves the depth. Empty
 /// elements are expanded by the readers, so every start tag has its end tag.
+///
+/// A declaration is written down in a few bytes, and only a lookup sorts the declarations written
+/// down since the one before into an index: hardly any document has a prefixed `dir` attribute,
+/// and those without one do not pay for the lookups of the others.
 #[derive(Default)]
 struct PrefixScopes {
     /// The number of elements open.
     depth: usize,
-    /// The binding in scope of each prefix an open element declares: a lookup reads one entry,
-    /// however many prefixes are in scope.
-    bindings: HashMap<Arc<[u8]>, PrefixBinding>,
-    /// The declarations of the open elements, innermost last, each with the depth of the element
-    /// that made it and the binding it shadowed, so that leaving an element undoes exactly its
-    /// own declarations.
-    declared: Vec<(usize, Arc<[u8]>, Option<PrefixBinding>)>,
+    /// The declarations of the open elements, innermost last.
+    declared: Vec<Declaration>,
+    /// The prefixes of `declared`, one after the other.
+    prefixes: Vec<u8>,
+    /// The position in `declared` of the innermost declaration of each prefix, among the first
+    /// `indexed` declarations: a lookup reads one binding, however many prefixes are in scope.
+    index: HashMap<Vec<u8>, usize>,
+    /// How many of the declarations `index` covers.
+    indexed: usize,
+}
+
+/// One namespace declaration of an open element.
+struct Declaration {
+    /// The depth of the element that made it.
+    depth: usize,
+    /// Where its prefix starts in [`PrefixScopes::prefixes`]; it ends where the next one starts.
+    prefix: usize,
+    binding: PrefixBinding,
+    /// The position of the declaration of the same prefix that it shadows, known once it is
+    /// indexed.
+    shadowed: Option<usize>,
 }
 
 /// A count of the bindings prefix lookups read, kept only in test builds, so that a test can
@@ -880,6 +932,31 @@ fn declares_a_prefix(attributes: &[u8]) -> bool {
         .any(|(index, byte)| *byte == b'x' && attributes[index..].starts_with(b"xmlns:"))
 }
 
+impl PrefixBinding {
+    /// What the declaration `attribute` binds its prefix to.
+    fn of(attribute: &Attribute<'_>, decoder: Decoder, version: XmlVersion) -> Self {
+        let raw = attribute.value.as_ref();
+        if raw.is_empty() {
+            return Self::Unbound;
+        }
+        if raw == ITS_NAMESPACE {
+            return Self::Its;
+        }
+        // Printable ASCII without a reference is its own normalized value (XML 1.0 §3.3.3).
+        if raw
+            .iter()
+            .all(|byte| matches!(byte, b' '..=b'~') && *byte != b'&')
+        {
+            return Self::Other;
+        }
+        match attribute.decoded_and_normalized_value(version, decoder) {
+            Ok(value) if value.is_empty() => Self::Unbound,
+            Ok(value) if value.as_bytes() == ITS_NAMESPACE => Self::Its,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl PrefixScopes {
     /// Opens a scope at a start tag and closes one at an end tag.
     fn track(&mut self, event: &Event<'_>, decoder: Decoder, version: XmlVersion) {
@@ -891,17 +968,13 @@ impl PrefixScopes {
                         if let Some(PrefixDeclaration::Named(prefix)) =
                             attribute.key.as_namespace_binding()
                         {
-                            let binding =
-                                match attribute.decoded_and_normalized_value(version, decoder) {
-                                    Ok(value) if value.is_empty() => PrefixBinding::Unbound,
-                                    Ok(value) if value.as_bytes() == ITS_NAMESPACE => {
-                                        PrefixBinding::Its
-                                    }
-                                    _ => PrefixBinding::Other,
-                                };
-                            let prefix: Arc<[u8]> = prefix.into();
-                            let shadowed = self.bindings.insert(Arc::clone(&prefix), binding);
-                            self.declared.push((self.depth, prefix, shadowed));
+                            self.declared.push(Declaration {
+                                depth: self.depth,
+                                prefix: self.prefixes.len(),
+                                binding: PrefixBinding::of(&attribute, decoder, version),
+                                shadowed: None,
+                            });
+                            self.prefixes.extend_from_slice(prefix);
                         }
                     }
                 }
@@ -910,17 +983,10 @@ impl PrefixScopes {
                 while self
                     .declared
                     .last()
-                    .is_some_and(|(depth, _, _)| *depth >= self.depth)
+                    .is_some_and(|declaration| declaration.depth >= self.depth)
                 {
-                    if let Some((_, prefix, shadowed)) = self.declared.pop() {
-                        match shadowed {
-                            Some(binding) => {
-                                self.bindings.insert(prefix, binding);
-                            }
-                            None => {
-                                self.bindings.remove(&prefix);
-                            }
-                        }
+                    if let Some(declaration) = self.declared.pop() {
+                        self.forget(&declaration);
                     }
                 }
                 self.depth = self.depth.saturating_sub(1);
@@ -929,15 +995,55 @@ impl PrefixScopes {
         }
     }
 
+    /// Undoes `declaration`, just taken from the end of `declared`.
+    fn forget(&mut self, declaration: &Declaration) {
+        if self.indexed > self.declared.len() {
+            self.indexed = self.declared.len();
+            let prefix = self.prefixes.get(declaration.prefix..).unwrap_or_default();
+            match declaration.shadowed {
+                Some(position) => {
+                    if let Some(innermost) = self.index.get_mut(prefix) {
+                        *innermost = position;
+                    }
+                }
+                None => {
+                    self.index.remove(prefix);
+                }
+            }
+        }
+        self.prefixes.truncate(declaration.prefix);
+    }
+
+    /// Indexes the declarations made since the last lookup.
+    fn index_declarations(&mut self) {
+        while self.indexed < self.declared.len() {
+            let position = self.indexed;
+            let end = self
+                .declared
+                .get(position + 1)
+                .map_or(self.prefixes.len(), |next| next.prefix);
+            if let Some(declaration) = self.declared.get_mut(position) {
+                let prefix = self
+                    .prefixes
+                    .get(declaration.prefix..end)
+                    .unwrap_or_default();
+                declaration.shadowed = self.index.insert(prefix.to_vec(), position);
+            }
+            self.indexed += 1;
+        }
+    }
+
     /// What `prefix` is bound to in the innermost open element.
-    fn resolve(&self, prefix: &[u8]) -> PrefixBinding {
+    fn resolve(&mut self, prefix: &[u8]) -> PrefixBinding {
         if prefix == b"xml" {
             return PrefixBinding::Other;
         }
-        match self.bindings.get(prefix) {
-            Some(binding) => {
+        self.index_declarations();
+        let innermost = self.index.get(prefix);
+        match innermost.and_then(|position| self.declared.get(*position)) {
+            Some(declaration) => {
                 lookups::tally(1);
-                *binding
+                declaration.binding
             }
             None => PrefixBinding::Unbound,
         }
@@ -950,7 +1056,7 @@ impl XmlInnerSolutionsParser {
     ///
     /// A prefixed `dir` whose prefix is not bound is an error: the document is not
     /// namespace-well-formed, and whether the attribute carries a base direction cannot be told.
-    fn is_its_dir(&self, key: QName<'_>) -> Result<bool, QueryResultsParseError> {
+    fn is_its_dir(&mut self, key: QName<'_>) -> Result<bool, QueryResultsParseError> {
         if key.local_name().as_ref() != b"dir" || key.as_namespace_binding().is_some() {
             return Ok(false);
         }
@@ -1443,12 +1549,12 @@ fn build_literal(
     if let Some(lang) = lang {
         #[cfg(feature = "rdf-12")]
         if let Some(direction) = direction {
-            if let Some(datatype) = datatype {
-                if datatype.as_ref() != rdf::DIR_LANG_STRING {
-                    return Err(QueryResultsSyntaxError::msg(format!(
-                        "its:dir value '{direction}' provided with the datatype {datatype}"
-                    )));
-                }
+            if let Some(datatype) = datatype
+                && datatype.as_ref() != rdf::DIR_LANG_STRING
+            {
+                return Err(QueryResultsSyntaxError::msg(format!(
+                    "its:dir value '{direction}' provided with the datatype {datatype}"
+                )));
             }
             return Literal::new_directional_language_tagged_literal(
                 value,
@@ -1459,12 +1565,12 @@ fn build_literal(
                 QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
             });
         }
-        if let Some(datatype) = datatype {
-            if datatype.as_ref() != rdf::LANG_STRING {
-                return Err(QueryResultsSyntaxError::msg(format!(
-                    "xml:lang value '{lang}' provided with the datatype {datatype}"
-                )));
-            }
+        if let Some(datatype) = datatype
+            && datatype.as_ref() != rdf::LANG_STRING
+        {
+            return Err(QueryResultsSyntaxError::msg(format!(
+                "xml:lang value '{lang}' provided with the datatype {datatype}"
+            )));
         }
         Literal::new_language_tagged_literal(value, lang.clone()).map_err(|e| {
             QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
@@ -1576,6 +1682,43 @@ mod tests {
         assert_eq!(bindings_read_for_50_lookups(1_000), 50);
         assert_eq!(bindings_read_for_50_lookups(50_000), 50);
     }
+    use super::{PrefixBinding, PrefixScopes};
+    use oxixml_xml::XmlVersion;
+    use oxixml_xml::errors::Error;
+    use oxixml_xml::events::Event;
+    use oxixml_xml::reader::Reader;
+
+    /// Declarations are only written down until a prefix is looked up: the documents without a
+    /// prefixed `dir` attribute do not pay for an index.
+    #[test]
+    fn declarations_are_indexed_by_the_first_lookup() -> Result<(), Error> {
+        let mut reader = Reader::from_str(
+            r#"<a xmlns:p="urn:p" xmlns:q="http://www.w3.org/2005/11/its"><b xmlns:p="http://www.w3.org/2005/11/&#105;ts" xmlns:q=""></b></a>"#,
+        );
+        let mut scopes = PrefixScopes::default();
+        let mut next = |scopes: &mut PrefixScopes| -> Result<(), Error> {
+            let event: Event<'_> = reader.read_event()?;
+            scopes.track(&event, reader.decoder(), XmlVersion::Explicit1_0);
+            Ok(())
+        };
+        next(&mut scopes)?;
+        assert_eq!((scopes.declared.len(), scopes.indexed), (2, 0));
+        assert!(scopes.resolve(b"p") == PrefixBinding::Other);
+        assert!(scopes.resolve(b"q") == PrefixBinding::Its);
+        assert_eq!(scopes.indexed, 2);
+        next(&mut scopes)?;
+        assert_eq!((scopes.declared.len(), scopes.indexed), (4, 2));
+        assert!(scopes.resolve(b"p") == PrefixBinding::Its);
+        assert!(scopes.resolve(b"q") == PrefixBinding::Unbound);
+        next(&mut scopes)?;
+        assert!(scopes.resolve(b"p") == PrefixBinding::Other);
+        assert!(scopes.resolve(b"q") == PrefixBinding::Its);
+        next(&mut scopes)?;
+        assert!(scopes.resolve(b"p") == PrefixBinding::Unbound);
+        assert!(scopes.index.is_empty() && scopes.prefixes.is_empty());
+        Ok(())
+    }
+
     use crate::parser::{
         QueryResultsParser, ReaderQueryResultsParserOutput, SliceQueryResultsParserOutput,
     };

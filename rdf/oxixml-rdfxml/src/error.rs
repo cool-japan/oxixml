@@ -8,6 +8,7 @@ use oxixml_iri::IriParseError;
 use oxixml_langtag::LanguageTagParseError;
 use oxixml_model::OxString;
 use oxixml_xml::encoding::EncodingError;
+use oxixml_xml::errors::WellFormedError;
 use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::attributes::AttrError;
 use std::error::Error;
@@ -90,6 +91,9 @@ impl From<oxixml_xml::Error> for RdfXmlParseError {
                 std::sync::Arc::try_unwrap(error)
                     .unwrap_or_else(|error| io::Error::new(error.kind(), error)),
             ),
+            oxixml_xml::Error::NotWellFormed(WellFormedError::UnsupportedEncoding(_)) => {
+                RdfXmlSyntaxError::unsupported_encoding().into()
+            }
             _ => Self::Syntax(RdfXmlSyntaxError(SyntaxErrorKind::Xml(error))),
         }
     }
@@ -141,6 +145,11 @@ enum SyntaxErrorKind {
 }
 
 impl RdfXmlSyntaxError {
+    /// The document declares an encoding other than UTF-8.
+    pub(crate) fn unsupported_encoding() -> Self {
+        Self::msg("Only UTF-8 is supported by the RDF/XML parser")
+    }
+
     /// Builds an error from a printable error message.
     pub(crate) fn msg(msg: impl Into<String>) -> Self {
         Self(SyntaxErrorKind::Msg(msg.into()))

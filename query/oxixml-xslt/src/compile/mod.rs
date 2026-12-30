@@ -1,5 +1,7 @@
 //! Compiling a stylesheet module tree into the executable form the engine runs.
 
+mod containers;
+mod contexts;
 #[cfg(test)]
 mod cost_tests;
 pub(crate) mod decl;
@@ -8,19 +10,23 @@ mod examined;
 pub(crate) mod exclusion;
 mod instr;
 mod ir;
+mod scope;
 mod statics;
 
 pub(crate) use env::{Avt, AvtPart};
 pub use env::{StaticEnv, XsltVersion};
 pub(crate) use examined::Examined;
 pub(crate) use ir::*;
+pub(crate) use scope::Referent;
 
 use crate::error::{XsltError, XsltResult};
+use crate::location::Location;
+use crate::names::XmlText as _;
 use crate::names::{XSLT_NAMESPACE, is_xslt};
 use crate::resolve::Resolver;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
-use oxixml_xpath::SequenceType;
+use oxixml_xpath::{ResourceError, SequenceType};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -168,6 +174,7 @@ impl Expansion {
         // collations-0127 imports a module that sets `default-collation` on exactly this
         // element.
         frame.env = element_env(element, env)?;
+        frame.env.set_module_version();
         // XSLT 3.0 §3.13.1: "If the xsl:stylesheet or xsl:transform element itself is effectively
         // excluded, the effect is to exclude all the children of the xsl:stylesheet or
         // xsl:transform element, but not the xsl:stylesheet or xsl:transform element or its
@@ -297,6 +304,30 @@ fn winning_precedences<K: Eq + std::hash::Hash>(
 /// A `character` to `string` table declared by `xsl:character-map`.
 pub(crate) type CharacterMap = std::collections::BTreeMap<char, String>;
 
+/// A declaration whose name must be unique at the highest import precedence that declares it.
+pub(crate) struct Declared {
+    /// The error a second one at that precedence is.
+    code: &'static str,
+    /// What is declared; names of different kinds do not clash.
+    kind: &'static str,
+    key: String,
+    precedence: usize,
+    location: Option<Location>,
+}
+
+/// One `xsl:call-template`, checked against the template once every declaration is compiled.
+pub(crate) struct TemplateCall {
+    pub(crate) template: ExpandedName,
+    /// Every non-tunnel `xsl:with-param` name *this one call site* supplies — kept per call
+    /// site, rather than flattened across every call to the same template, so that one call
+    /// site's missing `required="yes"` parameter is not masked by a sibling call site that does
+    /// supply it.
+    pub(crate) supplied: Vec<ExpandedName>,
+    /// Whether the call site is processed with XSLT 1.0 behavior.
+    pub(crate) xslt10: bool,
+    pub(crate) location: Option<Location>,
+}
+
 /// The compiler's working state.
 pub(crate) struct Compiler {
     pub(crate) ir: StylesheetIr,
@@ -319,34 +350,26 @@ pub(crate) struct Compiler {
     /// `(mode, import precedence)` for every `xsl:mode` declaration, so that two at the same
     /// precedence can be reported as `XTSE0545`.
     pub(crate) mode_declarations: Examined<(ModeKey, usize)>,
-    /// `(error code, kind, key, import precedence)` for every declaration whose name must be
-    /// unique at the highest import precedence that declares it.
-    pub(crate) declarations: Examined<(&'static str, &'static str, String, usize)>,
+    /// Every declaration whose name must be unique at the highest import precedence that declares
+    /// it.
+    pub(crate) declarations: Examined<Declared>,
     /// Every `use-attribute-sets` reference, checked once all the sets are known.
-    pub(crate) attribute_set_references: Vec<ExpandedName>,
+    pub(crate) attribute_set_references: Vec<(ExpandedName, Option<Location>)>,
     /// `(format, attribute, value, import precedence)` for every attribute written on an
     /// `xsl:decimal-format`, so that a conflict at the winning precedence can be reported.
     pub(crate) decimal_format_attributes: Examined<(Option<ExpandedName>, String, String, usize)>,
     /// The same, for `xsl:output`.
     pub(crate) output_attributes: Examined<(Option<ExpandedName>, String, String, usize)>,
-    /// `(template, parameters, xslt10)` for every `xsl:call-template`: the name it calls, every
-    /// non-tunnel `xsl:with-param` name *that one call site* supplies — kept per call site,
-    /// rather than flattened across every call to the same template, so that one call site's
-    /// missing `required="yes"` parameter is not masked by a sibling call site that does
-    /// supply it — and whether that call site is processed with XSLT 1.0 behavior.
-    pub(crate) call_template_params: Vec<(ExpandedName, Vec<ExpandedName>, bool)>,
+    /// Every `xsl:call-template`.
+    pub(crate) template_calls: Vec<TemplateCall>,
     /// The `input-type-annotations` value each module declares, for `XTSE0265`.
     pub(crate) input_type_annotations: Vec<String>,
     /// Whether an element whose effective version is 1.0 may be evaluated at all, from
     /// [`StaticOptions::with_backwards_compatibility`](crate::StaticOptions::with_backwards_compatibility).
     pub(crate) backwards_compatibility: bool,
-    /// `(name, select text, the environment it was written in)` for every global variable or
-    /// parameter with a `select` attribute, so that `check_global_self_reference` can re-read
-    /// each one once every global name is known.
-    pub(crate) global_selects: Vec<(ExpandedName, String, StaticEnv)>,
-    /// `(name, as written)` for every `xsl:result-document/@format` that named no output
+    /// `(name, as written, where)` for every `xsl:result-document/@format` that named no output
     /// definition yet, checked once every declaration has been compiled.
-    pub(crate) result_document_formats: Vec<(ExpandedName, String)>,
+    pub(crate) result_document_formats: Vec<(ExpandedName, String, Option<Location>)>,
     /// `((use, as as written), import precedence)` for every `xsl:global-context-item`, so that
     /// a second one in a module, or two modules that disagree, can be reported as `XTSE3087`.
     pub(crate) global_context_items: Vec<((ContextItemUse, Option<String>), usize)>,
@@ -378,10 +401,9 @@ impl Compiler {
             attribute_set_references: Vec::new(),
             decimal_format_attributes: Examined::default(),
             output_attributes: Examined::default(),
-            call_template_params: Vec::new(),
+            template_calls: Vec::new(),
             input_type_annotations: Vec::new(),
             backwards_compatibility: true,
-            global_selects: Vec::new(),
             result_document_formats: Vec::new(),
             global_context_items: Vec::new(),
             static_parameters: HashMap::new(),
@@ -398,7 +420,7 @@ impl Compiler {
             return;
         }
         if let Some(value) = attribute(element, "input-type-annotations") {
-            let value = value.trim().to_owned();
+            let value = value.xml_trim().to_owned();
             if value == "strip" || value == "preserve" {
                 self.input_type_annotations.push(value);
             }
@@ -426,9 +448,15 @@ impl Compiler {
         code: &'static str,
         kind: &'static str,
         key: impl Into<String>,
+        location: Option<Location>,
     ) {
-        let precedence = self.precedence;
-        self.declarations.push((code, kind, key.into(), precedence));
+        self.declarations.push(Declared {
+            code,
+            kind,
+            key: key.into(),
+            precedence: self.precedence,
+            location,
+        });
     }
 
     /// Compiles a whole stylesheet, starting from the document node or document element of the
@@ -461,7 +489,7 @@ impl Compiler {
         env.statics()
             .borrow_mut()
             .set_supplied(std::mem::take(&mut self.static_parameters));
-        env.set_base_uri(base_uri.or_else(|| element.base_uri()));
+        env.set_module(base_uri.or_else(|| element.base_uri()));
         // The host's extension functions are in the static context of every expression of every
         // module, static expressions included, and the transformation calls them too.
         env.set_host_functions(self.host_functions.clone());
@@ -476,9 +504,15 @@ impl Compiler {
                 host_functions: self.host_functions.clone(),
             },
         );
-        let env = element_env(&element, &env)?;
+        let mut env = element_env(&element, &env)?;
+        env.set_module_version();
         self.ir.version = env.version();
         self.ir.default_collation = env.default_collation().map(str::to_owned);
+        // The one rule of a simplified stylesheet is in the unnamed mode, whatever
+        // `xsl:default-mode` says to the instructions within it (§3.8).
+        if is_xslt(&element) {
+            self.ir.default_mode = default_mode_key(&env);
+        }
 
         let survey = Survey::of(&element)?;
         let mut modules = Vec::new();
@@ -499,6 +533,8 @@ impl Compiler {
         // A pattern rooted at `key()` names its key with a literal, which can be checked against
         // the declarations while the pattern is compiled once every `xsl:key` is known.
         let declared_keys = Arc::new(scan_key_names(&modules));
+        // The same goes for a reference to a global variable.
+        let globals = Arc::new(scan_global_names(&modules));
         // `xsl:output` and `xsl:character-map` are compiled first, whatever order the
         // declarations were written in, so that an `xsl:result-document` can be resolved
         // against the named output definitions — character maps and all — however late they
@@ -507,7 +543,8 @@ impl Compiler {
             self.precedence = precedence;
             for (node, env) in &module.declarations {
                 if matches!(xslt_local_name(node), Some("output" | "character-map")) {
-                    decl::compile_declaration(self, node, env)?;
+                    decl::compile_declaration(self, node, env)
+                        .map_err(|error| error.at_node(node))?;
                 }
             }
         }
@@ -520,8 +557,9 @@ impl Compiler {
                 }
                 env.set_user_functions(Arc::clone(&user_functions));
                 env.set_declared_keys(Arc::clone(&declared_keys));
+                env.variables_mut().set_globals(Arc::clone(&globals));
                 self.order += 1;
-                decl::compile_declaration(self, node, env)?;
+                decl::compile_declaration(self, node, env).map_err(|error| error.at_node(node))?;
             }
         }
         self.finish()
@@ -545,7 +583,8 @@ impl Compiler {
         let floor = imports.len();
         let failed = survey.failed;
         let first = Expansion::begin(element, env, survey, None, Fold::Principal, 0, floor)
-            .map_err(|error| validation_first(element, failed, error))?;
+            .map_err(|error| validation_first(element, failed, error))
+            .map_err(|error| error.at_node(element))?;
         let mut stack = vec![first];
         let mut groups = 1_usize;
         let mut principal = Module {
@@ -583,9 +622,10 @@ impl Compiler {
                 continue;
             }
             let numbered = imports.len();
-            if let Err(error) = self.expand_child(&mut stack, child, numbered, visited, &mut groups)
+            if let Err(error) =
+                self.expand_child(&mut stack, child.clone(), numbered, visited, &mut groups)
             {
-                return Err(settle(&mut stack, error));
+                return Err(settle(&mut stack, error.at_node(&child)));
             }
         }
         Ok(principal)
@@ -611,6 +651,12 @@ impl Compiler {
             return Ok(());
         };
         let (conditional, within) = frame.conditions.take(&child);
+        // Nothing about a user-defined data element is read, unless it has an `xsl:use-when`,
+        // which any element may have.
+        let user_data = is_user_data_element(&child);
+        if user_data && !conditional {
+            return Ok(());
+        }
         // XSLT 3.0 §3.13.1 decides an element's inclusion before anything else about it is
         // read, except what the decision itself needs: the namespaces, `[xsl:]version`,
         // `[xsl:]xpath-default-namespace` and `xml:base` in force for the expression. An
@@ -636,7 +682,10 @@ impl Compiler {
                 frame.excluded += exclusion::decide_within(&child, &scope, &within)?;
             }
         }
-        let child_env = element_settings(&child, scope)?;
+        if user_data {
+            return Ok(());
+        }
+        let mut child_env = element_settings(&child, scope)?;
         if !matches!(local, Some("import") | Some("include")) {
             // XSLT 3.0 §9.6 binds a static variable while the module tree is expanded, in
             // stylesheet tree order, so that the next declaration's static expressions — and
@@ -644,6 +693,10 @@ impl Compiler {
             // stays in the module: "static variables and parameters are global variables and
             // can be used in the same way as other global variables", so it is compiled into
             // the IR as well.
+            // The declaration itself is compiled after the whole tree has been expanded, and
+            // still sees only what was bound before it — itself not included.
+            let before = child_env.statics().borrow().len();
+            child_env.set_visible_statics(before);
             statics::collect_declaration(&child, &child_env, frame.group)?;
             frame.declarations.push((child, child_env));
             return Ok(());
@@ -660,13 +713,7 @@ impl Compiler {
         // two modules that each import a third. The entry is dropped when the module's own
         // subtree finishes, which keeps a diamond legal while a cycle is still caught on the
         // way in.
-        let module = self.load_module(&href, &child_env, visited, importing)?;
-        let Some((root, module_env)) = module else {
-            return Err(XsltError::stat1c(
-                "XTSE0165",
-                format!("the stylesheet module `{href}` could not be retrieved"),
-            ));
-        };
+        let (root, module_env) = self.load_module(&href, &child_env, visited, importing)?;
         let Some(module_element) = document_element(&root) else {
             return Err(XsltError::stat1c(
                 "XTSE0165",
@@ -691,7 +738,8 @@ impl Compiler {
             group,
             numbered,
         )
-        .map_err(|error| validation_first(&module_element, failed, error))?;
+        .map_err(|error| validation_first(&module_element, failed, error))
+        .map_err(|error| error.at_node(&module_element))?;
         stack.push(next);
         Ok(())
     }
@@ -702,9 +750,15 @@ impl Compiler {
         env: &StaticEnv,
         visited: &mut HashSet<String>,
         importing: bool,
-    ) -> XsltResult<Option<(NodeRef, StaticEnv)>> {
+    ) -> XsltResult<(NodeRef, StaticEnv)> {
+        let unavailable = |reason: &dyn std::fmt::Display| {
+            XsltError::stat1c(
+                "XTSE0165",
+                format!("the stylesheet module `{href}` could not be retrieved: {reason}"),
+            )
+        };
         let Some(resolver) = &self.resolver else {
-            return Ok(None);
+            return Err(unavailable(&"no resolver is installed"));
         };
         let resolved = resolver.resolve_uri(href, env.base_uri());
         if !visited.insert(resolved.clone()) {
@@ -716,12 +770,23 @@ impl Compiler {
                 format!("the stylesheet module `{resolved}` refers to itself"),
             ));
         }
-        let Some(node) = resolver.stylesheet(&resolved) else {
-            return Ok(None);
-        };
+        let node = resolver
+            .stylesheet_result(&resolved)
+            .map_err(|error| match &error {
+                // What is wrong is in the module, and so is the place to look at.
+                ResourceError::NotWellFormed {
+                    system_id,
+                    position,
+                    ..
+                } => unavailable(&error).at(Location::new(
+                    system_id.as_deref().map(Arc::from),
+                    *position,
+                )),
+                _ => unavailable(&error),
+            })?;
         let mut module_env = env.for_module(env.version());
-        module_env.set_base_uri(Some(resolved));
-        Ok(Some((node, module_env)))
+        module_env.set_module(Some(resolved));
+        Ok((node, module_env))
     }
 
     /// Folds every `xsl:character-map` into the output definitions that name it.
@@ -737,9 +802,18 @@ impl Compiler {
     /// `XTSE1590` for a reference to a map that no declaration defines, and `XTSE1585` for a
     /// cycle among the maps.
     fn resolve_character_maps(&mut self) -> XsltResult<()> {
-        self.check_character_maps()?;
-        // A character map may itself use other character maps.
-        for (owner, used) in std::mem::take(&mut self.pending_character_map_uses) {
+        // A character map may itself use other character maps, which are complete before it is. Of
+        // several declarations of one map the last read has the highest import precedence.
+        let expanded = self.check_character_maps()?;
+        let mut uses: HashMap<ExpandedName, Vec<ExpandedName>> =
+            std::mem::take(&mut self.pending_character_map_uses)
+                .into_iter()
+                .collect();
+        for owner in expanded {
+            let used = uses.remove(&owner).unwrap_or_default();
+            if used.is_empty() {
+                continue;
+            }
             let mut merged = CharacterMap::new();
             for name in used {
                 if let Some(map) = self.character_maps.get(&name) {
@@ -805,12 +879,13 @@ impl Compiler {
                 "one module specifies input-type-annotations=\"strip\" and another \"preserve\"",
             ));
         }
-        for (name, written) in std::mem::take(&mut self.result_document_formats) {
+        for (name, written, location) in std::mem::take(&mut self.result_document_formats) {
             if !self.ir.named_outputs.contains_key(&name) {
                 return Err(XsltError::stat1c(
                     "XTDE1460",
                     format!("`{written}` names no xsl:output declaration"),
-                ));
+                )
+                .at(location));
             }
         }
         // A rule written with `mode="#all"` belongs to every mode the package uses, which is
@@ -851,7 +926,6 @@ impl Compiler {
         self.check_space_controls()?;
         self.check_output_declarations()?;
         self.check_call_template_params()?;
-        self.check_global_self_reference()?;
         for mode in self.ir.modes.values_mut() {
             mode.rules.sort_by(|left, right| {
                 let a = precedence.get(*left).copied().unwrap_or_default();
@@ -919,7 +993,13 @@ impl Compiler {
     /// a `required="yes"` parameter no `xsl:with-param` at the call site supplies
     /// ([§9.2.2](https://www.w3.org/TR/xslt-30/#default-values-of-parameters)).
     fn check_call_template_params(&self) -> XsltResult<()> {
-        for (template, supplied, xslt10) in &self.call_template_params {
+        for call in &self.template_calls {
+            let TemplateCall {
+                template,
+                supplied,
+                xslt10,
+                location,
+            } = call;
             let Some(index) = self.ir.named_templates.get(template) else {
                 continue;
             };
@@ -935,7 +1015,8 @@ impl Compiler {
                     return Err(XsltError::stat1c(
                         "XTSE0680",
                         format!("the template `{template}` has no parameter named `{parameter}`"),
-                    ));
+                    )
+                    .at(location.clone()));
                 }
             }
             for param in declared.params.iter() {
@@ -947,82 +1028,9 @@ impl Compiler {
                              parameter `{}`",
                             param.name
                         ),
-                    ));
+                    )
+                    .at(location.clone()));
                 }
-            }
-        }
-        Ok(())
-    }
-
-    /// Rejects a global variable or parameter whose own `select` refers to itself.
-    ///
-    /// [XSLT 3.0 §9.9](https://www.w3.org/TR/xslt-30/#scope-of-variables): "A global variable
-    /// binding element is visible everywhere in the containing package (including other
-    /// stylesheet modules) **except within the `xsl:variable` or `xsl:param` element itself**
-    /// and any region where it is shadowed by another variable binding." A declaration that
-    /// names itself therefore refers to a variable that is not in scope, which is the *static*
-    /// error `XPST0008` — not the dynamic circularity `XTDE0640`, which §9.11 reserves for a
-    /// dependency that genuinely runs through other declarations. The suite settles the same
-    /// question twice: variable-0120 (an overriding global that tries to read the one it
-    /// overrides) requires `XPST0008`, and error-0640b accepts either code for the plain
-    /// self-reference, its catalogue entry calling `XPST0008` "arguably preferable".
-    ///
-    /// The judgement is left to the XPath parser rather than made by inspecting the syntax
-    /// tree here: each `select` is re-compiled with every *other* global name in scope and its
-    /// own name out of scope, so range variables that rebind the name (`for $v in … return $v`)
-    /// are handled by the same code that handles them everywhere else. Only an `XPST0008`
-    /// naming the declaration's own variable is reported; anything else the strict scope
-    /// rejects is left to the run-time behaviour the engine already has.
-    ///
-    /// # Errors
-    ///
-    /// `XPST0008` when a global declaration's `select` refers to the variable it declares.
-    fn check_global_self_reference(&self) -> XsltResult<()> {
-        let mut names: Vec<ExpandedName> = self
-            .ir
-            .globals
-            .iter()
-            .map(|global| global.name.clone())
-            .collect();
-        let positions: HashMap<ExpandedName, usize> = names
-            .iter()
-            .enumerate()
-            .map(|(index, name)| (name.clone(), index))
-            .collect();
-        // A name that no expression can mention, which stands in for the variable being checked
-        // while its own declaration is compiled. Rebuilding the visible list per declaration
-        // instead — one clone of every global name, once per global — is what made compiling a
-        // stylesheet with thousands of them quadratic.
-        let hidden = ExpandedName::new(Some("urn:x-oxixml:hidden"), "global");
-        for (name, text, env) in &self.global_selects {
-            // Only an expression that mentions a variable at all can mention itself, and
-            // re-compiling one costs a static context holding every global name — so the ones
-            // that plainly cannot are not compiled a second time.
-            if !text.contains('$') {
-                continue;
-            }
-            let index = positions.get(name).copied();
-            let displaced = index
-                .and_then(|index| names.get_mut(index))
-                .map(|slot| std::mem::replace(slot, hidden.clone()));
-            let outcome = env.compile_expression_in_scope(text, &names);
-            if let (Some(index), Some(displaced)) = (index, displaced)
-                && let Some(slot) = names.get_mut(index)
-            {
-                *slot = displaced;
-            }
-            let Err(error) = outcome else {
-                continue;
-            };
-            if error.is("XPST0008") && error.message().contains(&format!("${name}")) {
-                return Err(XsltError::stat1c(
-                    "XPST0008",
-                    format!(
-                        "the global variable `${name}` is not in scope within its own \
-                         declaration, so `{}` cannot refer to it",
-                        text.trim()
-                    ),
-                ));
             }
         }
         Ok(())
@@ -1035,7 +1043,7 @@ impl Compiler {
     ///
     /// `XTSE1590` for a dangling reference, `XTSE1600` for a cycle
     /// ([XSLT 3.0 §26.1](https://www.w3.org/TR/xslt-30/#character-maps)).
-    fn check_character_maps(&self) -> XsltResult<()> {
+    fn check_character_maps(&self) -> XsltResult<Vec<ExpandedName>> {
         for (_, used) in &self.pending_character_map_uses {
             for name in used {
                 if !self.character_maps.contains_key(name) {
@@ -1068,6 +1076,7 @@ impl Compiler {
             "XTSE1600",
             "character map",
         )
+        .map(|order| order.into_iter().cloned().collect())
     }
 
     /// Rejects a name test claimed by both `xsl:strip-space` and `xsl:preserve-space`.
@@ -1140,8 +1149,17 @@ impl Compiler {
         // it in a map rather than a list is what stops a stylesheet with thousands of global
         // variables from costing a scan of every earlier one per declaration.
         let mut seen: HashMap<(&str, &str), (usize, usize)> = HashMap::new();
-        for (code, kind, key, precedence) in &self.declarations {
-            let entry = seen.entry((kind, key.as_str())).or_insert((*precedence, 0));
+        for declared in &self.declarations {
+            let Declared {
+                code,
+                kind,
+                key,
+                precedence,
+                location,
+            } = declared;
+            let entry = seen
+                .entry((*kind, key.as_str()))
+                .or_insert((*precedence, 0));
             match precedence.cmp(&entry.0) {
                 std::cmp::Ordering::Greater => *entry = (*precedence, 1),
                 std::cmp::Ordering::Equal => entry.1 += 1,
@@ -1151,7 +1169,8 @@ impl Compiler {
                 return Err(XsltError::stat1c(
                     *code,
                     format!("`{key}` is declared twice at the same import precedence"),
-                ));
+                )
+                .at(location.clone()));
             }
         }
         Ok(())
@@ -1164,12 +1183,13 @@ impl Compiler {
     /// `XTSE0710`, which [XSLT 3.0 §10.2](https://www.w3.org/TR/xslt-30/#attribute-sets)
     /// raises for a dangling reference.
     fn check_attribute_set_references(&self) -> XsltResult<()> {
-        for name in &self.attribute_set_references {
+        for (name, location) in &self.attribute_set_references {
             if !self.ir.attribute_sets.contains_key(name) {
                 return Err(XsltError::stat1c(
                     "XTSE0710",
                     format!("no `xsl:attribute-set` is named `{name}`"),
-                ));
+                )
+                .at(location.clone()));
             }
         }
         Ok(())
@@ -1255,6 +1275,7 @@ impl Compiler {
             "XTSE0720",
             "attribute set",
         )
+        .map(drop)
     }
 }
 
@@ -1265,7 +1286,8 @@ enum Reference<'a> {
     Leave(&'a ExpandedName),
 }
 
-/// Rejects a cycle in a *name uses name* graph.
+/// Rejects a cycle in a *name uses name* graph, and otherwise returns the names in an order in
+/// which each comes after those it uses.
 ///
 /// Both `use-attribute-sets` and `use-character-maps` need this, and neither may cost a native
 /// stack frame per link: nothing bounds how long a chain of sets each using the next may be, so
@@ -1280,7 +1302,8 @@ fn check_reference_cycles<'a>(
     edges: &HashMap<&'a ExpandedName, Vec<&'a ExpandedName>>,
     code: &'static str,
     what: &str,
-) -> XsltResult<()> {
+) -> XsltResult<Vec<&'a ExpandedName>> {
+    let mut order = Vec::new();
     let mut settled: HashSet<&ExpandedName> = HashSet::new();
     let mut on_path: HashSet<&ExpandedName> = HashSet::new();
     let mut stack: Vec<Reference<'a>> = Vec::new();
@@ -1291,6 +1314,7 @@ fn check_reference_cycles<'a>(
                 Reference::Leave(name) => {
                     on_path.remove(name);
                     settled.insert(name);
+                    order.push(name);
                 }
                 Reference::Enter(name) => {
                     if settled.contains(name) {
@@ -1310,7 +1334,7 @@ fn check_reference_cycles<'a>(
             }
         }
     }
-    Ok(())
+    Ok(order)
 }
 
 /// Collects the expanded name of every `xsl:key` the modules declare.
@@ -1337,6 +1361,21 @@ fn scan_key_names(modules: &[Module]) -> Vec<ExpandedName> {
         }
     }
     out
+}
+
+/// Collects the expanded name of every global variable and parameter the modules declare.
+///
+/// A name that cannot be read is left out: compiling its declaration reports what is wrong.
+fn scan_global_names(modules: &[Module]) -> HashSet<ExpandedName> {
+    modules
+        .iter()
+        .flat_map(|module| &module.declarations)
+        .filter(|(node, _)| matches!(xslt_local_name(node), Some("variable" | "param")))
+        .filter_map(|(node, env)| {
+            let lexical = env.shadowed_attribute(node, "name").ok()??;
+            env.resolve_attribute_name(&lexical).ok()
+        })
+        .collect()
 }
 
 /// Collects the name and arity of every `xsl:function` the modules declare.
@@ -1437,6 +1476,21 @@ pub(crate) fn is_stylesheet_element(element: &NodeRef) -> bool {
         xslt_local_name(element),
         Some("stylesheet") | Some("transform")
     )
+}
+
+/// Whether `element` is a *user-defined data element*: a child of `xsl:stylesheet` in a namespace
+/// other than that of XSLT ([XSLT 3.0 §3.7.3](https://www.w3.org/TR/xslt-30/#user-defined-top-level)).
+///
+/// A processor "must ignore such data elements without giving an error if it does not recognize
+/// the namespace URI", and this one recognizes none.
+pub(crate) fn is_user_data_element(element: &NodeRef) -> bool {
+    !is_xslt(element)
+        && element
+            .node_name()
+            .is_some_and(|name| name.namespace().is_some())
+        && element
+            .parent()
+            .is_some_and(|parent| is_stylesheet_element(&parent))
 }
 
 /// The local name of an element in the XSLT namespace.
@@ -1605,6 +1659,23 @@ pub(crate) fn scope_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<Sta
     if let Some(uri) = default_namespace {
         env.set_default_element_namespace((!uri.is_empty()).then_some(uri));
     }
+    // XSLT 3.0 §5.4.3 makes the static base URI "the base URI of the containing element", which the
+    // tree knows better than the attributes: where an external entity contributes the element, it
+    // is that of the entity (XML 1.0 §4.2.2). The tree says nothing only if the caller gave the
+    // module a base URI of its own, and then no more than where the two of the tree part.
+    let parent_base = element.parent().and_then(|parent| parent.base_uri());
+    if let (Some(outer), Some(own)) = (parent_base, element.base_uri()) {
+        if env.base_uri() == Some(outer.as_str()) {
+            if own != outer {
+                env.set_base_uri(Some(own));
+            }
+            return Ok(env);
+        }
+        if own != outer && !has_base_attribute(element) {
+            env.set_base_uri(Some(own));
+            return Ok(env);
+        }
+    }
     let base = element.attributes().into_iter().find_map(|attribute| {
         let name = attribute.node_name()?;
         (name.namespace() == Some(XML_NAMESPACE) && name.local_name() == "base")
@@ -1625,6 +1696,15 @@ pub(crate) fn scope_env(element: &NodeRef, parent: &StaticEnv) -> XsltResult<Sta
     Ok(env)
 }
 
+/// Whether `element` has an `xml:base` attribute.
+fn has_base_attribute(element: &NodeRef) -> bool {
+    element.attributes().iter().any(|attribute| {
+        attribute.node_name().is_some_and(|name| {
+            name.namespace() == Some(XML_NAMESPACE) && name.local_name() == "base"
+        })
+    })
+}
+
 /// The rest of [`element_env`]: the settings an element's own content is compiled under, read
 /// only once the element is known to be included.
 ///
@@ -1640,7 +1720,7 @@ fn element_settings(element: &NodeRef, mut env: StaticEnv) -> XsltResult<StaticE
         // XSLT 3.0 §5.4.4: the attribute holds a list of collation URIs and the first the
         // processor recognizes wins; it is `XTSE0125` if it recognizes none of them.
         let chosen = collation
-            .split_whitespace()
+            .xml_words()
             .find(|uri| crate::run::is_recognized_collation(uri));
         let Some(chosen) = chosen else {
             return Err(XsltError::stat1c(
@@ -1659,7 +1739,7 @@ fn element_settings(element: &NodeRef, mut env: StaticEnv) -> XsltResult<StaticE
         _ => xslt_attribute(element, "expand-text"),
     };
     if let Some(expand) = expand {
-        let trimmed = expand.trim();
+        let trimmed = expand.xml_trim();
         let Some(expands) = crate::validate::boolean_value(trimmed) else {
             return Err(XsltError::stat1c(
                 "XTSE0020",

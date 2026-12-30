@@ -18,7 +18,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-fo = "0.1.3"
+oxixml-fo = "0.1.4"
 ```
 
 ## Example
@@ -65,6 +65,13 @@ fn main() {
     );
 }
 ```
+
+## Beyond XSL 1.1
+
+`RefineOptions::extensions` turns on notations of CSS and Apache FOP that many stylesheets use:
+colour names in any case, colours with an alpha value, `fop-rgb-icc()`, the unit `ex`, `calc()`,
+`text-decoration` on every object, and the script in `xml:lang`. All of them are off by default.
+A `StyleScope` can evaluate further functions, for example `linear-gradient()`.
 
 ## What it replaces
 

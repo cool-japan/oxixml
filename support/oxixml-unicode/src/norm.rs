@@ -77,10 +77,10 @@ fn decompose_hangul(c: char, out: &mut Vec<char>) {
     if let Some(vc) = char::from_u32(v) {
         out.push(vc);
     }
-    if t != T_BASE {
-        if let Some(tc) = char::from_u32(t) {
-            out.push(tc);
-        }
+    if t != T_BASE
+        && let Some(tc) = char::from_u32(t)
+    {
+        out.push(tc);
     }
 }
 
@@ -97,7 +97,7 @@ fn compose_hangul(a: char, b: char) -> Option<char> {
     }
     // LV + T -> LVT syllable (only when `a` is an LV syllable, i.e. no trailing).
     if (S_BASE..S_BASE + S_COUNT).contains(&a)
-        && (a - S_BASE) % T_COUNT == 0
+        && (a - S_BASE).is_multiple_of(T_COUNT)
         && (T_BASE < b && b < T_BASE + T_COUNT)
     {
         let t_index = b - T_BASE;
@@ -171,12 +171,12 @@ fn compose(input: &[char]) -> Vec<char> {
 
     for &ch in &input[1..] {
         let ch_class = ccc(ch);
-        if last_class == 0 || last_class < ch_class {
-            if let Some(p) = compose_pair(starter_char, ch) {
-                out[starter_index] = p;
-                starter_char = p;
-                continue;
-            }
+        if (last_class == 0 || last_class < ch_class)
+            && let Some(p) = compose_pair(starter_char, ch)
+        {
+            out[starter_index] = p;
+            starter_char = p;
+            continue;
         }
         out.push(ch);
         if ch_class == 0 {

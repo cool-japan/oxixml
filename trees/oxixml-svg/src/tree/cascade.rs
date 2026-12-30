@@ -84,10 +84,10 @@ impl<'a> StyleResolver<'a> {
     pub fn new(document: &'a SvgDocument) -> Self {
         let mut rules = Vec::new();
         for element in document.svg_element().descendants() {
-            if element.kind() == Some(ElementId::Style) {
-                if let Some(text) = element.text_content() {
-                    rules.extend(Stylesheet::parse(&text).rules);
-                }
+            if element.kind() == Some(ElementId::Style)
+                && let Some(text) = element.text_content()
+            {
+                rules.extend(Stylesheet::parse(&text).rules);
             }
         }
         Self { document, rules }

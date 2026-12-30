@@ -375,7 +375,7 @@ impl Iterator for PfcIter<'_> {
         if self.next_index >= self.section.num_strings {
             return None;
         }
-        if self.next_index % self.section.block_size == 0 {
+        if self.next_index.is_multiple_of(self.section.block_size) {
             self.current = read_cstring_bytes(&self.section.buffer, &mut self.pos).ok()?;
         } else {
             let prefix_len = read_vbyte(&self.section.buffer, &mut self.pos).ok()? as usize;

@@ -5,10 +5,8 @@
 //! tree is ever built, only the chain of currently open productions.
 
 use oxixml_iri::Iri;
-use oxixml_model::{NamedNode, NamedOrBlankNode, OxString};
+use oxixml_model::{NamedNode, NamedOrBlankNode, OxString, Triple};
 use oxixml_xml::Writer;
-use oxixml_xml::escape::resolve_xml_entity;
-use std::collections::HashMap;
 
 /// The `rdf:about` attribute.
 pub(crate) const RDF_ABOUT: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#about";
@@ -101,8 +99,8 @@ pub(crate) enum RdfXmlState {
         subject: NamedOrBlankNode,
         /// The object seen so far, if any.
         object: Option<NodeOrText>,
-        /// The reification statement IRI built from `rdf:ID`.
-        id_attr: Option<NamedNode>,
+        /// The names given to the statement.
+        names: StatementNames,
         /// The `rdf:datatype` declared on this element.
         datatype_attr: Option<NamedNode>,
     },
@@ -118,11 +116,12 @@ pub(crate) enum RdfXmlState {
         subject: NamedOrBlankNode,
         /// The collection members collected so far.
         objects: Vec<NamedOrBlankNode>,
-        /// The reification statement IRI built from `rdf:ID`.
-        id_attr: Option<NamedNode>,
+        /// The names given to the statement.
+        names: StatementNames,
     },
-    /// Inside a `rdf:parseType="Literal"` property element, or an unknown `rdf:parseType`, whose
-    /// content is consumed but discarded — `emit` is then `false`.
+    /// Inside a `rdf:parseType="Literal"` property element, or one with an unknown
+    /// `rdf:parseType`. Also inside a `rdf:parseType="Triple"` property element of a document that
+    /// does not announce RDF 1.2, whose content is consumed and discarded.
     ParseTypeLiteralPropertyElt {
         /// The predicate this property element denotes.
         iri: NamedNode,
@@ -134,21 +133,37 @@ pub(crate) enum RdfXmlState {
         subject: NamedOrBlankNode,
         /// The verbatim copy of the XML subtree being captured.
         writer: Writer<Vec<u8>>,
-        /// The reification statement IRI built from `rdf:ID`.
-        id_attr: Option<NamedNode>,
+        /// The names given to the statement.
+        names: StatementNames,
+        /// Whether there is a statement at all.
+        emit: bool,
+    },
+    /// Inside a `rdf:parseType="Triple"` property element (RDF/XML 1.2).
+    ParseTypeTriplePropertyElt {
+        /// The predicate this property element denotes.
+        iri: NamedNode,
+        /// The `xml:base` declared on this element.
+        base_iri: Option<Iri<OxString>>,
+        /// The `xml:lang` declared on this element.
+        language: Option<OxString>,
+        /// The subject this property element attaches to.
+        subject: NamedOrBlankNode,
+        /// What the content describes.
+        graph: Vec<Triple>,
+        /// Whether a node element has been seen.
+        has_node: bool,
+        /// The names given to the statement.
+        names: StatementNames,
     },
 }
 
-/// The `<!ENTITY …>` declarations collected from the document's internal DTD subset, on top of
-/// the five predefined XML entities.
+/// What a property element names the statement it stands for.
 #[derive(Default)]
-pub(crate) struct EntityRegistry(pub(crate) HashMap<String, String>);
-
-impl EntityRegistry {
-    /// Resolves an entity name, preferring the predefined XML entities.
-    pub(crate) fn resolve(&self, e: &str) -> Option<&str> {
-        resolve_xml_entity(e).or_else(|| self.0.get(e).map(String::as_str))
-    }
+pub(crate) struct StatementNames {
+    /// The IRI built from `rdf:ID`, for RDF 1.1 reification.
+    pub(crate) id: Option<NamedNode>,
+    /// The reifier `rdf:annotation` or `rdf:annotationNodeID` denotes (RDF/XML 1.2).
+    pub(crate) reifier: Option<NamedOrBlankNode>,
 }
 
 /// Returns `true` if a property element already has a non-whitespace object.
@@ -189,16 +204,6 @@ mod tests {
         assert!(is_utf8(b"UTF-8"));
         assert!(is_utf8(b"utf8"));
         assert!(!is_utf8(b"ISO-8859-1"));
-    }
-
-    #[test]
-    fn entity_registry_prefers_predefined() {
-        let mut registry = EntityRegistry::default();
-        registry.0.insert("amp".into(), "NOPE".into());
-        registry.0.insert("custom".into(), "value".into());
-        assert_eq!(registry.resolve("amp"), Some("&"));
-        assert_eq!(registry.resolve("custom"), Some("value"));
-        assert_eq!(registry.resolve("missing"), None);
     }
 
     #[test]

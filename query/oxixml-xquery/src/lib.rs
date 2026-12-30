@@ -155,7 +155,7 @@
 //! stop that from happening, and both report `XPDY0130`.
 //!
 //! The first is a nesting depth counted in *calls* — the unit the query is written in — which is
-//! the limit [XQuery 3.1 §2.3.4](https://www.w3.org/TR/xquery-31/#id-dynamic-error-list) lets a
+//! the limit [XQuery 3.1 §2.3.1](https://www.w3.org/TR/xquery-31/#id-kinds-of-errors) lets a
 //! processor impose. It is [`DEFAULT_MAX_CALL_DEPTH`] on a thread whose stack the caller did not
 //! declare, and rises with a larger declared one, because a caller that runs a query on a
 //! 256 MiB thread has said it expects deep recursion.
@@ -179,6 +179,7 @@
 
 mod api;
 mod ast;
+mod bookkeeping;
 mod compile;
 mod context;
 mod error;

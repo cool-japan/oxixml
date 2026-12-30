@@ -2,7 +2,7 @@
 //! grammars that [XML Schema Part 1 §3.2](https://www.w3.org/TR/xmlschema-1/)
 //! defines for the schema vocabulary itself.
 
-use oxixml_dom::{Document, NodeId, NodeKind};
+use oxixml_dom::{Document, NodeId, NodeKind, TextPosition};
 use oxixml_qname::{ExpandedName, is_ncname};
 
 use crate::components::{DerivationSet, MaxOccurs, NamespaceConstraint, ProcessContents, Wildcard};
@@ -17,23 +17,43 @@ use crate::value::{NamespaceContext, collapse};
 /// Returns `src-schema` when the text is not well-formed XML, located at the
 /// line and column where the parser found the problem.
 pub(crate) fn parse_document(uri: &str, text: &str) -> Result<Document, SchemaError> {
-    oxixml_dom::build::parse_str(text).map_err(|error| {
-        // Source positions are recorded only by a second parse, which fails
-        // the same way: nothing else needs them, so a well-formed schema
-        // document is parsed without the cost of recording them.
-        let options = oxixml_dom::BuilderOptions::new().with_source_positions(true);
-        let error = oxixml_dom::build::parse_str_with(text, &options)
-            .err()
-            .unwrap_or(error);
+    parse_located(text).map_err(|error| {
         let not_well_formed = SchemaError::new(
             "src-schema",
             format!("`{uri}` is not well-formed: {}", error.without_position()),
         );
         match error.position() {
-            Some(position) => not_well_formed.at(position.to_string()),
+            Some(position) => not_well_formed.at_position(position, uri),
             None => not_well_formed,
         }
     })
+}
+
+/// Parses a schema document or an instance, which must be well-formed, recording where its nodes are.
+pub(crate) fn parse_located(text: &str) -> Result<Document, oxixml_dom::BuildError> {
+    let options = oxixml_dom::BuilderOptions::new()
+        .with_well_formedness_checks(true)
+        .with_source_positions(true);
+    oxixml_dom::build::parse_str_with(text, &options)
+}
+
+/// Which node of a document something is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct NodePath {
+    /// A simplified XPath to the node.
+    pub path: String,
+    /// Where the node begins, when the document was parsed with positions.
+    pub position: Option<TextPosition>,
+}
+
+impl NodePath {
+    /// The document itself.
+    pub(crate) fn document() -> Self {
+        Self {
+            path: "/".to_owned(),
+            position: None,
+        }
+    }
 }
 
 /// The child elements of `node`, in document order.
@@ -113,7 +133,14 @@ pub(crate) fn xpath_default_namespace(
 /// The sibling index is computed without allocating, because this runs once per
 /// reported error on documents that may have very wide element lists.
 #[must_use]
-pub(crate) fn node_path(doc: &Document, node: NodeId) -> String {
+pub(crate) fn node_path(doc: &Document, node: NodeId) -> NodePath {
+    NodePath {
+        path: path_of(doc, node),
+        position: doc.source_position(node),
+    }
+}
+
+fn path_of(doc: &Document, node: NodeId) -> String {
     let mut steps: Vec<String> = Vec::new();
     let mut current = Some(node);
     while let Some(id) = current {
@@ -313,7 +340,7 @@ pub(crate) fn wildcard(
             "src-wildcard",
             "`namespace` and `notNamespace` may not both be present on a wildcard",
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
     let namespace = if let Some(text) = attr_token(doc, node, "namespace") {
         namespace_constraint(&text, target_namespace, false)?
@@ -342,7 +369,7 @@ pub(crate) fn wildcard(
                         "src-wildcard",
                         "`##definedSibling` may only appear on an element wildcard",
                     )
-                    .at(node_path(doc, node)));
+                    .at_node(node_path(doc, node)));
                 }
                 other => {
                     let (prefix, local) = match other.split_once(':') {
@@ -356,7 +383,7 @@ pub(crate) fn wildcard(
                             "src-wildcard",
                             format!("`{other}` is not a QName"),
                         )
-                        .at(node_path(doc, node)));
+                        .at_node(node_path(doc, node)));
                     }
                     // Datatypes §3.2.18: "If the host language does not
                     // specify otherwise, unqualified names are bound to the
@@ -376,7 +403,7 @@ pub(crate) fn wildcard(
                                     "src-wildcard",
                                     format!("the prefix `{prefix}` of `{other}` is not bound"),
                                 )
-                                .at(node_path(doc, node)));
+                                .at_node(node_path(doc, node)));
                             }
                         },
                         None => context.lookup(None).map(str::to_owned),
@@ -399,7 +426,7 @@ pub(crate) fn wildcard(
                 "src-wildcard",
                 format!("`{name}` is not in a namespace this wildcard matches"),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
     }
     Ok(Wildcard {

@@ -100,7 +100,7 @@ pub fn run(
         format!("processing `{}`", io_util::display_path(input)),
     );
 
-    let text = match io_util::read_string(input, stdin) {
+    let text = match io_util::read_xml_text(input, stdin) {
         Ok(text) => text,
         Err(error) => {
             return report::processing_error(

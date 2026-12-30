@@ -35,8 +35,8 @@ pub(crate) use compare::compare_atomic_values;
 ///
 /// Recursion at evaluation time can only grow through a call: the grammar's own nesting is
 /// bounded when the expression is *parsed*
-/// (`MAX_NESTING_DEPTH`), and the flat chains — `1+1+…+1`, `a/a/…/a` — are folded iteratively,
-/// so the only way an evaluation goes arbitrarily deep is by invoking a function item that
+/// (`MAX_NESTING_DEPTH`), and the flat chains — `1+1+…+1`, `a/a/…/a`, `a and a and … and a` — are
+/// folded iteratively, so the only way an evaluation goes arbitrarily deep is by invoking a function item that
 /// invokes it again. Counting those calls therefore counts exactly what can run away, and it
 /// counts it in the units the query is written in: `$f($f, 1000)` is a thousand calls, whatever
 /// the evaluator does between two of them.
@@ -115,6 +115,9 @@ thread_local! {
     /// a fresh one for every stylesheet function it exposes — and a budget any of those could
     /// reset would not bound the stack it is there to protect.
     static BUDGET: Cell<Budget> = const { Cell::new(Budget::DEFAULT) };
+
+    /// Where the stack that [`check_stack`] measures begins, zero when nothing is running.
+    static ORIGIN: Cell<usize> = const { Cell::new(0) };
 }
 
 /// A mark on the native stack, taken as the address of a local.
@@ -171,6 +174,9 @@ pub struct EvaluationLimits {
     /// the library's previous figures, so nothing ever reads it.
     #[allow(dead_code)]
     functions: oxixml_fn::function::CallLimits,
+    /// Kept to be dropped as well.
+    #[allow(dead_code)]
+    origin: StackOrigin,
 }
 
 impl EvaluationLimits {
@@ -279,6 +285,7 @@ impl EvaluationLimits {
                 previous_max_calls: budget.max_calls,
                 previous_deadline: budget.deadline,
                 functions,
+                origin: StackOrigin::mark(),
             };
             budget.stack_size = stack_size;
             budget.max_calls = max_calls;
@@ -374,10 +381,10 @@ impl CallGuard {
         }
         // The budget is already in hand, so a thread with no declared deadline pays one branch
         // for this and never reads the clock.
-        if let Some(deadline) = budget.deadline {
-            if Instant::now() >= deadline {
-                return Err(deadline_exceeded());
-            }
+        if let Some(deadline) = budget.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(deadline_exceeded());
         }
         Ok(guard)
     }
@@ -396,7 +403,70 @@ impl Drop for CallGuard {
     }
 }
 
+/// Marks where the stack of an evaluation begins, unless something around it has done so.
+///
+/// [`EvaluationLimits`] takes the mark where a host declares the thread's stack, and
+/// [`CompiledXPath`](crate::CompiledXPath) where an evaluation starts without a declaration.
+#[derive(Debug)]
+pub(crate) struct StackOrigin {
+    placed: bool,
+}
+
+impl StackOrigin {
+    pub(crate) fn mark() -> Self {
+        let placed = ORIGIN.with(|origin| {
+            let placed = origin.get() == 0;
+            if placed {
+                origin.set(stack_mark());
+            }
+            placed
+        });
+        Self { placed }
+    }
+}
+
+impl Drop for StackOrigin {
+    fn drop(&mut self) {
+        if self.placed {
+            ORIGIN.with(|origin| origin.set(0));
+        }
+    }
+}
+
+/// Stops an expression that nests deeper than the thread's stack allows.
+///
+/// [`CallGuard`] bounds recursion through calls, at two thirds of the stack. An expression that a
+/// host has built, or a chain of arrows, can nest without a call, and an evaluation can start
+/// when a host has used much of the stack already. This is the check for those, at five sixths:
+/// late enough that what recurses through calls has been told so first.
+///
+/// # Errors
+///
+/// [`XPathErrorCode::Xpdy0130`] when little of the declared stack is left.
+fn check_stack() -> XPathResult<()> {
+    let origin = ORIGIN.with(Cell::get);
+    let size = EvaluationLimits::stack_size();
+    if origin == 0 || origin.abs_diff(stack_mark()) <= size / 6 * 5 {
+        return Ok(());
+    }
+    Err(nested_too_deeply(size))
+}
+
+#[cold]
+fn nested_too_deeply(size: usize) -> XPathError {
+    XPathError::new(
+        XPathErrorCode::Xpdy0130,
+        format!(
+            "the expression nests too deeply for a thread of {size} bytes of stack; one that has \
+             more can say so with `EvaluationLimits`"
+        ),
+    )
+}
+
 /// Evaluates `expression` against `context`.
+///
+/// The frame of this function is on the stack once for every level an expression nests, so the
+/// kinds of expression that need locals have functions of their own.
 ///
 /// # Errors
 ///
@@ -404,43 +474,24 @@ impl Drop for CallGuard {
 /// nests past what [`EvaluationLimits`] allows.
 pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
     match expression {
-        Expr::Literal(value) => Ok(XpathValue::from(value.clone())),
-        Expr::Deferred { code, message } => Err(XPathError::new(*code, message.clone())),
-        Expr::VarRef(name) => Ok(context.require_variable(name)?.clone()),
-        Expr::ContextItem => Ok(XpathValue::singleton(context.context_item()?.clone())),
-        Expr::Root | Expr::Path(_, _) | Expr::Step(_) | Expr::SimpleMap(_, _) => {
-            path::evaluate(expression, context)
+        Expr::Literal(_) | Expr::Deferred { .. } | Expr::VarRef(_) | Expr::ContextItem => {
+            return leaf(expression, context);
         }
-        Expr::Filter(base, predicate) => path::filter(base, predicate, context),
-        Expr::Sequence(items) => {
-            let mut out = XpathValue::empty();
-            for item in items {
-                out.append(evaluate(item, context)?);
-            }
-            Ok(out)
-        }
+        _ => check_stack()?,
+    }
+    match expression {
+        Expr::Root | Expr::Path(_, _) | Expr::Step(_) => path::evaluate(expression, context),
+        Expr::SimpleMap(_, _)
+        | Expr::Filter(_, _)
+        | Expr::Lookup { base: Some(_), .. }
+        | Expr::DynamicCall { .. } => postfix(expression, context),
+        Expr::Sequence(items) => sequence(items, context),
         Expr::Unary { negate, operand } => {
             operators::unary(*negate, &evaluate(operand, context)?, context)
         }
         Expr::Binary { op, left, right } => operators::binary(*op, left, right, context),
-        Expr::And(left, right) => {
-            // XPath allows either operand to be evaluated first and permits short-circuiting;
-            // evaluating left first and stopping on `false` is the conventional choice.
-            if !effective_boolean_value(&evaluate(left, context)?)? {
-                return Ok(boolean(false));
-            }
-            Ok(boolean(effective_boolean_value(&evaluate(
-                right, context,
-            )?)?))
-        }
-        Expr::Or(left, right) => {
-            if effective_boolean_value(&evaluate(left, context)?)? {
-                return Ok(boolean(true));
-            }
-            Ok(boolean(effective_boolean_value(&evaluate(
-                right, context,
-            )?)?))
-        }
+        Expr::And(left, right) => connective(true, left, right, context),
+        Expr::Or(left, right) => connective(false, left, right, context),
         Expr::General { op, left, right } => compare::general(*op, left, right, context),
         Expr::Value { op, left, right } => compare::value(*op, left, right, context),
         Expr::Node { op, left, right } => compare::node(*op, left, right, context),
@@ -448,35 +499,21 @@ pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResu
             condition,
             then_branch,
             else_branch,
-        } => {
-            if effective_boolean_value(&evaluate(condition, context)?)? {
-                evaluate(then_branch, context)
-            } else {
-                evaluate(else_branch, context)
-            }
-        }
+        } => match holds(condition, context)? {
+            true => evaluate(then_branch, context),
+            false => evaluate(else_branch, context),
+        },
         Expr::For { bindings, body } => for_expression(bindings, body, context),
-        Expr::Let { bindings, body } => {
-            let mut scoped = context.clone();
-            for binding in bindings {
-                let value = evaluate(&binding.value, &scoped)?;
-                scoped = scoped.with_variable_name(binding.name.clone(), value);
-            }
-            evaluate(body, &scoped)
-        }
+        Expr::Let { bindings, body } => let_expression(bindings, body, context),
         Expr::Quantified {
             every,
             bindings,
             satisfies,
         } => quantified(*every, bindings, satisfies, context),
         Expr::InstanceOf(operand, required) => {
-            let value = evaluate(operand, context)?;
-            Ok(boolean(required.matches(&value)))
+            Ok(boolean(required.matches(&evaluate(operand, context)?)))
         }
-        Expr::TreatAs(operand, required) => {
-            let value = evaluate(operand, context)?;
-            required.treat(value)
-        }
+        Expr::TreatAs(operand, required) => required.treat(evaluate(operand, context)?),
         Expr::Castable(operand, target) => typing::castable(operand, target, context),
         Expr::Cast(operand, target) => typing::cast(operand, target, context),
         Expr::CastableList(operand, target) => typing::castable_list(operand, target, context),
@@ -485,56 +522,214 @@ pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResu
         | Expr::PartialCall { .. }
         | Expr::NamedFunctionRef { .. }
         | Expr::InlineFunction(_)
-        | Expr::DynamicCall { .. }
         | Expr::MapConstructor(_)
         | Expr::ArrayConstructor { .. }
-        | Expr::Lookup { .. } => functions::evaluate(expression, context),
+        | Expr::Lookup { base: None, .. } => functions::evaluate(expression, context),
+        Expr::Literal(_) | Expr::Deferred { .. } | Expr::VarRef(_) | Expr::ContextItem => {
+            leaf(expression, context)
+        }
     }
 }
 
+/// An expression with nothing in it to evaluate.
+#[inline(never)]
+fn leaf(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
+    match expression {
+        Expr::Literal(value) => Ok(XpathValue::from(value.clone())),
+        Expr::Deferred { code, message } => Err(XPathError::new(*code, message.clone())),
+        Expr::VarRef(name) => context.resolve_variable(name),
+        _ => Ok(XpathValue::singleton(context.context_item()?.clone())),
+    }
+}
+
+#[inline(never)]
+fn sequence(items: &[Expr], context: &DynamicContext) -> XPathResult<XpathValue> {
+    let mut out = XpathValue::empty();
+    for item in items {
+        out.append(evaluate(item, context)?);
+    }
+    Ok(out)
+}
+
+/// The effective boolean value of `expression`.
+#[inline(never)]
+fn holds(expression: &Expr, context: &DynamicContext) -> XPathResult<bool> {
+    effective_boolean_value(&evaluate(expression, context)?)
+}
+
+/// `and` when `conjunction`, `or` otherwise.
+///
+/// XPath allows either operand to be evaluated first and permits short-circuiting; evaluating
+/// left first and stopping once the answer is known is the conventional choice. Both operators
+/// are left-associative and a chain of them leans left however long it is, so its operands are
+/// collected and gone through in a loop, for the reasons [`operators::binary`] gives.
+#[inline(never)]
+fn connective(
+    conjunction: bool,
+    left: &Expr,
+    right: &Expr,
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    let mut rest = vec![right];
+    let mut first = left;
+    while let (true, Expr::And(left, right)) | (false, Expr::Or(left, right)) = (conjunction, first)
+    {
+        rest.push(right);
+        first = left;
+    }
+    if holds(first, context)? != conjunction {
+        return Ok(boolean(!conjunction));
+    }
+    for operand in rest.into_iter().rev() {
+        if holds(operand, context)? != conjunction {
+            return Ok(boolean(!conjunction));
+        }
+    }
+    Ok(boolean(conjunction))
+}
+
+/// The operand that `expression` is written behind, if it is such an expression.
+fn operand_before(expression: &Expr) -> Option<&Expr> {
+    match expression {
+        Expr::SimpleMap(operand, _)
+        | Expr::Filter(operand, _)
+        | Expr::Lookup {
+            base: Some(operand),
+            ..
+        }
+        | Expr::DynamicCall {
+            target: operand, ..
+        } => Some(operand),
+        _ => None,
+    }
+}
+
+/// The expressions that are written behind their operand: `E ! F`, `E[F]`, `E?K` and `E(F)`.
+///
+/// Such a chain, `$m?a?b?c`, leans left without limit too, so it is taken apart first and the
+/// value of each operand handed to what stands behind it.
+#[inline(never)]
+fn postfix(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
+    let mut chain = Vec::new();
+    let mut base = expression;
+    while let Some(operand) = operand_before(base) {
+        chain.push(base);
+        base = operand;
+    }
+    // A constant positional predicate over a range — `(1 to 1000000000)[1]` — selects one item
+    // from the range's bounds, so the billion-item sequence is never built.
+    let selected = match chain.last() {
+        Some(Expr::Filter(range, predicate)) => {
+            operators::range_at_position(range, predicate, context)?
+        }
+        _ => None,
+    };
+    let mut value = match selected {
+        Some(selected) => {
+            chain.pop();
+            selected
+        }
+        None => evaluate(base, context)?,
+    };
+    for outer in chain.into_iter().rev() {
+        value = match outer {
+            Expr::SimpleMap(_, right) => path::simple_map(value, right, context)?,
+            Expr::Filter(_, predicate) => path::filter(value, predicate, context)?,
+            Expr::Lookup { key, .. } => functions::lookup(&value, key, context)?,
+            Expr::DynamicCall { arguments, .. } => {
+                functions::dynamic_call(&value, arguments, context)?
+            }
+            _ => value,
+        };
+    }
+    Ok(value)
+}
+
+#[inline(never)]
+fn let_expression(
+    bindings: &[crate::ast::VarBinding],
+    body: &Expr,
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    let mut scoped = context.clone();
+    for binding in bindings {
+        let value = evaluate(&binding.value, &scoped)?;
+        scoped = scoped.with_variable_name(binding.name.clone(), value);
+    }
+    evaluate(body, &scoped)
+}
+
+/// Goes through the tuples that `for` and quantified expressions bind, in order, until `each`
+/// answers `false`.
+///
+/// Every binding is a loop inside the loop of the one before, and there may be any number of
+/// them, so the loops that are open are kept in a vector.
+fn for_each_tuple(
+    bindings: &[crate::ast::VarBinding],
+    context: &DynamicContext,
+    mut each: impl FnMut(&DynamicContext) -> XPathResult<bool>,
+) -> XPathResult<()> {
+    let Some((first, _)) = bindings.split_first() else {
+        each(context)?;
+        return Ok(());
+    };
+    let mut open = vec![(
+        evaluate(&first.value, context)?.into_iter(),
+        first,
+        context.clone(),
+    )];
+    while let Some((items, binding, scope)) = open.last_mut() {
+        let Some(item) = items.next() else {
+            open.pop();
+            continue;
+        };
+        EvaluationLimits::check_deadline()?;
+        let scoped = scope
+            .clone()
+            .with_variable_name(binding.name.clone(), XpathValue::singleton(item));
+        match bindings.get(open.len()) {
+            Some(next) => {
+                let items = evaluate(&next.value, &scoped)?.into_iter();
+                open.push((items, next, scoped));
+            }
+            None => {
+                if !each(&scoped)? {
+                    return Ok(());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
 fn for_expression(
     bindings: &[crate::ast::VarBinding],
     body: &Expr,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    let Some((first, rest)) = bindings.split_first() else {
-        return evaluate(body, context);
-    };
-    let source = evaluate(&first.value, context)?;
     let mut out = XpathValue::empty();
-    for item in source {
-        EvaluationLimits::check_deadline()?;
-        let scoped = context
-            .clone()
-            .with_variable_name(first.name.clone(), XpathValue::singleton(item));
-        out.append(for_expression(rest, body, &scoped)?);
-    }
+    for_each_tuple(bindings, context, |scoped| {
+        out.append(evaluate(body, scoped)?);
+        Ok(true)
+    })?;
     Ok(out)
 }
 
+#[inline(never)]
 fn quantified(
     every: bool,
     bindings: &[crate::ast::VarBinding],
     satisfies: &Expr,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    let Some((first, rest)) = bindings.split_first() else {
-        return Ok(boolean(effective_boolean_value(&evaluate(
-            satisfies, context,
-        )?)?));
-    };
-    let source = evaluate(&first.value, context)?;
-    for item in source {
-        EvaluationLimits::check_deadline()?;
-        let scoped = context
-            .clone()
-            .with_variable_name(first.name.clone(), XpathValue::singleton(item));
-        let verdict = effective_boolean_value(&quantified(every, rest, satisfies, &scoped)?)?;
-        if verdict != every {
-            return Ok(boolean(verdict));
-        }
-    }
-    Ok(boolean(every))
+    // `some` is false until a tuple satisfies the condition, `every` true until one does not.
+    let mut verdict = every;
+    for_each_tuple(bindings, context, |scoped| {
+        verdict = holds(satisfies, scoped)?;
+        Ok(verdict == every)
+    })?;
+    Ok(boolean(verdict))
 }
 
 /// `fn:boolean`, the [effective boolean value](https://www.w3.org/TR/xpath-31/#id-ebv).
@@ -600,7 +795,7 @@ pub(crate) fn atomize_for_arithmetic(value: &XpathValue) -> XPathResult<Vec<Atom
 /// `XPTY0004` under XPath 2.0 semantics when the value holds more than one item.
 pub(crate) fn string_of(value: &XpathValue, context: &DynamicContext) -> XPathResult<String> {
     if context.version().is_xpath_10() {
-        return compare::string_10(value);
+        return compare::string_10(value, context);
     }
     match value.as_slice() {
         [] => Ok(String::new()),

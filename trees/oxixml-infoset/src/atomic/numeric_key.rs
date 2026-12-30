@@ -87,6 +87,31 @@ pub(super) fn feed(data: &AtomicData, state: &mut impl Hasher) {
     }
 }
 
+/// Whether two numeric payloads denote the same number: whether [`feed`] writes the same input
+/// for both. `NaN` is the same as `NaN`.
+pub(super) fn same(a: &AtomicData, b: &AtomicData) -> bool {
+    /// Keeps what is written, which is the number's canonical form.
+    #[derive(PartialEq, Default)]
+    struct Written(Vec<u8>);
+
+    impl Hasher for Written {
+        fn finish(&self) -> u64 {
+            0
+        }
+
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+
+    let written = |data| {
+        let mut written = Written::default();
+        feed(data, &mut written);
+        written
+    };
+    written(a) == written(b)
+}
+
 /// Writes the finite value `±numerator / (2^twos · 5^fives)` as one write.
 ///
 /// The fraction must be in lowest terms, `numerator` must be big-endian without leading zero
@@ -179,7 +204,7 @@ fn cancel_fives(value: &mut u128, limit: u32) -> u32 {
     ];
     let mut cancelled = 0;
     for (exponent, power) in STEPS {
-        if cancelled + exponent <= limit && *value % power == 0 {
+        if cancelled + exponent <= limit && (*value).is_multiple_of(power) {
             *value /= power;
             cancelled += exponent;
         }
@@ -268,13 +293,14 @@ fn feed_big(negative: bool, magnitude: &BigUint, scale: u32, state: &mut impl Ha
 }
 
 /// A whole number as big-endian base-`2^32` digits, most significant first and without leading
-/// zero digits, with just what reducing `n / 10^scale` to lowest terms needs. Each operation
-/// is linear in the number of digits.
-struct Digits(Vec<u32>);
+/// zero digits, with just what reducing `n / 10^scale` needs, to lowest terms here and to the
+/// smallest scale in [`BigDecimal`](super::bignum::BigDecimal). Each operation is linear in the
+/// number of digits.
+pub(super) struct Digits(Vec<u32>);
 
 impl Digits {
     /// The number whose big-endian bytes are `bytes`.
-    fn from_be_bytes(bytes: &[u8]) -> Self {
+    pub(super) fn from_be_bytes(bytes: &[u8]) -> Self {
         let mut digits = Vec::with_capacity(bytes.len() / 4 + 1);
         let (head, tail) = bytes.split_at(bytes.len() % 4);
         if !head.is_empty() {
@@ -287,7 +313,7 @@ impl Digits {
     }
 
     /// The big-endian bytes of the number, with leading zero bytes.
-    fn to_be_bytes(&self) -> Vec<u8> {
+    pub(super) fn to_be_bytes(&self) -> Vec<u8> {
         self.0
             .iter()
             .flat_map(|digit| digit.to_be_bytes())
@@ -330,6 +356,26 @@ impl Digits {
             }
         }
         self.trim();
+    }
+
+    /// Divides out the largest power of ten that divides the number, but no more than
+    /// `10^limit`, and returns the exponent divided out.
+    pub(super) fn cancel_tens(&mut self, limit: u32) -> u32 {
+        /// `10^9`, the largest power of ten a digit holds.
+        const TEN_TO_THE_9: u32 = 1_000_000_000;
+        if self.0.is_empty() {
+            return 0;
+        }
+        let mut cancelled = 0_u32;
+        while limit - cancelled >= 9 && self.remainder(TEN_TO_THE_9) == 0 {
+            self.divide(TEN_TO_THE_9);
+            cancelled += 9;
+        }
+        while cancelled < limit && self.remainder(10) == 0 {
+            self.divide(10);
+            cancelled += 1;
+        }
+        cancelled
     }
 
     /// Divides out the largest power of five that divides the number, but no more than

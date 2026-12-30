@@ -34,7 +34,7 @@
 //! * a variable reference or a call to `doc`, `id`, `element-with-id`, `key` or `root` asks for a
 //!   node of what the expression selects, or with `//` for a node at or below one.
 
-use super::focus::Reading;
+use super::positions;
 use super::{Anchor, Connector, PathPattern, PatternAxis, PatternStep, PatternTest, StepPredicate};
 use super::{non_match_on_error, predicate_holds};
 use crate::error::XsltResult;
@@ -45,7 +45,7 @@ use std::collections::HashSet;
 /// What a step's axis selects from one context node: the sequence the step's predicates count
 /// positions in.
 #[derive(Clone, Copy)]
-enum Selected<'a> {
+pub(super) enum Selected<'a> {
     /// The node being matched alone — the self axis, and the `-or-top` axes at a parentless node.
     Itself,
     /// The children of the node.
@@ -200,7 +200,7 @@ fn kept(
     if step.predicates.is_empty() {
         return Ok(true);
     }
-    predicates_keep(step, node, selected(step, node, context), dynamic)
+    positions::predicates_keep(step, node, context, selected(step, node, context), dynamic)
 }
 
 /// Matches a path every step of which leads to one context node at most: a walk up the tree,
@@ -492,122 +492,8 @@ fn anchored(
     }
 }
 
-/// Applies the step's predicates to what its axis selects from the context node, and reports
-/// whether `node` survives them.
-///
-/// A predicate that does not depend on the position ([`super::focus`]) keeps or drops a node
-/// whatever the others are, so each is first applied to `node` alone, and when every predicate
-/// is of that kind nothing else is evaluated and the sequence is not even gathered. Otherwise
-/// `node` has to be placed among the candidates that survive the predicates before the last
-/// positional one. When those predicates are all independent of the position, each candidate
-/// survives them on its own merits, and a number written as a literal, `[1]`, or `[last()]`
-/// settles the matter by counting — before `node` until the position is passed, or after it
-/// until a survivor turns up. Any other positional predicate is applied to every candidate, as
-/// it needs the whole sequence — so a *candidate* whose value raises must not abort the match:
-/// the error drops that candidate, as
-/// [XSLT 3.0 §5.5.4](https://www.w3.org/TR/xslt-30/#pattern-errors) has an error drop the item
-/// being matched.
-fn predicates_keep(
-    step: &PatternStep,
-    node: &NodeRef,
-    selected: Selected<'_>,
-    context: &DynamicContext,
-) -> XsltResult<bool> {
-    let predicates = &step.predicates;
-    for predicate in predicates.iter().filter(|predicate| predicate.is_alone()) {
-        if !holds_alone(predicate, node, context)? {
-            return Ok(false);
-        }
-    }
-    let Some(last_positional) = predicates
-        .iter()
-        .rposition(|predicate| !predicate.is_alone())
-    else {
-        return Ok(true);
-    };
-    let (before, from) = predicates.split_at(last_positional);
-    let Some(positional) = from.first() else {
-        return Ok(true);
-    };
-    let candidates = candidates(step, node, selected);
-    let Some(at) = candidates.iter().position(|candidate| candidate == node) else {
-        return Ok(false);
-    };
-    if before.iter().all(StepPredicate::is_alone) {
-        // `node` has passed `before` already.
-        let survives = |candidate: &NodeRef| -> XsltResult<bool> {
-            for predicate in before {
-                if !holds_alone(predicate, candidate, context)? {
-                    return Ok(false);
-                }
-            }
-            Ok(true)
-        };
-        match positional.reading {
-            Reading::Number(wanted) => {
-                if !(wanted >= 1.0 && wanted.fract() == 0.0) {
-                    return Ok(false);
-                }
-                let mut position = 1.0_f64;
-                for candidate in candidates.iter().take(at) {
-                    if survives(candidate)? {
-                        position += 1.0;
-                        if position > wanted {
-                            return Ok(false);
-                        }
-                    }
-                }
-                return Ok(position == wanted);
-            }
-            Reading::Last => {
-                for candidate in candidates.iter().skip(at + 1) {
-                    if survives(candidate)? {
-                        return Ok(false);
-                    }
-                }
-                return Ok(true);
-            }
-            Reading::Alone | Reading::Positional => {}
-        }
-    }
-    let mut current = candidates;
-    for predicate in before {
-        let size = current.len();
-        let mut kept = Vec::with_capacity(size);
-        for (offset, candidate) in current.iter().enumerate() {
-            // `node` has passed every predicate that does not depend on the position.
-            let holds = if predicate.is_alone() && candidate == node {
-                true
-            } else {
-                #[cfg(test)]
-                super::cost_tests::note(super::cost_tests::Counted::Predicate);
-                let focus = Focus::new(candidate.clone(), offset + 1, size);
-                let scoped = context.clone().with_focus(focus);
-                non_match_on_error(predicate_holds(&predicate.expression, &scoped, offset + 1))?
-            };
-            if holds {
-                kept.push(candidate.clone());
-            }
-        }
-        if !kept.iter().any(|candidate| candidate == node) {
-            return Ok(false);
-        }
-        current = kept;
-    }
-    // The last positional predicate only needs to be told where `node` stands.
-    let Some(offset) = current.iter().position(|candidate| candidate == node) else {
-        return Ok(false);
-    };
-    #[cfg(test)]
-    super::cost_tests::note(super::cost_tests::Counted::Predicate);
-    let focus = context
-        .clone()
-        .with_focus(Focus::new(node.clone(), offset + 1, current.len()));
-    non_match_on_error(predicate_holds(&positional.expression, &focus, offset + 1))
-}
-
 /// Whether `predicate`, which does not depend on the position, keeps `node`.
-fn holds_alone(
+pub(super) fn holds_alone(
     predicate: &StepPredicate,
     node: &NodeRef,
     context: &DynamicContext,
@@ -619,7 +505,11 @@ fn holds_alone(
 }
 
 /// The nodes `selected` holds that pass the step's node test, in document order.
-fn candidates(step: &PatternStep, node: &NodeRef, selected: Selected<'_>) -> Vec<NodeRef> {
+pub(super) fn candidates(
+    step: &PatternStep,
+    node: &NodeRef,
+    selected: Selected<'_>,
+) -> Vec<NodeRef> {
     let principal = step.axis.principal();
     let admits = |candidate: &NodeRef| test_matches(&step.test, candidate, principal);
     match selected {
@@ -636,7 +526,7 @@ fn candidates(step: &PatternStep, node: &NodeRef, selected: Selected<'_>) -> Vec
 /// `ancestor` itself when `or_self` asks for it and `admits` accepts it.
 ///
 /// The walk keeps its own stack, so a deep tree costs heap rather than native stack.
-fn descendants(
+pub(super) fn descendants(
     ancestor: &NodeRef,
     or_self: bool,
     admits: &dyn Fn(&NodeRef) -> bool,

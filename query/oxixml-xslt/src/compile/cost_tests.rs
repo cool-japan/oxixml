@@ -16,7 +16,7 @@
 
 use std::cell::Cell;
 
-use oxixml_infoset::Tree;
+use oxixml_infoset::{Tree, XdmNode};
 
 use crate::Stylesheet;
 
@@ -142,4 +142,41 @@ fn namespace_aliases_are_examined_a_fixed_number_of_times_each() {
         body.push_str(r#"<xsl:template match="/"><out/></xsl:template>"#);
         body
     });
+}
+
+/// How many elements the guard for static contexts compiles.
+const ELEMENTS: usize = 200;
+
+/// Elements with the same settings are given the same static context, however many there are and
+/// even when they repeat the declarations they inherit; only settings that differ cost another.
+#[test]
+fn elements_with_equal_settings_share_one_static_context() {
+    let contexts = |body: &str| {
+        let tree = Tree::parse_str(&stylesheet(body)).expect("the stylesheet parses");
+        let module = tree.root().children().remove(0);
+        let env = super::element_env(&module, &super::StaticEnv::new(super::XsltVersion::V30))
+            .expect("the module has an environment");
+        let held: Vec<_> = module
+            .children()
+            .iter()
+            .filter(|child| super::xslt_local_name(child) == Some("variable"))
+            .map(|child| {
+                let env = super::element_env(child, &env).expect("the element has one");
+                let compiled = env.compile_expression("p:f + 1").expect("it compiles");
+                std::sync::Arc::clone(compiled.static_context())
+            })
+            .collect();
+        assert_eq!(held.len(), ELEMENTS);
+        let mut distinct: Vec<_> = held.iter().map(std::sync::Arc::as_ptr).collect();
+        distinct.sort_unstable();
+        distinct.dedup();
+        assert_eq!(distinct.len(), env.shared_contexts());
+        distinct.len()
+    };
+    let same = r#"<xsl:variable name="v" xmlns:p="urn:p" select="1"/>"#.repeat(ELEMENTS);
+    assert_eq!(contexts(&same), 1);
+    let half = r#"<xsl:variable name="v" xmlns:p="urn:p" select="1"/>
+                  <xsl:variable name="v" xmlns:p="urn:other" select="1"/>"#
+        .repeat(ELEMENTS / 2);
+    assert_eq!(contexts(&half), 2);
 }

@@ -112,19 +112,29 @@ pub enum PercentBase {
     BlockProgressionDimension,
     /// The font size in force for the formatting object.
     FontSize,
-    /// The `line-height` of the formatting object.
+    /// The `line-height` of the formatting object. For `baseline-shift` it is
+    /// the one of the parent (XSL 1.1 §7.14.3).
     LineHeight,
     /// The intrinsic width of a graphic.
     IntrinsicWidth,
     /// The intrinsic height of a graphic.
     IntrinsicHeight,
+    /// The matching dimension of the page viewport area.
+    PageViewport,
     /// The inherited value of the same property.
     InheritedValue,
+    /// The height of the area that the formatting object generates. The
+    /// percentages of `alignment-adjust` refer to it on `fo:external-graphic`
+    /// and `fo:instream-foreign-object` (XSL 1.1 §7.14.1).
+    AreaHeight,
 }
 
 impl PercentBase {
     /// Whether the reference value is a font metric that refinement already
     /// knows, so the percentage can be turned into a length immediately.
+    ///
+    /// The exception is a `line-height` of `normal`, which depends on the font:
+    /// percentages of it stay percentages.
     #[must_use]
     pub const fn is_font_relative(self) -> bool {
         matches!(self, Self::FontSize | Self::LineHeight)
@@ -156,7 +166,9 @@ pub struct PropertySpec {
     /// engine (`#current-color`, `#column-number`, `#fo-precedence`,
     /// `#leader-length`).
     pub initial: &'static str,
-    /// What a percentage refers to.
+    /// What a percentage refers to. For `alignment-adjust` it also depends on
+    /// the formatting object: the font size for `fo:character`, and
+    /// [`PercentBase::AreaHeight`] for graphics.
     pub percent_base: PercentBase,
 }
 

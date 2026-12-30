@@ -18,7 +18,7 @@ use crate::events::{BytesStart, Event};
 use crate::utils::{Bytes, write_byte_string};
 use oxixml_support::bytes::memchr;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Debug, Formatter};
 use std::hash::{BuildHasher, BuildHasherDefault, RandomState};
 use std::iter::FusedIterator;
@@ -57,30 +57,28 @@ pub enum NamespaceError {
 impl fmt::Display for NamespaceError {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
+            // `write_byte_string` writes the quotation marks.
             Self::UnknownPrefix(prefix) => {
-                f.write_str("unknown namespace prefix '")?;
-                write_byte_string(f, prefix)?;
-                f.write_str("'")
+                f.write_str("unknown namespace prefix ")?;
+                write_byte_string(f, prefix)
             }
             Self::InvalidXmlPrefixBind(namespace) => {
-                f.write_str("the namespace prefix 'xml' cannot be bound to '")?;
-                write_byte_string(f, namespace)?;
-                f.write_str("'")
+                f.write_str("the namespace prefix \"xml\" cannot be bound to ")?;
+                write_byte_string(f, namespace)
             }
             Self::InvalidXmlnsPrefixBind(namespace) => {
-                f.write_str("the namespace prefix 'xmlns' cannot be bound to '")?;
-                write_byte_string(f, namespace)?;
-                f.write_str("'")
+                f.write_str("the namespace prefix \"xmlns\" cannot be bound to ")?;
+                write_byte_string(f, namespace)
             }
             Self::InvalidPrefixForXml(prefix) => {
-                f.write_str("the namespace prefix '")?;
+                f.write_str("the namespace prefix ")?;
                 write_byte_string(f, prefix)?;
-                f.write_str("' cannot be bound to 'http://www.w3.org/XML/1998/namespace'")
+                f.write_str(" cannot be bound to \"http://www.w3.org/XML/1998/namespace\"")
             }
             Self::InvalidPrefixForXmlns(prefix) => {
-                f.write_str("the namespace prefix '")?;
+                f.write_str("the namespace prefix ")?;
                 write_byte_string(f, prefix)?;
-                f.write_str("' cannot be bound to 'http://www.w3.org/2000/xmlns/'")
+                f.write_str(" cannot be bound to \"http://www.w3.org/2000/xmlns/\"")
             }
             Self::TooManyDeclarations(limit) => write!(
                 f,
@@ -748,6 +746,26 @@ pub struct NamespaceResolver {
     /// Maximum number of `xmlns` / `xmlns:*` declarations [`push`](Self::push)
     /// will accept on a single start tag.
     max_declarations_per_element: usize,
+    /// Where in `buffer` the bindings that [`defaults`](Self::defaults) make
+    /// end. They follow those of `xml` and `xmlns`, stay for good, and are
+    /// shared by every element they apply to; what is past this place is
+    /// truncated as scopes are popped.
+    shared_end: usize,
+    /// The declarations [`add_default`](Self::add_default) supplied, by the name
+    /// of the element they apply to. `None` while there are none.
+    defaults: Option<HashMap<Vec<u8>, ElementDefaults>>,
+}
+
+/// The namespace declarations an attribute-list declaration supplies to the
+/// elements of one name.
+#[derive(Debug, Clone, Default)]
+struct ElementDefaults {
+    /// The bindings, in the order they were declared. Their level is that of
+    /// the element they are applied to.
+    bindings: Vec<NamespaceBinding>,
+    /// The prefixes declared, with a default value or without: the empty string
+    /// for the default namespace.
+    declared: HashSet<Vec<u8>>,
 }
 
 /// Default limit on the number of `xmlns` / `xmlns:*` declarations
@@ -763,6 +781,8 @@ impl Clone for NamespaceResolver {
             utf8_values: self.utf8_values.clone(),
             nesting_level: self.nesting_level,
             max_declarations_per_element: self.max_declarations_per_element,
+            shared_end: self.shared_end,
+            defaults: self.defaults.clone(),
         }
     }
 }
@@ -777,6 +797,10 @@ impl Debug for NamespaceResolver {
         // UTF-8 makes.
         if !self.utf8_values.is_empty() {
             debug.field("utf8_values", &self.utf8_values);
+        }
+        // Likewise, for a document type declaration that declares prefixes.
+        if let Some(defaults) = &self.defaults {
+            debug.field("defaults", defaults);
         }
         debug
             .field("nesting_level", &self.nesting_level)
@@ -817,6 +841,8 @@ impl Default for NamespaceResolver {
         }
 
         Self {
+            shared_end: buffer.len(),
+            defaults: None,
             buffer,
             bindings,
             far: FarBindings::default(),
@@ -893,6 +919,40 @@ fn normalized_namespace(raw: &[u8], decoder: Decoder) -> NamespaceName {
     }
 }
 
+/// The bytes of the prefix that a declaration of `prefix` as `namespace` binds,
+/// empty for the default namespace, or `None` when there is nothing to bind: when
+/// it declares `xml` as what it always is.
+///
+/// Fails when the declaration breaks the constraints on the reserved prefixes and
+/// namespace names ([Namespaces in XML §3]).
+///
+/// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#xmlReserved
+fn prefix_to_bind<'p>(
+    prefix: PrefixDeclaration<'p>,
+    namespace: Namespace,
+) -> Result<Option<&'p [u8]>, NamespaceError> {
+    match prefix {
+        PrefixDeclaration::Default => Ok(Some(b"")),
+        PrefixDeclaration::Named(b"xml") => {
+            if namespace != RESERVED_NAMESPACE_XML.1 {
+                return Err(NamespaceError::InvalidXmlPrefixBind(namespace.0.to_vec()));
+            }
+            Ok(None)
+        }
+        PrefixDeclaration::Named(b"xmlns") => {
+            Err(NamespaceError::InvalidXmlnsPrefixBind(namespace.0.to_vec()))
+        }
+        PrefixDeclaration::Named(prefix) => {
+            if namespace == RESERVED_NAMESPACE_XML.1 {
+                return Err(NamespaceError::InvalidPrefixForXml(prefix.to_vec()));
+            } else if namespace == RESERVED_NAMESPACE_XMLNS.1 {
+                return Err(NamespaceError::InvalidPrefixForXmlns(prefix.to_vec()));
+            }
+            Ok(Some(prefix))
+        }
+    }
+}
+
 impl NamespaceResolver {
     /// Adds a new binding of `prefix` to `namespace` at the current nesting level.
     ///
@@ -925,44 +985,229 @@ impl NamespaceResolver {
         prefix: PrefixDeclaration,
         namespace: Namespace,
     ) -> Result<(), NamespaceError> {
-        let level = self.nesting_level;
-        match prefix {
-            PrefixDeclaration::Default => {
-                let start = self.buffer.len();
-                self.buffer.extend_from_slice(namespace.0);
-                self.bindings.push(NamespaceBinding {
-                    start,
-                    prefix_len: 0,
-                    value_len: namespace.0.len(),
-                    level,
-                });
-            }
-            PrefixDeclaration::Named(b"xml") => {
-                if namespace != RESERVED_NAMESPACE_XML.1 {
-                    return Err(NamespaceError::InvalidXmlPrefixBind(namespace.0.to_vec()));
-                }
-                // Do not add another binding for the `xml` namespace prefix.
-            }
-            PrefixDeclaration::Named(b"xmlns") => {
-                return Err(NamespaceError::InvalidXmlnsPrefixBind(namespace.0.to_vec()));
-            }
-            PrefixDeclaration::Named(prefix) => {
-                if namespace == RESERVED_NAMESPACE_XML.1 {
-                    return Err(NamespaceError::InvalidPrefixForXml(prefix.to_vec()));
-                } else if namespace == RESERVED_NAMESPACE_XMLNS.1 {
-                    return Err(NamespaceError::InvalidPrefixForXmlns(prefix.to_vec()));
-                }
+        if let Some(prefix) = prefix_to_bind(prefix, namespace)? {
+            let start = self.buffer.len();
+            self.buffer.extend_from_slice(prefix);
+            self.buffer.extend_from_slice(namespace.0);
+            self.bindings.push(NamespaceBinding {
+                start,
+                prefix_len: prefix.len(),
+                value_len: namespace.0.len(),
+                level: self.nesting_level,
+            });
+        }
+        Ok(())
+    }
 
-                let start = self.buffer.len();
-                self.buffer.extend_from_slice(prefix);
-                self.buffer.extend_from_slice(namespace.0);
-                self.bindings.push(NamespaceBinding {
-                    start,
-                    prefix_len: prefix.len(),
-                    value_len: namespace.0.len(),
-                    level,
-                });
+    /// Supplies a namespace declaration that a document type declaration gives
+    /// every element named `element`: what
+    /// `<!ATTLIST element xmlns:prefix CDATA #FIXED "namespace">` says.
+    ///
+    /// [XML §3.3.2] has a processor treat an attribute with a declared default
+    /// as if the start tag had written it, and [Namespaces in XML §3] lets a
+    /// namespace declaration be such an attribute. The reader sees no
+    /// declaration outside the internal subset, so a program that has read the
+    /// external one tells the resolver here, before the elements are read:
+    /// after the [`DocType`](Event::DocType) event, say. An
+    /// [`NsReader`](crate::reader::NsReader) with
+    /// [`Config::check_well_formedness`](crate::reader::Config::check_well_formedness)
+    /// set does this by itself for the internal subset.
+    ///
+    /// [`push`](Self::push) then binds `prefix` for each start tag named
+    /// `element` that does not declare it itself. The declaration counts towards
+    /// the [limit](Self::max_declarations_per_element) on one start tag. It does
+    /// not become an attribute of the event.
+    ///
+    /// The names are matched as written, prefix included, and are in the
+    /// encoding of the document, as is `namespace`, which is the normalized
+    /// value of the attribute. When the same prefix is declared for the same
+    /// element more than once, the first declaration holds ([XML §3.3]).
+    ///
+    /// ```
+    /// use oxixml_xml::events::Event;
+    /// use oxixml_xml::name::{Namespace, PrefixDeclaration, QName, ResolveResult};
+    /// use oxixml_xml::reader::NsReader;
+    ///
+    /// // `fo.dtd` holds `<!ATTLIST fo:root xmlns:fo CDATA #FIXED "urn:fo">`.
+    /// let mut reader = NsReader::from_str("<!DOCTYPE fo:root SYSTEM 'fo.dtd'><fo:root/>");
+    /// assert!(matches!(reader.read_event().expect("doctype"), Event::DocType(_)));
+    /// reader
+    ///     .resolver_mut()
+    ///     .add_default(QName(b"fo:root"), PrefixDeclaration::Named(b"fo"), Namespace(b"urn:fo"))
+    ///     .expect("not a reserved prefix");
+    /// let (namespace, _) = reader.read_resolved_event().expect("the prefix is declared");
+    /// assert_eq!(namespace, ResolveResult::Bound(Namespace(b"urn:fo")));
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// As [`add`](Self::add): when a reserved prefix or namespace name is bound
+    /// to anything but its counterpart.
+    ///
+    /// [XML §3.3]: https://www.w3.org/TR/xml/#attdecls
+    /// [XML §3.3.2]: https://www.w3.org/TR/xml/#sec-attr-defaults
+    /// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#ns-decl
+    pub fn add_default(
+        &mut self,
+        element: QName,
+        prefix: PrefixDeclaration,
+        namespace: Namespace,
+    ) -> Result<(), NamespaceError> {
+        self.declare_default(element, prefix, Some((namespace, false)))
+    }
+
+    /// The declarations [`add_default`](Self::add_default) supplied for the
+    /// elements named `element`, and those an
+    /// [`NsReader`](crate::reader::NsReader) took from the internal subset, in the
+    /// order they were declared. The empty namespace name undeclares the prefix.
+    ///
+    /// A start tag that declares the same prefix itself overrides its default.
+    /// The names are decoded with [`decode_namespace`](Self::decode_namespace).
+    pub fn defaults_of(
+        &self,
+        element: QName,
+    ) -> impl Iterator<Item = (PrefixDeclaration<'_>, Namespace<'_>)> {
+        self.defaults
+            .as_ref()
+            .and_then(|defaults| defaults.get(element.0))
+            .into_iter()
+            .flat_map(|defaults| &defaults.bindings)
+            .map(|binding| {
+                let prefix = match binding.prefix(&self.buffer) {
+                    Some(Prefix(prefix)) => PrefixDeclaration::Named(prefix),
+                    None => PrefixDeclaration::Default,
+                };
+                let namespace = match binding.namespace(&self.buffer) {
+                    ResolveResult::Bound(namespace) => namespace,
+                    _ => Namespace(b""),
+                };
+                (prefix, namespace)
+            })
+    }
+
+    /// Whether [`defaults_of`](Self::defaults_of) finds a declaration for any element.
+    pub(crate) const fn has_defaults(&self) -> bool {
+        self.defaults.is_some()
+    }
+
+    /// [`add_default`](Self::add_default) for an attribute-list declaration as
+    /// the document wrote it: `value` is the raw default value, or `None` for a
+    /// declaration without one, which only keeps a later one from holding.
+    pub(crate) fn add_declared_default(
+        &mut self,
+        element: QName,
+        prefix: PrefixDeclaration,
+        value: Option<&[u8]>,
+        decoder: Decoder,
+    ) -> Result<(), NamespaceError> {
+        match value.map(|raw| (raw, normalized_namespace(raw, decoder))) {
+            None => self.declare_default(element, prefix, None),
+            Some((raw, NamespaceName::Raw)) => self.add_default(element, prefix, Namespace(raw)),
+            Some((_, NamespaceName::Encoded(name))) => {
+                self.add_default(element, prefix, Namespace(&name))
             }
+            Some((_, NamespaceName::Utf8(name))) => {
+                self.declare_default(element, prefix, Some((Namespace(name.as_bytes()), true)))
+            }
+        }
+    }
+
+    /// Records a default declaration. `namespace` tells, beside the name, whether
+    /// it is in UTF-8 because the encoding of the document cannot spell it.
+    fn declare_default(
+        &mut self,
+        element: QName,
+        prefix: PrefixDeclaration,
+        namespace: Option<(Namespace, bool)>,
+    ) -> Result<(), NamespaceError> {
+        let written = match prefix {
+            PrefixDeclaration::Default => b"".as_slice(),
+            PrefixDeclaration::Named(prefix) => prefix,
+        };
+        let defaults = self
+            .defaults
+            .get_or_insert_default()
+            .entry(element.0.to_vec())
+            .or_default();
+        if !defaults.declared.insert(written.to_vec()) {
+            return Ok(());
+        }
+        let Some((namespace, utf8)) = namespace else {
+            return Ok(());
+        };
+        let Some(prefix) = prefix_to_bind(prefix, namespace)? else {
+            return Ok(());
+        };
+        let length = prefix.len() + namespace.0.len();
+        // A binding of nothing to nothing is put where it cannot be taken for one
+        // past the shared ones.
+        let start = if length == 0 { 0 } else { self.shared_end };
+        defaults.bindings.push(NamespaceBinding {
+            start,
+            prefix_len: prefix.len(),
+            value_len: namespace.0.len(),
+            level: 0,
+        });
+        if length == 0 {
+            return Ok(());
+        }
+        // Elements may be open already; what they bind moves up to make room.
+        let at = self.shared_end;
+        self.buffer
+            .splice(at..at, prefix.iter().chain(namespace.0).copied());
+        self.shared_end += length;
+        for binding in self.bindings.iter_mut().filter(|n| n.start >= at) {
+            binding.start += length;
+        }
+        let place = self.utf8_values.partition_point(|&(start, _)| start < at);
+        for value in self.utf8_values.iter_mut().skip(place) {
+            value.0 += length;
+            value.1 += length;
+        }
+        if utf8 {
+            self.utf8_values
+                .insert(place, (at + prefix.len(), at + length));
+        }
+        Ok(())
+    }
+
+    /// Binds the prefixes that the declarations for `element` supply and its
+    /// start tag, whose bindings start at `first`, does not declare. `count` is
+    /// how many it does.
+    fn push_defaults(
+        &mut self,
+        element: QName,
+        first: usize,
+        mut count: usize,
+    ) -> Result<(), NamespaceError> {
+        let Some(defaults) = self
+            .defaults
+            .as_ref()
+            .and_then(|defaults| defaults.get(element.0))
+        else {
+            return Ok(());
+        };
+        let written = first..self.bindings.len();
+        for default in &defaults.bindings {
+            let buffer = self.buffer.as_slice();
+            let prefix = default.prefix(buffer);
+            let is_written = self
+                .bindings
+                .get(written.clone())
+                .is_some_and(|written| written.iter().any(|n| n.prefix(buffer) == prefix));
+            if is_written {
+                continue;
+            }
+            if count >= self.max_declarations_per_element {
+                return Err(NamespaceError::TooManyDeclarations(
+                    self.max_declarations_per_element,
+                ));
+            }
+            count += 1;
+            self.bindings.push(NamespaceBinding {
+                level: self.nesting_level,
+                ..default.clone()
+            });
         }
         Ok(())
     }
@@ -996,6 +1241,9 @@ impl NamespaceResolver {
     /// character is bound as UTF-8, which
     /// [`decode_namespace`](Self::decode_namespace) tells apart.
     ///
+    /// The declarations [`add_default`](Self::add_default) supplies for the
+    /// element are added too, unless the start tag declares the same prefix.
+    ///
     /// [namespace bindings]: https://www.w3.org/TR/xml-names11/#dt-NSDecl
     /// [Namespaces in XML §3]: https://www.w3.org/TR/xml-names11/#ns-decl
     /// [XML §3.3.3]: https://www.w3.org/TR/xml/#AVNormalize
@@ -1009,6 +1257,7 @@ impl NamespaceResolver {
             .nesting_level
             .checked_add(1)
             .ok_or(NamespaceError::TooDeeplyNested(usize::MAX))?;
+        let first = self.bindings.len();
         let mut count = 0usize;
         for a in start.attributes().with_checks(false) {
             if let Ok(Attribute { key: k, value: v }) = a {
@@ -1037,6 +1286,9 @@ impl NamespaceResolver {
             } else {
                 break;
             }
+        }
+        if self.defaults.is_some() {
+            self.push_defaults(start.name(), first, count)?;
         }
         Ok(())
     }
@@ -1090,7 +1342,15 @@ impl NamespaceResolver {
                 self.utf8_values.clear();
             }
             Some(last_valid_pos) => {
-                if let Some(len) = self.bindings.get(last_valid_pos + 1).map(|n| n.start) {
+                if let Some(removed) = self.bindings.get(last_valid_pos + 1..)
+                    && !removed.is_empty()
+                {
+                    // What the removed bindings added to the buffer, which the
+                    // shared ones did not.
+                    let len = removed
+                        .iter()
+                        .find(|n| n.start >= self.shared_end)
+                        .map_or(self.buffer.len(), |n| n.start);
                     // The values bound as UTF-8 that go out of scope with the
                     // bindings: a value bound later in their place is not one.
                     if !self.utf8_values.is_empty() {

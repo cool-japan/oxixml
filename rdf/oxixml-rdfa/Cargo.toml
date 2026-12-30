@@ -26,8 +26,8 @@ oxixml-qname = { workspace = true }
 oxixml-xsd = { workspace = true }
 
 [dev-dependencies]
-oxixml-turtle = { path = "../oxixml-turtle" }
-oxixml-sparql-syntax = { path = "../../sparql/oxixml-sparql-syntax" }
+oxixml-turtle = { workspace = true }
+oxixml-sparql-syntax = { workspace = true }
 
 [lints]
 workspace = true

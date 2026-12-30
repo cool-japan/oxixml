@@ -1,6 +1,6 @@
 //! The serialization parameters a prolog's *output declarations* set.
 //!
-//! [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations) lets a
+//! [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization) lets a
 //! main module set a serialization parameter with `declare option output:name "value"`, where
 //! `output` is bound to the serialization namespace. The engine itself never serializes — the
 //! result of a query is a sequence, and what a host does with it is the host's business — so the
@@ -48,12 +48,11 @@ fn invalid_parameters(message: impl Into<String>) -> XQueryError {
 /// `namespaces` is the module's in-scope prefix map, which is what an option's `EQName` prefix
 /// is resolved against. An option in any other namespace is not an output declaration at all and
 /// is left out; §4.16 lets a processor ignore an option it does not recognize.
-pub(crate) fn output_declarations(
-    options: &[(String, String)],
+pub(crate) fn output_declarations<'a>(
+    options: impl Iterator<Item = &'a (String, String)>,
     namespaces: &BTreeMap<String, String>,
 ) -> Vec<(String, String)> {
     options
-        .iter()
         .filter_map(|(lexical, value)| {
             let (namespace, local) = expanded(lexical, namespaces)?;
             (namespace == SERIALIZATION_NAMESPACE).then(|| (local, value.clone()))
@@ -188,7 +187,7 @@ mod tests {
 
     #[test]
     fn only_options_in_the_serialization_namespace_are_declarations() {
-        let options = vec![
+        let options = [
             ("output:method".to_owned(), "html".to_owned()),
             ("p:thing".to_owned(), "x".to_owned()),
             ("bare".to_owned(), "x".to_owned()),
@@ -199,7 +198,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            output_declarations(&options, &namespaces()),
+            output_declarations(options.iter(), &namespaces()),
             vec![
                 ("method".to_owned(), "html".to_owned()),
                 ("indent".to_owned(), "yes".to_owned())

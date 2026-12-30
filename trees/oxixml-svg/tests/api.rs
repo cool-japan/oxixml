@@ -8,6 +8,7 @@ use oxixml_svg::tree::{IdIndex, StyleResolver};
 use oxixml_svg::values::LengthContext;
 use oxixml_svg::{
     Color, Diagnostic, Length, LengthUnit, Linter, Paint, Rect, SvgBuilder, SvgDocument, SvgError,
+    SvgOptions,
 };
 
 /// Scenario 1: parse → typed attribute read → cascade computed style →
@@ -155,4 +156,34 @@ fn error_paths_not_svg_root_and_malformed_xml() {
         matches!(malformed, SvgError::Xml(_)),
         "expected SvgError::Xml, got {malformed:?}"
     );
+}
+
+/// With the default options every well-formedness constraint of XML 1.0 and of Namespaces in XML
+/// is enforced; a caller who hands over the builder options decides.
+#[test]
+fn input_that_is_not_well_formed_is_refused() {
+    for content in [
+        "<g id='a' id='b'/>",
+        "<text>]]></text>",
+        "<text>&undeclared;</text>",
+        "<text>\u{1}</text>",
+        "<p:g/>",
+        "<g xlink:href='#a'/>",
+    ] {
+        let text = format!(r#"<svg xmlns="http://www.w3.org/2000/svg">{content}</svg>"#);
+        assert!(
+            matches!(SvgDocument::parse_str(&text), Err(SvgError::Xml(_))),
+            "{content}"
+        );
+        assert!(
+            matches!(
+                SvgDocument::parse_reader(text.as_bytes()),
+                Err(SvgError::Xml(_))
+            ),
+            "{content}"
+        );
+    }
+    let lenient = SvgOptions::new().with_builder_options(oxixml_dom::BuilderOptions::default());
+    let text = r#"<svg xmlns="http://www.w3.org/2000/svg"><text>]]></text></svg>"#;
+    assert!(SvgDocument::parse_str_with(text, &lenient).is_ok());
 }

@@ -13,3 +13,4 @@ pub(crate) mod sparql;
 pub(crate) mod svg;
 pub(crate) mod transform;
 pub(crate) mod validate;
+mod validate_dtd;

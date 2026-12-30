@@ -252,12 +252,12 @@ impl EcPrivateKey {
         let key = Self::from_scalar(curve, &components.private_key)?;
         // When the encoding also carries the public point, it must be the one
         // the scalar generates; anything else is a corrupt or crafted key.
-        if let Some(point) = components.public_key {
-            if point != key.public.encoded_point() {
-                return Err(DsigError::Key(
-                    "ECPrivateKey: the public point does not match the private scalar".to_owned(),
-                ));
-            }
+        if let Some(point) = components.public_key
+            && point != key.public.encoded_point()
+        {
+            return Err(DsigError::Key(
+                "ECPrivateKey: the public point does not match the private scalar".to_owned(),
+            ));
         }
         Ok(key)
     }

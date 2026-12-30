@@ -7,6 +7,7 @@ use crate::components::{
     Derivation, DerivationSet, ElementId, MaxOccurs, NamespaceConstraint, OpenContent,
     ProcessContents, TypeId, Wildcard,
 };
+use crate::parse::NodePath;
 use crate::schema::Schema;
 
 use super::{Validator, qualified};
@@ -23,7 +24,7 @@ enum Attribution {
 impl<'a> Validator<'a> {
     /// Validates the element children of `node` against the content model of
     /// `type_id`, then assesses each child in turn.
-    pub(crate) fn match_children(&mut self, node: NodeId, type_id: TypeId, path: &str) {
+    pub(crate) fn match_children(&mut self, node: NodeId, type_id: TypeId, path: &NodePath) {
         let children: Vec<NodeId> = self
             .doc
             .children(node)
@@ -297,7 +298,7 @@ impl<'a> Validator<'a> {
     /// so it takes no part in the comparison.
     fn check_dynamic_edc(
         &mut self,
-        path: &str,
+        path: &NodePath,
         names: &[(Option<String>, String)],
         attribution: &[Attribution],
     ) {
@@ -372,7 +373,7 @@ impl<'a> Validator<'a> {
 
     fn report_content_failure(
         &mut self,
-        path: &str,
+        path: &NodePath,
         names: &[(Option<String>, String)],
         failure: MatchFailure,
     ) {
@@ -430,7 +431,7 @@ impl<'a> Validator<'a> {
     /// blocks a member derived by restriction even when the head element
     /// itself blocks nothing
     /// (`sunData/ElemDecl/disallowedSubst/disallowedSubst00503m3` … `m5`).
-    fn check_substitution(&mut self, head: ElementId, member: ElementId, path: &str) {
+    fn check_substitution(&mut self, head: ElementId, member: ElementId, path: &NodePath) {
         let head_declaration = self.schema.element_declaration(head);
         let member_declaration = self.schema.element_declaration(member);
         let blocked = head_declaration.block.union_with(type_prohibitions(

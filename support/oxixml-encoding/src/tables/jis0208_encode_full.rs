@@ -1,5 +1,5 @@
 //! Generated reverse (encode) table for JIS X 0208, used by the EUC-JP and
-//! ISO-2022-JP encoders. See [`super::jis0208_decode`] for the source data.
+//! ISO-2022-JP encoders. See [`super::jis0208_decode()`] for the source data.
 //!
 //! The WHATWG Shift_JIS encoder deliberately excludes the IBM-extension pointer range
 //! `8272..=8835` before doing its reverse lookup ("the index jis0208 contains duplicate

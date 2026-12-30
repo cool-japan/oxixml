@@ -5,6 +5,7 @@ use oxixml_dom::NodeId;
 
 use crate::components::{AttributeUse, AttributeUseKind, ProcessContents, TypeId, TypeKind};
 use crate::names::{XSD_NS, XSI_NS};
+use crate::parse::NodePath;
 use crate::simple;
 
 use super::{AttributePsvi, DefaultedAttribute, Validator, Validity, qualified};
@@ -33,7 +34,7 @@ impl<'a> Validator<'a> {
         // §3.4.4 clause 5 (XSD 1.0 only): the ·wild IDs· of the element — the
         // attributes clause 3.2 let a wildcard admit whose names resolve to a
         // declaration of a type derived from `ID`.
-        let mut wild_ids: Vec<String> = Vec::new();
+        let mut wild_ids: Vec<NodePath> = Vec::new();
         for attribute in instance {
             let Some(data) = self.doc.attr(attribute) else {
                 continue;
@@ -226,7 +227,7 @@ impl<'a> Validator<'a> {
     /// element several `ID` attributes outright, so the clause is gone there
     /// (`msData/attribute/attZ014a`, `attZ014b`, both invalid under 1.0 and
     /// valid under 1.1).
-    fn check_wild_ids(&mut self, wild_ids: &[String], uses: &[AttributeUse], path: &str) {
+    fn check_wild_ids(&mut self, wild_ids: &[NodePath], uses: &[AttributeUse], path: &NodePath) {
         if wild_ids.is_empty() || self.schema.version().is_1_1() {
             return;
         }
@@ -296,7 +297,7 @@ impl<'a> Validator<'a> {
         attribute: NodeId,
         use_: &AttributeUse,
         value: &str,
-        path: &str,
+        path: &NodePath,
     ) {
         if use_.kind == AttributeUseKind::Prohibited {
             self.error(
@@ -387,7 +388,7 @@ impl<'a> Validator<'a> {
         namespace: Option<&str>,
         local: &str,
         value: &str,
-        path: &str,
+        path: &NodePath,
     ) {
         match process {
             ProcessContents::Skip => {
@@ -475,7 +476,7 @@ impl<'a> Validator<'a> {
         namespace: Option<&str>,
         local: &str,
         value: &str,
-        path: &str,
+        path: &NodePath,
     ) -> bool {
         let Some(hints) = self.hints else {
             return false;

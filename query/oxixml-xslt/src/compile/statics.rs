@@ -32,6 +32,8 @@ struct Binding {
     /// Whether the declaration was an `xsl:param` rather than an `xsl:variable`; two
     /// declarations of one name are only consistent when they agree about this.
     is_parameter: bool,
+    /// Whether the value is the one the caller supplied rather than the declaration's own.
+    supplied: bool,
     /// Which *import group* declared it. A module and everything it includes share one group;
     /// an imported module gets its own. A module is expanded where it is referenced, so a group
     /// seen earlier is always of lower import precedence — which is exactly the comparison
@@ -54,9 +56,22 @@ impl StaticBindings {
         self.supplied = supplied;
     }
 
-    /// The value bound to `name`, if any.
-    pub(crate) fn value(&self, name: &ExpandedName) -> Option<XpathValue> {
-        self.bindings
+    /// How many declarations have been bound so far, for
+    /// [`StaticEnv::set_visible_statics`](super::env::StaticEnv::set_visible_statics).
+    pub(crate) fn len(&self) -> usize {
+        self.bindings.len()
+    }
+
+    /// The first `visible` bindings, or all of them.
+    fn visible(&self, visible: Option<usize>) -> &[Binding] {
+        visible
+            .and_then(|visible| self.bindings.get(..visible))
+            .unwrap_or(&self.bindings)
+    }
+
+    /// The value the first `visible` bindings, or all of them, give `name`.
+    pub(crate) fn value(&self, name: &ExpandedName, visible: Option<usize>) -> Option<XpathValue> {
+        self.visible(visible)
             .iter()
             .rev()
             .find(|binding| &binding.name == name)
@@ -81,10 +96,12 @@ impl StaticBindings {
         values
     }
 
-    /// The names a static expression written after everything bound so far may refer to.
-    pub(crate) fn names(&self) -> Vec<ExpandedName> {
-        let mut names: Vec<ExpandedName> = Vec::with_capacity(self.bindings.len());
-        for binding in &self.bindings {
+    /// The names of the first `visible` bindings, or of all of them: those a static expression
+    /// written after them may refer to.
+    pub(crate) fn names(&self, visible: Option<usize>) -> Vec<ExpandedName> {
+        let bindings = self.visible(visible);
+        let mut names: Vec<ExpandedName> = Vec::with_capacity(bindings.len());
+        for binding in bindings {
             if !names.contains(&binding.name) {
                 names.push(binding.name.clone());
             }
@@ -105,10 +122,11 @@ impl StaticBindings {
             }
             // §9.6: "if the declaration with higher import precedence occurs after the one with
             // lower import precedence in stylesheet tree order, then the two declarations must
-            // be consistent" — the same kind of declaration, holding the same value.
-            if earlier.is_parameter != binding.is_parameter
-                || !identical(&earlier.value, &binding.value)
-            {
+            // be consistent" — the same kind of declaration, holding the same value, "if they
+            // are xsl:param elements and no value for the parameter is externally supplied".
+            let same_value =
+                (earlier.supplied && binding.supplied) || identical(&earlier.value, &binding.value);
+            if earlier.is_parameter != binding.is_parameter || !same_value {
                 return Err(XsltError::stat1c(
                     "XTSE3450",
                     format!(
@@ -136,8 +154,9 @@ impl StaticBindings {
 /// # Errors
 ///
 /// `XPST0008` when the `select` expression refers to a static variable that is not yet
-/// declared, `XTDE0050` when a `required="yes"` static parameter has no value, and `XTSE3450`
-/// when the declaration contradicts an earlier one of lower import precedence.
+/// declared, `XTDE0050` when a mandatory static parameter has no value, `XTTE0590`, `XTTE0600` or
+/// `XTTE0570` when the value cannot be converted to the declared type, and `XTSE3450` when the
+/// declaration contradicts an earlier one of lower import precedence.
 pub(crate) fn collect_declaration(
     element: &NodeRef,
     env: &StaticEnv,
@@ -201,11 +220,38 @@ pub(crate) fn collect_declaration(
         Some(text) => Some(evaluate(&text, env)?),
         None => None,
     };
+    // The declared type applies as it does to any other variable (§9.3): the function conversion
+    // rules convert the supplied value of a parameter (`XTTE0590`, §9.2.1), and otherwise that
+    // of the declaration itself, under the codes `Transformer::global_value` uses. The value is
+    // needed now, so the error is reported now, as a static error under its own code (§9.7).
+    let required_type = super::instr::required_type(element, env)?;
+    let convert = |value: XpathValue, code: &str, what: &str| match &required_type {
+        Some(required) => required
+            .convert(value, code, &format!("{what} `{name}`"))
+            .map_err(XsltError::as_static),
+        None => Ok(value),
+    };
+    let is_supplied = supplied.is_some();
+    // Without an explicit default, a type that does not admit the empty sequence makes the
+    // parameter implicitly mandatory (§9.2.2).
+    let mandatory = is_parameter
+        && (super::instr::yes(&env.shadowed_attribute(element, "required")?)
+            || required_type
+                .as_ref()
+                .is_some_and(|required| !required.permits_empty()));
     let value = match (supplied, default) {
-        (Some(value), _) | (None, Some(value)) => value,
-        (None, None)
-            if is_parameter && super::instr::yes(&env.shadowed_attribute(element, "required")?) =>
-        {
+        (Some(value), _) => convert(
+            value,
+            "XTTE0590",
+            "the value supplied for the static parameter",
+        )?,
+        (None, Some(value)) if is_parameter => convert(
+            value,
+            "XTTE0600",
+            "the default value of the static parameter",
+        )?,
+        (None, Some(value)) => convert(value, "XTTE0570", "the value of the static variable")?,
+        (None, None) if mandatory => {
             return Err(XsltError::dynamic(
                 "XTDE0050",
                 format!("no value was supplied for the required static parameter `{name}`"),
@@ -217,7 +263,7 @@ pub(crate) fn collect_declaration(
         // is an `as` attribute" (`static-009` … `-011`, whose `as` clauses expect `empty($p)` to
         // be true and `10 * $p` to raise nothing), and otherwise the zero-length string
         // (`static-008`, which expects `empty($p)` to be false and `$p = ''` to hold).
-        (None, None) => match env.shadowed_attribute(element, "as")? {
+        (None, None) => match &required_type {
             Some(_) => XpathValue::default(),
             None => XpathValue::from(oxixml_infoset::AtomicValue::string("")),
         },
@@ -226,6 +272,7 @@ pub(crate) fn collect_declaration(
         name,
         value,
         is_parameter,
+        supplied: is_supplied,
         group,
     })
 }
@@ -261,7 +308,7 @@ fn identical(left: &XpathValue, right: &XpathValue) -> bool {
 /// `XPST0008` when the expression refers to a variable that is not a previously declared static
 /// variable, plus whatever the expression itself raises.
 pub(crate) fn evaluate(text: &str, env: &StaticEnv) -> XsltResult<XpathValue> {
-    let names = env.statics().borrow().names();
+    let names = env.visible_static_names();
     let compiled = env.compile_expression_in_scope(text, &names)?;
     let context = env.bind_statics(compiled.context());
     // A static expression may ask what is available, and the availability functions expand the
@@ -317,6 +364,36 @@ fn string_value(value: &XpathValue) -> XsltResult<String> {
         });
     }
     Ok(parts.join(" "))
+}
+
+/// The attributes in no namespace that an XSLT element has once shadow attributes are applied,
+/// each under the name of the attribute it stands for.
+///
+/// # Errors
+///
+/// Every static error expanding a shadow attribute raises.
+pub(crate) fn effective_attributes(
+    element: &NodeRef,
+    env: &StaticEnv,
+) -> XsltResult<Vec<(String, String)>> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for attribute_node in element.attributes() {
+        let Some(name) = attribute_node.node_name() else {
+            continue;
+        };
+        if name.namespace().is_some() {
+            continue;
+        }
+        let local = name.local_name();
+        let local = local.strip_prefix('_').unwrap_or(local);
+        if out.iter().any(|(known, _)| known == local) {
+            continue;
+        }
+        if let Some(value) = shadowed_attribute(element, local, env)? {
+            out.push((local.to_owned(), value));
+        }
+    }
+    Ok(out)
 }
 
 /// The value an XSLT element's attribute has once shadow attributes are applied.

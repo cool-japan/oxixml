@@ -12,6 +12,8 @@
 //! is what §12.3 licenses in as many words: a processor may use decimal notation "if the
 //! numbering sequence does not extend far enough".
 
+use crate::names::XmlText as _;
+
 /// One value of an `xsl:number` place marker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Count {
@@ -20,6 +22,8 @@ pub(crate) enum Count {
     /// A value that does not, held as `(negative, decimal digits)` with no sign, no separators
     /// and no leading zero.
     Large(bool, String),
+    /// `NaN`, which stands for what is no integer with XSLT 1.0 behavior (§12.2).
+    NotANumber,
 }
 
 impl From<i64> for Count {
@@ -34,6 +38,7 @@ impl std::fmt::Display for Count {
             Self::Small(value) => write!(f, "{value}"),
             Self::Large(true, digits) => write!(f, "-{digits}"),
             Self::Large(false, digits) => write!(f, "{digits}"),
+            Self::NotANumber => write!(f, "NaN"),
         }
     }
 }
@@ -45,7 +50,7 @@ impl Count {
     /// exponent, `INF`, `NaN` — because those are values [`Count::from_f64`] settles; what is
     /// kept here is the exactness of an integer that no `f64` could carry.
     pub(crate) fn parse_integer(lexical: &str) -> Option<Self> {
-        let text = lexical.trim();
+        let text = lexical.xml_trim();
         let (negative, digits) = match text.strip_prefix('-') {
             Some(rest) => (true, rest),
             None => (false, text.strip_prefix('+').unwrap_or(text)),
@@ -89,7 +94,7 @@ impl Count {
     pub(crate) const fn as_i64(&self) -> Option<i64> {
         match self {
             Self::Small(value) => Some(*value),
-            Self::Large(_, _) => None,
+            Self::Large(_, _) | Self::NotANumber => None,
         }
     }
 
@@ -98,6 +103,7 @@ impl Count {
         match self {
             Self::Small(value) => *value < 0,
             Self::Large(negative, _) => *negative,
+            Self::NotANumber => false,
         }
     }
 
@@ -108,6 +114,7 @@ impl Count {
             // negation does not fit, still prints its digits rather than overflowing.
             Self::Small(value) => value.unsigned_abs().to_string(),
             Self::Large(_, digits) => digits.clone(),
+            Self::NotANumber => self.to_string(),
         }
     }
 
@@ -129,6 +136,7 @@ impl Count {
     fn shifted(&self, offset: i64) -> Option<Self> {
         match self {
             Self::Small(value) => value.checked_add(offset).map(Self::Small),
+            Self::NotANumber => Some(Self::NotANumber),
             Self::Large(negative, digits) => {
                 // A magnitude beyond `i64` shifted by a signed offset: the offset acts on the
                 // magnitude in the direction the sign gives it. Negating it cannot overflow

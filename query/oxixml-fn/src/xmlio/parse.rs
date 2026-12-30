@@ -153,12 +153,12 @@ fn percent_decode(text: &str) -> String {
         if bytes[index] == b'%' && index + 2 < bytes.len() {
             let high = char::from(bytes[index + 1]).to_digit(16);
             let low = char::from(bytes[index + 2]).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low) {
-                if let Ok(byte) = u8::try_from(high * 16 + low) {
-                    decoded.push(byte);
-                    index += 3;
-                    continue;
-                }
+            if let (Some(high), Some(low)) = (high, low)
+                && let Ok(byte) = u8::try_from(high * 16 + low)
+            {
+                decoded.push(byte);
+                index += 3;
+                continue;
             }
         }
         decoded.push(bytes[index]);
@@ -193,13 +193,13 @@ fn percent_decode(text: &str) -> String {
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn parse_xml_fragment(fragment: &str, base_uri: Option<&str>) -> FnResult<NodeRef> {
-    if let Some(base_uri) = base_uri {
-        if !crate::strings::uri::is_absolute_uri(base_uri) {
-            return Err(FnError::new(
-                FnErrorCode::Fodc0007,
-                format!("`{base_uri}` is not a valid absolute URI"),
-            ));
-        }
+    if let Some(base_uri) = base_uri
+        && !crate::strings::uri::is_absolute_uri(base_uri)
+    {
+        return Err(FnError::new(
+            FnErrorCode::Fodc0007,
+            format!("`{base_uri}` is not a valid absolute URI"),
+        ));
     }
     let wrapped = format!(
         "<{WRAPPER}>{}</{WRAPPER}>",

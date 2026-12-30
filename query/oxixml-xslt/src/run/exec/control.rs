@@ -33,6 +33,9 @@ impl Transformer {
             scoped.bindings = carried.clone();
             match self.run_sequence(content, &scoped, out)? {
                 Flow::Normal => {}
+                Flow::TailCall(call) => {
+                    self.invoke(call, out)?;
+                }
                 Flow::Break(value) => {
                     for item in value.iter() {
                         out.item(item)?;

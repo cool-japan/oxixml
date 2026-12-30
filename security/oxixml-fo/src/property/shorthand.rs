@@ -14,11 +14,20 @@
 //! [XSL 1.1 §5.2]: https://www.w3.org/TR/xsl11/#d0e4778
 //! [§7.31]: https://www.w3.org/TR/xsl11/#section-N18327-Shorthand-Properties
 
+use std::borrow::Cow;
+
 use crate::error::{FoError, Result};
 use crate::property::datatype::Color;
 use crate::property::id::PropertyId;
 use crate::property::key::PropertyKey;
-use crate::property::parse::{border_width_keyword, parse_uri_specification, split_top_level};
+use crate::property::lexer::is_core_function;
+use crate::property::parse::{
+    Separator, border_width_keyword, is_property_value_function, parse_uri_specification,
+    split_top_level, whole_call,
+};
+use crate::property::resolve::RefineOptions;
+use crate::property::scope::StyleScope;
+use crate::property::value::Value;
 
 /// The precedence class of a shorthand: lower expands first, so later, more
 /// precise specifications overwrite earlier ones.
@@ -145,16 +154,34 @@ pub fn expansion_targets(id: PropertyId) -> &'static [PropertyId] {
     }
 }
 
-fn assign(target: PropertyId, value: &str) -> (PropertyKey, String) {
-    (PropertyKey::whole(target), value.to_owned())
+/// What the parts of a shorthand may look like.
+pub(crate) struct Notation<'a> {
+    pub(crate) scope: &'a dyn StyleScope,
+    pub(crate) options: &'a RefineOptions,
 }
 
-fn component(target: PropertyId, name: &str, value: &str) -> Result<(PropertyKey, String)> {
+/// The specifications that a shorthand stands for. Most are parts of its text.
+type Expansion<'a> = Vec<(PropertyKey, Cow<'a, str>)>;
+
+fn assign<'a>(target: PropertyId, value: impl Into<Cow<'a, str>>) -> (PropertyKey, Cow<'a, str>) {
+    (PropertyKey::whole(target), value.into())
+}
+
+fn component<'a>(
+    target: PropertyId,
+    name: &str,
+    value: &'a str,
+) -> Result<(PropertyKey, Cow<'a, str>)> {
     let key = PropertyKey::component(target, name).ok_or_else(|| FoError::UnknownComponent {
         property: target.name().to_owned(),
         component: name.to_owned(),
     })?;
-    Ok((key, value.to_owned()))
+    Ok((key, value.into()))
+}
+
+/// Splits a shorthand at its whitespace.
+fn words(input: &str) -> Vec<&str> {
+    split_top_level(input, Separator::Whitespace)
 }
 
 fn is_border_style(token: &str) -> bool {
@@ -173,85 +200,137 @@ fn is_border_style(token: &str) -> bool {
     )
 }
 
+/// Whether a part of a shorthand is a number, or an expression that can only be
+/// one.
 fn is_length_like(token: &str) -> bool {
-    let candidate = token.trim();
-    if candidate.is_empty() {
-        return false;
-    }
-    if !candidate.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '-' || c == '+') {
-        return false;
-    }
-    candidate
-        .trim_start_matches(['+', '-'])
-        .starts_with(|c: char| c.is_ascii_digit() || c == '.')
+    let unsigned = token.trim_start_matches(['+', '-']);
+    unsigned.starts_with(|c: char| c.is_ascii_digit() || c == '.' || c == '(')
+        || unsigned.split_once('(').is_some_and(|(name, _)| {
+            matches!(
+                name.trim_end(),
+                "abs" | "min" | "max" | "floor" | "ceiling" | "round" | "calc"
+            )
+        })
 }
 
-fn is_border_width(token: &str) -> bool {
-    border_width_keyword(token).is_some() || is_length_like(token)
+impl Notation<'_> {
+    fn is_color(&self, token: &str) -> bool {
+        let extended = self.options.extensions.color_notations;
+        if let Some((name, _)) = token.split_once('(') {
+            return match name.trim_end() {
+                "rgb" | "rgb-icc" | "cmyk" | "system-color" => true,
+                "rgba" | "fop-rgb-icc" => extended,
+                _ => false,
+            };
+        }
+        token.starts_with('#')
+            || Color::from_keyword(token).is_some()
+            || extended && Color::from_keyword(&token.to_ascii_lowercase()).is_some()
+    }
+
+    /// What a function is good for that refinement does not know itself.
+    fn foreign(&self, token: &str, property: PropertyId) -> Option<Foreign> {
+        let (name, arguments) = whole_call(token)?;
+        if name == "url" || is_core_function(name, self.options.extensions) {
+            return None;
+        }
+        Some(match self.scope.function(name, arguments, property)? {
+            Ok(Value::Color(_)) => Foreign::Color,
+            Ok(Value::Length(_) | Value::LengthConditional(_)) => Foreign::Length,
+            Ok(_) => Foreign::Other,
+            // The message is the one the property gives.
+            Err(_) => Foreign::Invalid,
+        })
+    }
 }
 
-fn is_color(token: &str) -> bool {
-    token == "transparent"
-        || token.starts_with('#')
-        || token.starts_with("rgb(")
-        || token.starts_with("rgb-icc(")
-        || token.starts_with("system-color(")
-        || Color::from_keyword(token).is_some()
+/// The kind of value a function of the caller returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Foreign {
+    Color,
+    Length,
+    Other,
+    Invalid,
 }
 
 /// Distributes one to four values over the top, right, bottom and left edges,
 /// as CSS2 (and hence XSL 1.1 §7.31.11) specifies.
-fn box_sides(values: &[String]) -> Result<[&str; 4]> {
-    Ok(match values.len() {
-        1 => [&values[0], &values[0], &values[0], &values[0]],
-        2 => [&values[0], &values[1], &values[0], &values[1]],
-        3 => [&values[0], &values[1], &values[2], &values[1]],
-        4 => [&values[0], &values[1], &values[2], &values[3]],
+fn box_sides(id: PropertyId, raw: &str) -> Result<[&str; 4]> {
+    Ok(match words(raw).as_slice() {
+        [all] => [all, all, all, all],
+        [block, inline] => [block, inline, block, inline],
+        [top, inline, bottom] => [top, inline, bottom, inline],
+        [top, right, bottom, left] => [top, right, bottom, left],
         _ => {
             return Err(FoError::invalid_value(
-                "shorthand",
-                values.join(" "),
+                id.name(),
+                raw,
                 "expected one to four values",
             ));
         }
     })
 }
 
-fn border_triplet(
-    id: PropertyId,
-    raw: &str,
-    targets: &[PropertyId; 3],
-) -> Result<Vec<(PropertyKey, String)>> {
-    let mut width = None;
-    let mut style = None;
-    let mut color = None;
-    for token in split_top_level(raw, false) {
-        if style.is_none() && is_border_style(&token) {
-            style = Some(token);
-        } else if width.is_none() && is_border_width(&token) {
-            width = Some(token);
-        } else if color.is_none() && is_color(&token) {
-            color = Some(token);
-        } else {
-            return Err(FoError::invalid_value(
-                id.name(),
-                raw,
-                format!("`{token}` is not a border width, style or colour"),
-            ));
+/// The width, style and colour of `border` or one of its edges.
+struct Edge<'a> {
+    width: &'a str,
+    style: &'a str,
+    /// The initial value, that of `color`, has no notation.
+    color: Option<&'a str>,
+}
+
+impl<'a> Edge<'a> {
+    fn parse(id: PropertyId, raw: &'a str, notation: &Notation<'_>) -> Result<Self> {
+        let mut width = None;
+        let mut style = None;
+        let mut color = None;
+        for token in words(raw) {
+            let foreign = || notation.foreign(token, PropertyId::BorderTopColor);
+            let slot = if is_border_style(token) {
+                &mut style
+            } else if border_width_keyword(token).is_some() || is_length_like(token) {
+                &mut width
+            } else if notation.is_color(token) {
+                &mut color
+            } else {
+                match foreign() {
+                    Some(Foreign::Color | Foreign::Invalid) => &mut color,
+                    Some(Foreign::Length) => &mut width,
+                    Some(Foreign::Other) | None => {
+                        return Err(FoError::invalid_value(
+                            id.name(),
+                            raw,
+                            format!("`{token}` is not a border width, style or colour"),
+                        ));
+                    }
+                }
+            };
+            if slot.replace(token).is_some() {
+                return Err(FoError::invalid_value(
+                    id.name(),
+                    raw,
+                    format!("`{token}` is a second border width, style or colour"),
+                ));
+            }
+        }
+        Ok(Self {
+            width: width.unwrap_or("medium"),
+            style: style.unwrap_or("none"),
+            color,
+        })
+    }
+
+    /// Adds the specifications for the edge with these three properties.
+    fn assign(&self, targets: &[PropertyId], out: &mut Expansion<'a>) {
+        let values = [Some(self.width), Some(self.style), self.color];
+        for (target, value) in targets.iter().zip(values) {
+            out.extend(value.map(|value| assign(*target, value)));
         }
     }
-    let mut out = Vec::with_capacity(3);
-    out.push(assign(targets[0], width.as_deref().unwrap_or("medium")));
-    out.push(assign(targets[1], style.as_deref().unwrap_or("none")));
-    if let Some(color) = color {
-        out.push(assign(targets[2], &color));
-    }
-    Ok(out)
 }
 
 /// The `background-position` keyword table of XSL 1.1 §7.31.2.
-fn background_position(raw: &str) -> Result<(String, String)> {
-    let values = split_top_level(raw, false);
+fn background_position<'a>(values: &[&'a str], raw: &str) -> Result<(&'a str, &'a str)> {
     let keyword_position = |token: &str| -> Option<(Option<&'static str>, Option<&'static str>)> {
         Some(match token {
             "left" => (Some("0%"), None),
@@ -262,29 +341,17 @@ fn background_position(raw: &str) -> Result<(String, String)> {
             _ => return None,
         })
     };
-    match values.len() {
-        1 => {
-            let token = &values[0];
-            if let Some((horizontal, vertical)) = keyword_position(token) {
-                Ok((
-                    horizontal.unwrap_or("50%").to_owned(),
-                    vertical.unwrap_or("50%").to_owned(),
-                ))
-            } else {
-                Ok((token.clone(), "50%".to_owned()))
+    match values {
+        [token] => Ok(match keyword_position(token) {
+            Some((horizontal, vertical)) => {
+                (horizontal.unwrap_or("50%"), vertical.unwrap_or("50%"))
             }
-        }
-        2 => {
-            let (first, second) = (&values[0], &values[1]);
-            match (keyword_position(first), keyword_position(second)) {
-                (Some(a), Some(b)) => {
-                    let horizontal = a.0.or(b.0).unwrap_or("50%");
-                    let vertical = a.1.or(b.1).unwrap_or("50%");
-                    Ok((horizontal.to_owned(), vertical.to_owned()))
-                }
-                _ => Ok((first.clone(), second.clone())),
-            }
-        }
+            None => (token, "50%"),
+        }),
+        [first, second] => Ok(match (keyword_position(first), keyword_position(second)) {
+            (Some(a), Some(b)) => (a.0.or(b.0).unwrap_or("50%"), a.1.or(b.1).unwrap_or("50%")),
+            _ => (first, second),
+        }),
         _ => Err(FoError::invalid_value(
             "background-position",
             raw,
@@ -293,26 +360,45 @@ fn background_position(raw: &str) -> Result<(String, String)> {
     }
 }
 
-fn expand_font(raw: &str) -> Result<Vec<(PropertyKey, String)>> {
+/// The function name when `raw` is nothing but a property value function of the
+/// shorthand itself, such as `border="from-table-column()"`. §5.10.4 has it
+/// expanded into the same function of each individual property.
+fn own_value_function(id: PropertyId, raw: &str) -> Option<&str> {
+    let (function, argument) = raw.strip_suffix(')')?.split_once('(')?;
+    let function = function.trim_end();
+    let argument = argument.trim();
+    (is_property_value_function(function) && (argument.is_empty() || argument == id.name()))
+        .then_some(function)
+}
+
+/// The place of the first `/` that is not in an expression.
+fn split_slash(input: &str) -> Option<(&str, &str)> {
+    let mut depth = 0usize;
+    let slash = input.find(|c: char| {
+        match c {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        c == '/' && depth == 0
+    })?;
+    Some((&input[..slash], &input[slash + 1..]))
+}
+
+fn expand_font(raw: &str) -> Result<Expansion<'_>> {
     use PropertyId as P;
-    let trimmed = raw.trim();
     if matches!(
-        trimmed,
+        raw,
         "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
     ) {
         // XSL 1.1 §7.31.13: system fonts are reached through `system-font()`.
         return Ok(expansion_targets(P::Font)
             .iter()
-            .map(|target| {
-                assign(
-                    *target,
-                    &format!("system-font({trimmed}, {})", target.name()),
-                )
-            })
+            .map(|target| assign(*target, format!("system-font({raw}, {})", target.name())))
             .collect());
     }
 
-    let words = split_top_level(trimmed, false);
+    let words = words(raw);
     let mut out = vec![
         assign(P::FontStyle, "normal"),
         assign(P::FontVariant, "normal"),
@@ -321,43 +407,58 @@ fn expand_font(raw: &str) -> Result<Vec<(PropertyKey, String)>> {
         assign(P::FontSizeAdjust, "none"),
         assign(P::LineHeight, "normal"),
     ];
-    let mut index = 0;
-    while index < words.len() {
-        let word = words[index].as_str();
-        match word {
-            "italic" | "oblique" | "backslant" => out.push(assign(P::FontStyle, word)),
-            "small-caps" => out.push(assign(P::FontVariant, word)),
+    let mut rest = words.as_slice();
+    while let [word, after @ ..] = rest {
+        match *word {
+            "italic" | "oblique" | "backslant" => out.push(assign(P::FontStyle, *word)),
+            "small-caps" => out.push(assign(P::FontVariant, *word)),
             "bold" | "bolder" | "lighter" | "100" | "200" | "300" | "400" | "500" | "600"
-            | "700" | "800" | "900" => out.push(assign(P::FontWeight, word)),
+            | "700" | "800" | "900" => out.push(assign(P::FontWeight, *word)),
             "normal" => {}
             _ => break,
         }
-        index += 1;
+        rest = after;
     }
-    let size = words.get(index).ok_or_else(|| {
-        FoError::invalid_value("font", raw, "the `font` shorthand requires a font size")
-    })?;
-    match size.split_once('/') {
-        Some((size, line_height)) => {
-            out.push(assign(P::FontSize, size));
-            out.push(assign(P::LineHeight, line_height));
-        }
-        None => out.push(assign(P::FontSize, size)),
+    let [size, family @ ..] = rest else {
+        return Err(FoError::invalid_value(
+            "font",
+            raw,
+            "the `font` shorthand requires a font size",
+        ));
+    };
+    let mut family = family;
+    // The slash may have white space around it.
+    let (size, mut line_height) = match split_slash(size) {
+        Some((size, line_height)) => (size, Some(line_height)),
+        None => (*size, None),
+    };
+    if line_height.is_none()
+        && let [next, after @ ..] = family
+        && let Some(next) = next.strip_prefix('/')
+    {
+        line_height = Some(next);
+        family = after;
     }
-    index += 1;
-    let family = words[index..].join(" ");
-    if family.trim().is_empty() {
+    if line_height == Some("")
+        && let [next, after @ ..] = family
+    {
+        line_height = Some(next);
+        family = after;
+    }
+    out.push(assign(P::FontSize, size));
+    out.extend(line_height.map(|line_height| assign(P::LineHeight, line_height)));
+    if family.is_empty() {
         return Err(FoError::invalid_value(
             "font",
             raw,
             "the `font` shorthand requires a font family",
         ));
     }
-    out.push(assign(P::FontFamily, family.trim()));
+    out.push(assign(P::FontFamily, family.join(" ")));
     Ok(out)
 }
 
-fn expand_background(raw: &str) -> Result<Vec<(PropertyKey, String)>> {
+fn expand_background<'a>(raw: &'a str, notation: &Notation<'_>) -> Result<Expansion<'a>> {
     use PropertyId as P;
     let mut out = vec![
         assign(P::BackgroundColor, "transparent"),
@@ -368,156 +469,133 @@ fn expand_background(raw: &str) -> Result<Vec<(PropertyKey, String)>> {
         assign(P::BackgroundPositionVertical, "0%"),
     ];
     let mut position = Vec::new();
-    for token in split_top_level(raw, false) {
-        if token == "none" || parse_uri_specification(&token).is_some() {
-            out.push(assign(P::BackgroundImage, &token));
-        } else if matches!(
-            token.as_str(),
-            "repeat" | "repeat-x" | "repeat-y" | "no-repeat"
-        ) {
-            out.push(assign(P::BackgroundRepeat, &token));
-        } else if matches!(token.as_str(), "scroll" | "fixed") {
-            out.push(assign(P::BackgroundAttachment, &token));
-        } else if is_color(&token) {
-            out.push(assign(P::BackgroundColor, &token));
-        } else {
-            position.push(token);
-        }
+    for token in words(raw) {
+        let target = match token {
+            "none" => P::BackgroundImage,
+            "repeat" | "repeat-x" | "repeat-y" | "no-repeat" => P::BackgroundRepeat,
+            "scroll" | "fixed" => P::BackgroundAttachment,
+            _ if parse_uri_specification(token).is_some() => P::BackgroundImage,
+            _ if notation.is_color(token) => P::BackgroundColor,
+            _ => match notation.foreign(token, P::BackgroundImage) {
+                Some(Foreign::Color) => P::BackgroundColor,
+                Some(Foreign::Other | Foreign::Invalid) => P::BackgroundImage,
+                Some(Foreign::Length) | None => {
+                    position.push(token);
+                    continue;
+                }
+            },
+        };
+        out.push(assign(target, token));
     }
     if !position.is_empty() {
-        let (horizontal, vertical) = background_position(&position.join(" "))?;
-        out.push(assign(P::BackgroundPositionHorizontal, &horizontal));
-        out.push(assign(P::BackgroundPositionVertical, &vertical));
+        let (horizontal, vertical) = background_position(&position, raw)?;
+        out.push(assign(P::BackgroundPositionHorizontal, horizontal));
+        out.push(assign(P::BackgroundPositionVertical, vertical));
     }
     Ok(out)
+}
+
+/// The language and the country that `xml:lang` sets, §7.31.24, and the script
+/// in it. The syntax of a language tag is that of BCP 47.
+fn language_tag(tag: &str) -> (&str, Option<&str>, Option<&str>) {
+    let mut subtags = tag.split('-');
+    let language = subtags.next().unwrap_or(tag);
+    if language.len() == 1 {
+        // `x-…` is private and `i-…` registered as a whole: neither has parts.
+        return ("none", None, None);
+    }
+    let mut country = None;
+    let mut script = None;
+    for subtag in subtags {
+        let is_alphabetic = subtag.bytes().all(|b| b.is_ascii_alphabetic());
+        let is_numeric = subtag.bytes().all(|b| b.is_ascii_digit());
+        match subtag.len() {
+            // An extension or a private part begins.
+            0 | 1 => break,
+            4 if is_alphabetic && script.is_none() && country.is_none() => script = Some(subtag),
+            2 if is_alphabetic && country.is_none() => country = Some(subtag),
+            3 if is_numeric && country.is_none() => country = Some(subtag),
+            // An extended language, such as `yue` in `zh-yue`, or a variant.
+            _ => {}
+        }
+    }
+    (language, country, script)
+}
+
+/// Two values, of which the second may be left out if it is the same.
+fn one_or_two<'a>(id: PropertyId, raw: &'a str, expected: &str) -> Result<(&'a str, &'a str)> {
+    match words(raw).as_slice() {
+        [both] => Ok((both, both)),
+        [first, second] => Ok((first, second)),
+        _ => Err(FoError::invalid_value(id.name(), raw, expected)),
+    }
 }
 
 /// Expands one shorthand specification into the individual properties it sets.
 ///
 /// The returned pairs are in application order: later pairs overwrite earlier
 /// ones.
-pub(crate) fn expand(id: PropertyId, raw: &str) -> Result<Vec<(PropertyKey, String)>> {
+pub(crate) fn expand<'a>(
+    id: PropertyId,
+    raw: &'a str,
+    notation: &Notation<'_>,
+) -> Result<Expansion<'a>> {
     use PropertyId as P;
     let trimmed = raw.trim();
+    // XML itself has `xml:lang=""`: nothing is known about the language.
+    if trimmed.is_empty() && id != P::XmlLang {
+        return Err(FoError::expression(id.name(), "empty expression"));
+    }
     if trimmed == "inherit" {
         return Ok(expansion_targets(id)
             .iter()
             .map(|target| assign(*target, "inherit"))
             .collect());
     }
+    if let Some(function) = own_value_function(id, trimmed) {
+        return Ok(expansion_targets(id)
+            .iter()
+            .map(|target| assign(*target, format!("{function}({})", target.name())))
+            .collect());
+    }
 
     match id {
-        P::Background => expand_background(trimmed),
+        P::Background => expand_background(trimmed, notation),
         P::BackgroundPosition => {
-            let (horizontal, vertical) = background_position(trimmed)?;
+            let (horizontal, vertical) = background_position(&words(trimmed), trimmed)?;
             Ok(vec![
-                assign(P::BackgroundPositionHorizontal, &horizontal),
-                assign(P::BackgroundPositionVertical, &vertical),
+                assign(P::BackgroundPositionHorizontal, horizontal),
+                assign(P::BackgroundPositionVertical, vertical),
             ])
         }
-        P::Border => {
-            let mut out = Vec::new();
-            for targets in [
-                [P::BorderTopWidth, P::BorderTopStyle, P::BorderTopColor],
-                [
-                    P::BorderBottomWidth,
-                    P::BorderBottomStyle,
-                    P::BorderBottomColor,
-                ],
-                [P::BorderLeftWidth, P::BorderLeftStyle, P::BorderLeftColor],
-                [
-                    P::BorderRightWidth,
-                    P::BorderRightStyle,
-                    P::BorderRightColor,
-                ],
-            ] {
-                out.extend(border_triplet(id, trimmed, &targets)?);
+        P::Border | P::BorderTop | P::BorderBottom | P::BorderLeft | P::BorderRight => {
+            let edge = Edge::parse(id, trimmed, notation)?;
+            let targets = expansion_targets(id);
+            let mut out = Vec::with_capacity(targets.len());
+            for targets in targets.chunks(3) {
+                edge.assign(targets, &mut out);
             }
             Ok(out)
         }
-        P::BorderTop => border_triplet(
-            id,
-            trimmed,
-            &[P::BorderTopWidth, P::BorderTopStyle, P::BorderTopColor],
-        ),
-        P::BorderBottom => border_triplet(
-            id,
-            trimmed,
-            &[
-                P::BorderBottomWidth,
-                P::BorderBottomStyle,
-                P::BorderBottomColor,
-            ],
-        ),
-        P::BorderLeft => border_triplet(
-            id,
-            trimmed,
-            &[P::BorderLeftWidth, P::BorderLeftStyle, P::BorderLeftColor],
-        ),
-        P::BorderRight => border_triplet(
-            id,
-            trimmed,
-            &[
-                P::BorderRightWidth,
-                P::BorderRightStyle,
-                P::BorderRightColor,
-            ],
-        ),
-        P::BorderColor | P::BorderStyle | P::BorderWidth => {
-            let values = split_top_level(trimmed, false);
-            let sides = box_sides(&values)?;
-            let targets = expansion_targets(id);
-            Ok(targets
-                .iter()
-                .zip(sides)
-                .map(|(target, value)| assign(*target, value))
-                .collect())
-        }
-        P::BorderSpacing => {
-            let values = split_top_level(trimmed, false);
-            let (inline, block) = match values.len() {
-                1 => (values[0].clone(), values[0].clone()),
-                2 => (values[0].clone(), values[1].clone()),
-                _ => {
-                    return Err(FoError::invalid_value(
-                        id.name(),
-                        trimmed,
-                        "expected one or two lengths",
-                    ));
-                }
-            };
-            Ok(vec![
-                component(P::BorderSeparation, "inline-progression-direction", &inline)?,
-                component(P::BorderSeparation, "block-progression-direction", &block)?,
-            ])
-        }
-        P::Margin | P::Padding => {
-            let values = split_top_level(trimmed, false);
-            let sides = box_sides(&values)?;
+        P::BorderColor | P::BorderStyle | P::BorderWidth | P::Margin | P::Padding => {
+            let sides = box_sides(id, trimmed)?;
             Ok(expansion_targets(id)
                 .iter()
                 .zip(sides)
                 .map(|(target, value)| assign(*target, value))
                 .collect())
         }
-        P::Cue | P::Pause => {
-            let values = split_top_level(trimmed, false);
-            let targets = expansion_targets(id);
-            let (before, after) = match values.len() {
-                1 => (values[0].clone(), values[0].clone()),
-                2 => (values[0].clone(), values[1].clone()),
-                _ => {
-                    return Err(FoError::invalid_value(
-                        id.name(),
-                        trimmed,
-                        "expected one or two values",
-                    ));
-                }
-            };
+        P::BorderSpacing => {
+            let (inline, block) = one_or_two(id, trimmed, "expected one or two lengths")?;
             Ok(vec![
-                assign(targets[0], &before),
-                assign(targets[1], &after),
+                component(P::BorderSeparation, "inline-progression-direction", inline)?,
+                component(P::BorderSeparation, "block-progression-direction", block)?,
             ])
+        }
+        P::Cue | P::Pause => {
+            let (before, after) = one_or_two(id, trimmed, "expected one or two values")?;
+            let targets = expansion_targets(id);
+            Ok(vec![assign(targets[0], before), assign(targets[1], after)])
         }
         P::Font => expand_font(trimmed),
         P::PageBreakAfter | P::PageBreakBefore => {
@@ -582,28 +660,22 @@ pub(crate) fn expand(id: PropertyId, raw: &str) -> Result<Vec<(PropertyKey, Stri
             ])
         }
         P::Size => {
-            let values = split_top_level(trimmed, false);
-            if values.len() == 1 && matches!(values[0].as_str(), "auto" | "landscape" | "portrait")
-            {
-                return Ok(vec![
-                    assign(P::PageHeight, "auto"),
-                    assign(P::PageWidth, "auto"),
-                ]);
-            }
-            let (width, height) = match values.len() {
-                1 => (values[0].clone(), values[0].clone()),
-                2 => (values[0].clone(), values[1].clone()),
+            // §7.31.21: the longer sides of the target are horizontal for
+            // `landscape`, and the shorter ones for `portrait`.
+            let (width, height) = (notation.options.sheet_width, notation.options.sheet_height);
+            let (longer, shorter) = (width.max(height), width.min(height));
+            let (width, height) = match trimmed {
+                "auto" => ("auto".into(), "auto".into()),
+                "landscape" => (longer.to_string().into(), shorter.to_string().into()),
+                "portrait" => (shorter.to_string().into(), longer.to_string().into()),
                 _ => {
-                    return Err(FoError::invalid_value(
-                        id.name(),
-                        trimmed,
-                        "expected one or two lengths",
-                    ));
+                    let (width, height) = one_or_two(id, trimmed, "expected one or two lengths")?;
+                    (Cow::Borrowed(width), Cow::Borrowed(height))
                 }
             };
             Ok(vec![
-                assign(P::PageWidth, &width),
-                assign(P::PageHeight, &height),
+                assign(P::PageWidth, width),
+                assign(P::PageHeight, height),
             ])
         }
         P::VerticalAlign => {
@@ -656,13 +728,20 @@ pub(crate) fn expand(id: PropertyId, raw: &str) -> Result<Vec<(PropertyKey, Stri
             ])
         }
         P::XmlLang => {
-            let mut parts = trimmed.splitn(2, '-');
-            let language = parts.next().unwrap_or(trimmed);
-            let mut out = vec![assign(P::Language, language)];
-            if let Some(country) = parts.next()
-                && !country.is_empty()
-            {
-                out.push(assign(P::Country, country));
+            let (language, country, script) = language_tag(trimmed);
+            let language = if language.is_empty() {
+                "none"
+            } else {
+                language
+            };
+            let mut out = vec![
+                assign(P::Language, language),
+                // The country of an ancestor has nothing to do with this
+                // language.
+                assign(P::Country, country.unwrap_or("none")),
+            ];
+            if notation.options.extensions.script_from_xml_lang {
+                out.push(assign(P::Script, script.unwrap_or("auto")));
             }
             Ok(out)
         }
@@ -678,12 +757,29 @@ pub(crate) fn expand(id: PropertyId, raw: &str) -> Result<Vec<(PropertyKey, Stri
 mod tests {
     use super::*;
 
+    struct Root;
+
+    impl StyleScope for Root {
+        fn parent(&self) -> Option<&crate::tree::ResolvedProperties> {
+            None
+        }
+    }
+
+    fn expand_with<'a>(
+        id: PropertyId,
+        value: &'a str,
+        options: &RefineOptions,
+    ) -> Result<Expansion<'a>> {
+        let scope = &Root;
+        expand(id, value, &Notation { scope, options })
+    }
+
     fn expanded(name: &str, value: &str) -> Vec<(String, String)> {
         let id = PropertyId::parse(name).expect("a property");
-        expand(id, value)
+        expand_with(id, value, &RefineOptions::default())
             .expect("expands")
             .into_iter()
-            .map(|(key, value)| (key.to_string(), value))
+            .map(|(key, value)| (key.to_string(), value.into_owned()))
             .collect()
     }
 
@@ -785,18 +881,14 @@ mod tests {
 
     #[test]
     fn background_position_keyword_table() {
-        assert_eq!(
-            background_position("top").expect("maps"),
-            ("50%".to_owned(), "0%".to_owned())
-        );
-        assert_eq!(
-            background_position("bottom right").expect("maps"),
-            ("100%".to_owned(), "100%".to_owned())
-        );
-        assert_eq!(
-            background_position("2cm").expect("maps"),
-            ("2cm".to_owned(), "50%".to_owned())
-        );
+        for (raw, expected) in [
+            ("top", ("50%", "0%")),
+            ("bottom right", ("100%", "100%")),
+            ("2cm", ("2cm", "50%")),
+        ] {
+            let position = background_position(&words(raw), raw).expect("maps");
+            assert_eq!(position, expected, "{raw}");
+        }
     }
 
     #[test]

@@ -135,6 +135,7 @@ fn convert(
 
     let mut attributes = Vec::new();
     for attribute in document.attributes(node) {
+        let position = Position::of_node(document, attribute);
         let Some(attribute) = document.attr(attribute) else {
             continue;
         };
@@ -153,11 +154,10 @@ fn convert(
                 namespace: RNG_NS.to_owned(),
                 local: attribute.local_name().to_owned(),
                 value: attribute.value().to_owned(),
+                position,
             }),
-            None => attributes.push(Attribute::new(
-                attribute.local_name(),
-                attribute.value().to_owned(),
-            )),
+            None => attributes
+                .push(Attribute::new(attribute.local_name(), attribute.value()).at(position)),
         }
     }
 

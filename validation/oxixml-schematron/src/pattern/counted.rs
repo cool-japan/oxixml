@@ -1,31 +1,23 @@
-//! Counted guards on what compiling rule contexts costs: the namespace bindings held by the static
-//! contexts made for them, and the bytes of text compiled for them, counted for schemas of two
-//! sizes. Each count must grow in proportion to the size of the schema, whatever shape its
-//! namespace declarations take: one prefix to each namespace, many prefixes to one namespace, to
-//! the function or the XML Schema namespace, or to no namespace at all.
+//! Counted guards on what compiling rule contexts costs: the bytes of text compiled for them,
+//! counted for schemas of two sizes. The count must grow in proportion to the size of the schema,
+//! whatever shape its namespace declarations take: one prefix to each namespace, many prefixes to
+//! one namespace, to the function or the XML Schema namespace, or to no namespace at all — and
+//! must be a small multiple of the text of the contexts. That no namespace binding is copied for
+//! any of them is checked where the contexts are compiled
+//! (`every_part_of_every_context_shares_the_schemas_static_context`).
 
 use std::cell::Cell;
 use std::error::Error;
-use std::sync::Arc;
 use std::thread;
 
 use oxixml_xpath::{FN_NAMESPACE, StaticContext, XPathVersion, XSD_NAMESPACE};
 
-use super::{
-    AsWrittenContext, ContextRules, RuleContextScope, SchemaScope, compile_rule_context, current,
-};
+use super::{ContextRules, RuleContextScope, compile_rule_context, current};
 
 type TestResult = Result<(), Box<dyn Error>>;
 
 thread_local! {
-    static COPIED: Cell<usize> = const { Cell::new(0) };
     static COMPILED: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Counts `bindings` namespace bindings held by a static context made to compile a rule context or
-/// a part of one.
-pub(super) fn copied(bindings: usize) {
-    COPIED.with(|count| count.set(count.get() + bindings));
 }
 
 /// Counts `bytes` of text compiled for a rule context or a part of one.
@@ -33,19 +25,9 @@ pub(super) fn compiled(bytes: usize) {
     COMPILED.with(|count| count.set(count.get() + bytes));
 }
 
-/// The counts so far on this thread, which start again from zero.
-fn take() -> Counts {
-    Counts {
-        copied: COPIED.with(|count| count.replace(0)),
-        compiled: COMPILED.with(|count| count.replace(0)),
-    }
-}
-
-/// What compiling the rule contexts of one schema cost.
-#[derive(Debug, Clone, Copy)]
-struct Counts {
-    copied: usize,
-    compiled: usize,
+/// The count so far on this thread, which starts again from zero.
+fn take() -> usize {
+    COMPILED.with(|count| count.replace(0))
 }
 
 /// A schema's rule contexts: the namespaces the schema binds, its contexts, and its binding.
@@ -91,7 +73,7 @@ fn joined(count: usize, operator: &str, alternative: impl Fn(usize) -> String) -
 
 /// What compiling the contexts of `shape` costs, on a thread of its own with a stack large enough
 /// for the XPath parser's recursion on long chains of operators in an unoptimized build.
-fn cost(shape: Shape) -> Result<Counts, String> {
+fn cost(shape: Shape) -> Result<usize, String> {
     let worker = thread::Builder::new()
         .stack_size(256 << 20)
         .spawn(move || {
@@ -103,21 +85,14 @@ fn cost(shape: Shape) -> Result<Counts, String> {
             let schema = shape
                 .namespaces
                 .iter()
-                .fold(bare.clone(), |context, (prefix, uri)| {
+                .fold(bare, |context, (prefix, uri)| {
                     context.with_namespace(prefix.as_str(), uri.as_str())
                 });
-            let scope = RuleContextScope::new(Arc::new(SchemaScope::new(&schema, bare, [])), []);
-            let mut as_written = AsWrittenContext::new(schema);
+            let scope = RuleContextScope::new(schema, []);
             take();
             for context in &shape.contexts {
-                compile_rule_context(
-                    context,
-                    &scope,
-                    &mut as_written,
-                    shape.version,
-                    &shape.rules,
-                )
-                .map_err(|error| format!("{context}: {error}"))?;
+                compile_rule_context(context, &scope, shape.version, &shape.rules)
+                    .map_err(|error| format!("{context}: {error}"))?;
             }
             Ok(take())
         })
@@ -127,23 +102,23 @@ fn cost(shape: Shape) -> Result<Counts, String> {
         .map_err(|_| "compiling the contexts panicked".to_owned())?
 }
 
-/// Checks that each count for `shape(large)` is at most five quarters of `large / small` times
-/// the count for `shape(small)` — where a count that grew with the square of the size would be
-/// `large / small` times that again.
+/// Checks that the bytes compiled for `shape(large)` are at most five quarters of `large / small`
+/// times those for `shape(small)` — where a count that grew with the square of the size would be
+/// `large / small` times that again — and at most eight times the text of the contexts.
 fn grows_in_proportion(name: &str, shape: impl Fn(usize) -> Shape) -> TestResult {
     let (small, large) = (200, 800);
-    let at_small = cost(shape(small))?;
-    let at_large = cost(shape(large))?;
+    let text: usize = shape(large).contexts.iter().map(String::len).sum();
+    let before = cost(shape(small))?;
+    let after = cost(shape(large))?;
     let factor = large / small;
-    for (what, before, after) in [
-        ("bindings copied", at_small.copied, at_large.copied),
-        ("bytes compiled", at_small.compiled, at_large.compiled),
-    ] {
-        assert!(
-            after * 4 <= before * factor * 5,
-            "{name}: {what} grew from {before} to {after} for {factor} times the size"
-        );
-    }
+    assert!(
+        after * 4 <= before * factor * 5,
+        "{name}: bytes compiled grew from {before} to {after} for {factor} times the size"
+    );
+    assert!(
+        after <= text * 8,
+        "{name}: {after} bytes compiled for {text} bytes of contexts"
+    );
     Ok(())
 }
 
@@ -206,7 +181,7 @@ fn compiling_contexts_costs_in_proportion_to_the_schema_when_prefixes_share_a_na
         namespaces: prefixes_of("urn:same", count),
         contexts: joined(count, " | ", |index| format!("(p{index}:a => head())")),
         rules: ContextRules::Xslt3,
-        version: XPathVersion::XPath30,
+        version: XPathVersion::XPath31,
     })
 }
 
@@ -334,7 +309,7 @@ fn compiling_contexts_costs_in_proportion_to_the_schema_when_one_alternative_wri
             )
         }),
         rules: ContextRules::Xslt3,
-        version: XPathVersion::XPath30,
+        version: XPathVersion::XPath31,
     })
 }
 
@@ -366,31 +341,4 @@ fn compiling_contexts_costs_in_proportion_to_the_schema_when_alternatives_write_
         rules: ContextRules::Xslt2,
         version: XPathVersion::XPath20,
     })
-}
-
-#[test]
-fn the_parser_names_the_prefix_it_reports_unbound() -> TestResult {
-    // A part learns which of the prefixes sharing a namespace its text writes from the XPath
-    // parser's report of a prefix it cannot resolve; the report names it.
-    let schema = StaticContext::new()
-        .with_namespace("p", "urn:same")
-        .with_namespace("q", "urn:same");
-    let scope = SchemaScope::new(&schema, StaticContext::new(), []);
-    for (text, prefix) in [
-        ("child::q:a", "q"),
-        ("a[p:b]", "p"),
-        ("q:*", "q"),
-        ("a[@k castable as xs:integer][q:b]", "q"),
-    ] {
-        let error = oxixml_xpath::XPath::compile(text, XPathVersion::XPath20, StaticContext::new())
-            .err()
-            .ok_or(text)?;
-        assert_eq!(
-            scope.reported(&error),
-            Some((prefix, "urn:same")),
-            "{text}: {}",
-            error.message()
-        );
-    }
-    Ok(())
 }

@@ -53,7 +53,7 @@ pub(crate) fn registry_with(
             };
             transformer
                 .call_user_function(&key, arity, arguments)
-                .map_err(convert)
+                .map_err(|error| escape(&runtime, error))
         });
     }
     if let Some(host) = host {
@@ -269,12 +269,14 @@ fn xslt_error(code: &str, description: &str) -> FnError {
     )
 }
 
-fn convert(error: XsltError) -> FnError {
+pub(super) fn escape(runtime: &Runtime, error: XsltError) -> FnError {
     let name = ExpandedName::new(
         error.namespace().map(str::to_owned),
         error.code().unwrap_or("XTDE0000"),
     );
-    FnError::with_name(name, error.message().to_owned())
+    let raised = FnError::with_name(name, error.message().to_owned());
+    *runtime.escaped.borrow_mut() = Some(error);
+    raised
 }
 
 fn string_of(arguments: &[Sequence], index: usize) -> FnResult<String> {
@@ -319,7 +321,7 @@ fn register(registry: &mut FunctionRegistry) {
 /// [`oxixml_fn::registry::builtins`] already registers the one-argument forms — the copying
 /// itself is a pure function of the node it is given, needing nothing a transformation
 /// supplies — but "no argument at all" means "default to the context item"
-/// ([F&O 3.1 §2.1.1](https://www.w3.org/TR/xpath-functions-31/#dt-context-item)), and the
+/// ([XSLT 3.0 §18.3](https://www.w3.org/TR/xslt-30/#func-copy-of)), and the
 /// context item lives in the *dynamic* context this crate's plain function library has no
 /// access to. It is available here, so the zero-argument spelling is completed here.
 fn register_copy_functions(registry: &mut FunctionRegistry) {
@@ -635,17 +637,15 @@ fn register_current(registry: &mut FunctionRegistry) {
     // principal output destination — and nothing at all for that destination when the invocation
     // declared no base output URI.
     //
-    // [§25.3](https://www.w3.org/TR/xslt-30/#current-output-uri) also clears the URI for a
-    // *dynamic function call*, which is the only one of its five clauses that is a property of
-    // how this function was reached rather than of where the engine is: `current-output-uri#0`
-    // is a legal function item whose invocation must answer the empty sequence
-    // (`current-output-uri-016`). Unlike `fn:current` and the grouping accessors, which report a
+    // It is cleared for a *dynamic function call* too, be it a call of `current-output-uri#0`
+    // itself (`current-output-uri-016`) or one of `function() { current-output-uri() }`
+    // (`current-output-uri-017`). Unlike `fn:current` and the grouping accessors, which report a
     // dynamic error when they are reached that way, this one has an answer for the case — the
     // URI is *absent*, and an absent URI is the empty sequence.
     registry.add(FN_NAMESPACE, "current-output-uri", 0, |_, _| {
         let runtime =
             current_runtime().ok_or_else(|| outside_transformation("fn:current-output-uri"))?;
-        Ok(match runtime.current_output_uri().filter(|_| !captured()) {
+        Ok(match runtime.current_output_uri() {
             Some(uri) => Sequence::from(AtomicValue::any_uri(uri)),
             None => Sequence::empty(),
         })
@@ -762,7 +762,7 @@ fn register_key(registry: &mut FunctionRegistry) {
             };
             let found = transformer
                 .key_lookup(&name, &values, &origin, top.as_ref())
-                .map_err(convert)?;
+                .map_err(|error| escape(&runtime, error))?;
             Ok(nodes(found))
         });
     }
@@ -894,15 +894,15 @@ fn register_document(registry: &mut FunctionRegistry) {
                     ));
                 }
                 let uri = resolver.resolve_uri(&reference, base.as_deref());
-                let Some(node) = resolver
-                    .document(&uri)
-                    .or_else(|| resolver.document(&reference))
-                else {
-                    return Err(FnError::new(
+                let node = crate::resolve::retrieve_either(&uri, &reference, |uri| {
+                    resolver.document_result(uri)
+                })
+                .map_err(|error| {
+                    FnError::new(
                         FnErrorCode::Fodc0002,
-                        format!("the document `{reference}` could not be retrieved"),
-                    ));
-                };
+                        format!("the document `{reference}` could not be retrieved: {error}"),
+                    )
+                })?;
                 let node = runtime.stripper.apply(&uri, node);
                 if !found.contains(&node) {
                     found.push(node);
@@ -982,6 +982,7 @@ pub(crate) fn static_registry() -> &'static FunctionRegistry {
     LIBRARY.get_or_init(|| {
         let mut registry = builtins();
         register_availability_in(&mut registry, Library::Static);
+        super::transform::register(&mut registry);
         registry
     })
 }
@@ -1383,9 +1384,9 @@ fn split_eqname(lexical: &str) -> Name {
 /// Whether `local` names a type the schema namespace defines that this processor makes
 /// available without a schema: the XSD 1.0 built-in types and the four type names above them.
 ///
-/// `xs:dateTimeStamp` is deliberately absent. It is an XSD 1.1 type derived by restriction, so
-/// [XSLT 3.0 §18.1.2](https://www.w3.org/TR/xslt-30/#type-available) makes it available only to
-/// a schema-aware processor — which this is not (`xsl:supports-schema-aware` is `no`).
+/// `xs:dateTimeStamp` is deliberately absent. XSD 1.1 adds it, and
+/// [XSLT 3.0 §3.14](https://www.w3.org/TR/xslt-30/#built-in-types) leaves it to the processor
+/// whether to include the types XSD 1.1 defines.
 fn is_schema_type(local: &str) -> bool {
     if local == "dateTimeStamp" {
         return false;
@@ -1414,7 +1415,7 @@ fn is_schema_type(local: &str) -> bool {
 /// asks about.
 ///
 /// `xs:error` is the one name that belongs here and not in [`is_schema_type`].
-/// [F&O 3.1 §18.4](https://www.w3.org/TR/xpath-functions-31/#func-xs-error) defines the
+/// [F&O 3.1 §18.4](https://www.w3.org/TR/xpath-functions-31/#constructor-functions-for-xsd-union-types) defines the
 /// constructor — it accepts the empty sequence and raises `FORG0001` for anything else, since
 /// the type's value space is empty — and the evaluator implements it; but the type itself is an
 /// XSD 1.1 addition, and this processor reports `xsl:xsd-version` as `1.0`, so

@@ -148,7 +148,9 @@ impl FoElement {
                 | Self::BlockContainer
                 | Self::InlineContainer
                 | Self::TableCell
-                | Self::Table
+                | Self::TableCaption
+                | Self::ExternalGraphic
+                | Self::InstreamForeignObject
         )
     }
 

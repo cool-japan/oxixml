@@ -7,6 +7,7 @@
 //! the `disable-output-escaping` flag XSLT 1.0 puts on individual text nodes.
 
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use crate::output::{OutputMethod, OutputProperties, Standalone};
 use crate::tree::ResultTree;
 use oxixml_infoset::{ExpandedName, NodeKind, Sequence};
@@ -116,7 +117,7 @@ pub(crate) fn builds_a_tree(properties: &OutputProperties) -> bool {
 /// under `properties`.
 ///
 /// The `json` and `adaptive` methods of
-/// [Serialization 3.1 §10 and §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+/// [Serialization 3.1 §9 and §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
 /// write items rather than nodes, and [`oxixml_fn::xmlio`] already implements both for
 /// `fn:serialize`. This translates the `xsl:output` parameter set into the one that function
 /// takes and hands the sequence over, so the two spellings of a serialization cannot drift.
@@ -222,7 +223,7 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
     // "It is a serialization error if the value of the normalization-form parameter specifies a
     // normalization form that is not supported." `fully-normalized` is a documented gap.
     if let Some(form) = properties.normalization_form.as_deref()
-        && !matches!(form.trim(), "none" | "NFC" | "NFD" | "NFKC" | "NFKD")
+        && !matches!(form.xml_trim(), "none" | "NFC" | "NFD" | "NFKC" | "NFKD")
     {
         return Err(XsltError::dynamic(
             "SESU0011",
@@ -233,8 +234,8 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
     // specified by the version parameter."
     if let Some(version) = properties.version.as_deref() {
         let supported = match method {
-            OutputMethod::Html => matches!(version.trim(), "4.0" | "4.01" | "5" | "5.0"),
-            OutputMethod::Xhtml => matches!(version.trim(), "1.0" | "1.1" | "5" | "5.0"),
+            OutputMethod::Html => matches!(version.xml_trim(), "4.0" | "4.01" | "5" | "5.0"),
+            OutputMethod::Xhtml => matches!(version.xml_trim(), "1.0" | "1.1" | "5" | "5.0"),
             // `version` is not a parameter of the `json` or `adaptive` methods at all
             // (Serialization 3.1 §10, §11), so no value of it can be unsupported.
             OutputMethod::Xml
@@ -288,7 +289,7 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
                 && properties
                     .version
                     .as_deref()
-                    .is_some_and(|version| version.trim() != "1.0")
+                    .is_some_and(|version| version.xml_trim() != "1.0")
             {
                 return Err(XsltError::dynamic(
                     "SEPM0009",
@@ -391,7 +392,7 @@ fn states_html_before_5(properties: &OutputProperties) -> bool {
         .as_deref()
         .or(properties.version.as_deref())
         .and_then(|value| value.split('.').next())
-        .and_then(|major| major.trim().parse::<u32>().ok())
+        .and_then(|major| major.xml_trim().parse::<u32>().ok())
         .is_some_and(|major| major < 5)
 }
 
@@ -456,7 +457,7 @@ fn check_html_processing_instructions(tree: &ResultTree) -> XsltResult<()> {
 /// the text a caller receives; what the serializer really has to reject is a name that denotes
 /// no encoding at all, which is what `SESU0007` is for.
 fn is_known_encoding(name: &str) -> bool {
-    let lowered = name.trim().to_ascii_lowercase();
+    let lowered = name.xml_trim().to_ascii_lowercase();
     matches!(
         lowered.as_str(),
         "utf-8"
@@ -484,12 +485,12 @@ fn is_known_encoding(name: &str) -> bool {
 
 /// Applies the `normalization-form` serialization parameter to the serialized result.
 ///
-/// [XSLT and XQuery Serialization 3.1 §3](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam-normalization-form)
+/// [XSLT and XQuery Serialization 3.1 §5.1.9](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_NORMALIZATION-FORM)
 /// names the four Unicode normalization forms plus `none`; `fully-normalized` is a documented
 /// gap and is treated as `none`.
 #[must_use]
 fn normalize(text: String, form: Option<&str>) -> String {
-    match form.map(str::trim) {
+    match form.map(crate::names::XmlText::xml_trim) {
         Some("NFC") => oxixml_unicode::norm::nfc(&text),
         Some("NFD") => oxixml_unicode::norm::nfd(&text),
         Some("NFKC") => oxixml_unicode::norm::nfkc(&text),
@@ -527,7 +528,7 @@ fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputM
                     Some(_) => OutputMethod::Xml,
                 };
             }
-            NodeKind::Text if !node.value.trim().is_empty() => return OutputMethod::Xml,
+            NodeKind::Text if !node.value.is_xml_blank() => return OutputMethod::Xml,
             _ => {}
         }
     }
@@ -701,7 +702,7 @@ impl Writer<'_> {
         }
         let has_significant_text = node.children.iter().any(|child| {
             tree.raw(*child)
-                .is_some_and(|data| data.kind == NodeKind::Text && !data.value.trim().is_empty())
+                .is_some_and(|data| data.kind == NodeKind::Text && !data.value.is_xml_blank())
         });
         if has_significant_text {
             return node.children.clone();
@@ -772,10 +773,10 @@ impl Writer<'_> {
     }
 
     /// Whether the *prefix normalization* of
-    /// [Serialization 3.1 §8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)
+    /// [Serialization 3.1 §6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output)
     /// applies.
     ///
-    /// §8 states it for the `xhtml` method, and §7 states a narrower rule for `html` whose two
+    /// §6 states it for the `xhtml` method, and §7 states a narrower rule for `html` whose two
     /// clauses contradict each other — which `output-0602a` records in its own description,
     /// settling the question by requiring the `html` method to normalize prefixes exactly as
     /// `xhtml` does. Both are HTML 5 rules: before HTML 5 there was no way to spell a foreign
@@ -811,10 +812,12 @@ impl Writer<'_> {
         if !(unused_prefix || normalized) {
             return false;
         }
-        !node.attributes.iter().any(|attribute| {
-            tree.raw(*attribute)
-                .is_some_and(|data| data.prefix.as_deref() == prefix)
-        })
+        // An attribute without a prefix is in no namespace, so none carries the default one.
+        prefix.is_none()
+            || !node.attributes.iter().any(|attribute| {
+                tree.raw(*attribute)
+                    .is_some_and(|data| data.prefix.as_deref() == prefix)
+            })
     }
 
     /// Writes `xmlns=""` when the element at `index` has no default namespace in scope but an
@@ -838,14 +841,8 @@ impl Writer<'_> {
         if unprefixed || self.method == OutputMethod::Html {
             return;
         }
-        let inherited = self
-            .scope
-            .get(..outer)
-            .unwrap_or_default()
-            .iter()
-            .rev()
-            .find(|(prefix, _)| prefix.is_none())
-            .is_some_and(|(_, uri)| !uri.is_empty());
+        let inherited = binding_in(self.scope.get(..outer).unwrap_or_default(), None)
+            .is_some_and(|uri| !uri.is_empty());
         if !inherited {
             return;
         }
@@ -860,6 +857,55 @@ impl Writer<'_> {
         }
         self.scope.push((None, String::new()));
         self.out.push_str(" xmlns=\"\"");
+    }
+
+    /// Writes `xmlns:p=""` for each prefix that an ancestor start tag declared and that the element
+    /// at `index` has not in scope, when `undeclare-prefixes` asks for it.
+    ///
+    /// [Serialization 3.1 §5.1.8](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_UNDECLARE-PREFIXES)
+    /// allows it from Namespaces in XML 1.1 on, that is, when XML 1.1 is written
+    /// (`xml-version-026`).
+    fn undeclare_prefixes(&mut self, tree: &ResultTree, index: usize, outer: usize) {
+        if !self.properties.undeclare_prefixes
+            || !self.method.is_xml_like()
+            || self.normalizes_prefixes()
+            || self.properties.xml_version() == "1.0"
+        {
+            return;
+        }
+        let kept = |prefix: &str| {
+            tree.raw(index).is_some_and(|node| {
+                node.namespaces.iter().any(|namespace| {
+                    tree.raw(*namespace).is_some_and(|binding| {
+                        binding
+                            .name
+                            .as_ref()
+                            .is_some_and(|name| name.local_name() == prefix)
+                    })
+                })
+            })
+        };
+        let inherited = self.scope.get(..outer).unwrap_or_default();
+        let mut undeclared: Vec<String> = Vec::new();
+        for (prefix, _) in inherited {
+            if let Some(prefix) = prefix
+                && !undeclared.contains(prefix)
+                && binding_in(inherited, Some(prefix)).is_some_and(|uri| !uri.is_empty())
+                && !kept(prefix)
+            {
+                undeclared.push(prefix.clone());
+            }
+        }
+        for prefix in undeclared {
+            self.out.push_str(&format!(" xmlns:{prefix}=\"\""));
+            self.scope.push((Some(prefix), String::new()));
+        }
+    }
+
+    /// The namespace name `prefix` has where the next declaration is written, a zero-length one
+    /// when it was undeclared.
+    fn bound_to(&self, prefix: Option<&str>) -> Option<&str> {
+        binding_in(&self.scope, prefix)
     }
 
     fn element(&mut self, tree: &ResultTree, index: usize, depth: usize) {
@@ -903,17 +949,14 @@ impl Writer<'_> {
         self.out.push_str(&name);
 
         let outer = self.scope.len();
-        if unprefixed && let Some(uri) = node.name.as_ref().and_then(ExpandedName::namespace) {
-            let already = self
-                .scope
-                .iter()
-                .any(|(bound, bound_uri)| bound.is_none() && bound_uri == uri);
-            if !already {
-                self.scope.push((None, uri.to_owned()));
-                self.out.push_str(" xmlns=\"");
-                self.out.push_str(&self.escape_markup(uri));
-                self.out.push('"');
-            }
+        if unprefixed
+            && let Some(uri) = node.name.as_ref().and_then(ExpandedName::namespace)
+            && self.bound_to(None) != Some(uri)
+        {
+            self.scope.push((None, uri.to_owned()));
+            self.out.push_str(" xmlns=\"");
+            self.out.push_str(&self.escape_markup(uri));
+            self.out.push('"');
         }
         for namespace in node.namespaces.clone() {
             let Some(binding) = tree.raw(namespace) else {
@@ -927,10 +970,7 @@ impl Writer<'_> {
                 continue;
             }
             let owned = prefix.map(str::to_owned);
-            let already = self
-                .scope
-                .iter()
-                .any(|(bound, uri)| bound.as_deref() == prefix && *uri == binding.value);
+            let already = self.bound_to(prefix) == Some(binding.value.as_str());
             self.scope.push((owned.clone(), binding.value.clone()));
             if already || (self.method == OutputMethod::Html && !self.normalizes_prefixes()) {
                 continue;
@@ -945,6 +985,7 @@ impl Writer<'_> {
             self.out.push('"');
         }
         self.undeclare_default_namespace(tree, index, outer, unprefixed);
+        self.undeclare_prefixes(tree, index, outer);
 
         for attribute in node.attributes.clone() {
             let Some(data) = tree.raw(attribute) else {
@@ -1098,7 +1139,7 @@ impl Writer<'_> {
                 data.name
                     .as_ref()
                     .is_some_and(|name| name.local_name().eq_ignore_ascii_case("http-equiv"))
-                    && data.value.trim().eq_ignore_ascii_case("content-type")
+                    && data.value.xml_trim().eq_ignore_ascii_case("content-type")
             })
         })
     }
@@ -1149,7 +1190,7 @@ impl Writer<'_> {
     }
 
     /// Writes a CDATA section, splitting it around any `]]>` the text contains and around any
-    /// character the output encoding cannot represent.
+    /// character that has to be written as a reference, which a CDATA section cannot spell.
     fn write_cdata(&mut self, text: &str) {
         let escaped = text
             .split("]]>")
@@ -1157,7 +1198,7 @@ impl Writer<'_> {
             .join("]]]]><![CDATA[>");
         let mut open = false;
         for character in escaped.chars() {
-            if self.representable(character) {
+            if self.representable(character) && !self.escapes_as_reference(character) {
                 if !open {
                     self.out.push_str("<![CDATA[");
                     open = true;
@@ -1203,7 +1244,7 @@ impl Writer<'_> {
     /// Splits `text` into the runs a character map leaves alone and the replacements it
     /// substitutes.
     ///
-    /// [Serialization 3.1 §5.1.6](https://www.w3.org/TR/xslt-xquery-serialization-31/#character-maps)
+    /// [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#character-maps)
     /// makes a replacement immune to everything that follows: it is neither escaped nor
     /// Unicode-normalized. `character-map-028` pins the consequence down — with
     /// `normalization-form="NFD"` and a map from `c` to `#ç#`, the `ç` the *map* produced stays
@@ -1271,7 +1312,7 @@ impl Writer<'_> {
     /// Whether the output method insists on writing `character` as a character reference even
     /// when the encoding could carry it.
     ///
-    /// [Serialization 3.1 §7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#html-output)
+    /// [Serialization 3.1 §7.3](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_CHARDATA)
     /// gives the C1 control range `#x7F`–`#x9F` no literal spelling under the HTML output
     /// method — HTML would read those bytes back as the Windows-1252 characters they are not —
     /// so an HTML5 serializer writes them numerically instead. `output-0195a` puts `#x9F` in a
@@ -1279,22 +1320,26 @@ impl Writer<'_> {
     /// put `#x96` in an *attribute* value and ask for `&#150;`, so the rule is the escaper's
     /// rather than the text node's.
     ///
-    /// [Serialization 3.1 §7.2](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
-    /// asks the same of the `xml` method under `version="1.1"`, for a wider range and a different
-    /// reason: XML 1.1 admits the C0 and C1 controls *only* written as character references, so a
-    /// serializer that writes one literally produces a document no parser will read back.
-    /// `xml-version-007` puts `#x8` and `#x1F` in an attribute and asks for both back numerically.
+    /// [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+    /// asks the same of the `xml` method, in every version for `#x7F`–`#x9F` and for `#x2028`,
+    /// LINE SEPARATOR: `#x85` and `#x2028` written literally are line ends to an XML 1.1 parser,
+    /// which reads a line feed back. Under `version="1.1"` the C0 controls join them, because XML
+    /// 1.1 admits those *only* written as character references. `xml-version-007` puts `#x8` and
+    /// `#x1F` in an attribute and asks for both back numerically.
     fn escapes_as_reference(&self, character: char) -> bool {
         match self.method {
-            OutputMethod::Html | OutputMethod::Xhtml => matches!(character as u32, 0x7f..=0x9f),
+            OutputMethod::Html => matches!(character as u32, 0x7f..=0x9f),
+            // The rules of the `xml` method hold here too, except where §6 changes them.
+            OutputMethod::Xhtml => matches!(character as u32, 0x7f..=0x9f | 0x2028),
             // Tab, newline and carriage return are outside the rule: they are ordinary
             // whitespace in every version of XML, and a text node full of `&#10;` would make an
             // indented result unreadable. The attribute escaper writes all three numerically for
             // its own reason — a literal one there is normalized away on the way back in.
             OutputMethod::Xml => {
-                self.properties.xml_version() == "1.1"
-                    && !matches!(character, '\t' | '\n' | '\r')
-                    && matches!(character as u32, 0x1..=0x1f | 0x7f..=0x9f)
+                matches!(character as u32, 0x7f..=0x9f | 0x2028)
+                    || (self.properties.xml_version() == "1.1"
+                        && !matches!(character, '\t' | '\n' | '\r')
+                        && matches!(character as u32, 0x1..=0x1f))
             }
             OutputMethod::Text | OutputMethod::Json | OutputMethod::Adaptive => false,
         }
@@ -1337,6 +1382,15 @@ impl Writer<'_> {
     }
 }
 
+/// The namespace name the innermost declaration of `prefix` in `scope` gives it.
+fn binding_in<'a>(scope: &'a [(Option<String>, String)], prefix: Option<&str>) -> Option<&'a str> {
+    scope
+        .iter()
+        .rev()
+        .find(|(bound, _)| bound.as_deref() == prefix)
+        .map(|(_, uri)| uri.as_str())
+}
+
 /// The namespaces the HTML5 syntax spells without a prefix.
 fn is_html5_namespace(uri: &str) -> bool {
     matches!(
@@ -1354,7 +1408,7 @@ fn is_uri_attribute(element: &str, attribute: &str) -> bool {
 /// Percent-encodes the characters `escape-uri-attributes` requires, leaving an existing escape
 /// sequence alone.
 ///
-/// [Serialization 3.1 §7.4](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_URI-ESCAPING)
+/// [Serialization 3.1 §7.4.12](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_ESCAPE-URI-ATTRIBUTES)
 /// defers to Appendix B.2.1 of HTML 4.0, which escapes exactly the characters a URI reference
 /// may not spell literally: everything outside the printable ASCII range `#x20`–`#x7E`. A space,
 /// a quotation mark and the delimiters `<`, `>`, `{`, `}`, `|`, `\`, `^` and `` ` `` are all

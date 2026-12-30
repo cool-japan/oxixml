@@ -17,6 +17,7 @@ use crate::parse::{attr, attr_token, content_children, derivation_set, node_path
 use crate::simple::{RawFacet, apply_facets};
 use crate::value::WhiteSpace;
 
+use super::locate::Component;
 use super::{BuildState, Compiler, DocInfo, Redefine, RedefineKind};
 
 /// The constraining facets that may appear inside `xs:restriction`.
@@ -61,10 +62,11 @@ impl Compiler {
         self.type_state[id.index()] = BuildState::Building;
         let info = self.info(source.doc);
         let name = self.schema.types[id.index()].name.clone();
-        self.enter_definition("type")?;
+        self.enter_definition("type")
+            .map_err(|error| info.locate(error, source.node))?;
         let built = self.build_type(&info, source.node, source.redefine.as_ref(), name);
         self.leave_definition();
-        self.schema.types[id.index()] = built?;
+        self.schema.types[id.index()] = built.map_err(|error| info.locate(error, source.node))?;
         self.type_state[id.index()] = BuildState::Built;
         Ok(())
     }
@@ -77,8 +79,11 @@ impl Compiler {
         node: NodeId,
         redefine: Option<&Redefine>,
     ) -> Result<TypeId, SchemaError> {
-        let definition = self.build_type(info, node, redefine, None)?;
+        let definition = self
+            .build_type(info, node, redefine, None)
+            .map_err(|error| info.locate(error, node))?;
         let id = self.push_type_stub(None);
+        self.record_origin(Component::Type(id), info, node);
         self.schema.types[id.index()] = definition;
         self.type_state[id.index()] = BuildState::Built;
         Ok(id)
@@ -101,7 +106,7 @@ impl Compiler {
                     other.unwrap_or("?")
                 ),
             )
-            .at(node_path(&info.doc, node))),
+            .at_node(node_path(&info.doc, node))),
         }
     }
 
@@ -129,7 +134,7 @@ impl Compiler {
                 "src-simple-type",
                 "an `xs:simpleType` needs exactly one of `restriction`, `list` or `union`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         };
         let child = *child;
         let (base, derivation, variety, primitive, facets) = match xsd_name(&doc, child) {
@@ -144,7 +149,7 @@ impl Compiler {
                         other.unwrap_or("?")
                     ),
                 )
-                .at(node_path(&doc, child)));
+                .at_node(node_path(&doc, child)));
             }
         };
         Ok(TypeDefinition {
@@ -189,7 +194,7 @@ impl Compiler {
                             "src-restriction",
                             "a `restriction` may not have both a `base` and a `simpleType`",
                         )
-                        .at(node_path(&doc, *child)));
+                        .at_node(node_path(&doc, *child)));
                     }
                     base = Some(self.build_anonymous_type(info, *child, redefine)?);
                 }
@@ -199,7 +204,7 @@ impl Compiler {
                         "src-restriction",
                         format!("`xs:{}` is not a constraining facet", other.unwrap_or("?")),
                     )
-                    .at(node_path(&doc, *child)));
+                    .at_node(node_path(&doc, *child)));
                 }
             }
         }
@@ -211,7 +216,7 @@ impl Compiler {
                         "src-restriction",
                         "a `restriction` needs a `base` attribute or a `simpleType` child",
                     )
-                    .at(node_path(&doc, node))
+                    .at_node(node_path(&doc, node))
                 })?;
                 let name = self.reference(info, node, text, redefine, RedefineKind::Type)?;
                 self.type_by_name(&name, &doc, node)?
@@ -227,7 +232,7 @@ impl Compiler {
                     self.schema.type_name(base)
                 ),
             )
-            .at(node_path(&doc, node))
+            .at_node(node_path(&doc, node))
         })?;
         if base_definition.final_.restriction {
             return Err(SchemaError::new(
@@ -237,7 +242,7 @@ impl Compiler {
                     self.schema.type_name(base)
                 ),
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         // Datatypes §3.4.1: `xs:anySimpleType` is the ·simple ur-type
         // definition·, and has no {variety} for a restriction to inherit and
@@ -249,14 +254,14 @@ impl Compiler {
                 "cos-st-restricts",
                 "`xs:anySimpleType` has no variety, so a simple type may not restrict it",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let variety = base_simple.variety.clone();
         let primitive = base_simple.primitive;
         let base_facets = base_simple.facets.clone();
         let raw = self.collect_facets(info, &facet_nodes)?;
         let facets = apply_facets(&self.schema, base, &base_facets, &variety, &raw)
-            .map_err(|error| error.or_at(node_path(&doc, node)))?;
+            .map_err(|error| error.or_at_node(node_path(&doc, node)))?;
         Ok((base, Derivation::Restriction, variety, primitive, facets))
     }
 
@@ -285,7 +290,7 @@ impl Compiler {
                     "src-list-itemType-or-simpleType",
                     "a `list` may not have both an `itemType` and a `simpleType` child",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             (Some(text), _) => {
                 let name = self.reference(info, node, text, redefine, RedefineKind::Type)?;
@@ -301,7 +306,7 @@ impl Compiler {
                     "src-list-itemType-or-simpleType",
                     "a `list` needs an `itemType` or a `simpleType` child",
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
         };
         let item_definition = &self.schema.types[item.index()];
@@ -313,21 +318,21 @@ impl Compiler {
                     self.schema.type_name(item)
                 ),
             )
-            .at(node_path(&doc, node))
+            .at_node(node_path(&doc, node))
         })?;
         if matches!(item_simple.variety, Variety::List(_)) {
             return Err(SchemaError::new(
                 "cos-list-of-atomic",
                 "the item type of a list may not itself be a list",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         if item_definition.final_.list {
             return Err(SchemaError::new(
                 "st-props-correct.3",
                 format!("`{}` is `final=\"list\"`", self.schema.type_name(item)),
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         let facets = Facets {
             white_space: WhiteSpace::Collapse,
@@ -375,7 +380,7 @@ impl Compiler {
                     "src-union-memberTypes-or-simpleTypes",
                     "only `simpleType` children may appear inside `xs:union`",
                 )
-                .at(node_path(&doc, child)));
+                .at_node(node_path(&doc, child)));
             }
             members.push(self.build_anonymous_type(info, child, redefine)?);
         }
@@ -384,7 +389,7 @@ impl Compiler {
                 "src-union-memberTypes-or-simpleTypes",
                 "a `union` needs at least one member type",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         for member in &members {
             let definition = &self.schema.types[member.index()];
@@ -396,14 +401,14 @@ impl Compiler {
                         self.schema.type_name(*member)
                     ),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             if definition.final_.union {
                 return Err(SchemaError::new(
                     "st-props-correct.3",
                     format!("`{}` is `final=\"union\"`", self.schema.type_name(*member)),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             // Datatypes §3.4.1: XSD 1.1 makes `xs:anySimpleType` ·special· —
             // it has no {variety} and so no value space for a union to take a
@@ -423,7 +428,7 @@ impl Compiler {
                         self.schema.type_name(*member)
                     ),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
         }
         let facets = Facets {
@@ -456,7 +461,7 @@ impl Compiler {
                         "src-facet",
                         format!("`xs:{name}` needs a `{value_attribute}` attribute"),
                     )
-                    .at(node_path(&doc, *node))
+                    .at_node(node_path(&doc, *node))
                 })?
                 .to_owned();
             let fixed = crate::parse::bool_attr(&doc, *node, "fixed", false)?;
@@ -483,7 +488,7 @@ impl Compiler {
     ) -> Result<TypeId, SchemaError> {
         self.schema.global_types.get(name).copied().ok_or_else(|| {
             SchemaError::new("src-resolve", format!("the type `{name}` is not defined"))
-                .at(node_path(doc, node))
+                .at_node(node_path(doc, node))
         })
     }
 
@@ -543,7 +548,7 @@ impl Compiler {
         self.apply_default_attributes(info, node, &mut complex, redefine)?;
         complex.content_model = Some(match complex.content.particle() {
             Some(particle) => ContentModel::build_for(particle, self.schema.version())
-                .map_err(|error| error.or_at(node_path(&doc, node)))?,
+                .map_err(|error| error.or_at_node(node_path(&doc, node)))?,
             None => ContentModel::Empty,
         });
         Ok(TypeDefinition {
@@ -589,7 +594,7 @@ impl Compiler {
                             "src-ct",
                             "a complex type may contain only one particle",
                         )
-                        .at(node_path(&doc, *child)));
+                        .at_node(node_path(&doc, *child)));
                     }
                     particle = Some(self.build_particle(info, *child, redefine)?);
                 }
@@ -608,7 +613,7 @@ impl Compiler {
                         ),
                     };
                     crate::assertion::check_static(&assertion, true, "src-assert")
-                        .map_err(|error| error.or_at(node_path(&doc, *child)))?;
+                        .map_err(|error| error.or_at_node(node_path(&doc, *child)))?;
                     assertions.push(assertion);
                 }
                 Some("openContent") => {
@@ -622,7 +627,7 @@ impl Compiler {
                             other.unwrap_or("?")
                         ),
                     )
-                    .at(node_path(&doc, *child)));
+                    .at_node(node_path(&doc, *child)));
                 }
             }
         }
@@ -706,7 +711,7 @@ impl Compiler {
                 "src-openContent",
                 format!("the `xs:any` of an open content may not carry `{offender}`"),
             )
-            .at(node_path(&doc, child)));
+            .at_node(node_path(&doc, child)));
         }
         let wildcard = any
             .map(|child| {
@@ -726,7 +731,7 @@ impl Compiler {
                 "src-openContent",
                 "`xs:openContent` with `mode=\"none\"` may not have an `xs:any` child",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         }
         Ok(crate::components::OpenContent {
             interleave: mode != "suffix",
@@ -747,7 +752,7 @@ impl Compiler {
                 "src-ct",
                 "`xs:simpleContent` needs exactly one `restriction` or `extension`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         };
         let child = *child;
         let derivation = match xsd_name(&doc, child) {
@@ -761,12 +766,12 @@ impl Compiler {
                         other.unwrap_or("?")
                     ),
                 )
-                .at(node_path(&doc, child)));
+                .at_node(node_path(&doc, child)));
             }
         };
         let base_name_text = attr(&doc, child, "base").ok_or_else(|| {
             SchemaError::new("src-ct", "a derivation needs a `base` attribute")
-                .at(node_path(&doc, child))
+                .at_node(node_path(&doc, child))
         })?;
         let base_name =
             self.reference(info, child, base_name_text, redefine, RedefineKind::Type)?;
@@ -796,7 +801,7 @@ impl Compiler {
                         ),
                     };
                     crate::assertion::check_static(&assertion, true, "src-assert")
-                        .map_err(|error| error.or_at(node_path(&doc, *member)))?;
+                        .map_err(|error| error.or_at_node(node_path(&doc, *member)))?;
                     assertions.push(assertion);
                 }
                 Some(name) if FACET_NAMES.contains(&name) => facet_nodes.push(*member),
@@ -808,7 +813,7 @@ impl Compiler {
                             other.unwrap_or("?")
                         ),
                     )
-                    .at(node_path(&doc, *member)));
+                    .at_node(node_path(&doc, *member)));
                 }
             }
         }
@@ -844,7 +849,7 @@ impl Compiler {
                                 self.schema.type_name(base)
                             ),
                         )
-                        .at(node_path(&doc, child)));
+                        .at_node(node_path(&doc, child)));
                     }
                     None
                 }
@@ -857,7 +862,7 @@ impl Compiler {
                             self.schema.type_name(base)
                         ),
                     )
-                    .at(node_path(&doc, child)));
+                    .at_node(node_path(&doc, child)));
                 }
             },
             TypeKind::Simple(_) => {
@@ -868,7 +873,7 @@ impl Compiler {
                         "src-ct.2",
                         "a `simpleContent` restriction must have a complex base type",
                     )
-                    .at(node_path(&doc, child)));
+                    .at_node(node_path(&doc, child)));
                 }
             }
         };
@@ -912,7 +917,7 @@ impl Compiler {
                             self.schema.type_name(base)
                         ),
                     )
-                    .at(node_path(&doc, child)));
+                    .at_node(node_path(&doc, child)));
                 }
                 // §3.4.6 *derivation-ok-restriction* clause 5.1.1: when both
                 // the restriction and its base have simple content, the
@@ -934,7 +939,7 @@ impl Compiler {
                             self.schema.type_name(inner)
                         ),
                     )
-                    .at(node_path(&doc, child)));
+                    .at_node(node_path(&doc, child)));
                 }
                 if facet_nodes.is_empty() {
                     ContentType::Simple(restriction_base)
@@ -946,7 +951,7 @@ impl Compiler {
                                 "src-ct.2",
                                 "the base of a `simpleContent` restriction has no simple type",
                             )
-                            .at(node_path(&doc, child))
+                            .at_node(node_path(&doc, child))
                         })?;
                     let variety = base_simple.variety.clone();
                     let primitive = base_simple.primitive;
@@ -954,7 +959,7 @@ impl Compiler {
                     let raw = self.collect_facets(info, &facet_nodes)?;
                     let facets =
                         apply_facets(&self.schema, restriction_base, &base_facets, &variety, &raw)
-                            .map_err(|error| error.or_at(node_path(&doc, child)))?;
+                            .map_err(|error| error.or_at_node(node_path(&doc, child)))?;
                     let derived = self.push_type_stub(None);
                     self.schema.types[derived.index()] = TypeDefinition {
                         name: None,
@@ -1037,7 +1042,7 @@ impl Compiler {
                 "src-schema",
                 format!("`defaultAttributes` names the undeclared attribute group `{name}`"),
             )
-            .at(node_path(&host_doc, host.root)));
+            .at_node(node_path(&host_doc, host.root)));
         };
         self.ensure_attribute_group(group)?;
         // §3.4.2.4: the {attribute uses} are computed "as if there were an
@@ -1071,10 +1076,10 @@ impl Compiler {
                 return Err(SchemaError::new(
                     "ct-props-correct.4",
                     format!(
-                        "the default attribute group and this type both declare the attribute                          `{name}`"
+                        "the default attribute group and this type both declare the attribute `{name}`"
                     ),
                 )
-                .at(node_path(&doc, node)));
+                .at_node(node_path(&doc, node)));
             }
             let already = complex
                 .attribute_uses
@@ -1153,7 +1158,7 @@ impl Compiler {
                         "the `mixed` attribute is written on both `xs:complexType` and \
                          `xs:complexContent` with different values",
                     )
-                    .at(node_path(&doc, node)));
+                    .at_node(node_path(&doc, node)));
                 }
                 here
             }
@@ -1165,7 +1170,7 @@ impl Compiler {
                 "src-ct",
                 "`xs:complexContent` needs exactly one `restriction` or `extension`",
             )
-            .at(node_path(&doc, node)));
+            .at_node(node_path(&doc, node)));
         };
         let child = *child;
         let derivation = match xsd_name(&doc, child) {
@@ -1179,12 +1184,12 @@ impl Compiler {
                         other.unwrap_or("?")
                     ),
                 )
-                .at(node_path(&doc, child)));
+                .at_node(node_path(&doc, child)));
             }
         };
         let base_name_text = attr(&doc, child, "base").ok_or_else(|| {
             SchemaError::new("src-ct", "a derivation needs a `base` attribute")
-                .at(node_path(&doc, child))
+                .at_node(node_path(&doc, child))
         })?;
         let base_name =
             self.reference(info, child, base_name_text, redefine, RedefineKind::Type)?;
@@ -1198,7 +1203,7 @@ impl Compiler {
                     self.schema.type_name(base)
                 ),
             )
-            .at(node_path(&doc, child)));
+            .at_node(node_path(&doc, child)));
         }
         self.check_derivation_allowed(base, derivation, &doc, child)?;
 
@@ -1237,7 +1242,7 @@ impl Compiler {
                 "an `xs:restriction` that writes an `xs:openContent` must write its content \
                  model too",
             )
-            .at(node_path(&doc, *written)));
+            .at_node(node_path(&doc, *written)));
         }
         let (own_content, own_uses, own_wildcard, assertions, open_content) =
             self.build_content_shorthand(info, child, &grand_children, redefine, mixed)?;
@@ -1338,7 +1343,7 @@ impl Compiler {
                                 self.schema.type_name(base)
                             ),
                         )
-                        .at(node_path(doc, node)));
+                        .at_node(node_path(doc, node)));
                     }
                     base_content
                 } else if mixed {
@@ -1365,7 +1370,7 @@ impl Compiler {
                             self.schema.type_name(base)
                         ),
                     )
-                    .at(node_path(doc, node)));
+                    .at_node(node_path(doc, node)));
                 }
                 wrap_content(particle, mixed)
             }
@@ -1405,7 +1410,7 @@ impl Compiler {
                             "cos-all-limited.1.2",
                             "an `all` group cannot be extended in XML Schema 1.0",
                         )
-                        .at(node_path(doc, node)));
+                        .at_node(node_path(doc, node)));
                     }
                     let merged = merge_all_groups(&base_particle, &own_particle)?;
                     return Ok(wrap_content(merged, mixed));
@@ -1439,7 +1444,7 @@ impl Compiler {
                     self.schema.type_name(base)
                 ),
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
         Ok(())
     }
@@ -1486,7 +1491,7 @@ impl Compiler {
                     "ct-props-correct.4",
                     format!("the attribute `{name}` is used twice"),
                 )
-                .at(node_path(doc, node)));
+                .at_node(node_path(doc, node)));
             }
             merged.push(own);
         }
@@ -1543,7 +1548,7 @@ impl Compiler {
                 "cos-aw-union",
                 "the union of the two attribute wildcards is not expressible in XML Schema 1.0",
             )
-            .at(node_path(doc, node)));
+            .at_node(node_path(doc, node)));
         }
         Ok(())
     }
@@ -1569,7 +1574,7 @@ fn mixed_extension_error(
              this type is {derived}"
         ),
     )
-    .at(node_path(doc, node))
+    .at_node(node_path(doc, node))
 }
 
 fn wrap_content(particle: Particle, mixed: bool) -> ContentType {

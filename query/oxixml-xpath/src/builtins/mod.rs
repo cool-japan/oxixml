@@ -227,7 +227,7 @@ fn call_as(
         if let Some(result) = xpath10::call(context, name.local_name(), arguments)? {
             return Ok(result);
         }
-        if let Some(converted) = xpath10::coerce(name.local_name(), arguments)? {
+        if let Some(converted) = xpath10::coerce(context, name.local_name(), arguments)? {
             return dispatch(context, name, &converted, kind);
         }
     }
@@ -360,11 +360,16 @@ fn dispatch_converted(
         // Publishing the focus around the call is what lets such a function see the live value
         // rather than whichever one the host happened to record when evaluation began. `kind`
         // travels with it, for the host functions that must reject a dynamic call outright.
-        return crate::context::with_call_site(context.focus(), kind, || {
-            Ok(XpathValue::from(
-                function.call(context.fn_context(), &converted)?,
-            ))
-        });
+        return crate::context::with_call_site(
+            context.static_context(),
+            context.focus(),
+            kind,
+            || {
+                Ok(XpathValue::from(
+                    function.call(context.fn_context(), &converted)?,
+                ))
+            },
+        );
     }
     // A call the host bound to its fallback when the expression compiled fails now, when it is
     // evaluated — see [`crate::UnknownFunctionFallback`].
@@ -826,13 +831,13 @@ fn format_number(context: &DynamicContext, arguments: &[XpathValue]) -> XPathRes
 /// with optional surrounding whitespace.
 fn decimal_format_name(context: &StaticContext, lexical: &str) -> XPathResult<ExpandedName> {
     let trimmed = lexical.trim();
-    if let Some(rest) = trimmed.strip_prefix("Q{") {
-        if let Some((namespace, local)) = rest.split_once('}') {
-            return Ok(ExpandedName::new(
-                (!namespace.is_empty()).then_some(namespace),
-                local.trim_start(),
-            ));
-        }
+    if let Some(rest) = trimmed.strip_prefix("Q{")
+        && let Some((namespace, local)) = rest.split_once('}')
+    {
+        return Ok(ExpandedName::new(
+            (!namespace.is_empty()).then_some(namespace),
+            local.trim_start(),
+        ));
     }
     let Some((prefix, local)) = trimmed.split_once(':') else {
         return Ok(ExpandedName::new(None::<&str>, trimmed));
@@ -848,10 +853,10 @@ fn decimal_format_name(context: &StaticContext, lexical: &str) -> XPathResult<Ex
 }
 
 pub(crate) fn require_function(value: &XpathValue, what: &str) -> XPathResult<XpathFunction> {
-    if value.is_singleton() {
-        if let Some(function) = value.first().and_then(XpathItem::as_callable) {
-            return Ok(function);
-        }
+    if value.is_singleton()
+        && let Some(function) = value.first().and_then(XpathItem::as_callable)
+    {
+        return Ok(function);
     }
     Err(XPathError::type_error(format!(
         "{what} must be exactly one function item"

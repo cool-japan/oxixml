@@ -566,3 +566,31 @@ fn a_reference_to_a_checked_entity_that_passes_a_limit_is_reported_where_it_pass
         "{error:?}"
     );
 }
+
+#[test]
+fn the_open_entities_are_known_again_after_an_entity_inside_them_is_closed() {
+    // `b` is closed when `a` is reached again, which `a` is open around still.
+    for cycle in ["&b;&a;", "&b;<x/>&b;<y>&a;</y>"] {
+        let error = reject(&format!(
+            "<!DOCTYPE r [<!ENTITY a '{cycle}'><!ENTITY b '&c;'><!ENTITY c 'x'>]><r>&a;</r>"
+        ));
+        let told = error.to_string();
+        assert!(told.contains("entity `a` refers to itself"), "{told}");
+        assert!(!told.contains("`b`"), "{told}");
+    }
+    // Nothing is left open after a reference that checks out.
+    assert!(parse("<!DOCTYPE r [<!ENTITY a '&b;&b;'><!ENTITY b 'x'>]><r>&a;&b;&a;</r>").is_ok());
+}
+
+#[test]
+fn the_names_of_the_open_entities_are_held_once() {
+    // With a copy in each frame, a chain of n entities held names in the square of n.
+    let mut document = super::WellFormed::default();
+    let mut outer = document.frame("a", "&b;");
+    let inner = outer.checker.frame("b", "x");
+    assert_eq!(inner.checker.stack, ["a", "b"]);
+    assert_eq!(outer.checker.stack.capacity(), 0);
+    outer.checker.stack = inner.close();
+    assert_eq!(outer.checker.stack, ["a"]);
+    assert!(outer.close().is_empty());
+}

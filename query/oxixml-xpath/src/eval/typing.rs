@@ -102,7 +102,7 @@ pub(crate) fn castable(
 
 /// `E cast as T` for one of the three built-in list types.
 ///
-/// [XPath 3.1 §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types): the input's string
+/// [F&O 3.1 §19.3.6](https://www.w3.org/TR/xpath-functions-31/#casting-to-list): the input's string
 /// value is split on white space and each token is cast to the list's item type, so the result is
 /// a *sequence*. All three built-in list types are declared with `minLength = 1`, so a value that
 /// yields no token is not in the type at all — `xs:NMTOKENS("")` names no NMTOKEN.
@@ -155,8 +155,8 @@ pub(crate) fn castable_list(
 
 /// Splits `value`'s string form and casts every token to the list's item type.
 ///
-/// This is the whole of [XPath 3.1
-/// §19.3.4](https://www.w3.org/TR/xpath-31/#casting-to-list-types), and it is shared by `cast
+/// This is the whole of [F&O 3.1
+/// §19.3.6](https://www.w3.org/TR/xpath-functions-31/#casting-to-list), and it is shared by `cast
 /// as`, `castable as` and the list type's own constructor function so that the three cannot
 /// disagree.
 ///
@@ -236,10 +236,11 @@ pub(crate) fn convert(
         // required type — otherwise every hand-off through a typed parameter would add another
         // wrapper, and a recursive function that passes one along would build an unbounded
         // chain of them.
-        if occurrence.allows(value.len()) && !required.matches(&value) {
-            if let Some(coerced) = coerce_functions(&value, item_type) {
-                return Ok(coerced);
-            }
+        if occurrence.allows(value.len())
+            && !required.matches(&value)
+            && let Some(coerced) = coerce_functions(&value, item_type)
+        {
+            return Ok(coerced);
         }
     }
     let SequenceType::Items {

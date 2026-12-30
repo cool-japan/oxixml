@@ -268,8 +268,8 @@
 //! An alternative whose value cannot hold a node — a comparison, `and`, `or`, arithmetic, a sign,
 //! `instance of`, a cast, a literal — matches no node however it is read, and under every binding
 //! it is read as it always has been: as written if it starts with `/` or `.`, and with `//` in
-//! front of it otherwise. So `/list/@k = 'x'` and `. = b` compile and match nothing, while
-//! `-/list`, which becomes `//-/list`, does not compile. A whole `context` whose value cannot hold
+//! front of it otherwise — or, where that is no expression, as `//-/list` is none, from every node.
+//! So `/list/@k = 'x'`, `. = b` and `-/list` compile and match nothing. A whole `context` whose value cannot hold
 //! a node is read as it always has been too, split at every top-level `|`: `a | b = 1`, which is
 //! `(a | b) = 1`, is read `//a | //b = 1`, which compares every `b` of the document with `1`, and
 //! raises the errors that comparison raises. A `||` outside brackets, which XPath 3.0
@@ -296,23 +296,17 @@
 //! `context` — before it is rewritten, and its static errors are reported then, wherever they
 //! stand, in a part the rewriting leaves out too: a syntax error, a prefix the schema does not
 //! bind, a function that is not in scope, and a variable that names no `let` the `context` sees.
-//! Two other static errors do not come from that compile: a `||` outside brackets, rejected as
-//! above, and the rewriting's — an alternative whose value cannot hold a node is written as it
-//! always has been, and that text may not compile where the `context` does: the `- a` of `- a | b`
-//! is written `//- a`, which is then the error, `XPST0003`, as it has always been. Whether an
+//! One other static error does not come from that compile: a `||` outside brackets, rejected as
+//! above. Whether an
 //! alternative is rooted, whether its value may hold a node and whether it starts with a
 //! `document-node()` test is read off the syntax tree of that compile rather than off the text —
 //! but for a leading `.`, which the tree, where parentheses leave no trace, cannot tell from a
 //! parenthesized one, and which is read off the first token. The text is split where a scan of it
 //! finds the operators, skipping string literals, braced URIs and comments — a comment, which
 //! [XSLT 3.0 §5.5.2](https://www.w3.org/TR/xslt-30/#pattern-syntax) permits "between tokens",
-//! changes nothing, whatever it holds — and each piece is compiled on its own with the schema's
-//! binding of each prefix it writes, and kept only if it compiles to its subtree as the rewriting
-//! changes it; a `context` whose text a scan misreads is matched whole, from every node. Which
-//! prefixes a piece writes is read off its subtree where the schema binds one prefix to the
-//! namespace of a name, and otherwise from the XPath parser, which reports a prefix it cannot
-//! resolve, or from the names of a compile against a context that binds each prefix sharing a
-//! namespace with another to a namespace of its own.
+//! changes nothing, whatever it holds — and each piece is compiled on its own against the same
+//! static context, and kept only if it compiles to its subtree as the rewriting changes it; a
+//! `context` whose text a scan misreads is matched whole, from every node.
 //!
 //! [XSLT 3.0 §5.5.2](https://www.w3.org/TR/xslt-30/#pattern-syntax) puts `union`, `intersect` and
 //! `except` in the pattern grammar too, and §5.5.3's `root(.)//(EE)` applies such an operator to
@@ -389,36 +383,17 @@
 //! node, selects it. That costs a whole evaluation of the alternative per candidate node, and an
 //! error that does not depend on `current()` is raised for every candidate, so that none matches.
 //!
-//! With the exceptions named below, compiling a `context` costs in proportion to its text,
-//! whatever the size of the schema: it is
-//! compiled as written against the schema's static context, which is not copied for it, and each
-//! part of it against a static context that holds the schema's bindings of the prefixes the part
-//! writes, however many prefixes the schema binds, to one namespace or to many; what the parts of a
-//! pattern's contexts compile against is made once for the schema and shared. Where several
-//! prefixes share a namespace, a part learns which it writes from the XPath parser, which reports a
-//! prefix it cannot resolve, one compile of the part's text at a time, or from one compile against
-//! a context, made for the schema at most four times whatever the number of its parts, that shows
-//! every such prefix at once — but for prefixes of XML Schema's namespace and prefixes a function
-//! reference is written through, which only the reports show. So a part that writes many of those
-//! costs one compile of its text for each, in
-//! proportion to their number times its length — an alternative that casts through thousands of
-//! prefixes bound to XML Schema's namespace costs more than in proportion to its text — and binding
-//! every prefix of such a namespace at once, which spares that, copies over the whole schema at
-//! most four times the prefixes it declares. And every assertion, `let` and message is compiled
-//! against the schema's whole static context and keeps a copy of its namespaces, as before, so a
-//! schema that declares n namespaces and has n rules with an assertion each costs in proportion to
-//! n squared. Nothing this crate does with a `context` — taking it apart, comparing, copying,
+//! Compiling a `context` costs in proportion to its text, whatever the size of the schema, and so
+//! does compiling an assertion, a `let` or a message: every expression of a schema is compiled
+//! against one static context that holds the schema's namespaces and is shared, never copied.
+//! Nothing this crate does with a `context` — taking it apart, comparing, copying,
 //! printing or dropping it — follows its syntax tree's nesting on the native stack further than a
 //! fixed depth of 256, and a `context` that is a path of a hundred thousand steps, or a union of as
 //! many alternatives, is compiled and matched on a small stack. The XPath parser and evaluator it
-//! calls follow some nesting on the native stack, as they always have: the parser allows 64 levels
-//! of brackets, and a long chain of operators is evaluated by recursion — a predicate of some 3,500
-//! `and`s, `[a0 and … and a3485]`, overflows a 2 MiB thread's stack when it is matched — and the
-//! variables bound for a validation are held as a chain as long as their number, which some 40,000
-//! `let`s make long enough to overflow such a stack too. A predicate of that length in an operand
-//! of a set operation, which is evaluated from every node, is evaluated on each node the operand
-//! selects there: under `xslt3`, `a intersect item[@key = 'x0' or … or @key = 'x3999']` overflows a
-//! 2 MiB thread's stack on a document with an `item` below its document element.
+//! calls follow some nesting on the native stack: the parser allows 64 levels of brackets. A
+//! long chain of operators, such as a predicate of thousands of `or`s, does not nest. The
+//! variables bound for a validation are held as a chain as long as their number, which some
+//! 40,000 `let`s make long enough to overflow a 2 MiB thread's stack.
 //!
 //! The rewriting has these limits:
 //!
@@ -444,11 +419,8 @@
 //!   `namespace-or-top` axes, never come into play, and nor does XSLT 2.0 §5.5.4's rule that a
 //!   pattern starting with `/` or `//` does not match a node of such a tree rather than raising an
 //!   error.
-//! * Under the bindings that compile to XPath 1.0 only `|` separates alternatives. `intersect` and
-//!   `except` do not compile there, and `union`, which the XPath parser accepts as `|`, is read as
-//!   that operator inside one alternative, so only its first operand is prefixed with `//`, if it
-//!   is not rooted — unless the alternative is parenthesized, as `(/a union b)` is, which is read
-//!   whole, as any parenthesized alternative is.
+//! * Under the bindings that compile to XPath 1.0 only `|` separates alternatives: `union`,
+//!   `intersect` and `except` are XPath 2.0 and do not compile there.
 //! * A `document-node()` test that starts a relative path inside parentheses, as in
 //!   `(document-node() | a)/b`, is taken on the child axis rather than the self axis, so it never
 //!   matches.
@@ -478,6 +450,18 @@
 //! `some $name in …`, which binds a `$name` of its own): they are then evaluated before the rules
 //! are matched, whether the pattern fires or not.
 //!
+//! # Documents
+//!
+//! A `sch:pattern` with a `documents` attribute (ISO/IEC 19757-3:2016) applies to the documents
+//! the attribute names rather than to the one being validated. Its value is a query expression,
+//! evaluated from the document node of the document being validated with the schema's and the active
+//! phase's `let`s in scope; the string value of each item it gives is the IRI of a document, a
+//! relative one being resolved against the base URI of the document being validated where that has
+//! one. The pattern's own `let`s are still evaluated from the document being validated, as every
+//! `let` outside a rule is. The documents come from the resolver of
+//! [`Compiled::with_document_resolver`]; one that cannot be had is an error
+//! ([`SchematronError::Document`]).
+//!
 //! [XSLT match pattern]: https://www.w3.org/TR/xslt-30/#patterns
 
 #![deny(missing_docs)]
@@ -494,7 +478,7 @@ mod pattern;
 pub mod report;
 mod validate;
 
-pub use compile::{Compiled, Schematron};
+pub use compile::{Compiled, SchemaWarning, Schematron};
 pub use error::{SchematronError, SchematronResult};
 pub use model::{SCHEMATRON_1_5_NS, SCHEMATRON_NS, SVRL_NS};
 pub use report::{ActivePatternReport, CheckOutcome, CheckResult, FiredRule, SchematronReport};

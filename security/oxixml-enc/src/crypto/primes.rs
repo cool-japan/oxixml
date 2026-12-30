@@ -314,7 +314,7 @@ pub fn generate_prime(bits: usize, rounds: usize, rng: &mut dyn RandomSource) ->
         while offset < SIEVE_WINDOW {
             let divisible = residues.iter().zip(primes).any(|(residue, prime)| {
                 let prime = u64::from(*prime);
-                (*residue + offset) % prime == 0
+                (*residue + offset).is_multiple_of(prime)
             });
             if !divisible {
                 let candidate = base

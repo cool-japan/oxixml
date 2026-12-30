@@ -132,16 +132,6 @@ fn the_alternatives_are_split_at_the_top_level_bars() {
 }
 
 #[test]
-fn the_prefixes_are_found_outside_strings_and_comments() {
-    assert_eq!(
-        prefixes("x:item[@y:a = 'z:b'] | x:* (: w:c :) | f:g(Q{urn:v}d) | child::e"),
-        ["x", "y", "x", "f"]
-    );
-    assert_eq!(prefixes("*:item | a:b:c"), ["a"]);
-    assert!(prefixes("item").is_empty());
-}
-
-#[test]
 fn a_predicate_pattern_is_dot_and_predicates() -> Result<(), XPathError> {
     let tree = |text: &str| {
         compile(text).map(|compiled| is_predicate_pattern(text, compiled.syntax_tree()))
@@ -167,7 +157,6 @@ fn a_set_operation_is_split_where_its_operators_stand() {
             let SetOperands {
                 operands,
                 operators,
-                ..
             } = split;
             (operands, operators)
         })
@@ -404,7 +393,6 @@ fn what_starts_a_path_decides_whether_it_is_rooted() -> Result<(), XPathError> {
         (".", true),
         ("./a", true),
         (". ! b", true),
-        ("./b => head()", true),
         (". treat as node()", true),
         ("(. | $v)/a", false),
         ("(.)/a", false),
@@ -489,27 +477,21 @@ fn a_leading_document_node_test_is_found_past_comments() -> Result<(), XPathErro
 }
 
 #[test]
-fn a_union_is_split_at_both_spellings_and_each_is_told_apart() {
-    let split =
-        |text| split_set_operators(text).map(|split| (split.operands, split.operators, split.bars));
+fn a_union_is_split_at_both_spellings_and_each_is_the_same_operator() {
+    let split = |text| split_set_operators(text).map(|split| (split.operands, split.operators));
     assert_eq!(
         split("a | b union c"),
-        Some((
-            vec!["a", "b", "c"],
-            vec![BinaryOp::Union, BinaryOp::Union],
-            vec![true, false]
-        ))
+        Some((vec!["a", "b", "c"], vec![BinaryOp::Union, BinaryOp::Union]))
     );
     assert_eq!(
         split("a union (b | c)"),
-        Some((vec!["a", "(b | c)"], vec![BinaryOp::Union], vec![false]))
+        Some((vec!["a", "(b | c)"], vec![BinaryOp::Union]))
     );
     assert_eq!(
         split("a | b intersect c"),
         Some((
             vec!["a", "b", "c"],
-            vec![BinaryOp::Union, BinaryOp::Intersect],
-            vec![true, false]
+            vec![BinaryOp::Union, BinaryOp::Intersect]
         ))
     );
     // `||` is no `|`.
@@ -629,59 +611,6 @@ fn the_variables_free_in_a_tree_are_those_it_does_not_bind() -> Result<(), XPath
     let deep = vec!["@n = $g"; 20_000].join(" or ");
     assert_eq!(free(&format!("a[{deep}]"))?, ["g"]);
     Ok(())
-}
-
-#[test]
-fn the_namespaces_of_the_names_of_a_tree_are_read_off_it() -> Result<(), XPathError> {
-    let context = StaticContext::new()
-        .with_namespace("p", "urn:p")
-        .with_namespace("q", "urn:q")
-        .with_default_element_namespace("urn:d")
-        .with_undeclared_variables();
-    let namespaces = |text: &str| -> Result<Vec<String>, XPathError> {
-        let compiled = XPath::compile(text, XPathVersion::XPath30, context.clone())?;
-        let mut found = BTreeSet::new();
-        namespaces_in(compiled.syntax_tree(), &mut found);
-        Ok(found.into_iter().collect())
-    };
-    assert_eq!(namespaces("child::p:a[parent::q:*]")?, ["urn:p", "urn:q"]);
-    assert_eq!(namespaces("a/@p:k")?, ["urn:d", "urn:p"]);
-    assert_eq!(namespaces("*:a | Q{urn:x}b")?, ["urn:x"]);
-    assert_eq!(
-        namespaces("a[. instance of element(p:b)]")?,
-        ["urn:d", "urn:p"]
-    );
-    assert_eq!(
-        namespaces("@k cast as xs:integer")?,
-        [oxixml_xpath::XSD_NAMESPACE]
-    );
-    assert_eq!(namespaces("some $p:x in @k satisfies $p:x")?, ["urn:p"]);
-    Ok(())
-}
-
-#[test]
-fn a_prefix_is_read_at_the_offset_the_parser_reports_it_unbound() {
-    for (text, prefix) in [
-        ("é[child::p:a]", "p"),
-        ("ä | b[parent::q:b]", "q"),
-        ("é//element(r:a)", "r"),
-        ("ü[s:*]", "s"),
-        ("ö[t:f()]", "t"),
-        ("€[@u:k]", "u"),
-    ] {
-        let error = XPath::compile(text, XPathVersion::XPath30, StaticContext::new())
-            .err()
-            .filter(|error| error.code() == Some(oxixml_xpath::XPathErrorCode::Xpst0081));
-        let offset = error.and_then(|error| error.offset());
-        assert_eq!(
-            offset.and_then(|offset| prefix_at(text, offset)),
-            Some(prefix),
-            "{text}"
-        );
-    }
-    assert_eq!(prefix_at("child::p:a", 0), None);
-    assert_eq!(prefix_at("p:a", 1), None);
-    assert_eq!(prefixes("a[child::p:b]/q:c"), ["p", "q"]);
 }
 
 #[test]

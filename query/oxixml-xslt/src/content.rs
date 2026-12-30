@@ -13,6 +13,7 @@
 
 use crate::compile::xslt_local_name;
 use crate::error::{XsltError, XsltResult};
+use crate::names::XmlText as _;
 use crate::names::{XSLT_NAMESPACE, xslt_element};
 use oxixml_infoset::{NodeKind, NodeRef, XdmNode};
 
@@ -251,30 +252,35 @@ enum Item {
 /// carry something other than whitespace. Comments and processing instructions are ignored,
 /// as [XSLT 3.0 §4.3](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) directs.
 fn items(element: &NodeRef) -> Vec<Item> {
-    items_of(crate::compile::exclusion::children(element))
+    located_items(crate::compile::exclusion::children(element))
+        .into_iter()
+        .map(|(_, item)| item)
+        .collect()
 }
 
-/// [`items`], over a list of children a caller has already filtered.
-fn items_of(children: Vec<NodeRef>) -> Vec<Item> {
+/// [`items`], over a list of children a caller has already filtered, each with the child it
+/// stands for: an error about a child is reported where the child is written.
+fn located_items(children: Vec<NodeRef>) -> Vec<(NodeRef, Item)> {
     let mut out = Vec::new();
     for child in children {
-        match child.node_kind() {
+        let item = match child.node_kind() {
             NodeKind::Element => match child.node_name() {
                 Some(name) if name.namespace() == Some(XSLT_NAMESPACE) => {
                     match xslt_element(name.local_name()) {
-                        Some(local) => out.push(Item::Xslt(local)),
+                        Some(local) => Item::Xslt(local),
                         // In forwards-compatible mode an element XSLT 3.0 does not define is
                         // not an error: it stands for a later version's instruction, and
                         // XSLT 3.0 §3.10 has the `xsl:fallback` machinery deal with it.
-                        None if forwards_compatible(&child) => out.push(Item::Other(child)),
-                        None => out.push(Item::UnknownXslt(name.local_name().to_owned())),
+                        None if forwards_compatible(&child) => Item::Other(child.clone()),
+                        None => Item::UnknownXslt(name.local_name().to_owned()),
                     }
                 }
-                _ => out.push(Item::Other(child)),
+                _ => Item::Other(child.clone()),
             },
-            NodeKind::Text if !child.string_value().trim().is_empty() => out.push(Item::Text),
-            _ => {}
-        }
+            NodeKind::Text if !child.string_value().is_xml_blank() => Item::Text,
+            _ => continue,
+        };
+        out.push((child, item));
     }
     out
 }
@@ -292,7 +298,7 @@ fn forwards_compatible(element: &NodeRef) -> bool {
             && name.local_name() == "version"
             && attribute
                 .string_value()
-                .trim()
+                .xml_trim()
                 .parse::<f64>()
                 .is_ok_and(|stated| stated > 3.0)
     })
@@ -319,16 +325,18 @@ pub(crate) fn check(element: &NodeRef, owner: &str, model: Model) -> XsltResult<
             Ok(())
         }
         Model::TextOnly => {
-            for item in items(element) {
+            for (child, item) in located_items(crate::compile::exclusion::children(element)) {
                 if !matches!(item, Item::Text) {
-                    return Err(wrong_content(owner, &item, "which may contain only text"));
+                    return Err(
+                        wrong_content(owner, &item, "which may contain only text").at_node(&child)
+                    );
                 }
             }
             Ok(())
         }
         Model::Sequence => {
-            for item in items(element) {
-                check_sequence_item(owner, &item)?;
+            for (child, item) in located_items(crate::compile::exclusion::children(element)) {
+                check_sequence_item(owner, &item).map_err(|error| error.at_node(&child))?;
             }
             Ok(())
         }
@@ -345,9 +353,9 @@ fn check_ordered(
 ) -> XsltResult<()> {
     let mut cursor = 0usize;
     let mut in_tail = false;
-    for item in items(element) {
+    for (child, item) in located_items(crate::compile::exclusion::children(element)) {
         if in_tail {
-            check_sequence_item(owner, &item)?;
+            check_sequence_item(owner, &item).map_err(|error| error.at_node(&child))?;
             continue;
         }
         if let Item::Xslt(local) = item
@@ -365,10 +373,12 @@ fn check_ordered(
             continue;
         }
         if !tail {
-            return Err(wrong_content(owner, &item, "which does not allow it there"));
+            return Err(
+                wrong_content(owner, &item, "which does not allow it there").at_node(&child)
+            );
         }
         in_tail = true;
-        check_sequence_item(owner, &item)?;
+        check_sequence_item(owner, &item).map_err(|error| error.at_node(&child))?;
     }
     Ok(())
 }
@@ -405,13 +415,14 @@ fn check_declarations(element: &NodeRef) -> XsltResult<()> {
         .into_iter()
         .filter(|child| !forwards_compatible(child))
         .collect();
-    for item in items_of(admitted) {
+    for (node, item) in located_items(admitted) {
         match item {
             Item::Text => {
                 return Err(XsltError::stat1c(
                     "XTSE0120",
                     "a stylesheet element may not have a text node child",
-                ));
+                )
+                .at_node(&node));
             }
             Item::Other(child) => {
                 let namespaced = child
@@ -421,18 +432,18 @@ fn check_declarations(element: &NodeRef) -> XsltResult<()> {
                     return Err(XsltError::stat1c(
                         "XTSE0130",
                         "a top-level element in no namespace is not a declaration",
-                    ));
+                    )
+                    .at_node(&node));
                 }
             }
             // XSLT 3.0 §3.10.2 dropped the XSLT 2.0 rule that `xsl:import` must precede
             // every other declaration, so no ordering is imposed here.
             Item::Xslt(local) if is_declaration(local) => {}
             item => {
-                return Err(wrong_content(
-                    "stylesheet",
-                    &item,
-                    "which allows only declarations",
-                ));
+                return Err(
+                    wrong_content("stylesheet", &item, "which allows only declarations")
+                        .at_node(&node),
+                );
             }
         }
     }
@@ -775,7 +786,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 attribute
                     .node_name()
                     .is_some_and(|name| name.namespace().is_none() && name.local_name() == "tunnel")
-                    && matches!(attribute.string_value().trim(), "yes" | "true" | "1")
+                    && matches!(attribute.string_value().xml_trim(), "yes" | "true" | "1")
             }) =>
         {
             Err(XsltError::stat1c(
@@ -795,7 +806,7 @@ fn check_instruction_rules(element: &NodeRef, local: &str) -> XsltResult<()> {
                 // Only a required type that excludes the empty sequence makes the parameter
                 // implicitly mandatory: otherwise the empty sequence is its first value.
                 let mandatory = attribute_value(&child, "as")
-                    .is_some_and(|as_type| !as_type.trim_end().ends_with(['?', '*']));
+                    .is_some_and(|as_type| !as_type.xml_trim().ends_with(['?', '*']));
                 if mandatory && !has_attribute(&child, "select") && items(&child).is_empty() {
                     return Err(XsltError::stat1c(
                         "XTSE3520",
@@ -1105,12 +1116,12 @@ pub(crate) fn check_schema_awareness(element: &NodeRef, xslt_owned: bool) -> Xsl
             }
             "validation" | "default-validation" => {
                 let value = attribute.string_value();
-                if !matches!(value.trim(), "strip" | "preserve" | "lax") {
+                if !matches!(value.xml_trim(), "strip" | "preserve" | "lax") {
                     return Err(XsltError::stat1c(
                         "XTSE1660",
                         format!(
                             "`validation=\"{}\"` needs a schema-aware processor",
-                            value.trim()
+                            value.xml_trim()
                         ),
                     ));
                 }
@@ -1149,7 +1160,7 @@ fn child_names(element: &NodeRef, local: &str) -> Vec<String> {
             child.attributes().into_iter().find_map(|attribute| {
                 let name = attribute.node_name()?;
                 (name.namespace().is_none() && name.local_name() == "name")
-                    .then(|| attribute.string_value().trim().to_owned())
+                    .then(|| attribute.string_value().xml_trim().to_owned())
             })
         })
         .collect()

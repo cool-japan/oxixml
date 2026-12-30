@@ -500,12 +500,13 @@ fn a_number_reached_through_a_simple_map_is_a_position() {
 #[test]
 fn a_path_whose_first_step_is_not_widened_is_counted_below_the_parentless_node() {
     let source = r#"<r><a i="1"><b/><b i="2"/><c/><c/></a><x><b/><c/><c/><c/></x></r>"#;
+    // XPath 1.0 has no parenthesized step after `/`, so the expression is one of `version="3.0"`.
     let answers = |version: &str, pattern: &str| {
         let text = format!(
             r#"<xsl:stylesheet version="{version}" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
                  <xsl:output method="text"/>
                  <xsl:template match="/">
-                   <xsl:variable name="selected" select="/descendant-or-self::node()/({pattern})"/>
+                   <xsl:variable version="3.0" name="selected" select="/descendant-or-self::node()/({pattern})"/>
                    <xsl:for-each select="//* | //@*"><xsl:apply-templates select="." mode="m"/></xsl:for-each>
                    <xsl:text>/</xsl:text>
                    <xsl:for-each select="//* | //@*">

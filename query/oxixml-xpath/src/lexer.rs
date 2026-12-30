@@ -130,7 +130,7 @@ impl Token {
         }
     }
 
-    /// How many characters this token occupies in the source, for the productions the grammar
+    /// How many bytes this token occupies in the source, for the productions the grammar
     /// marks `/* ws: explicit */` and that therefore have to be recognized by adjacency.
     ///
     /// Only the tokens such a production is built from need to answer exactly: a `Name` (an
@@ -138,9 +138,9 @@ impl Token {
     /// punctuation. Everything else reports its punctuation spelling, which is never consulted.
     pub(crate) fn width(&self) -> usize {
         match self {
-            Self::Name(name) => name.chars().count(),
-            Self::Integer(text) | Self::Decimal(text) | Self::Double(text) => text.chars().count(),
-            other => other.spelling().chars().count(),
+            Self::Name(name) => name.len(),
+            Self::Integer(text) | Self::Decimal(text) | Self::Double(text) => text.len(),
+            other => other.spelling().len(),
         }
     }
 
@@ -246,6 +246,19 @@ pub(crate) fn tokenize_with_references(
     lexer.run()
 }
 
+/// Tokenizes `source` by the lexical rules of
+/// [XPath 1.0 §3.7](https://www.w3.org/TR/1999/REC-xpath-19991116/#exprlex), which has no comments,
+/// no exponent in a number, and no quotation mark inside a literal it delimits.
+///
+/// # Errors
+///
+/// As [`tokenize_with_references`], and for each of those.
+pub(crate) fn tokenize_xpath10(source: &str) -> XPathResult<Vec<Spanned>> {
+    let mut lexer = Lexer::new(source);
+    lexer.xpath10_lexis = true;
+    lexer.run()
+}
+
 struct Lexer<'a> {
     source: &'a str,
     chars: Vec<char>,
@@ -254,6 +267,8 @@ struct Lexer<'a> {
     tokens: Vec<Spanned>,
     /// Whether entity and character references expand inside `Q{…}`, as they do in XQuery.
     xquery_lexis: bool,
+    /// Whether the forms XPath 2.0 added to the terminals are errors.
+    xpath10_lexis: bool,
 }
 
 impl<'a> Lexer<'a> {
@@ -272,6 +287,7 @@ impl<'a> Lexer<'a> {
             index: 0,
             tokens: Vec::new(),
             xquery_lexis: false,
+            xpath10_lexis: false,
         }
     }
 
@@ -323,6 +339,13 @@ impl<'a> Lexer<'a> {
 
     fn comment(&mut self) -> XPathResult<()> {
         let start = self.offset();
+        if self.xpath10_lexis {
+            return Err(XPathError::syntax(
+                start,
+                "a comment `(: … :)` was introduced in XPath 2.0, but this expression is compiled \
+                 as XPath 1.0",
+            ));
+        }
         let mut depth = 0_usize;
         loop {
             match (self.peek(), self.peek_at(1)) {
@@ -355,6 +378,13 @@ impl<'a> Lexer<'a> {
                 }
                 Some(character) if character == quote => {
                     self.index += 1;
+                    if self.peek() == Some(quote) && self.xpath10_lexis {
+                        return Err(XPathError::syntax(
+                            offset,
+                            "a doubled quotation mark in a string literal was introduced in XPath \
+                             2.0, but this expression is compiled as XPath 1.0",
+                        ));
+                    }
                     if self.peek() == Some(quote) {
                         value.push(quote);
                         self.index += 1;
@@ -392,7 +422,7 @@ impl<'a> Lexer<'a> {
                 self.index += 1;
             }
         }
-        if matches!(self.peek(), Some('e' | 'E')) {
+        if matches!(self.peek(), Some('e' | 'E')) && !self.xpath10_lexis {
             let after_sign = match self.peek_at(1) {
                 Some('+' | '-') => 2,
                 _ => 1,

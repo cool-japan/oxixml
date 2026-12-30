@@ -74,7 +74,7 @@ fn encode(input: &[u8], digits: &[u8; 16]) -> String {
 /// [`HexError::InvalidByte`] if any byte is not an ASCII hex digit.
 pub fn decode(input: &str) -> Result<Vec<u8>, HexError> {
     let bytes = input.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(HexError::OddLength {
             length: bytes.len(),
         });

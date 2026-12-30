@@ -270,6 +270,7 @@ fn parse_pattern(
         id,
         is_abstract,
         is_a,
+        documents: attr(node, "documents"),
         title,
         lets,
         rules,

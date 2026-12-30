@@ -20,7 +20,7 @@ string form and turning a parse failure into a `serde::de::Error` — mirroring 
 ## Install
 
 ```sh
-cargo add oxixml-iri@0.1.3
+cargo add oxixml-iri@0.1.4
 ```
 
 ## Usage

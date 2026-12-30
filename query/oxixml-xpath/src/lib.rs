@@ -128,6 +128,7 @@ mod eval;
 mod function;
 mod lexer;
 mod parser;
+mod resource;
 mod types;
 mod value;
 mod version;
@@ -137,15 +138,16 @@ pub use builtins::supports_function;
 pub use context::{
     ARRAY_NAMESPACE, DocumentResolver, DynamicContext, ERR_NAMESPACE, Focus, HostSignatures,
     InvocationKind, MAP_NAMESPACE, MATH_NAMESPACE, StaticContext, TextRetrievalError,
-    UnknownFunctionFallback, XSI_NAMESPACE, calling_focus, calling_invocation,
-    invoked_through_function_item,
+    UnknownFunctionFallback, VariableResolver, XSI_NAMESPACE, calling_focus, calling_invocation,
+    calling_static_context, dynamic_call_depth, invoked_through_function_item,
 };
 pub use error::{XPathError, XPathErrorCode, XPathResult};
 pub use eval::operators::MAX_RANGE;
 pub use eval::{CallGuard, DEFAULT_MAX_CALL_DEPTH, DEFAULT_STACK_SIZE, EvaluationLimits};
 pub use function::XpathFunction;
+pub use resource::ResourceError;
 pub use types::{ItemType, KindTest, NameTest, Occurrence, SequenceType, SingleType};
-pub use value::{XpathItem, XpathValue, atomic_string_value};
+pub use value::{XpathItem, XpathValue, atomic_string_value, atomic_string_value_10};
 pub use version::XPathVersion;
 
 /// Re-export of [`oxixml_fn::FN_NAMESPACE`], the namespace of the `fn:` functions.

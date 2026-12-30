@@ -47,7 +47,7 @@ pub fn deep_equal(left: &Sequence, right: &Sequence) -> Result<bool, XdmError> {
 /// # Errors
 ///
 /// Propagates whatever [`XdmNode::typed_value`] raises while atomizing an attribute — for a
-/// schema-aware store, [`ErrorCode::Foty0012`](crate::ErrorCode::Foty0012).
+/// schema-aware store, [`ErrorCode::Foty0012`].
 ///
 /// # Examples
 ///

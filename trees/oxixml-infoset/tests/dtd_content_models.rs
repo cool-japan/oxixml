@@ -124,17 +124,24 @@ fn a_declaration_in_the_external_subset_counts() -> Result<(), XdmError> {
 }
 
 #[test]
-fn a_content_model_written_with_a_parameter_entity_is_not_classified() -> Result<(), XdmError> {
-    // Nothing here expands `%inner;`, so `(%inner;)` could equally be `(b*)` or `(#PCDATA|b)*`.
-    // Guessing would strip white space that belongs to the document.
-    let tree = with_external_subset(
-        "<!DOCTYPE a SYSTEM 'a.dtd'>\n<a>\n  <b/>\n</a>",
-        "<!ENTITY % inner \"b*\">\n<!ELEMENT a (%inner;)>\n<!ELEMENT b EMPTY>",
-    )?;
+fn a_content_model_written_with_a_parameter_entity_is_classified_once_expanded()
+-> Result<(), XdmError> {
+    let children = |subset: &'static str| {
+        with_external_subset("<!DOCTYPE a SYSTEM 'a.dtd'>\n<a>\n  <b/>\n</a>", subset)
+            .and_then(|tree| kinds_of(&tree))
+    };
+    let kept = [NodeKind::Text, NodeKind::Element, NodeKind::Text];
     assert_eq!(
-        kinds_of(&tree)?,
-        [NodeKind::Text, NodeKind::Element, NodeKind::Text]
+        children("<!ENTITY % inner \"b*\"><!ELEMENT a (%inner;)>")?,
+        [NodeKind::Element]
     );
+    assert_eq!(
+        children("<!ENTITY % inner \"#PCDATA\"><!ELEMENT a (%inner;)>")?,
+        kept
+    );
+    // Nothing declares `%inner;` here, so `(%inner;)` could equally be `(b*)` or `(#PCDATA)`.
+    // Guessing would strip white space that belongs to the document.
+    assert_eq!(children("<!ELEMENT a (%inner;)>")?, kept);
     Ok(())
 }
 

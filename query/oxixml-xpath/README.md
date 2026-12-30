@@ -21,7 +21,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xpath = "0.1.3"
+oxixml-xpath = "0.1.4"
 ```
 
 ## Example
@@ -66,11 +66,13 @@ expressions.
 ## Conformance
 
 Gated against the W3C *QT3* test suite (FOTS) via `tests/qt3.rs`, filtered to the expression
-tests this engine's dependencies satisfy, whenever `OXIXML_XML_SUITES_DIR` is set. Last measured:
-**92.9%** overall — 20,203 cases attempted, 11,618 skipped as needing schema awareness, XSLT,
-serialization or an XQuery-only construct — **97.0%** of the operator/production tests (`op/`,
-`prod/`) and **88.2%** of the function tests (`fn/`, `math/`, `map/`, `array/`). See the crate's
-rustdoc for the shortfall breakdown.
+tests this engine's dependencies satisfy, whenever `OXIXML_XML_SUITES_DIR` is set. Measured for
+0.1.4: **99.1%** overall — 20,028 of 20,207 cases attempted, 11,614 skipped as needing schema
+awareness, XSLT, serialization or an XQuery-only construct — **99.8%** of the operator/production
+tests (`op/`, `prod/`) and **98.3%** of the function tests (`fn/`, `math/`, `map/`, `array/`). The
+rest are limits of this driver, which compiles every case as XPath 3.1 and does not set up each
+document, text resource, collection and decimal format that a case's environment names. The workspace
+driver, `testsuite/oxixml-testsuite`, sets up more of them and passes all 21,731 cases it runs.
 
 ## License
 

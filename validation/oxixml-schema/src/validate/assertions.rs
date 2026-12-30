@@ -15,6 +15,7 @@
 use oxixml_dom::NodeId;
 
 use crate::components::{ElementId, TypeId};
+use crate::parse::NodePath;
 use crate::xdm::{Shape, XdmView};
 
 use super::Validator;
@@ -61,7 +62,7 @@ impl Validator<'_> {
     }
 
     /// Checks every `xs:assert` of the governing type (*cvc-assertion*).
-    pub(crate) fn check_assertions(&mut self, node: NodeId, type_id: TypeId, path: &str) {
+    pub(crate) fn check_assertions(&mut self, node: NodeId, type_id: TypeId, path: &NodePath) {
         let Some(complex) = self.schema.complex_type(type_id) else {
             return;
         };

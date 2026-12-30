@@ -498,7 +498,7 @@ fn keep_binding_for(
 }
 
 /// Namespace fixup, per
-/// [XQuery 3.1 §3.9.4](https://www.w3.org/TR/xquery-31/#id-in-scope-namespaces): a binding must
+/// [XQuery 3.1 §3.9.4](https://www.w3.org/TR/xquery-31/#id-ns-nodes-on-elements): a binding must
 /// exist for the prefix each of a constructed element's own names uses, and where that would
 /// need two different bindings of one prefix, the *name's* prefix is changed instead.
 ///

@@ -5,8 +5,8 @@
 //! it. Binding the globals afresh for each evaluation copied every one of those items once per
 //! expression, so a stylesheet function called a hundred thousand times paid for the file a
 //! hundred thousand times over — `normalize-unicode-008` tokenizes a 2.1 MB file into a global
-//! and calls a function per line. [`Runtime::globals_bound_context`](super::Runtime) binds them
-//! once per generation of the globals instead.
+//! and calls a function per line. [`Runtime::globals_bound_context`](super::Runtime) leaves
+//! them where they are, and only a reference to a global takes its value.
 //!
 //! The guard counts the items bound, which does not depend on how busy the machine is: the
 //! count is the same however many expressions the transformation evaluates, and it would grow

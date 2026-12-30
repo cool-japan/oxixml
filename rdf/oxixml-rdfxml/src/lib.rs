@@ -16,7 +16,8 @@
 //! [`for_slice`](RdfXmlParser::for_slice) and [`for_reader`](RdfXmlParser::for_reader) then produce
 //! iterators of [`Triple`](oxixml_model::Triple)s.
 //!
-//! The full RDF/XML 1.1 grammar is supported: an optional `rdf:RDF` document element, node and
+//! Input that is not well-formed XML, or not namespace-well-formed, is an error, except in lenient
+//! mode. The full RDF/XML 1.1 grammar is supported: an optional `rdf:RDF` document element, node and
 //! property elements, `rdf:about` / `rdf:ID` / `rdf:nodeID` / `rdf:resource`, property attributes,
 //! `rdf:parseType` of `Literal`, `Resource` and `Collection`, containers (`rdf:li` becoming
 //! `rdf:_1`, `rdf:_2`, …), reification through `rdf:ID` on property elements, `xml:lang` and
@@ -31,21 +32,31 @@
 //!
 //! # RDF 1.2
 //!
-//! Both directions implement RDF/XML 1.1; the RDF/XML 1.2 additions (`rdf:parseType="Triple"`,
-//! `its:dir` and `rdf:version`) are not implemented. When `oxixml-model` is built with its `rdf-12`
-//! feature — which any crate of the build may switch on — the serializer refuses a triple whose
-//! object is a triple term or a directional language-tagged string with an
+//! Without the `rdf-12` feature both directions implement RDF/XML 1.1. When `oxixml-model` is built
+//! with its own `rdf-12` feature — which any crate of the build may switch on — the serializer then
+//! refuses a triple whose object is a triple term or a directional language-tagged string with an
 //! [`InvalidInput`](std::io::ErrorKind::InvalidInput) error, before anything of that triple is
-//! written, rather than writing something that reads back as a different graph.
+//! written, rather than writing something that reads back as a different graph. The parser reads
+//! RDF/XML 1.2 documents by the 1.1 grammar alone: `rdf:parseType="Triple"` is an unknown parse
+//! type and yields an `rdf:XMLLiteral`, `its:dir`, `rdf:annotation` and `rdf:version` on a node or
+//! property element are taken for property attributes, and on `rdf:RDF` they are ignored.
 //!
-//! The parser reads such documents by the RDF/XML 1.1 grammar alone, in every build:
-//! `rdf:parseType="Triple"` is an unknown parse type and yields an `rdf:XMLLiteral`, `its:dir`
-//! on a property element is taken for a property attribute (the element's text is then an
-//! error), and `rdf:version` on a node element is taken for a property attribute, while on
-//! `rdf:RDF` it is ignored.
+//! With the feature, both directions follow the [RDF/XML 1.2 Working Draft of 10 December
+//! 2026](https://www.w3.org/TR/2026/WD-rdf12-xml-20261210/):
+//!
+//! * `its:dir` gives the literals below it a base direction, and `rdf:parseType="Triple"` makes the
+//!   triple its content describes the object, a triple term that is not asserted. Both need an
+//!   `rdf:version` of `1.2-basic`, `1.2` or greater in scope. Without it `its:dir` is a property
+//!   attribute, and a property element with `rdf:parseType="Triple"` gives no triple, as the W3C
+//!   test `rdf12-xml-tt-01` has it.
+//! * `rdf:annotation` and `rdf:annotationNodeID` on a property element name a reifier of its
+//!   triple. The draft lets a parser ignore them without `rdf:version`; this one never does.
+//! * `rdf:annotation`, `rdf:annotationNodeID` and `rdf:version` are no longer names a node or a
+//!   property can have: the parser rejects them and the serializer refuses them as predicates.
 //!
 //! # Features
 //!
+//! * `rdf-12` — RDF 1.2, see above. Off by default.
 //! * `async-tokio` — asynchronous parsing and serialization on top of `tokio`'s `AsyncRead` and
 //!   `AsyncWrite`, mirroring `oxrdfxml`'s feature of the same name:
 #![cfg_attr(
@@ -94,6 +105,7 @@
 
 mod error;
 mod parser;
+mod rdf_12;
 mod serializer;
 mod utils;
 

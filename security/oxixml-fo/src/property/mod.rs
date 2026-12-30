@@ -36,29 +36,39 @@
 //! ```
 
 pub(crate) mod applicability;
+mod box_model;
+mod constraint;
+mod context;
 pub mod corresponding;
 pub mod datatype;
 mod expr;
+mod extensions;
 mod id;
 mod key;
+pub(crate) mod layout;
 mod lexer;
 mod parse;
 mod resolve;
+mod scope;
 pub mod shorthand;
 mod spec;
+mod svg_colors;
 mod table;
+mod tree_scope;
 mod value;
 
 pub use crate::property::corresponding::{AbsoluteEdge, Direction, RelativeEdge, WritingMode};
 pub use crate::property::datatype::{
     Color, Conditionality, Keep, KeepValue, Length, LengthBpIp, LengthConditional, LengthRange,
-    Measure, Precedence, Shape, Space, Unit,
+    Linear, Measure, Precedence, Shape, Space, Unit,
 };
+pub use crate::property::extensions::Extensions;
 pub use crate::property::id::{PROPERTY_COUNT, PropertyId};
 pub use crate::property::key::PropertyKey;
 pub use crate::property::spec::{Compound, PercentBase, PropertySpec, forms};
 pub use crate::property::value::Value;
 
-pub use crate::property::resolve::RefineOptions;
+pub use crate::property::resolve::{RefineOptions, refine_element};
+pub use crate::property::scope::StyleScope;
 
 pub(crate) use crate::property::resolve::refine;

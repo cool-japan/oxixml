@@ -500,12 +500,11 @@ impl Document {
         while let Some(current) = cursor {
             if self.kind(current) == Some(NodeKind::Element) {
                 for (declared, declared_namespace) in self.namespace_declarations(current) {
-                    if let Some(prefix) = declared {
-                        if declared_namespace == namespace
-                            && self.lookup_namespace_uri(node, Some(prefix)) == Some(namespace)
-                        {
-                            return Some(prefix);
-                        }
+                    if let Some(prefix) = declared
+                        && declared_namespace == namespace
+                        && self.lookup_namespace_uri(node, Some(prefix)) == Some(namespace)
+                    {
+                        return Some(prefix);
                     }
                 }
             }

@@ -8,9 +8,7 @@
 //!   into a gigabyte of text.
 //! * **Quadratic blow-up**: one large entity referenced a few thousand times.
 //!
-//! [`ExpansionLimits`] caps both, plus the nesting depth (which additionally
-//! turns an accidentally self-referential entity into a clean error rather than
-//! a stack overflow). Every expansion path in this crate — parameter entities
+//! [`ExpansionLimits`] caps both, plus the nesting depth. Every expansion path in this crate — parameter entities
 //! during DTD parsing, general entities in attribute values and in content —
 //! draws from the same [`Budget`], so a document cannot dodge the cap by
 //! splitting an attack across several places.
@@ -43,12 +41,8 @@ use crate::error::{DtdError, DtdErrorKind, ExpansionLimit};
 pub struct ExpansionLimits {
     /// The greatest depth of nested entity references. Default `40`.
     ///
-    /// The validator expands each level by recursion, which takes about 1.1 KiB of stack in a
-    /// release build and 4.6 KiB in a debug build for an entity referred to in content (0.5 KiB
-    /// and 4.4 KiB in an attribute value): the default needs about 50 KiB (200 KiB in a debug
-    /// build), [`RELAXED`](Self::RELAXED)'s 256 about 300 KiB (1.2 MiB in a debug build), and
-    /// a thread with a 2 MiB stack holds about 1,800 levels in a release build and 450 in a
-    /// debug build.
+    /// The entities open at once are kept on the heap: no value of this limit makes nested
+    /// entities overflow the stack.
     pub max_depth: usize,
     /// The greatest number of individual entity expansions performed while
     /// reading one DTD or validating one document. Default `10_000`.

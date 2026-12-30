@@ -11,7 +11,7 @@
 //! * [`Sha256::update`] absorbs a chunk of input (call it as many times as you like), and
 //! * [`Sha256::finalize`] consumes the state and returns a fixed-size digest array.
 //!
-//! For convenience, one-shot free functions ([`sha256`], [`hmac_sha256`], …) wrap the common
+//! For convenience, one-shot free functions ([`sha256()`], [`hmac_sha256`], …) wrap the common
 //! "hash this whole slice" case.
 //!
 //! # Example

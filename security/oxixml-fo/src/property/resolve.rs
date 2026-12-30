@@ -22,35 +22,54 @@
 //! survive into the computed value as [`Value::Percent`] (or
 //! [`Measure::Percent`](crate::property::Measure::Percent)) unless the caller
 //! supplies the reference through [`RefineOptions`]. Likewise `label-end()`
-//! yields [`Value::Absent`] when no reference inline-progression-dimension is
-//! known, and `system-font()` yields [`Value::Absent`] because font metrics
-//! live in the renderer.
+//! yields a sum with 100% of the inline-progression-dimension when no reference
+//! for it is known. `system-font()` is left to [`StyleScope::function`], because
+//! refinement knows no fonts.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::sync::{Arc, LazyLock};
 
-use crate::error::Result;
+use crate::error::{FoError, Result};
 use crate::fo::FoElement;
-use crate::property::corresponding::{FAMILIES, WritingMode, end_indent_terms, start_indent_terms};
+use crate::property::box_model::{apply_box_model, apply_trait_mappings};
+use crate::property::constraint::constrain;
+use crate::property::context::Context;
+use crate::property::corresponding::WritingMode;
 use crate::property::datatype::{
-    Color, Conditionality, Length, LengthConditional, LengthRange, Measure, Space,
+    Keep, Length, LengthBpIp, LengthConditional, LengthRange, Measure, Space,
 };
-use crate::property::expr::EvalContext;
+use crate::property::extensions::Extensions;
 use crate::property::id::PropertyId;
 use crate::property::key::PropertyKey;
+use crate::property::layout::{BORDER_WIDTH_AND_STYLE, BOX_PROPERTIES, Layout, PropertySet};
 use crate::property::parse::{
-    Specified, absolute_font_size, border_width_keyword, initial_value, parse_specified,
+    Specified, absolute_font_size, border_width_keyword, initial_value_in, parse_specified,
     set_component,
 };
-use crate::property::shorthand::{expand, precedence};
-use crate::property::spec::{Compound, PercentBase};
+use crate::property::scope::StyleScope;
+use crate::property::shorthand::{Notation, expand, precedence};
+use crate::property::spec::Compound;
+use crate::property::tree_scope::TreeScope;
 use crate::property::value::Value;
-use crate::tree::{FoTree, NodeId, ResolvedProperties};
+use crate::tree::{FoTree, ResolvedProperties, Slot};
 
 /// Knobs for property refinement.
 ///
 /// The defaults describe a document whose geometry is not yet known: no
 /// reference area dimensions, `px` treated as `pt`, and the initial `font-size`
 /// of `medium` taken as 12pt.
+///
+/// More options may be added, so start from the defaults:
+///
+/// ```
+/// use oxixml_fo::RefineOptions;
+///
+/// let options = RefineOptions {
+///     pixels_per_inch: 96.0,
+///     ..RefineOptions::default()
+/// };
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RefineOptions {
     /// Device resolution used to resolve the `px` unit (XSL 1.1 §5.9.13.1
@@ -67,6 +86,14 @@ pub struct RefineOptions {
     /// Reject properties that do not apply to the formatting object they are
     /// written on (XSL 1.1 §6).
     pub validate_applicability: bool,
+    /// The width of the sheets that the document is to be printed on. Together
+    /// with [`sheet_height`](Self::sheet_height) it is what `size="landscape"`
+    /// and `size="portrait"` turn (XSL 1.1 §7.31.21).
+    pub sheet_width: Length,
+    /// The height of the sheets that the document is to be printed on.
+    pub sheet_height: Length,
+    /// Notations beyond XSL 1.1, none of which are read by default.
+    pub extensions: Extensions,
 }
 
 impl Default for RefineOptions {
@@ -77,494 +104,462 @@ impl Default for RefineOptions {
             reference_inline_progression_dimension: None,
             reference_block_progression_dimension: None,
             validate_applicability: true,
+            // The fallback of §7.27.13 and §7.27.15 for `page-height` and
+            // `page-width`: "between 8.26in and 8.5in" by 11in.
+            sheet_width: Length::from_points(8.26 * 72.0),
+            sheet_height: Length::from_points(11.0 * 72.0),
+            extensions: Extensions::default(),
         }
     }
+}
+
+/// A property specification that could not be evaluated.
+struct Failure {
+    /// The attribute it was written as, which for the parts of a shorthand is
+    /// the shorthand.
+    written: PropertyKey,
+    error: FoError,
+}
+
+impl Failure {
+    /// The error in terms of the attribute the author wrote, not of the
+    /// individual property a shorthand put the offending text into.
+    fn into_error(self, specified: &[(PropertyKey, String)]) -> FoError {
+        let property = self.written.to_string();
+        match self.error {
+            FoError::Expression { message, .. } => FoError::Expression { property, message },
+            FoError::InvalidPropertyValue { value, message, .. } => {
+                let raw = specified
+                    .iter()
+                    .rev()
+                    .find(|(key, _)| *key == self.written)
+                    .map_or(value.as_str(), |(_, raw)| raw.trim());
+                let message = if raw == value {
+                    message
+                } else {
+                    format!("{message} (in `{value}`)")
+                };
+                FoError::InvalidPropertyValue {
+                    property,
+                    value: raw.to_owned(),
+                    message,
+                }
+            }
+            other => other,
+        }
+    }
+}
+
+/// The text of one property specification and the attribute it came from.
+struct Specification<'a> {
+    key: PropertyKey,
+    raw: Cow<'a, str>,
+    written: PropertyKey,
 }
 
 /// The specified property text of one formatting object, after shorthand
 /// expansion.
-struct SpecifiedSet {
-    values: BTreeMap<PropertyKey, String>,
-    direct: BTreeSet<PropertyId>,
-    via_shorthand: BTreeSet<PropertyId>,
+pub(crate) struct SpecifiedSet<'a> {
+    /// Sorted by key.
+    values: Vec<Specification<'a>>,
+    pub(crate) direct: PropertySet,
+    pub(crate) via_shorthand: PropertySet,
 }
 
-impl SpecifiedSet {
-    fn collect(specified: &[(PropertyKey, String)]) -> Result<Self> {
+impl<'a> SpecifiedSet<'a> {
+    /// Collects `specified`, leaving out the attributes in `ignored`.
+    fn collect(
+        specified: &'a [(PropertyKey, String)],
+        ignored: &[PropertyKey],
+        notation: &Notation<'_>,
+    ) -> core::result::Result<Self, Failure> {
         let mut set = Self {
-            values: BTreeMap::new(),
-            direct: BTreeSet::new(),
-            via_shorthand: BTreeSet::new(),
+            values: Vec::with_capacity(specified.len()),
+            direct: PropertySet::EMPTY,
+            via_shorthand: PropertySet::EMPTY,
         };
-        let mut ordered: Vec<&(PropertyKey, String)> = specified.iter().collect();
+        let mut ordered: Vec<&(PropertyKey, String)> = specified
+            .iter()
+            .filter(|(key, _)| !ignored.contains(key))
+            .collect();
         ordered.sort_by_key(|(key, _)| precedence(key.id));
         for (key, raw) in ordered {
+            let written = *key;
             if key.id.is_shorthand() {
-                for (target, value) in expand(key.id, raw)? {
-                    set.via_shorthand.insert(target.id);
-                    set.values.insert(target, value);
+                let expansion =
+                    expand(key.id, raw, notation).map_err(|error| Failure { written, error })?;
+                for (key, raw) in expansion {
+                    set.via_shorthand.insert(key.id);
+                    set.values.push(Specification { key, raw, written });
                 }
             } else {
                 set.direct.insert(key.id);
-                set.values.insert(*key, raw.clone());
+                set.values.push(Specification {
+                    key: written,
+                    raw: Cow::Borrowed(raw),
+                    written,
+                });
             }
         }
+        // Of several specifications of a property the last one counts.
+        set.values.reverse();
+        set.values.sort_by_key(|specification| specification.key);
+        set.values.dedup_by_key(|specification| specification.key);
         Ok(set)
     }
 
-    fn raw(&self, key: PropertyKey) -> Option<&str> {
-        self.values.get(&key).map(String::as_str)
+    /// Everything specified for one property: the whole first, then the
+    /// components.
+    fn of(&self, id: PropertyId) -> &[Specification<'a>] {
+        let start = self.values.partition_point(|value| value.key.id < id);
+        let rest = &self.values[start..];
+        let length = rest.partition_point(|value| value.key.id == id);
+        &rest[..length]
     }
 
-    fn components(&self, id: PropertyId) -> impl Iterator<Item = (&'static str, &str)> {
-        self.values.iter().filter_map(move |(key, value)| {
-            if key.id == id {
-                key.component.map(|component| (component, value.as_str()))
-            } else {
-                None
-            }
-        })
-    }
-}
-
-/// The property context an expression is evaluated in.
-struct Context<'a> {
-    tree: &'a FoTree,
-    id: NodeId,
-    element: FoElement,
-    options: &'a RefineOptions,
-    computed: &'a ResolvedProperties,
-    font_size: f64,
-    parent_font_size: f64,
-    property: PropertyId,
-}
-
-impl Context<'_> {
-    fn parent(&self) -> Option<NodeId> {
-        self.tree.parent(self.id)
+    /// Whether the property itself is specified, not only a component.
+    pub(crate) fn specifies_whole(&self, id: PropertyId) -> bool {
+        self.of(id)
+            .first()
+            .is_some_and(|value| value.key.component.is_none())
     }
 
-    fn named(&self, property: Option<&str>) -> PropertyId {
-        property
-            .and_then(PropertyId::parse)
-            .unwrap_or(self.property)
+    /// The specified components of a property.
+    pub(crate) fn components(&self, id: PropertyId) -> impl Iterator<Item = &'static str> {
+        self.of(id).iter().filter_map(|value| value.key.component)
     }
 
-    fn parent_value(&self, property: PropertyId) -> Value {
-        match self.parent() {
-            Some(parent) => self
-                .tree
-                .properties(parent)
-                .get(property)
-                .cloned()
-                .unwrap_or_else(|| initial_value(property, self)),
-            None => initial_value(property, self),
-        }
-    }
-}
-
-impl EvalContext for Context<'_> {
-    fn property_name(&self) -> &str {
-        self.property.name()
-    }
-
-    fn font_size(&self) -> f64 {
-        self.font_size
-    }
-
-    fn pixels_per_inch(&self) -> f64 {
-        self.options.pixels_per_inch
-    }
-
-    fn percent_reference(&self) -> Option<Length> {
-        if self.property == PropertyId::FontSize {
-            return Some(Length::from_points(self.parent_font_size));
-        }
-        match self.property.spec().percent_base {
-            PercentBase::FontSize => Some(Length::from_points(self.font_size)),
-            PercentBase::LineHeight => self
-                .computed
-                .get(PropertyId::LineHeight)
-                .and_then(Value::as_length)
-                .or(Some(Length::from_points(self.font_size * 1.2))),
-            PercentBase::InheritedValue => self.parent_value(self.property).as_length(),
-            PercentBase::ContainingBlockWidth
-            | PercentBase::InlineProgressionDimension
-            | PercentBase::PaddingRectangle => self.options.reference_inline_progression_dimension,
-            PercentBase::ContainingBlockHeight | PercentBase::BlockProgressionDimension => {
-                self.options.reference_block_progression_dimension
-            }
-            _ => None,
-        }
-    }
-
-    fn from_parent(&self, property: Option<&str>) -> Result<Value> {
-        Ok(self.parent_value(self.named(property)))
-    }
-
-    fn inherited_property_value(&self, property: Option<&str>) -> Result<Value> {
-        let id = self.named(property);
-        if !id.is_inherited() {
-            return Err(crate::error::FoError::expression(
-                self.property_name(),
-                format!("`{}` is not an inherited property", id.name()),
-            ));
-        }
-        Ok(self.parent_value(id))
-    }
-
-    fn from_nearest_specified_value(&self, property: Option<&str>) -> Result<Value> {
-        let id = self.named(property);
-        for ancestor in self.tree.ancestors(self.id) {
-            if self.tree.node(ancestor).specifies(id)
-                && let Some(value) = self.tree.properties(ancestor).get(id)
-            {
-                return Ok(value.clone());
-            }
-        }
-        Ok(initial_value(id, self))
-    }
-
-    fn from_page_master_region(&self, property: Option<&str>) -> Result<Value> {
-        let id = self.named(property);
-        match self.region_in_force() {
-            Some(region) => Ok(self
-                .tree
-                .properties(region)
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| initial_value(id, self))),
-            None => Ok(initial_value(id, self)),
-        }
-    }
-
-    fn from_table_column(&self, property: Option<&str>) -> Result<Value> {
-        let id = self.named(property);
-        match self.table_column_in_force() {
-            Some(column) => Ok(self
-                .tree
-                .properties(column)
-                .get(id)
-                .cloned()
-                .unwrap_or_else(|| initial_value(id, self))),
-            None => Ok(initial_value(id, self)),
-        }
-    }
-
-    fn merge_property_values(&self, property: Option<&str>) -> Result<Value> {
-        let id = self.named(property);
-        let Some(parent) = self.parent() else {
-            return Ok(initial_value(id, self));
-        };
-        if self.tree.element(parent) != Some(FoElement::MultiProperties) {
-            return Ok(initial_value(id, self));
-        }
-        let mut merged = None;
-        for sibling in self.tree.children(parent) {
-            if self.tree.element(*sibling) == Some(FoElement::MultiPropertySet)
-                && self.tree.node(*sibling).specifies(id)
-                && let Some(value) = self.tree.properties(*sibling).get(id)
-            {
-                merged = Some(value.clone());
-            }
-        }
-        Ok(merged.unwrap_or_else(|| initial_value(id, self)))
-    }
-
-    fn label_end(&self) -> Result<Value> {
-        // §7.30.11:
-        //   label-end() = width of the content-rectangle of the reference-area
-        //                 - (provisional-distance-between-starts + start-indent
-        //                    + start-intrusion-adjustment
-        //                    - provisional-label-separation)
-        //                 of the closest ancestor fo:list-block.
-        let Some(reference) = self.options.reference_inline_progression_dimension else {
-            // The width of the reference area is a layout result; refinement
-            // cannot know it, so the value stays open for the formatter.
-            return Ok(Value::Absent);
-        };
-        let distance = self.list_length(PropertyId::ProvisionalDistanceBetweenStarts);
-        let separation = self.list_length(PropertyId::ProvisionalLabelSeparation);
-        let start_indent = self.list_length(PropertyId::StartIndent);
-        Ok(Value::Length(
-            reference - (distance + start_indent - separation),
-        ))
-    }
-
-    fn body_start(&self) -> Result<Value> {
-        // §7.30.12: body-start() = start-indent + start-intrusion-adjustment
-        //                          + provisional-distance-between-starts
-        //                          of the closest ancestor fo:list-block.
-        let distance = self.list_length(PropertyId::ProvisionalDistanceBetweenStarts);
-        let start_indent = self.list_length(PropertyId::StartIndent);
-        Ok(Value::Length(start_indent + distance))
-    }
-
-    fn system_font(&self, _font: &str, _property: Option<&str>) -> Result<Value> {
-        // Font metrics belong to the renderer; see the module documentation.
-        Ok(Value::Absent)
-    }
-
-    fn system_color(&self, name: &str) -> Result<Color> {
-        Ok(Color::System(name.to_owned()))
-    }
-}
-
-impl Context<'_> {
-    /// A length taken from the closest ancestor `fo:list-block`, as the
-    /// `label-end()` and `body-start()` formulae of §7.30.11–12 require.
-    ///
-    /// When there is no ancestral `fo:list-block`, those sections fall back to
-    /// `inherited-property-value()` of the object the function is evaluated on.
-    fn list_length(&self, property: PropertyId) -> Length {
-        self.tree
-            .nearest_ancestor(self.id, &[FoElement::ListBlock])
-            .and_then(|list| self.tree.properties(list).get(property).cloned())
-            .unwrap_or_else(|| self.parent_value(property))
-            .as_length()
-            .unwrap_or(Length::ZERO)
-    }
-
-    /// The region definition that generated the region reference area this
-    /// object's areas end up in, for `from-page-master-region()`.
-    fn region_in_force(&self) -> Option<NodeId> {
-        let flow = self
-            .tree
-            .nearest_ancestor(self.id, &[FoElement::Flow, FoElement::StaticContent])
-            .or(
-                if matches!(self.element, FoElement::Flow | FoElement::StaticContent) {
-                    Some(self.id)
-                } else {
-                    None
-                },
-            )?;
-        let flow_name = self
-            .tree
-            .properties(flow)
-            .get(PropertyId::FlowName)
-            .and_then(|value| value.as_str())
-            .map(str::to_owned)?;
-        let sequence = self
-            .tree
-            .nearest_ancestor(self.id, &[FoElement::PageSequence])?;
-        let master_reference = self
-            .tree
-            .properties(sequence)
-            .get(PropertyId::MasterReference)
-            .and_then(|value| value.as_str())
-            .map(str::to_owned)?;
-        let masters = self.layout_master_set()?;
-        let page_master = self.resolve_page_master(masters, &master_reference)?;
-        self.tree.children(page_master).iter().copied().find(|id| {
-            self.tree
-                .properties(*id)
-                .get(PropertyId::RegionName)
-                .and_then(|value| value.as_str())
-                == Some(flow_name.as_str())
-        })
-    }
-
-    fn layout_master_set(&self) -> Option<NodeId> {
-        let root = self.tree.root();
-        self.tree
-            .children(root)
-            .iter()
-            .copied()
-            .find(|id| self.tree.element(*id) == Some(FoElement::LayoutMasterSet))
-    }
-
-    fn master_named(&self, masters: NodeId, name: &str) -> Option<NodeId> {
-        self.tree.children(masters).iter().copied().find(|id| {
-            self.tree
-                .properties(*id)
-                .get(PropertyId::MasterName)
-                .and_then(|value| value.as_str())
-                == Some(name)
-        })
-    }
-
-    /// Follows a `master-reference` to a `fo:simple-page-master`, stepping
-    /// through an `fo:page-sequence-master` when necessary.
-    fn resolve_page_master(&self, masters: NodeId, name: &str) -> Option<NodeId> {
-        let master = self.master_named(masters, name)?;
-        match self.tree.element(master) {
-            Some(FoElement::SimplePageMaster) => Some(master),
-            Some(FoElement::PageSequenceMaster) => {
-                let reference = self.tree.children(master).iter().copied().find_map(|id| {
-                    self.tree
-                        .properties(id)
-                        .get(PropertyId::MasterReference)
-                        .and_then(|value| value.as_str())
-                        .map(str::to_owned)
-                        .or_else(|| {
-                            self.tree.children(id).iter().copied().find_map(|nested| {
-                                self.tree
-                                    .properties(nested)
-                                    .get(PropertyId::MasterReference)
-                                    .and_then(|value| value.as_str())
-                                    .map(str::to_owned)
-                            })
-                        })
-                })?;
-                let target = self.master_named(masters, &reference)?;
-                if self.tree.element(target) == Some(FoElement::SimplePageMaster) {
-                    Some(target)
-                } else {
-                    None
-                }
-            }
-            _ => None,
-        }
-    }
-
-    /// The `fo:table-column` that governs this cell, for `from-table-column()`.
-    fn table_column_in_force(&self) -> Option<NodeId> {
-        let cell = if self.element == FoElement::TableCell {
-            self.id
-        } else {
-            self.tree
-                .nearest_ancestor(self.id, &[FoElement::TableCell])?
-        };
-        let table = self.tree.nearest_ancestor(cell, &[FoElement::Table])?;
-        let column_number = self
-            .tree
-            .properties(cell)
-            .get(PropertyId::ColumnNumber)
-            .and_then(Value::as_integer)?;
-        let span = self
-            .tree
-            .properties(cell)
-            .get(PropertyId::NumberColumnsSpanned)
-            .and_then(Value::as_integer)
-            .unwrap_or(1);
-        let columns: Vec<NodeId> = self
-            .tree
-            .children(table)
-            .iter()
-            .copied()
-            .filter(|id| self.tree.element(*id) == Some(FoElement::TableColumn))
-            .collect();
-        let matching = |wanted_span: i64| {
-            columns.iter().copied().find(|id| {
-                let properties = self.tree.properties(*id);
-                properties
-                    .get(PropertyId::ColumnNumber)
-                    .and_then(Value::as_integer)
-                    == Some(column_number)
-                    && properties
-                        .get(PropertyId::NumberColumnsSpanned)
-                        .and_then(Value::as_integer)
-                        .unwrap_or(1)
-                        == wanted_span
-            })
-        };
-        matching(span).or_else(|| matching(1))
+    /// Whether one of `properties` is specified.
+    pub(crate) fn any_of(&self, properties: &PropertySet) -> bool {
+        self.direct
+            .union(&self.via_shorthand)
+            .intersects(properties)
     }
 }
 
 /// Refines every formatting object of `tree` in document order.
+///
+/// An invalid specification ends refinement; a [warning](FoError::is_warning) is
+/// kept in the tree, because the document that causes it is a valid one.
 pub(crate) fn refine(tree: &mut FoTree, options: &RefineOptions) -> Result<()> {
+    let mut warnings = Vec::new();
     for index in 0..tree.element_order.len() {
         let id = tree.element_order[index];
-        let properties = refine_node(tree, id, options)?;
+        let node = tree.node(id);
+        let Some(element) = node.element() else {
+            continue;
+        };
+        let scope = TreeScope::new(tree, id, element, options);
+        let mut on_error = |error: FoError| {
+            if error.is_warning() {
+                warnings.push(error);
+                Ok(())
+            } else {
+                Err(error)
+            }
+        };
+        let properties = refine_element(element, &node.specified, &scope, options, &mut on_error)?;
         tree.nodes[id.index()].properties = properties;
     }
+    tree.warnings = warnings;
     Ok(())
-}
-
-fn font_size_of(tree: &FoTree, id: Option<NodeId>, options: &RefineOptions) -> f64 {
-    match id {
-        Some(parent) => tree
-            .properties(parent)
-            .get(PropertyId::FontSize)
-            .and_then(Value::as_length)
-            .unwrap_or(options.initial_font_size)
-            .points(),
-        None => options.initial_font_size.points(),
-    }
 }
 
 /// Everything about a formatting object that stays fixed while its properties
 /// are computed one after another.
 struct NodeContext<'a> {
-    tree: &'a FoTree,
-    id: NodeId,
+    scope: &'a dyn StyleScope,
     element: FoElement,
     options: &'a RefineOptions,
-    specified: SpecifiedSet,
+    specified: SpecifiedSet<'a>,
     parent_font_size: f64,
+    warnings: RefCell<Vec<FoError>>,
 }
 
-fn refine_node(tree: &FoTree, id: NodeId, options: &RefineOptions) -> Result<ResolvedProperties> {
-    let node = tree.node(id);
-    let Some(element) = node.element() else {
-        return Ok(ResolvedProperties::default());
-    };
-    let parent_font_size = font_size_of(tree, tree.parent(id), options);
-    let node_context = NodeContext {
-        tree,
-        id,
+/// Refines one formatting object from the attributes on its start tag and its
+/// [`StyleScope`].
+///
+/// Nothing but the scope is consulted, so a caller that reads a document event
+/// by event can call this at each start tag and keep the result as the parent
+/// style of the children.
+///
+/// A property specification that cannot be evaluated is passed to `on_error`,
+/// named as it was written: an error in one side of `margin="1pt x"` is an
+/// error of `margin`. Return the error from `on_error` to give up, or `Ok(())`
+/// to go on exactly as if that attribute had not been written.
+///
+/// [Warnings](FoError::is_warning) are passed to `on_error` as well. They are
+/// about an approximated value rather than about an invalid specification; no
+/// attribute is ignored because of one.
+///
+/// # Errors
+///
+/// Whatever `on_error` returns.
+pub fn refine_element(
+    element: FoElement,
+    specified: &[(PropertyKey, String)],
+    scope: &dyn StyleScope,
+    options: &RefineOptions,
+    on_error: &mut dyn FnMut(FoError) -> Result<()>,
+) -> Result<ResolvedProperties> {
+    let mut ignored = Vec::new();
+    loop {
+        // Every failure adds an attribute to `ignored`, so this ends. Starting
+        // over is what makes the result the one the remaining attributes have.
+        match refine_accepted(element, specified, &ignored, scope, options) {
+            Ok((computed, warnings)) => {
+                for warning in warnings {
+                    on_error(warning)?;
+                }
+                return Ok(computed);
+            }
+            Err(failure) => {
+                ignored.push(failure.written);
+                on_error(failure.into_error(specified))?;
+            }
+        }
+    }
+}
+
+/// Refines one formatting object from the attributes that are not `ignored`.
+///
+/// An object starts with the values it has if nothing is specified; only what
+/// is specified has to be evaluated.
+fn refine_accepted(
+    element: FoElement,
+    specified: &[(PropertyKey, String)],
+    ignored: &[PropertyKey],
+    scope: &dyn StyleScope,
+    options: &RefineOptions,
+) -> core::result::Result<(ResolvedProperties, Vec<FoError>), Failure> {
+    let parent = scope.parent();
+    let parent_font_size = parent
+        .and_then(|parent| parent.get(PropertyId::FontSize))
+        .and_then(Value::as_length)
+        .unwrap_or(options.initial_font_size)
+        .points();
+    let node = NodeContext {
+        scope,
         element,
         options,
-        specified: SpecifiedSet::collect(&node.specified)?,
+        specified: SpecifiedSet::collect(specified, ignored, &Notation { scope, options })?,
         parent_font_size,
+        warnings: RefCell::new(Vec::new()),
     };
+    let specified = &node.specified;
 
-    let mut computed = ResolvedProperties::default();
-    let mut font_size = parent_font_size;
+    let layout = Layout::of(element);
+    let mut computed = layout.initial();
+    if let Some(parent) = parent {
+        for (index, property) in &layout.inherited {
+            if let Some(slot) = parent.slot(*property) {
+                computed.set_at(*index, slot.clone());
+            }
+        }
+    }
 
     // §5.9.2: `font-size` is evaluated before every other property.
-    let font_size_value = compute_one(&node_context, &computed, font_size, PropertyId::FontSize)?;
-    let font_size_value = normalize_font_size(font_size_value, parent_font_size);
-    if let Some(length) = font_size_value.as_length() {
-        font_size = length.points();
+    let mut font_size = parent_font_size;
+    if specified.direct.contains(PropertyId::FontSize)
+        || specified.via_shorthand.contains(PropertyId::FontSize)
+    {
+        let value = compute_one(&node, &computed, font_size, PropertyId::FontSize)?;
+        if let Some(length) = value.value().as_length() {
+            font_size = length.points();
+        }
+        computed.set_slot(PropertyId::FontSize, value);
+    } else if parent
+        .and_then(|parent| parent.slot(PropertyId::FontSize))
+        .is_none()
+    {
+        computed.set(
+            PropertyId::FontSize,
+            Value::Length(options.initial_font_size),
+        );
     }
-    computed.set(PropertyId::FontSize, font_size_value);
 
     // `color` and `writing-mode` come next: the border colours take their
     // initial value from `color`, and the corresponding-property mapping needs
     // the writing mode.
     for early in [PropertyId::Color, PropertyId::WritingMode] {
-        let value = compute_one(&node_context, &computed, font_size, early)?;
-        computed.set(early, value);
+        if !specified.of(early).is_empty() {
+            let value = compute_one(&node, &computed, font_size, early)?;
+            computed.set_slot(early, value);
+        }
     }
-
     let writing_mode = computed
         .get(PropertyId::WritingMode)
         .and_then(Value::as_keyword)
         .and_then(WritingMode::parse)
         .unwrap_or_default();
 
-    for property in element.applicable_properties() {
-        if property.is_shorthand()
-            || matches!(
-                *property,
-                PropertyId::FontSize | PropertyId::Color | PropertyId::WritingMode
-            )
-        {
-            continue;
+    if let Some(color) = computed.slot(PropertyId::Color).cloned() {
+        for (index, property) in &layout.current_color {
+            if !property.is_inherited() || parent.is_none() {
+                computed.set_at(*index, color.clone());
+            }
         }
-        let value = compute_one(&node_context, &computed, font_size, *property)?;
-        computed.set(*property, value);
+    }
+    if options.reference_inline_progression_dimension.is_some()
+        || options.reference_block_progression_dimension.is_some()
+    {
+        for (index, property) in &layout.relative {
+            if !property.is_inherited() || parent.is_none() {
+                let key = PropertyKey::whole(*property);
+                let context = node.context(&computed, font_size, key, key);
+                let value = initial_value_in(*property, &context);
+                computed.set_at(*index, Slot::Shared(Arc::new(value)));
+            }
+        }
+    }
+    if specified.any_of(&BOX_PROPERTIES) {
+        // §7.8.9 has `medium`, which no style of `none` has set to zero yet.
+        for (width, _) in BORDER_WIDTH_AND_STYLE {
+            if computed.slot(width).is_some() {
+                computed.set_slot(width, Slot::Static(medium_border(width)));
+            }
+        }
     }
 
-    let specified = node_context.specified;
+    let mut repeated = Repeated::default();
+    let mut rest = specified.values.as_slice();
+    while let Some(first) = rest.first() {
+        let property = first.key.id;
+        let count = rest.iter().take_while(|value| value.key.id == property);
+        let count = count.count();
+        rest = &rest[count..];
+        let is_done = matches!(
+            property,
+            PropertyId::FontSize
+                | PropertyId::Color
+                | PropertyId::WritingMode
+                | PropertyId::AlignmentAdjust
+        );
+        let applies = computed.slot(property).is_some()
+            || property == PropertyId::TextDecoration
+                && options.extensions.text_decoration_everywhere;
+        if applies && !is_done {
+            let value = match repeated.find(first, count) {
+                Some(value) => value,
+                None => {
+                    let value = compute_one(&node, &computed, font_size, property)?;
+                    repeated.remember(first, count, &value);
+                    value
+                }
+            };
+            computed.set_slot(property, value);
+        }
+    }
 
-    // The border widths must be lengths before the corresponding pass runs:
-    // the `start-indent` formula of §5.3.2 adds them.
-    normalize_border_widths(&mut computed);
-    apply_corresponding(tree, id, element, writing_mode, &specified, &mut computed);
-    normalize_border_widths(&mut computed);
-    apply_trait_mappings(tree, id, element, writing_mode, &specified, &mut computed);
-    Ok(computed)
+    apply_box_model(
+        scope,
+        element,
+        writing_mode,
+        specified,
+        &mut computed,
+        &mut node.warnings.borrow_mut(),
+    );
+    // Its percentages refer to a line height or to the height of a graphic.
+    if !specified.of(PropertyId::AlignmentAdjust).is_empty()
+        && computed.slot(PropertyId::AlignmentAdjust).is_some()
+    {
+        let value = compute_one(&node, &computed, font_size, PropertyId::AlignmentAdjust)?;
+        computed.set_slot(PropertyId::AlignmentAdjust, value);
+    }
+    apply_trait_mappings(scope, element, writing_mode, specified, &mut computed);
+    Ok((computed, node.warnings.take()))
+}
+
+/// The last few values that came out of a shorthand for the edges of a box:
+/// `border="1pt solid red"` has three values for twelve properties.
+#[derive(Default)]
+struct Repeated<'a> {
+    values: [Option<(&'a str, PropertyKey, Slot)>; 4],
+    next: usize,
+}
+
+impl<'a> Repeated<'a> {
+    /// The text of a part of a shorthand that means the same for every edge.
+    /// It does not refer to the property it is the value of.
+    fn text(specification: &Specification<'a>, count: usize) -> Option<&'a str> {
+        let is_for_edges = matches!(
+            specification.written.id,
+            PropertyId::Border
+                | PropertyId::BorderColor
+                | PropertyId::BorderStyle
+                | PropertyId::BorderWidth
+                | PropertyId::Margin
+                | PropertyId::Padding
+        );
+        match specification.raw {
+            Cow::Borrowed(raw)
+                if is_for_edges && count == 1 && !raw.contains('(') && raw != "inherit" =>
+            {
+                Some(raw)
+            }
+            _ => None,
+        }
+    }
+
+    fn find(&self, specification: &Specification<'a>, count: usize) -> Option<Slot> {
+        let raw = Self::text(specification, count)?;
+        let mut values = self.values.iter().flatten();
+        // The same part of the same attribute, not only the same text.
+        let found = values.find(|(text, written, _)| {
+            core::ptr::eq(*text, raw) && *written == specification.written
+        })?;
+        Some(found.2.clone())
+    }
+
+    fn remember(&mut self, specification: &Specification<'a>, count: usize, value: &Slot) {
+        if let Some(raw) = Self::text(specification, count) {
+            self.values[self.next] = Some((raw, specification.written, value.clone()));
+            self.next = (self.next + 1) % self.values.len();
+        }
+    }
+}
+
+/// The width of a border that has a style.
+fn medium_border(width: PropertyId) -> &'static Value {
+    static WIDTHS: LazyLock<[Value; 2]> = LazyLock::new(|| {
+        let length = border_width_keyword("medium").unwrap_or(Length::ZERO);
+        [
+            Value::Length(length),
+            Value::LengthConditional(LengthConditional::new(Measure::Length(length))),
+        ]
+    });
+    &WIDTHS[usize::from(width.compound() == Compound::LengthConditional)]
+}
+
+impl NodeContext<'_> {
+    fn context<'a>(
+        &'a self,
+        computed: &'a ResolvedProperties,
+        font_size: f64,
+        key: PropertyKey,
+        written: PropertyKey,
+    ) -> Context<'a> {
+        Context {
+            scope: self.scope,
+            element: self.element,
+            options: self.options,
+            computed,
+            font_size,
+            parent_font_size: self.parent_font_size,
+            property: key.id,
+            component: key.component,
+            written,
+            warnings: &self.warnings,
+        }
+    }
 }
 
 /// `larger`, `smaller` and the `<absolute-size>` keywords of §7.9.4.
-fn normalize_font_size(value: Value, parent_font_size: f64) -> Value {
+fn normalize_font_size(value: Value, parent_font_size: f64, medium: Length) -> Value {
     match value.as_keyword() {
         Some("larger") => Value::Length(Length::from_points(parent_font_size * 1.2)),
         Some("smaller") => Value::Length(Length::from_points(parent_font_size / 1.2)),
-        Some(keyword) => match absolute_font_size(keyword) {
+        Some(keyword) => match absolute_font_size(keyword, medium) {
             Some(length) => Value::Length(length),
             None => value,
         },
@@ -572,495 +567,181 @@ fn normalize_font_size(value: Value, parent_font_size: f64) -> Value {
     }
 }
 
-/// Computes one property against the partially refined `computed` set.
+/// `bolder` and `lighter` as steps from the parent's weight.
+///
+/// §7.9.9 asks for the next weight the *font* has, which refinement cannot
+/// know. The steps are those of the table in CSS Fonts, which stands for a
+/// family with a thin, a regular, a bold and a heavy face.
+fn relative_font_weight(value: Value, context: &Context<'_>) -> Value {
+    let bolder = match value.as_keyword() {
+        Some("bolder") => true,
+        Some("lighter") => false,
+        _ => return value,
+    };
+    let parent = context.parent_value(PropertyId::FontWeight);
+    let weight = match parent.as_keyword() {
+        Some("bold") => 700,
+        _ => parent.as_integer().unwrap_or(400),
+    };
+    Value::Integer(match (bolder, weight) {
+        (true, ..350) => 400,
+        (true, 350..550) => 700,
+        (true, _) => 900,
+        (false, ..550) => 100,
+        (false, 550..750) => 400,
+        (false, _) => 700,
+    })
+}
+
+/// `wider` and `narrower`, §7.9.5: the next expanded or condensed value after
+/// the inherited one, and no further than the last of them.
+fn relative_font_stretch(value: Value, context: &Context<'_>) -> Value {
+    const STRETCHES: [&str; 9] = [
+        "ultra-condensed",
+        "extra-condensed",
+        "condensed",
+        "semi-condensed",
+        "normal",
+        "semi-expanded",
+        "expanded",
+        "extra-expanded",
+        "ultra-expanded",
+    ];
+    let wider = match value.as_keyword() {
+        Some("wider") => true,
+        Some("narrower") => false,
+        _ => return value,
+    };
+    let parent = context.parent_value(PropertyId::FontStretch);
+    let position = STRETCHES
+        .iter()
+        .position(|stretch| parent.is_keyword(stretch))
+        .unwrap_or(4);
+    let position = if wider {
+        (position + 1).min(STRETCHES.len() - 1)
+    } else {
+        position.saturating_sub(1)
+    };
+    Value::keyword(STRETCHES[position])
+}
+
+/// Computes one property for which something is specified, against the partially
+/// refined `computed` set.
 fn compute_one(
     node: &NodeContext<'_>,
     computed: &ResolvedProperties,
     font_size: f64,
     property: PropertyId,
-) -> Result<Value> {
-    let NodeContext {
-        tree,
-        id,
-        element,
-        options,
-        specified,
-        parent_font_size,
-    } = node;
-    let (tree, id, element, options, parent_font_size) =
-        (*tree, *id, *element, *options, *parent_font_size);
-    let context = Context {
-        tree,
-        id,
-        element,
-        options,
-        computed,
-        font_size,
-        parent_font_size,
-        property,
+) -> core::result::Result<Slot, Failure> {
+    let parse = |specification: &Specification<'_>| {
+        let written = specification.written;
+        let context = node.context(computed, font_size, specification.key, written);
+        parse_specified(specification.key, &specification.raw, &context)
+            .map_err(|error| Failure { written, error })
     };
-    let key = PropertyKey::whole(property);
-    let mut value = match specified.raw(key) {
-        Some(raw) => match parse_specified(key, raw, &context)? {
-            Specified::Inherit => context.parent_value(property),
+    let specified = node.specified.of(property);
+    let (whole, components) = match specified.split_first() {
+        Some((whole, components)) if whole.key.component.is_none() => (Some(whole), components),
+        _ => (None, specified),
+    };
+    let written = specified.first().map(|first| first.written);
+    let written = written.unwrap_or(PropertyKey::whole(property));
+    let context = node.context(computed, font_size, PropertyKey::whole(property), written);
+
+    let mut value = match whole {
+        Some(whole) => match parse(whole)? {
+            Specified::Inherit => {
+                let parent = node.scope.parent();
+                if components.is_empty()
+                    && let Some(slot) = parent.and_then(|parent| parent.slot(property))
+                {
+                    return Ok(slot.clone());
+                }
+                context.parent_value(property)
+            }
             Specified::Value(value) => value,
         },
-        None => {
-            if property.is_inherited() && tree.parent(id).is_some() {
-                context.parent_value(property)
-            } else {
-                initial_for(property, element, &context)
-            }
-        }
+        None => computed.value(property).clone(),
     };
 
     // Complete-form component specifications override the short form (§5.11).
     let compound = property.compound();
-    if compound != Compound::None {
-        let mut has_components = false;
-        for (component, raw) in specified.components(property) {
-            if !has_components {
-                value = ensure_compound(value, compound);
-                has_components = true;
-            }
-            let component_key =
-                PropertyKey::component(property, component).unwrap_or(PropertyKey::whole(property));
-            if let Specified::Value(component_value) =
-                parse_specified(component_key, raw, &context)?
-            {
-                set_component(&mut value, compound, component, &component_value);
-            }
+    if !components.is_empty() && compound != Compound::None {
+        value = ensure_compound(value, property, font_size);
+        for specification in components {
+            let Some(component) = specification.key.component else {
+                continue;
+            };
+            let part = match parse(specification)? {
+                Specified::Inherit => {
+                    let parent = context.parent_value(property);
+                    context.part(specification.key, parent, node.parent_font_size)
+                }
+                Specified::Value(part) => part,
+            };
+            set_component(&mut value, compound, component, &part);
         }
+        value = match value {
+            Value::Space(space) => Value::Space(space.normalized()),
+            Value::LengthRange(range) => Value::LengthRange(range.normalized()),
+            other => other,
+        };
     }
-    Ok(value)
-}
-
-/// Resolves the initial-value markers of the property table.
-fn initial_for(property: PropertyId, element: FoElement, context: &Context<'_>) -> Value {
-    match property.spec().initial {
-        "#current-color" => context
-            .computed
-            .get(PropertyId::Color)
-            .cloned()
-            .unwrap_or(Value::Color(Color::BLACK)),
-        "#fo-precedence" => Value::Integer(match element {
-            FoElement::Table => 6,
-            FoElement::TableCell => 5,
-            FoElement::TableColumn => 4,
-            FoElement::TableRow => 3,
-            FoElement::TableBody => 2,
-            FoElement::TableHeader => 1,
-            _ => 0,
-        }),
-        // §5.4.2: the initial `column-number` is derived from the position of
-        // the object, which `apply_trait_mappings` fills in.
-        "#column-number" => Value::Absent,
-        _ => initial_value(property, context),
+    match property {
+        PropertyId::FontSize => {
+            let medium = node.options.initial_font_size;
+            value = normalize_font_size(value, node.parent_font_size, medium);
+            // A size that grows from object to object ends at the largest one.
+            let key = PropertyKey::whole(property);
+            constrain(key, &mut value).map_err(|message| Failure {
+                written,
+                error: FoError::invalid_value(
+                    property.name(),
+                    whole.map_or("", |whole| whole.raw.trim()),
+                    message,
+                ),
+            })?;
+        }
+        PropertyId::FontWeight => value = relative_font_weight(value, &context),
+        PropertyId::FontStretch => value = relative_font_stretch(value, &context),
+        _ => {}
     }
+    Ok(Slot::Shared(Arc::new(value)))
 }
 
 /// Turns a scalar value into the compound datatype so that a `.component`
 /// specification has something to write into.
-fn ensure_compound(value: Value, compound: Compound) -> Value {
+pub(crate) fn ensure_compound(value: Value, property: PropertyId, font_size: f64) -> Value {
+    let compound = property.compound();
+    let measure = value.as_measure();
     match (compound, &value) {
         (Compound::Space, Value::Space(_))
         | (Compound::Keep, Value::Keep(_))
         | (Compound::LengthRange, Value::LengthRange(_))
         | (Compound::LengthConditional, Value::LengthConditional(_))
-        | (Compound::LengthBpIp, Value::LengthBpIp(_)) => value,
-        (Compound::Space, _) => {
-            Value::Space(value.as_measure().map_or_else(Space::zero, Space::uniform))
+        | (Compound::LengthBpIp, Value::LengthBpIp(_))
+        | (Compound::None, _) => value,
+        (Compound::Space, _) if property == PropertyId::LineHeight => {
+            // A number, or `normal`, for which §7.16.4 suggests 1.0 to 1.2.
+            let factor = value.as_number().unwrap_or(NORMAL_LINE_HEIGHT);
+            let bound = Length::MAX.points();
+            let points = (factor * font_size).clamp(-bound, bound);
+            let measure = measure.unwrap_or(Measure::Length(Length::from_points(points)));
+            Value::Space(Space::line_height(measure))
         }
-        (Compound::Keep, _) => Value::Keep(crate::property::datatype::Keep::default()),
-        (Compound::LengthRange, _) => Value::LengthRange(
-            value
-                .as_measure()
-                .map_or_else(LengthRange::auto, LengthRange::uniform),
-        ),
-        (Compound::LengthConditional, _) => Value::LengthConditional(LengthConditional::new(
-            value.as_measure().unwrap_or(Measure::ZERO),
-        )),
+        (Compound::Space, _) => Value::Space(measure.map_or_else(Space::zero, Space::uniform)),
+        (Compound::Keep, _) => Value::Keep(Keep::default()),
+        (Compound::LengthRange, _) => {
+            Value::LengthRange(measure.map_or_else(LengthRange::auto, LengthRange::uniform))
+        }
+        (Compound::LengthConditional, _) => {
+            Value::LengthConditional(LengthConditional::new(measure.unwrap_or(Measure::ZERO)))
+        }
         (Compound::LengthBpIp, _) => {
-            Value::LengthBpIp(crate::property::datatype::LengthBpIp::uniform(
-                value.as_measure().unwrap_or(Measure::ZERO),
-            ))
-        }
-        (Compound::None, _) => value,
-    }
-}
-
-// -------------------------------------------------------- corresponding pass
-
-fn measure_of(value: &Value) -> Option<Measure> {
-    match value {
-        Value::LengthConditional(conditional) => Some(conditional.length),
-        Value::Space(space) => Some(space.optimum),
-        Value::LengthRange(range) => Some(range.optimum),
-        other => other.as_measure(),
-    }
-}
-
-/// Rewrites `value` into the datatype `target` expects.
-fn convert_for(target: PropertyId, value: &Value, from_margin: bool) -> Value {
-    match target.compound() {
-        Compound::LengthConditional => {
-            let conditionality = match value {
-                Value::LengthConditional(conditional) => conditional.conditionality,
-                _ => Conditionality::Discard,
-            };
-            Value::LengthConditional(LengthConditional {
-                length: measure_of(value).unwrap_or(Measure::ZERO),
-                conditionality,
-            })
-        }
-        Compound::Space => {
-            let measure = measure_of(value).unwrap_or(Measure::ZERO);
-            // §5.3.2: a margin of `auto` contributes 0pt and the conditionality
-            // of a space derived from a margin is `retain`.
-            let measure = if matches!(measure, Measure::Auto) {
-                Measure::ZERO
-            } else {
-                measure
-            };
-            match value {
-                Value::Space(space) if !from_margin => Value::Space(*space),
-                _ => Value::Space(Space {
-                    conditionality: if from_margin {
-                        Conditionality::Retain
-                    } else {
-                        Conditionality::Discard
-                    },
-                    ..Space::uniform(measure)
-                }),
-            }
-        }
-        Compound::LengthRange => Value::LengthRange(LengthRange::uniform(
-            measure_of(value).unwrap_or(Measure::Auto),
-        )),
-        _ => match value {
-            Value::LengthConditional(conditional) => match conditional.length {
-                Measure::Length(length) => Value::Length(length),
-                Measure::Percent(percent) => Value::Percent(percent),
-                Measure::Auto => Value::keyword("auto"),
-            },
-            Value::Space(space) => match space.optimum {
-                Measure::Length(length) => Value::Length(length),
-                Measure::Percent(percent) => Value::Percent(percent),
-                Measure::Auto => Value::keyword("auto"),
-            },
-            other => other.clone(),
-        },
-    }
-}
-
-fn apply_corresponding(
-    tree: &FoTree,
-    id: NodeId,
-    element: FoElement,
-    mode: WritingMode,
-    specified: &SpecifiedSet,
-    computed: &mut ResolvedProperties,
-) {
-    // §5.3.1 and §5.3.2: the two-variant families.
-    for family in &FAMILIES {
-        let from_margin = family.absolute[0] == PropertyId::MarginTop;
-        for (relative, absolute) in family.pairs(mode) {
-            // Only relate the two spellings when both apply to this object;
-            // `fo:block`, for instance, has `space-before` but no `space-start`.
-            if computed.get(relative).is_none() || computed.get(absolute).is_none() {
-                continue;
-            }
-            let absolute_direct = specified.direct.contains(&absolute);
-            let relative_direct = specified.direct.contains(&relative);
-            let absolute_shorthand = specified.via_shorthand.contains(&absolute);
-            if absolute_direct {
-                if let Some(value) = computed.get(absolute).cloned() {
-                    computed.set(relative, convert_for(relative, &value, from_margin));
-                }
-            } else if relative_direct {
-                if let Some(value) = computed.get(relative).cloned() {
-                    computed.set(absolute, convert_for(absolute, &value, false));
-                }
-            } else if absolute_shorthand {
-                if let Some(value) = computed.get(absolute).cloned() {
-                    computed.set(relative, convert_for(relative, &value, from_margin));
-                }
-            }
-        }
-    }
-
-    apply_indents(tree, id, element, mode, specified, computed);
-    apply_dimensions(mode, specified, computed);
-}
-
-fn length_of(computed: &ResolvedProperties, property: PropertyId) -> Option<Length> {
-    match computed.get(property)? {
-        Value::Length(length) => Some(*length),
-        Value::LengthConditional(conditional) => conditional.length.length(),
-        Value::Space(space) => space.optimum.length(),
-        Value::Keyword(keyword) if &**keyword == "auto" => Some(Length::ZERO),
-        _ => None,
-    }
-}
-
-fn apply_indents(
-    tree: &FoTree,
-    id: NodeId,
-    element: FoElement,
-    mode: WritingMode,
-    specified: &SpecifiedSet,
-    computed: &mut ResolvedProperties,
-) {
-    let generates_reference_area = element.generates_reference_area();
-    for (indent, terms) in [
-        (PropertyId::StartIndent, start_indent_terms(mode)),
-        (PropertyId::EndIndent, end_indent_terms(mode)),
-    ] {
-        if computed.get(indent).is_none() {
-            continue;
-        }
-        let inherited = tree
-            .parent(id)
-            .and_then(|parent| {
-                tree.properties(parent)
-                    .get(indent)
-                    .and_then(Value::as_length)
-            })
-            .unwrap_or(Length::ZERO);
-        let padding = length_of(computed, terms.padding).unwrap_or(Length::ZERO);
-        let border = length_of(computed, terms.border_width).unwrap_or(Length::ZERO);
-
-        // §5.3.2: the margin drives the indent when the stylesheet gave one —
-        // whether directly or through the `margin` shorthand — unless the
-        // indent itself was named explicitly, which is more specific.
-        let margin_specified = specified.direct.contains(&terms.margin)
-            || specified.via_shorthand.contains(&terms.margin);
-        if margin_specified && !specified.direct.contains(&indent) {
-            let Some(margin) = length_of(computed, terms.margin) else {
-                continue;
-            };
-            let value = if generates_reference_area {
-                margin + padding + border
-            } else {
-                inherited + margin + padding + border
-            };
-            computed.set(indent, Value::Length(value));
-        } else if computed.get(terms.margin).is_some()
-            && let Some(current) = computed.get(indent).and_then(Value::as_length)
-        {
-            // The margin is derived from the indent instead — but only when the
-            // margin property applies to this formatting object at all.
-            let margin = current - inherited - padding - border;
-            computed.set(terms.margin, Value::Length(margin));
+            Value::LengthBpIp(LengthBpIp::uniform(measure.unwrap_or(Measure::ZERO)))
         }
     }
 }
 
-/// §5.3.3: `height`/`width` map onto the block- and inline-progression
-/// dimensions according to the writing mode.
-fn apply_dimensions(
-    mode: WritingMode,
-    specified: &SpecifiedSet,
-    computed: &mut ResolvedProperties,
-) {
-    let vertical = mode.block_progression_is_vertical();
-    let groups: [(PropertyId, PropertyId, PropertyId, PropertyId); 2] = [
-        (
-            PropertyId::Height,
-            PropertyId::MinHeight,
-            PropertyId::MaxHeight,
-            if vertical {
-                PropertyId::BlockProgressionDimension
-            } else {
-                PropertyId::InlineProgressionDimension
-            },
-        ),
-        (
-            PropertyId::Width,
-            PropertyId::MinWidth,
-            PropertyId::MaxWidth,
-            if vertical {
-                PropertyId::InlineProgressionDimension
-            } else {
-                PropertyId::BlockProgressionDimension
-            },
-        ),
-    ];
-    for (size, minimum, maximum, target) in groups {
-        let any_specified = [size, minimum, maximum]
-            .iter()
-            .any(|property| specified.direct.contains(property));
-        if !any_specified || computed.get(target).is_none() {
-            continue;
-        }
-        let mut range = if specified.direct.contains(&size) {
-            let measure = computed
-                .get(size)
-                .and_then(Value::as_measure)
-                .unwrap_or(Measure::Auto);
-            LengthRange::uniform(measure)
-        } else {
-            LengthRange::auto()
-        };
-        if specified.direct.contains(&minimum)
-            && let Some(measure) = computed.get(minimum).and_then(Value::as_measure)
-        {
-            range.minimum = measure;
-        }
-        if specified.direct.contains(&maximum) {
-            range.maximum = match computed.get(maximum) {
-                Some(Value::Keyword(keyword)) if &**keyword == "none" => Measure::Auto,
-                Some(value) => value.as_measure().unwrap_or(Measure::Auto),
-                None => Measure::Auto,
-            };
-        }
-        computed.set(target, Value::LengthRange(range));
-    }
-}
-
-// ------------------------------------------------------------ trait mappings
-
-const BORDER_WIDTH_AND_STYLE: [(PropertyId, PropertyId); 8] = [
-    (PropertyId::BorderBeforeWidth, PropertyId::BorderBeforeStyle),
-    (PropertyId::BorderAfterWidth, PropertyId::BorderAfterStyle),
-    (PropertyId::BorderStartWidth, PropertyId::BorderStartStyle),
-    (PropertyId::BorderEndWidth, PropertyId::BorderEndStyle),
-    (PropertyId::BorderTopWidth, PropertyId::BorderTopStyle),
-    (PropertyId::BorderBottomWidth, PropertyId::BorderBottomStyle),
-    (PropertyId::BorderLeftWidth, PropertyId::BorderLeftStyle),
-    (PropertyId::BorderRightWidth, PropertyId::BorderRightStyle),
-];
-
-/// §7.8.9 and §5.1.2: the border width keywords become lengths, and a width
-/// whose style is `none` is forced to zero.
-fn normalize_border_widths(computed: &mut ResolvedProperties) {
-    for (width, _) in BORDER_WIDTH_AND_STYLE {
-        if let Some(keyword) = computed.get(width).and_then(Value::as_keyword)
-            && let Some(length) = border_width_keyword(keyword)
-        {
-            let value = if width.compound() == Compound::LengthConditional {
-                Value::LengthConditional(LengthConditional::new(Measure::Length(length)))
-            } else {
-                Value::Length(length)
-            };
-            computed.set(width, value);
-        }
-    }
-
-    for (width, style) in BORDER_WIDTH_AND_STYLE {
-        let none = matches!(
-            computed.get(style).and_then(Value::as_keyword),
-            Some("none" | "hidden")
-        );
-        if none && computed.get(width).is_some() {
-            let zero = if width.compound() == Compound::LengthConditional {
-                Value::LengthConditional(LengthConditional::new(Measure::ZERO))
-            } else {
-                Value::Length(Length::ZERO)
-            };
-            computed.set(width, zero);
-        }
-    }
-}
-
-fn apply_trait_mappings(
-    tree: &FoTree,
-    id: NodeId,
-    element: FoElement,
-    mode: WritingMode,
-    specified: &SpecifiedSet,
-    computed: &mut ResolvedProperties,
-) {
-    // §5.4.3 and §5.4.4: `left` and `right` become writing-mode relative.
-    for property in [PropertyId::TextAlign, PropertyId::TextAlignLast] {
-        let Some(keyword) = computed.get(property).and_then(Value::as_keyword) else {
-            continue;
-        };
-        let relative = match keyword {
-            "left" => Some(mode.relative_edge(crate::property::corresponding::AbsoluteEdge::Left)),
-            "right" => {
-                Some(mode.relative_edge(crate::property::corresponding::AbsoluteEdge::Right))
-            }
-            _ => None,
-        };
-        if let Some(edge) = relative {
-            use crate::property::corresponding::RelativeEdge;
-            let name = match edge {
-                RelativeEdge::Start => "start",
-                RelativeEdge::End => "end",
-                RelativeEdge::Before | RelativeEdge::After => continue,
-            };
-            computed.set(property, Value::keyword(name));
-        }
-    }
-
-    // §5.4.1: the background position keywords become lengths.
-    for (property, table) in [
-        (
-            PropertyId::BackgroundPositionHorizontal,
-            [("left", 0.0), ("center", 50.0), ("right", 100.0)],
-        ),
-        (
-            PropertyId::BackgroundPositionVertical,
-            [("top", 0.0), ("center", 50.0), ("bottom", 100.0)],
-        ),
-    ] {
-        if let Some(keyword) = computed.get(property).and_then(Value::as_keyword)
-            && let Some((_, percent)) = table.iter().find(|(name, _)| *name == keyword)
-        {
-            computed.set(property, Value::Percent(*percent));
-        }
-    }
-
-    // §5.4.5: `z-index` accumulates down the tree.
-    if let Some(own) = computed.get(PropertyId::ZIndex).and_then(Value::as_integer) {
-        let parent = tree
-            .parent(id)
-            .and_then(|parent| {
-                tree.properties(parent)
-                    .get(PropertyId::ZIndex)
-                    .and_then(Value::as_integer)
-            })
-            .unwrap_or(0);
-        computed.set(PropertyId::ZIndex, Value::Integer(own + parent));
-    }
-
-    // §5.4.2: the initial `column-number` follows from the object's position.
-    if matches!(element, FoElement::TableColumn | FoElement::TableCell)
-        && !specified.direct.contains(&PropertyId::ColumnNumber)
-    {
-        computed.set(
-            PropertyId::ColumnNumber,
-            Value::Integer(implied_column_number(tree, id, element)),
-        );
-    }
-}
-
-fn implied_column_number(tree: &FoTree, id: NodeId, element: FoElement) -> i64 {
-    let Some(parent) = tree.parent(id) else {
-        return 1;
-    };
-    let mut number = 1i64;
-    for sibling in tree.children(parent) {
-        if *sibling == id {
-            break;
-        }
-        if tree.element(*sibling) != Some(element) {
-            continue;
-        }
-        let properties = tree.properties(*sibling);
-        let span = if element == FoElement::TableColumn {
-            properties
-                .get(PropertyId::NumberColumnsRepeated)
-                .and_then(Value::as_integer)
-                .unwrap_or(1)
-        } else {
-            properties
-                .get(PropertyId::NumberColumnsSpanned)
-                .and_then(Value::as_integer)
-                .unwrap_or(1)
-        };
-        number += span.max(1);
-    }
-    number
-}
+/// What `line-height="normal"` is taken for where a length has to be made of it.
+const NORMAL_LINE_HEIGHT: f64 = 1.2;

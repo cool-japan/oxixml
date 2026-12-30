@@ -1,7 +1,7 @@
 //! Tree construction: the insertion modes of
 //! [HTML § 13.2.6](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction).
 //!
-//! The tree builder drives the [`Tokenizer`](crate::Tokenizer) and turns its
+//! The tree builder drives the [`Tokenizer`] and turns its
 //! tokens into an [`oxixml_dom::Document`]. It keeps the four pieces of state
 //! the standard describes — the insertion mode, the stack of open elements, the
 //! list of active formatting elements, and the head/form element pointers — and
@@ -246,15 +246,14 @@ impl<'a> TreeBuilder<'a> {
     /// [HTML § 13.2.6](https://html.spec.whatwg.org/multipage/parsing.html#tree-construction).
     fn process(&mut self, token: Token) {
         let mut token = token;
-        if std::mem::take(&mut self.ignore_next_lf) {
-            if let Token::Characters(text) = &token {
-                if let Some(rest) = text.strip_prefix('\n') {
-                    if rest.is_empty() {
-                        return;
-                    }
-                    token = Token::Characters(rest.to_owned());
-                }
+        if std::mem::take(&mut self.ignore_next_lf)
+            && let Token::Characters(text) = &token
+            && let Some(rest) = text.strip_prefix('\n')
+        {
+            if rest.is_empty() {
+                return;
             }
+            token = Token::Characters(rest.to_owned());
         }
         let mut force_html = false;
         loop {

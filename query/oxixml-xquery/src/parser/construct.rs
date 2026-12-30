@@ -531,13 +531,13 @@ impl<'a> Parser<'a> {
                 // EnclosedExpr` — a *lexical* PI target is an `NCName`, never a `QName`, so
                 // `processing-instruction foo:pi {…}` does not parse at all.
                 let name = self.name_specifier()?;
-                if let NameSpec::Lexical(lexical) = &name {
-                    if lexical.contains(':') {
-                        return Err(self.error(format!(
-                            "`{lexical}` is not an NCName; a processing instruction's target \
+                if let NameSpec::Lexical(lexical) = &name
+                    && lexical.contains(':')
+                {
+                    return Err(self.error(format!(
+                        "`{lexical}` is not an NCName; a processing instruction's target \
                              has no namespace"
-                        )));
-                    }
+                    )));
                 }
                 Constructor::ComputedProcessingInstruction {
                     name,
@@ -661,12 +661,12 @@ fn scan_ncname(source: &str, start: usize) -> Option<(String, usize)> {
 fn scan_qname(source: &str, start: usize) -> Option<(String, usize)> {
     let (first, mut end) = scan_ncname(source, start)?;
     let mut name = first;
-    if source.get(end..).is_some_and(|rest| rest.starts_with(':')) {
-        if let Some((local, after)) = scan_ncname(source, end + 1) {
-            name.push(':');
-            name.push_str(&local);
-            end = after;
-        }
+    if source.get(end..).is_some_and(|rest| rest.starts_with(':'))
+        && let Some((local, after)) = scan_ncname(source, end + 1)
+    {
+        name.push(':');
+        name.push_str(&local);
+        end = after;
     }
     Some((name, end))
 }

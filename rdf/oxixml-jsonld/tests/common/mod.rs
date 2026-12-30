@@ -477,20 +477,20 @@ fn anonymised_key(quad: &Quad) -> String {
 
 fn rename_key(quad: &Quad, mapping: &HashMap<String, String>) -> String {
     let mut renamed = quad.clone();
-    if let oxixml_model::NamedOrBlankNode::BlankNode(b) = &renamed.subject {
-        if let Some(target) = mapping.get(b.as_str()) {
-            renamed.subject = BlankNode::new_unchecked(target.clone()).into();
-        }
+    if let oxixml_model::NamedOrBlankNode::BlankNode(b) = &renamed.subject
+        && let Some(target) = mapping.get(b.as_str())
+    {
+        renamed.subject = BlankNode::new_unchecked(target.clone()).into();
     }
-    if let Term::BlankNode(b) = &renamed.object {
-        if let Some(target) = mapping.get(b.as_str()) {
-            renamed.object = BlankNode::new_unchecked(target.clone()).into();
-        }
+    if let Term::BlankNode(b) = &renamed.object
+        && let Some(target) = mapping.get(b.as_str())
+    {
+        renamed.object = BlankNode::new_unchecked(target.clone()).into();
     }
-    if let oxixml_model::GraphName::BlankNode(b) = &renamed.graph_name {
-        if let Some(target) = mapping.get(b.as_str()) {
-            renamed.graph_name = BlankNode::new_unchecked(target.clone()).into();
-        }
+    if let oxixml_model::GraphName::BlankNode(b) = &renamed.graph_name
+        && let Some(target) = mapping.get(b.as_str())
+    {
+        renamed.graph_name = BlankNode::new_unchecked(target.clone()).into();
     }
     quad_key(&renamed)
 }

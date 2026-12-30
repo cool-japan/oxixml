@@ -20,8 +20,7 @@ use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::value::{XpathItem, XpathValue};
 use oxixml_infoset::{Axis, NodeRef, XdmNode, axis_nodes};
 
-/// Evaluates the path-shaped expressions: [`Expr::Root`], [`Expr::Path`], [`Expr::Step`] and
-/// [`Expr::SimpleMap`].
+/// Evaluates the path-shaped expressions: [`Expr::Root`], [`Expr::Path`] and [`Expr::Step`].
 ///
 /// # Errors
 ///
@@ -33,7 +32,6 @@ pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResu
         Expr::Root => root(context),
         Expr::Path(left, right) => path(left, right, context),
         Expr::Step(step) => step_value(step, context),
-        Expr::SimpleMap(left, right) => simple_map(left, right, context),
         other => super::evaluate(other, context),
     }
 }
@@ -135,8 +133,16 @@ fn step_over(
     Ok(XpathValue::from_iter(nodes))
 }
 
-fn simple_map(left: &Expr, right: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
-    let input = super::evaluate(left, context)?;
+/// `E1 ! E2`, of which `input` is the value of `E1`.
+///
+/// # Errors
+///
+/// Whatever `right` raises.
+pub(super) fn simple_map(
+    input: XpathValue,
+    right: &Expr,
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
     let size = input.len();
     let mut out = XpathValue::empty();
     for (index, item) in input.iter().enumerate() {
@@ -205,22 +211,17 @@ fn filter_nodes(
     Ok(kept)
 }
 
-/// `E[P]` over an arbitrary sequence — the postfix filter, as opposed to a step predicate.
+/// `E[P]` over an arbitrary sequence, the value of `E` — the postfix filter, as opposed to a
+/// step predicate.
 ///
 /// # Errors
 ///
 /// Whatever the predicate raises.
-pub(crate) fn filter(
-    base: &Expr,
+pub(super) fn filter(
+    input: XpathValue,
     predicate: &Expr,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    // A constant positional predicate over a range — `(1 to 1000000000)[1]` — selects one item
-    // from the range's bounds, so the billion-item sequence is never built.
-    if let Some(result) = super::operators::range_at_position(base, predicate, context)? {
-        return Ok(result);
-    }
-    let input = super::evaluate(base, context)?;
     let size = input.len();
     let mut kept = XpathValue::empty();
     for (index, item) in input.into_iter().enumerate() {
@@ -237,12 +238,12 @@ pub(crate) fn filter(
 /// A predicate that yields exactly one number is a *positional* test; anything else is tested by
 /// its effective boolean value.
 fn predicate_holds(value: &XpathValue, position: usize) -> XPathResult<bool> {
-    if let [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] = value.as_slice() {
-        if atomic.is_numeric() {
-            let number = atomic.as_f64().unwrap_or(f64::NAN);
-            #[allow(clippy::cast_precision_loss)]
-            return Ok(number == position as f64);
-        }
+    if let [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] = value.as_slice()
+        && atomic.is_numeric()
+    {
+        let number = atomic.as_f64().unwrap_or(f64::NAN);
+        #[allow(clippy::cast_precision_loss)]
+        return Ok(number == position as f64);
     }
     effective_boolean_value(value)
 }

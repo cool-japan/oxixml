@@ -9,7 +9,7 @@ resolves `sch:phase` activation, `sch:let` variables, abstract-pattern instantia
 `sch:rule`/`sch:extends` inheritance into a `Compiled` schema, which validates any number of
 documents and produces a structured `SchematronReport` with an SVRL serialization. Every XPath
 expression in a schema compiles under `oxixml-xpath` at the language level the schema's
-`queryBinding` selects (1.0, 2.0 or 3.0).
+`queryBinding` selects (1.0, 2.0, 3.0 or 3.1).
 
 Part of the [OxiXML](https://github.com/cool-japan/oxixml) workspace, the Pure-Rust foundation
 for XML and RDF processing in the COOLJAPAN ecosystem.
@@ -18,7 +18,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-schematron = "0.1.3"
+oxixml-schematron = "0.1.4"
 ```
 
 ## Example

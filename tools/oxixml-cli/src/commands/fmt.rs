@@ -35,6 +35,9 @@ OPTIONS:
     --quiet, --verbose  Control informational output on stderr.
     -h, --help          Print this help and exit.
 
+The document is read in the encoding it declares and written in UTF-8, --in-place included, and
+its XML declaration is changed to say so.
+
 EXIT STATUS:
     0    the document was formatted successfully.
     1    the command line was invalid.
@@ -141,7 +144,15 @@ fn execute(
     stdout: &mut dyn Write,
 ) -> Result<(), String> {
     let catalog = doc::load_catalog(globals, stdin)?;
-    let document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
+    let mut document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
+
+    // The output is UTF-8, whatever the input was in.
+    if document
+        .encoding()
+        .is_some_and(|label| !label.eq_ignore_ascii_case("UTF-8"))
+    {
+        document.set_encoding(Some("UTF-8"));
+    }
 
     let spaces = " ".repeat(indent);
     let declaration = if document.xml_version().is_some() {

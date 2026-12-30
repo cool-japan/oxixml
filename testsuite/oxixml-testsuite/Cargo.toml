@@ -26,6 +26,7 @@ rdf-12 = [
     "oxixml-turtle/rdf-12",
     "oxixml-canon/rdf-12",
     "oxixml-jsonld/rdf-12",
+    "oxixml-rdfxml/rdf-12",
     "oxixml-sparql-syntax/sparql-12",
 ]
 

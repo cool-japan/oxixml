@@ -422,17 +422,17 @@ fn issue_8_an_unknown_element_in_an_xml_syntax_schema_is_reported_at_its_start_t
     );
 }
 
-// Regression test for cool-japan/oxixml#8: an attribute with a bad value is reported at the start
-// tag of its element, even when the attribute itself is on a later line.
+// Regression test for cool-japan/oxixml#8: an attribute with a bad value is reported at
+// that attribute, also when it is on a later line than its element.
 #[test]
-fn issue_8_a_bad_attribute_value_in_an_xml_syntax_schema_is_reported_at_its_start_tag() {
+fn issue_8_a_bad_attribute_value_in_an_xml_syntax_schema_is_reported_at_the_attribute() {
     let data = format!(
         "<element name=\"doc\" {RNG}\n         datatypeLibrary=\"http://www.w3.org/2001/XMLSchema-datatypes\">\n  <element name=\"count\">\n    <data\n        type=\"xsd:integer\"/>\n  </element>\n</element>\n"
     );
     let error = RelaxNg::from_xml(&data).expect_err("`xsd:integer` is not an NCName");
     assert_eq!(
         schema_error_at(&error),
-        (SchemaErrorKind::Grammar, "3", (4, 5)),
+        (SchemaErrorKind::Grammar, "3", (5, 9)),
         "{error}"
     );
     assert!(error.message().contains("`xsd:integer`"), "{error}");
@@ -443,7 +443,7 @@ fn issue_8_a_bad_attribute_value_in_an_xml_syntax_schema_is_reported_at_its_star
     let error = RelaxNg::from_xml(&combine).expect_err("`both` is not a way to combine");
     assert_eq!(
         schema_error_at(&error),
-        (SchemaErrorKind::Grammar, "3", (5, 3)),
+        (SchemaErrorKind::Grammar, "3", (5, 22)),
         "{error}"
     );
 }
@@ -1111,7 +1111,7 @@ fn a_problem_in_a_resource_the_schema_brings_in_names_that_resource() {
              <data type=\"nope\"/>\n    </element>\n  </define>\n</grammar>",
             "",
             SchemaErrorKind::Datatype,
-            Position::new(4, 7),
+            Position::new(4, 13),
         ),
         // Found by the restrictions of §7, at a construct of the resource and at one that
         // simplification made from it: `mixed` becomes an `interleave` of its content and a
@@ -1159,7 +1159,7 @@ fn a_problem_in_a_resource_the_schema_brings_in_names_that_resource() {
     )
     .expect_err("the referenced pattern is not correct");
     assert_eq!(error.kind(), SchemaErrorKind::Datatype, "{error}");
-    assert_eq!(error.position(), Position::new(3, 3), "{error}");
+    assert_eq!(error.position(), Position::new(3, 9), "{error}");
     assert!(
         error.message().starts_with("in `urn:example:pattern`: "),
         "{error}"
@@ -1250,19 +1250,160 @@ fn validate_reader_reads_any_source_alike() -> Result<(), SchemaError> {
             let source = std::io::BufReader::with_capacity(capacity, input);
             assert_eq!(schema.validate_reader(source), Ok(()), "{capacity}");
         }
-        // The instance is read as UTF-8, so UTF-16 is refused, whatever the
-        // source does with the byte order mark.
+        // XML 1.0 §2.2: a processor MUST accept UTF-16.
         for utf16 in [&utf16le, &utf16be] {
             let source = std::io::BufReader::with_capacity(capacity, utf16.as_slice());
-            let errors = schema
-                .validate_reader(source)
-                .expect_err("UTF-16 is not read");
-            assert_eq!(
-                located(&errors),
-                [(ValidationErrorKind::NotWellFormed, (0, 0))],
-                "{capacity}"
-            );
+            assert_eq!(schema.validate_reader(source), Ok(()), "{capacity}");
         }
     }
     Ok(())
+}
+
+/// XML 1.0 §4.3.3: the encoding a document declares is the one it is read in, and one that cannot
+/// be is a fatal error.
+#[test]
+fn validate_reader_reads_the_declared_encoding() -> Result<(), SchemaError> {
+    let schema = RelaxNg::from_compact("element a { \"\u{e9}\" }")?;
+    let latin1 = b"<?xml version='1.0' encoding='ISO-8859-1'?>\n<a>\xE9</a>";
+    assert_eq!(schema.validate_reader(&latin1[..]), Ok(()));
+    // Errors are located in the decoded text.
+    let errors = schema
+        .validate_reader(&b"<?xml version='1.0' encoding='ISO-8859-1'?>\n<a\xE9/>"[..])
+        .expect_err("the element is another one");
+    assert_eq!(errors[0].position(), Position::new(2, 1));
+    let errors = schema
+        .validate_reader(&b"<?xml version='1.0' encoding='x-nope'?><a/>"[..])
+        .expect_err("the encoding is not known");
+    assert_eq!(
+        located(&errors),
+        [(ValidationErrorKind::NotWellFormed, (0, 0))]
+    );
+    assert!(
+        errors[0]
+            .to_string()
+            .contains("cannot read the instance: the encoding `x-nope` is not supported"),
+        "{}",
+        errors[0]
+    );
+    Ok(())
+}
+
+/// The line and column of the only `@` in `schema`, and `schema` without it.
+fn marked(schema: &str) -> (String, Position) {
+    let (before, after) = schema.split_once('@').expect("a mark");
+    let line = before.matches('\n').count() + 1;
+    let column = before
+        .rsplit('\n')
+        .next()
+        .unwrap_or_default()
+        .chars()
+        .count()
+        + 1;
+    let count = |value: usize| u32::try_from(value).expect("a small schema");
+    (
+        format!("{before}{after}"),
+        Position::new(count(line), count(column)),
+    )
+}
+
+#[test]
+fn a_problem_with_an_attribute_is_located_at_the_attribute() {
+    for (schema, message) in [
+        (
+            "<element {NS} @name='1'><empty/></element>",
+            "must be a QName",
+        ),
+        (
+            "<element {NS} name='a' @nope=''><empty/></element>",
+            "must not have a `nope` attribute",
+        ),
+        (
+            "<element {NS} xmlns:r='http://relaxng.org/ns/structure/1.0' name='a' @r:x=''><empty/></element>",
+            "an attribute in the RELAX NG namespace is not allowed",
+        ),
+        (
+            "<grammar {NS}>\n<start @combine='x'><empty/></start></grammar>",
+            "the combine attribute must be",
+        ),
+        (
+            "<grammar {NS}><start><empty/></start>\n<define @name='a b'><empty/></define></grammar>",
+            "must be an NCName",
+        ),
+        (
+            "<element {NS} name='a'><value @type='1'>v</value></element>",
+            "the type attribute of a value element",
+        ),
+        (
+            "<externalRef {NS} @href='a.rng'/>",
+            "relative URI reference",
+        ),
+        ("<externalRef {NS} @href='%'/>", "must be a URI reference"),
+        // The library is named by an ancestor.
+        (
+            "<element {NS} name='a' @datatypeLibrary='http://e/nope'><list><data type='x'/></list></element>",
+            "unsupported datatype library `http://e/nope`",
+        ),
+        (
+            "<element {NS} name='a' @datatypeLibrary='nope'><empty/></element>",
+            "must not be relative",
+        ),
+        (
+            "<element {NS} name='a'><data @type='nope'/></element>",
+            "unknown datatype `nope`",
+        ),
+        // Rules 4.8 and 4.10: the name element comes from the attribute.
+        (
+            "<element {NS} @name='p:a'><empty/></element>",
+            "the namespace prefix `p` is not declared",
+        ),
+        (
+            "<element {NS} name='a'><attribute @name='xmlns'/></element>",
+            "must not be named `xmlns`",
+        ),
+        // A parameter is an element.
+        (
+            "<element {NS} name='a' datatypeLibrary='http://www.w3.org/2001/XMLSchema-datatypes'><data type='string'>\n<param name='pattern'>a</param>\n @<param name='pattern'>(</param></data></element>",
+            "for the parameter `pattern`",
+        ),
+    ] {
+        let (schema, position) =
+            marked(&schema.replace("{NS}", "xmlns='http://relaxng.org/ns/structure/1.0'"));
+        let error = RelaxNg::from_xml(&schema).expect_err("the schema is not correct");
+        assert!(error.message().contains(message), "{schema}\n{error}");
+        assert_eq!(error.position(), position, "{schema}\n{error}");
+    }
+}
+
+/// RELAX NG Compact Syntax §1: `datatypeName`, `param`, and `datatypeValue`.
+#[test]
+fn a_datatype_problem_in_the_compact_syntax_is_located_where_it_is() {
+    for (schema, message) in [
+        ("element a {\n  @xsd:nope\n}", "unknown datatype `nope`"),
+        (
+            "element a {\n  @xsd:nope { length = \"1\" }\n}",
+            "unknown datatype `nope`",
+        ),
+        ("element a { @xsd:nope \"v\" }", "unknown datatype `nope`"),
+        (
+            "element a { xsd:string {\n minLength = \"1\"\n @nope = \"1\" } }",
+            "unknown parameter `nope`",
+        ),
+        (
+            "element a { xsd:string { length = \"1\" @length = \"1\" length = \"1\" } }",
+            "the parameter `length` may not be repeated",
+        ),
+        (
+            "element a { xsd:int @\"x\" }",
+            "`x` is not a legal value of the datatype `int`",
+        ),
+        (
+            "datatypes d = \"http://e/nope\"\nelement a { @d:x }",
+            "unsupported datatype library `http://e/nope`",
+        ),
+    ] {
+        let (schema, position) = marked(schema);
+        let error = RelaxNg::from_compact(&schema).expect_err("the schema is not correct");
+        assert!(error.message().contains(message), "{schema}\n{error}");
+        assert_eq!(error.position(), position, "{schema}\n{error}");
+    }
 }

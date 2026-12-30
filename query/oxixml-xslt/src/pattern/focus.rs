@@ -173,6 +173,87 @@ fn reads_position(
     false
 }
 
+/// The functions of the standard function namespace that, called with this many arguments, read
+/// the context item, position or size — other than those that only need a node of the tree and
+/// so give the same from every node of it: `root()`, `id()`, `idref()`, `element-with-id()` and
+/// `key()`.
+const READING_CONTEXT: &[(&str, usize)] = &[
+    ("accumulator-after", 1),
+    ("accumulator-before", 1),
+    ("base-uri", 0),
+    ("copy-of", 0),
+    ("data", 0),
+    ("document-uri", 0),
+    ("generate-id", 0),
+    ("has-children", 0),
+    ("lang", 1),
+    ("last", 0),
+    ("local-name", 0),
+    ("name", 0),
+    ("namespace-uri", 0),
+    ("nilled", 0),
+    ("node-name", 0),
+    ("normalize-space", 0),
+    ("number", 0),
+    ("path", 0),
+    ("position", 0),
+    ("snapshot", 0),
+    ("string", 0),
+    ("string-length", 0),
+];
+
+/// Whether `expression` may give one value evaluated from one node of a tree and another from
+/// another node of it: whether it reads the context item, position or size of the focus it is
+/// evaluated in for anything but the tree they are in — `stylesheet_function` telling which calls
+/// go to an `xsl:function`, whose body is evaluated with no focus at all.
+///
+/// `current()` does not count: within a pattern it is the node being matched, wherever the
+/// pattern is evaluated from.
+pub(super) fn reads_context(
+    expression: &Expr,
+    stylesheet_function: &dyn Fn(&ExpandedName, usize) -> bool,
+) -> bool {
+    let call = |name: &ExpandedName, arity: usize| match name.namespace() {
+        Some(FN_NAMESPACE) => {
+            name.local_name() == "function-lookup"
+                || READING_CONTEXT.contains(&(name.local_name(), arity))
+        }
+        Some(namespace) if STANDARD_NAMESPACES.contains(&namespace) => false,
+        _ => !stylesheet_function(name, arity),
+    };
+    // Only what is evaluated in the expression's own focus is looked at.
+    let mut pending: Vec<&Expr> = vec![expression];
+    while let Some(expression) = pending.pop() {
+        let reads = match expression {
+            Expr::ContextItem | Expr::Step(_) => true,
+            // A lookup without a base, `?key`, looks into the context item.
+            Expr::Lookup { base, .. } => base.is_none(),
+            Expr::FunctionCall { name, arguments } => {
+                // The root of the tree is the same from every node of it.
+                if name.namespace() == Some(FN_NAMESPACE)
+                    && name.local_name() == "root"
+                    && matches!(arguments.first(), Some(Expr::ContextItem))
+                {
+                    continue;
+                }
+                call(name, arguments.len())
+            }
+            Expr::PartialCall { name, arguments } => call(name, arguments.len()),
+            Expr::NamedFunctionRef { name, arity } => call(name, *arity),
+            _ => false,
+        };
+        if reads {
+            return true;
+        }
+        pending.extend(
+            operands(expression)
+                .into_iter()
+                .filter_map(|(operand, own)| own.then_some(operand)),
+        );
+    }
+    false
+}
+
 /// What an expression of a pattern reads besides the tree it is evaluated over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Reads {
@@ -215,6 +296,22 @@ pub(super) fn reads(
         };
         if more {
             return Reads::More;
+        }
+        pending.extend(operands(expression).into_iter().map(|(operand, _)| operand));
+    }
+    found
+}
+
+/// The functions `expression` calls or refers to by name, with the number of their arguments.
+pub(crate) fn functions_named(expression: &Expr) -> Vec<(&ExpandedName, usize)> {
+    let mut found = Vec::new();
+    let mut pending: Vec<&Expr> = vec![expression];
+    while let Some(expression) = pending.pop() {
+        match expression {
+            Expr::FunctionCall { name, arguments } => found.push((name, arguments.len())),
+            Expr::PartialCall { name, arguments } => found.push((name, arguments.len())),
+            Expr::NamedFunctionRef { name, arity } => found.push((name, *arity)),
+            _ => {}
         }
         pending.extend(operands(expression).into_iter().map(|(operand, _)| operand));
     }
@@ -498,6 +595,35 @@ mod tests {
             "2 ! (some $x in . satisfies $x = 2)",
         ] {
             assert!(independent(text), "{text}");
+        }
+    }
+
+    /// Which expressions may differ from one node of a tree to another.
+    #[test]
+    fn an_expression_that_needs_only_the_tree_does_not_read_the_context() {
+        let reads = |text: &str| reads_context(compiled(text).syntax_tree(), &|_, _| false);
+        for text in [
+            "id('a')",
+            "root(.)",
+            "root()/a[. = 'x']/@b",
+            "id($ids)[position() = 1]",
+            "doc(concat('a', '.xml'))",
+            "/a/b",
+        ] {
+            assert!(!reads(text), "{text}");
+        }
+        for text in [
+            "id(string(@ref))",
+            "id(string(.))",
+            "id(string())",
+            "id(concat('p', position()))",
+            "id(Q{urn:host}f())",
+            "id(('a', name()))",
+            "id('a', .)",
+            "id(string#0())",
+            "root(a)",
+        ] {
+            assert!(reads(text), "{text}");
         }
     }
 

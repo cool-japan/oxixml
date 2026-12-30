@@ -2,6 +2,9 @@
 
 use crate::compile::{Compiler, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
+use crate::location::Location;
+use crate::message::{Message, MessageSink};
+use crate::names::XmlText as _;
 use crate::output::OutputProperties;
 use crate::resolve::Resolver;
 use crate::run::{Context, Emitter, Transformer, with_runtime};
@@ -266,6 +269,9 @@ impl StaticOptions {
     /// );
     /// # Ok::<(), Box<dyn std::error::Error>>(())
     /// ```
+    ///
+    /// The functions of EXSLT, which stylesheets written for other processors rely on, are ready
+    /// to be handed over: `with_functions(oxixml_fn::exslt::registry())`.
     #[must_use]
     pub fn with_functions(mut self, functions: FunctionRegistry) -> Self {
         self.functions = Some(Arc::new(functions));
@@ -316,8 +322,10 @@ fn parse_module(xml: &str, base_uri: Option<&str>) -> XsltResult<Tree> {
     if let Some(uri) = base_uri {
         parse_options = parse_options.document_uri(uri);
     }
-    Tree::parse_str_with(xml, parse_options)
-        .map_err(|error| XsltError::stat1c("XTSE0165", error.message().to_owned()))
+    Tree::parse_str_with(xml, parse_options).map_err(|error| {
+        XsltError::stat1c("XTSE0165", error.message().to_owned())
+            .at(Location::new(base_uri.map(Arc::from), error.position()))
+    })
 }
 
 impl Stylesheet {
@@ -350,7 +358,9 @@ impl Stylesheet {
             .iter()
             .map(|(name, value)| (name.clone(), value.clone()))
             .collect();
-        compiler.compile(root, base_uri.clone())?;
+        compiler
+            .compile(root, base_uri.clone())
+            .map_err(|error| error.within(base_uri.as_deref()))?;
         let static_parameters = std::mem::take(&mut compiler.bound_statics);
         Ok(CompiledStylesheet {
             ir: Arc::new(compiler.ir),
@@ -416,6 +426,8 @@ pub struct Parameters {
     recursion_limit: Option<usize>,
     stack_size: Option<usize>,
     implicit_timezone: Option<TimezoneOffset>,
+    message_sink: Option<MessageSink>,
+    node_origins: bool,
 }
 
 impl Parameters {
@@ -440,7 +452,11 @@ impl Parameters {
         self
     }
 
-    /// Starts in a named mode rather than the unnamed one.
+    /// Starts in the mode `name`.
+    ///
+    /// Without it, or with `#default`, the initial mode is the one the `default-mode` attribute of
+    /// the principal stylesheet module names, and the unnamed mode when there is no such
+    /// attribute; `#unnamed` asks for the unnamed mode in any case.
     #[must_use]
     pub fn with_initial_mode(mut self, name: impl Into<String>) -> Self {
         self.initial_mode = Some(name.into());
@@ -727,9 +743,13 @@ impl Parameters {
     /// conformance harness driving stylesheets that recurse a thousand times on purpose must —
     /// can say so here.
     ///
+    /// A template that ends in `xsl:call-template` or `xsl:apply-templates` is left before the last
+    /// call is made, so recursion of that shape takes no stack, and by default it may go on for a
+    /// million calls. A depth that is set here counts those calls as well.
+    ///
     /// This is a resource limit, not a language feature:
-    /// [XSLT 3.0 §2.9](https://www.w3.org/TR/xslt-30/#conformance) leaves such limits
-    /// implementation-defined. Setting it far beyond what the thread's stack can carry trades a
+    /// [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets an
+    /// implementation impose such limits. Setting it far beyond what the thread's stack can carry trades a
     /// diagnosable `XTDE0640` for an abort, so raise it only alongside a bigger stack.
     #[must_use]
     pub const fn with_recursion_limit(mut self, depth: usize) -> Self {
@@ -798,6 +818,27 @@ impl Parameters {
     #[must_use]
     pub const fn implicit_timezone(&self) -> Option<TimezoneOffset> {
         self.implicit_timezone
+    }
+
+    /// Keeps, for every node of the result, which instruction made it and from which source node
+    /// — see [`NodeOrigin`](crate::NodeOrigin). Off unless asked for, since it takes memory.
+    #[must_use]
+    pub const fn with_node_origins(mut self, keep: bool) -> Self {
+        self.node_origins = keep;
+        self
+    }
+
+    /// Calls `sink` with every message, at the moment `xsl:message` produces it.
+    ///
+    /// The messages are collected as well: [`Transformation::message_records`] and
+    /// [`XsltError::messages`] have them once the transformation is over. The sink runs on the
+    /// thread of the transformation, which waits for it. A message in content that is evaluated
+    /// twice — an `xsl:where-populated` finds out that way whether there is any — reaches the
+    /// sink once, when it is certain that the content is part of the transformation.
+    #[must_use]
+    pub fn with_message_sink(mut self, sink: impl Fn(&Message) + Send + Sync + 'static) -> Self {
+        self.message_sink = Some(MessageSink::new(sink));
+        self
     }
 }
 
@@ -918,7 +959,24 @@ impl CompiledStylesheet {
             parameters.stack_size.unwrap_or(crate::DEFAULT_STACK_SIZE),
         );
         let runtime = std::rc::Rc::clone(&transformer.runtime);
-        with_runtime(runtime, || self.run(&mut transformer, source, parameters))
+        runtime.messages.set_sink(parameters.message_sink.clone());
+        if parameters.node_origins {
+            runtime.origins.get_or_init(Default::default);
+        }
+        let outcome = with_runtime(std::rc::Rc::clone(&runtime), || {
+            let mut outcome = self.run(&mut transformer, source, parameters);
+            transformer.release_globals(
+                outcome
+                    .as_ref()
+                    .ok()
+                    .and_then(|transformation| transformation.sequence.as_ref()),
+            );
+            if let Ok(transformation) = &mut outcome {
+                transformation.messages = Messages::new(runtime.messages.all());
+            }
+            outcome
+        });
+        outcome.map_err(|error| error.with_messages(runtime.messages.all()))
     }
 
     /// Whether `xsl:strip-space` removes `node` from the tree the stylesheet is given.
@@ -928,8 +986,7 @@ impl CompiledStylesheet {
     /// [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip). The nearest ancestor that
     /// states `xml:space` settles the question, exactly as the stripper itself reads it.
     fn is_stripped_away(&self, node: &NodeRef) -> bool {
-        if node.node_kind() != oxixml_infoset::NodeKind::Text
-            || !node.string_value().trim().is_empty()
+        if node.node_kind() != oxixml_infoset::NodeKind::Text || !node.string_value().is_xml_blank()
         {
             return false;
         }
@@ -951,7 +1008,7 @@ impl CompiledStylesheet {
                     .map(|_| attribute.string_value())
             });
             if let Some(value) = stated {
-                if value.trim() == "preserve" {
+                if value.xml_trim() == "preserve" {
                     return false;
                 }
                 break;
@@ -1006,7 +1063,7 @@ impl CompiledStylesheet {
                 values
             }
         };
-        transformer.evaluate_globals(&values, global_item)?;
+        transformer.prime_globals(&values, global_item)?;
 
         // XSLT 3.0 §2.3.5: a transformation may be started by calling a named `xsl:function`,
         // whose result *is* the result of the transformation. It takes precedence over an initial
@@ -1037,7 +1094,16 @@ impl CompiledStylesheet {
             ));
         }
         let mode = match parameters.initial_mode.as_deref() {
-            None | Some("#default") | Some("#unnamed") | Some("") => ModeKey::Default,
+            // §2.3.3: "If no initial mode is supplied explicitly, then the initial mode is that
+            // named in the `default-mode` attribute of the (explicit or implicit) `xsl:package`
+            // element of the top-level package or in the absence of such an attribute, the
+            // unnamed mode."
+            None | Some("#default") => self.ir.default_mode.clone(),
+            Some("#unnamed" | "") => ModeKey::Default,
+            // Such a mode is eligible as it is, rules and declaration or not.
+            Some(name) if ModeKey::Named(parse_name(name)) == self.ir.default_mode => {
+                self.ir.default_mode.clone()
+            }
             Some(name) => {
                 let key = ModeKey::Named(parse_name(name));
                 // XSLT 3.0 §2.3: it is a dynamic error if the invocation names an initial mode
@@ -1082,7 +1148,7 @@ impl CompiledStylesheet {
         // item no output method can write is `SENR0001` rather than `XTDE0450`.
         //
         // Unless the method writes no tree at all: the `json` and `adaptive` methods of
-        // [Serialization 3.1 §10 and §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+        // [Serialization 3.1 §9 and §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
         // write a sequence of items, and a map is not a node and could not be put into a tree.
         // Those two collect the transformation's *raw result* and hand it to the method, exactly
         // as an `xsl:result-document` naming the same method does.
@@ -1254,7 +1320,7 @@ impl CompiledStylesheet {
         Ok(Transformation {
             tree,
             text,
-            messages: transformer.messages(),
+            messages: Messages::new(transformer.runtime.messages.all()),
             secondary: transformer.result_documents(),
             properties,
             sequence: raw_result,
@@ -1358,7 +1424,7 @@ impl CompiledStylesheet {
         Ok(Transformation {
             tree,
             text,
-            messages: transformer.messages(),
+            messages: Messages::new(transformer.runtime.messages.all()),
             secondary: transformer.result_documents(),
             properties,
             sequence: Some(result),
@@ -1423,7 +1489,7 @@ impl EntryParameters {
 
 /// Parses a lexical name of the form `local` or `{uri}local`.
 fn parse_name(lexical: &str) -> ExpandedName {
-    let lexical = lexical.trim();
+    let lexical = lexical.xml_trim();
     if let Some(rest) = lexical.strip_prefix('{')
         && let Some((namespace, local)) = rest.split_once('}')
     {
@@ -1432,12 +1498,29 @@ fn parse_name(lexical: &str) -> ExpandedName {
     ExpandedName::new(None::<&str>, lexical)
 }
 
+/// The messages of a transformation, in the two forms [`Transformation`] lends them out in.
+#[derive(Debug, Clone)]
+struct Messages {
+    records: Vec<Message>,
+    texts: Vec<String>,
+}
+
+impl Messages {
+    fn new(records: Vec<Message>) -> Self {
+        let texts = records
+            .iter()
+            .map(|message| message.text().to_owned())
+            .collect();
+        Self { records, texts }
+    }
+}
+
 /// The result of one transformation.
 #[derive(Debug, Clone)]
 pub struct Transformation {
     tree: ResultTree,
     text: String,
-    messages: Vec<String>,
+    messages: Messages,
     secondary: Vec<(String, String)>,
     properties: OutputProperties,
     /// The raw result sequence, kept when the transformation was started by calling an initial
@@ -1475,7 +1558,14 @@ impl Transformation {
     /// The messages `xsl:message` produced, in order.
     #[must_use]
     pub fn messages(&self) -> &[String] {
-        &self.messages
+        &self.messages.texts
+    }
+
+    /// The same messages, each with where its instruction is written and whether it asked for
+    /// the transformation to end.
+    #[must_use]
+    pub fn message_records(&self) -> &[Message] {
+        &self.messages.records
     }
 
     /// The secondary results `xsl:result-document` produced, as `(href, text)` pairs.

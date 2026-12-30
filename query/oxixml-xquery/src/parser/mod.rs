@@ -16,9 +16,11 @@ mod prolog;
 mod types;
 
 use crate::ast::{LookupKey, PathExpr, PathStep, Postfix, Syntax, SyntaxKind, unexpected};
+use crate::bookkeeping::TalliedVec;
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
 use crate::lexer::{Lexer, Spanned, Token};
 use crate::prolog::Module;
+use std::collections::HashMap;
 
 /// The kind tests, whose names are followed by `(` in a step but which are not function calls.
 /// The axes whose steps run from the context node backwards. Their node tests and predicates see
@@ -122,18 +124,18 @@ pub(crate) struct Observations {
     /// deleting it keeps every other offset in the query intact.
     pub(crate) blanked: Vec<(usize, usize)>,
     /// Every variable *reference* the parser consumed, as `(offset, lexical name)`.
-    pub(crate) references: Vec<(usize, String)>,
+    pub(crate) references: TalliedVec<(usize, String)>,
     /// Every variable *binding* the parser consumed, with the extent of its scope.
-    pub(crate) bindings: Vec<Binding>,
+    pub(crate) bindings: TalliedVec<Binding>,
     /// The annotation names used as annotation assertions inside a sequence type.
-    pub(crate) type_annotations: Vec<String>,
+    pub(crate) type_annotations: TalliedVec<String>,
     /// Every function *call* the parser consumed, as `(offset, lexical name, arity)`.
-    pub(crate) calls: Vec<(usize, String, usize)>,
+    pub(crate) calls: TalliedVec<(usize, String, usize)>,
     /// The `SingleType` of every `cast as` and `castable as`, as `(offset, lexical name)` with
     /// any trailing `?` removed. XQuery names errors for these that XPath does not — `XQST0052`
     /// for a target that is not a simple type in the in-scope schema types — so they are checked
     /// here rather than left to the delegated XPath compilation.
-    pub(crate) cast_targets: Vec<(usize, String)>,
+    pub(crate) cast_targets: TalliedVec<(usize, String)>,
 }
 
 /// How deeply one expression may nest inside another.
@@ -212,7 +214,7 @@ impl<'a> Parser<'a> {
     /// A nested binder closes its own bindings first, so an enclosing construct only ever
     /// delimits the bindings it introduced itself.
     pub(crate) fn close_bindings(&mut self, mark: usize, end: usize) {
-        for binding in self.seen.bindings.iter_mut().skip(mark) {
+        for binding in self.seen.bindings.iter_mut_from(mark) {
             if binding.end == usize::MAX {
                 binding.end = end;
             }
@@ -248,7 +250,9 @@ impl<'a> Parser<'a> {
     /// Records annotation names met while scanning a sequence type, for the reserved-namespace
     /// check the compiler runs once it knows the module's namespaces.
     pub(crate) fn note_type_annotations(&mut self, names: Vec<String>) {
-        self.seen.type_annotations.extend(names);
+        for name in names {
+            self.seen.type_annotations.push(name);
+        }
     }
 
     /// Consumes an `EQName` that *binds* a variable, and records the binding.
@@ -463,33 +467,36 @@ impl<'a> Parser<'a> {
     }
 
     fn expr_single_inner(&mut self) -> XQueryResult<Syntax> {
-        if self.at_keyword("for") || self.at_keyword("let") {
-            if let Some(parsed) = self.try_flwor()? {
-                return Ok(parsed);
-            }
+        if (self.at_keyword("for") || self.at_keyword("let"))
+            && let Some(parsed) = self.try_flwor()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("some") || self.at_keyword("every") {
-            if let Some(parsed) = self.try_quantified()? {
-                return Ok(parsed);
-            }
+        if (self.at_keyword("some") || self.at_keyword("every"))
+            && let Some(parsed) = self.try_quantified()?
+        {
+            return Ok(parsed);
         }
         if self.at_keyword("if") && self.next_is(&Token::LeftParen)? {
             return self.if_expr();
         }
-        if self.at_keyword("switch") && self.next_is(&Token::LeftParen)? {
-            if let Some(parsed) = self.try_switch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("switch")
+            && self.next_is(&Token::LeftParen)?
+            && let Some(parsed) = self.try_switch()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("typeswitch") && self.next_is(&Token::LeftParen)? {
-            if let Some(parsed) = self.try_typeswitch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("typeswitch")
+            && self.next_is(&Token::LeftParen)?
+            && let Some(parsed) = self.try_typeswitch()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("try") && self.next_is(&Token::LeftBrace)? {
-            if let Some(parsed) = self.try_catch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("try")
+            && self.next_is(&Token::LeftBrace)?
+            && let Some(parsed) = self.try_catch()?
+        {
+            return Ok(parsed);
         }
         self.or_expr()
     }
@@ -736,10 +743,10 @@ impl<'a> Parser<'a> {
 
     /// `ValueExpr ::= ValidateExpr | ExtensionExpr | SimpleMapExpr`
     fn value_expr(&mut self) -> XQueryResult<Syntax> {
-        if self.at_keyword("validate") {
-            if let Some(parsed) = self.try_validate()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("validate")
+            && let Some(parsed) = self.try_validate()?
+        {
+            return Ok(parsed);
         }
         if self.peek() == &Token::PragmaOpen {
             return self.extension_expr();
@@ -916,7 +923,7 @@ impl<'a> Parser<'a> {
     /// This decides the *leading lone slash*: `PathExpr ::= ("/" RelativePathExpr?) | …`, so a
     /// `/` is a complete expression — the root of the tree containing the context node — unless
     /// what follows can begin a `RelativePathExpr`
-    /// ([XQuery 3.1 §3.3.1](https://www.w3.org/TR/xquery-31/#id-path-expressions), and the
+    /// ([XQuery 3.1 §3.3](https://www.w3.org/TR/xquery-31/#id-path-expressions), and the
     /// grammar note that a `/` followed by something that cannot start a relative path is the
     /// whole expression). The set below is therefore what a `StepExpr` — a `PostfixExpr` over a
     /// `PrimaryExpr`, or an `AxisStep` — can start with, and nothing else: an operator such as
@@ -1373,10 +1380,10 @@ impl<'a> Parser<'a> {
             // A `NamedFunctionRef` names a function just as a call does, and the same static
             // rules apply to it — a `%private` function of an imported library module may not
             // be reached through `defs:f#0` either.
-            if let Token::Integer(digits) = &arity.token {
-                if let Ok(arity) = digits.parse::<usize>() {
-                    self.record_call(start, name.to_owned(), arity);
-                }
+            if let Token::Integer(digits) = &arity.token
+                && let Ok(arity) = digits.parse::<usize>()
+            {
+                self.record_call(start, name.to_owned(), arity);
             }
             let end = arity.end;
             return Ok(Syntax::new(start, end, SyntaxKind::Generic(Vec::new())));
@@ -1399,10 +1406,10 @@ impl<'a> Parser<'a> {
             "array" if self.next_is(&Token::LeftBrace)? => return self.curly_array(),
             _ => {}
         }
-        if COMPUTED_CONSTRUCTORS.contains(&name) {
-            if let Some(parsed) = self.try_computed_constructor(name)? {
-                return Ok(parsed);
-            }
+        if COMPUTED_CONSTRUCTORS.contains(&name)
+            && let Some(parsed) = self.try_computed_constructor(name)?
+        {
+            return Ok(parsed);
         }
         if self.next_is(&Token::LeftParen)? {
             return self.function_call();
@@ -1608,7 +1615,7 @@ const SERIALIZATION_NAMESPACE: &str = "http://www.w3.org/2010/xslt-xquery-serial
 
 /// The serialization parameters an *output declaration* may name.
 ///
-/// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization-declarations) says an
+/// [XQuery 3.1 §2.2.4](https://www.w3.org/TR/xquery-31/#id-serialization) says an
 /// option in the serialization namespace whose local name is not one of these — or is
 /// `use-character-maps`, which the XQuery serialization option syntax cannot express — is
 /// `XQST0109`. The list is the parameter set of Serialization 3.1 §3.
@@ -1645,23 +1652,24 @@ const OUTPUT_PARAMETERS: &[&str] = &[
 /// Options in any other namespace are, per §4.16, ignored by a processor that does not
 /// recognise them.
 fn validate_output_declarations(module: &Module) -> XQueryResult<()> {
+    // The last declaration of a prefix counts, should there be more than one.
+    let namespaces: HashMap<&str, &str> = module
+        .prolog
+        .namespaces
+        .iter()
+        .map(|(prefix, uri)| (prefix.as_str(), uri.as_str()))
+        .collect();
     let resolve = |lexical: &str| -> Option<(String, String)> {
         if let Some(rest) = lexical.strip_prefix("Q{") {
             let (uri, local) = rest.split_once('}')?;
             return Some((uri.to_owned(), local.to_owned()));
         }
         let (prefix, local) = lexical.split_once(':')?;
-        let uri = module
-            .prolog
-            .namespaces
-            .iter()
-            .rev()
-            .find(|(bound, _)| bound == prefix)
-            .map(|(_, uri)| uri.clone())?;
-        Some((uri, local.to_owned()))
+        let uri = namespaces.get(prefix)?;
+        Some(((*uri).to_owned(), local.to_owned()))
     };
     let mut seen: Vec<String> = Vec::new();
-    for (lexical, _) in &module.prolog.options {
+    for (lexical, _) in module.prolog.options.iter() {
         let Some((namespace, local)) = resolve(lexical) else {
             continue;
         };

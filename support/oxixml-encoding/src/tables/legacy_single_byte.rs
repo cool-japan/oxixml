@@ -23,7 +23,7 @@ use super::UNMAPPED;
 /// `IBM866_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// IBM866 (source: index-ibm866.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const IBM866_UPPER: [u32; 128] = [
@@ -43,7 +43,7 @@ pub(crate) const IBM866_UPPER: [u32; 128] = [
 /// `ISO_8859_2_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-2 (source: index-iso-8859-2.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_2_UPPER: [u32; 128] = [
@@ -63,7 +63,7 @@ pub(crate) const ISO_8859_2_UPPER: [u32; 128] = [
 /// `ISO_8859_3_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-3 (source: index-iso-8859-3.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_3_UPPER: [u32; 128] = [
@@ -83,7 +83,7 @@ pub(crate) const ISO_8859_3_UPPER: [u32; 128] = [
 /// `ISO_8859_4_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-4 (source: index-iso-8859-4.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_4_UPPER: [u32; 128] = [
@@ -103,7 +103,7 @@ pub(crate) const ISO_8859_4_UPPER: [u32; 128] = [
 /// `ISO_8859_5_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-5 (source: index-iso-8859-5.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_5_UPPER: [u32; 128] = [
@@ -123,7 +123,7 @@ pub(crate) const ISO_8859_5_UPPER: [u32; 128] = [
 /// `ISO_8859_6_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-6 (source: index-iso-8859-6.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_6_UPPER: [u32; 128] = [
@@ -143,7 +143,7 @@ pub(crate) const ISO_8859_6_UPPER: [u32; 128] = [
 /// `ISO_8859_7_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-7 (source: index-iso-8859-7.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_7_UPPER: [u32; 128] = [
@@ -163,7 +163,7 @@ pub(crate) const ISO_8859_7_UPPER: [u32; 128] = [
 /// `ISO_8859_8_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-8 (source: index-iso-8859-8.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_8_UPPER: [u32; 128] = [
@@ -183,7 +183,7 @@ pub(crate) const ISO_8859_8_UPPER: [u32; 128] = [
 /// `ISO_8859_10_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-10 (source: index-iso-8859-10.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_10_UPPER: [u32; 128] = [
@@ -203,7 +203,7 @@ pub(crate) const ISO_8859_10_UPPER: [u32; 128] = [
 /// `ISO_8859_13_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-13 (source: index-iso-8859-13.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_13_UPPER: [u32; 128] = [
@@ -223,7 +223,7 @@ pub(crate) const ISO_8859_13_UPPER: [u32; 128] = [
 /// `ISO_8859_14_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-14 (source: index-iso-8859-14.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_14_UPPER: [u32; 128] = [
@@ -243,7 +243,7 @@ pub(crate) const ISO_8859_14_UPPER: [u32; 128] = [
 /// `ISO_8859_15_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-15 (source: index-iso-8859-15.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_15_UPPER: [u32; 128] = [
@@ -263,7 +263,7 @@ pub(crate) const ISO_8859_15_UPPER: [u32; 128] = [
 /// `ISO_8859_16_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// ISO-8859-16 (source: index-iso-8859-16.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_16_UPPER: [u32; 128] = [
@@ -283,7 +283,7 @@ pub(crate) const ISO_8859_16_UPPER: [u32; 128] = [
 /// `KOI8_R_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// KOI8-R (source: index-koi8-r.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const KOI8_R_UPPER: [u32; 128] = [
@@ -303,7 +303,7 @@ pub(crate) const KOI8_R_UPPER: [u32; 128] = [
 /// `KOI8_U_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// KOI8-U (source: index-koi8-u.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const KOI8_U_UPPER: [u32; 128] = [
@@ -323,7 +323,7 @@ pub(crate) const KOI8_U_UPPER: [u32; 128] = [
 /// `MACINTOSH_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// macintosh (source: index-macintosh.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const MACINTOSH_UPPER: [u32; 128] = [
@@ -343,7 +343,7 @@ pub(crate) const MACINTOSH_UPPER: [u32; 128] = [
 /// `WINDOWS_1250_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1250 (source: index-windows-1250.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1250_UPPER: [u32; 128] = [
@@ -363,7 +363,7 @@ pub(crate) const WINDOWS_1250_UPPER: [u32; 128] = [
 /// `WINDOWS_1251_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1251 (source: index-windows-1251.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1251_UPPER: [u32; 128] = [
@@ -383,7 +383,7 @@ pub(crate) const WINDOWS_1251_UPPER: [u32; 128] = [
 /// `WINDOWS_1253_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1253 (source: index-windows-1253.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1253_UPPER: [u32; 128] = [
@@ -403,7 +403,7 @@ pub(crate) const WINDOWS_1253_UPPER: [u32; 128] = [
 /// `WINDOWS_1254_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1254 (source: index-windows-1254.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1254_UPPER: [u32; 128] = [
@@ -423,7 +423,7 @@ pub(crate) const WINDOWS_1254_UPPER: [u32; 128] = [
 /// `WINDOWS_1255_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1255 (source: index-windows-1255.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1255_UPPER: [u32; 128] = [
@@ -443,7 +443,7 @@ pub(crate) const WINDOWS_1255_UPPER: [u32; 128] = [
 /// `WINDOWS_1256_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1256 (source: index-windows-1256.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1256_UPPER: [u32; 128] = [
@@ -463,7 +463,7 @@ pub(crate) const WINDOWS_1256_UPPER: [u32; 128] = [
 /// `WINDOWS_1257_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1257 (source: index-windows-1257.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1257_UPPER: [u32; 128] = [
@@ -483,7 +483,7 @@ pub(crate) const WINDOWS_1257_UPPER: [u32; 128] = [
 /// `WINDOWS_1258_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// windows-1258 (source: index-windows-1258.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const WINDOWS_1258_UPPER: [u32; 128] = [
@@ -503,7 +503,7 @@ pub(crate) const WINDOWS_1258_UPPER: [u32; 128] = [
 /// `X_MAC_CYRILLIC_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
 /// x-mac-cyrillic (source: index-x-mac-cyrillic.txt, WHATWG data dated 2024-09-18).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const X_MAC_CYRILLIC_UPPER: [u32; 128] = [
@@ -521,9 +521,9 @@ pub(crate) const X_MAC_CYRILLIC_UPPER: [u32; 128] = [
 ];
 
 /// `ISO_8859_9_UPPER`: upper-half (byte 0x80..=0xFF, pointer 0..=127) decode table for
-/// ISO-8859-9 / Latin-5 (source: unicode.org 8859-9.TXT, table version 2.0, 2015-12-02 21:51:00 GMT [KW]).
+/// ISO-8859-9 / Latin-5 (source: unicode.org 8859-9.TXT, table version 2.0, 2015-12-02 21:51:00 GMT (KW)).
 ///
-/// An entry equal to [`UNMAPPED`](super::UNMAPPED) means that byte has no assigned
+/// An entry equal to [`UNMAPPED`] means that byte has no assigned
 /// code point in this encoding (a strict decode must reject it).
 #[rustfmt::skip]
 pub(crate) const ISO_8859_9_UPPER: [u32; 128] = [

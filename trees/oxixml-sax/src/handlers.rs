@@ -141,7 +141,7 @@ pub enum Feature {
     Namespaces,
     /// Whether `xmlns`/`xmlns:*` attributes are retained in the
     /// [`Attributes`](crate::Attributes) list passed to
-    /// [`ContentHandler::start_element`](crate::ContentHandler::start_element),
+    /// [`ContentHandler::start_element`],
     /// alongside namespace-resolved names. Default: `false`.
     NamespacePrefixes,
 }

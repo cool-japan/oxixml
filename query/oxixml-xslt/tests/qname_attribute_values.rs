@@ -380,7 +380,8 @@ fn an_output_name_or_method_padded_with_non_xml_white_space_is_an_error() {
             ),
             "XTSE0020",
         ),
-        // Given by an attribute value template, the same value is a dynamic error.
+        // Given by an attribute value template, the same value is a dynamic error, the one that
+        // XSLT 3.0 §2.2 has for "a value that is not one of the permitted values".
         (
             "cdata-section-elements at run time",
             stylesheet(
@@ -388,7 +389,7 @@ fn an_output_name_or_method_padded_with_non_xml_white_space_is_an_error() {
                 TEXT_OUTPUT,
                 r#"<xsl:template match="/"><xsl:result-document method="xml" cdata-section-elements="{'&#xA0;e'}"><e>x</e></xsl:result-document></xsl:template>"#,
             ),
-            "SEPM0016",
+            "XTDE0030",
         ),
         (
             "result-document format in XML white space",

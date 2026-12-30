@@ -22,7 +22,7 @@ use crate::eval::typing::convert;
 use crate::function::XpathFunction;
 use crate::types::{ItemType, Occurrence, SequenceType};
 use crate::value::{XpathItem, XpathValue};
-use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence, XdmArray, XdmMap};
+use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName, Item, Sequence, XdmArray, XdmMap};
 use std::sync::Arc;
 
 /// Evaluates the call-shaped and constructor-shaped expressions.
@@ -33,28 +33,7 @@ use std::sync::Arc;
 /// `XQDY0137` for duplicate map keys, plus whatever the called function raises.
 pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> {
     match expression {
-        Expr::FunctionCall { name, arguments } => {
-            // `fn:count`/`fn:exists`/`fn:empty` over a `to` range (or `fn:reverse` of one) are
-            // answered from the range's bounds, so `count(1 to 2000000000)` costs nothing and
-            // never materializes the sequence its argument denotes.
-            if arguments.len() == 1 && name.namespace() == Some(oxixml_fn::FN_NAMESPACE) {
-                if let Some(result) =
-                    super::operators::range_aggregate(name.local_name(), &arguments[0], context)?
-                {
-                    return Ok(result);
-                }
-            }
-            let mut values = Vec::with_capacity(arguments.len());
-            for argument in arguments {
-                values.push(super::evaluate(argument, context)?);
-            }
-            if let Some(constructed) =
-                builtins::constructor_from_literal(context, name, arguments, &values)?
-            {
-                return Ok(constructed);
-            }
-            builtins::call(context, name, &values)
-        }
+        Expr::FunctionCall { name, arguments } => static_call(name, arguments, context),
         Expr::PartialCall { name, arguments } => {
             let function = builtins::function_item(context, name, arguments.len())?;
             let bound = evaluate_slots(arguments, context)?;
@@ -64,23 +43,65 @@ pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResu
             builtins::function_item(context, name, *arity)?,
         )),
         Expr::InlineFunction(inline) => Ok(XpathValue::singleton(inline_function(inline, context))),
-        Expr::DynamicCall { target, arguments } => {
-            let function = require_function(&super::evaluate(target, context)?)?;
-            if arguments.iter().any(Option::is_none) {
-                let bound = evaluate_slots(arguments, context)?;
-                return Ok(XpathValue::singleton(function.partially_apply(bound)?));
-            }
-            let mut values = Vec::with_capacity(arguments.len());
-            for argument in arguments.iter().flatten() {
-                values.push(super::evaluate(argument, context)?);
-            }
-            function.call(context, &values)
-        }
         Expr::MapConstructor(entries) => map_constructor(entries, context),
         Expr::ArrayConstructor { curly, members } => array_constructor(*curly, members, context),
-        Expr::Lookup { base, key } => lookup(base.as_deref(), key, context),
+        Expr::Lookup { base: None, key } => {
+            let item = XpathValue::singleton(context.context_item()?.clone());
+            lookup(&item, key, context)
+        }
         other => super::evaluate(other, context),
     }
+}
+
+/// A call of a function by its name.
+#[inline(never)]
+fn static_call(
+    name: &ExpandedName,
+    arguments: &[Expr],
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    // `fn:count`/`fn:exists`/`fn:empty` over a `to` range (or `fn:reverse` of one) are
+    // answered from the range's bounds, so `count(1 to 2000000000)` costs nothing and
+    // never materializes the sequence its argument denotes.
+    if let [argument] = arguments
+        && name.namespace() == Some(oxixml_fn::FN_NAMESPACE)
+        && let Some(result) =
+            super::operators::range_aggregate(name.local_name(), argument, context)?
+    {
+        return Ok(result);
+    }
+    let mut values = Vec::with_capacity(arguments.len());
+    for argument in arguments {
+        values.push(super::evaluate(argument, context)?);
+    }
+    if let Some(constructed) =
+        builtins::constructor_from_literal(context, name, arguments, &values)?
+    {
+        return Ok(constructed);
+    }
+    builtins::call(context, name, &values)
+}
+
+/// A call of the function item `target`, or its partial application.
+///
+/// # Errors
+///
+/// `XPTY0004` when `target` is not one function item, plus whatever the call raises.
+pub(super) fn dynamic_call(
+    target: &XpathValue,
+    arguments: &[Option<Expr>],
+    context: &DynamicContext,
+) -> XPathResult<XpathValue> {
+    let function = require_function(target)?;
+    if arguments.iter().any(Option::is_none) {
+        let bound = evaluate_slots(arguments, context)?;
+        return Ok(XpathValue::singleton(function.partially_apply(bound)?));
+    }
+    let mut values = Vec::with_capacity(arguments.len());
+    for argument in arguments.iter().flatten() {
+        values.push(super::evaluate(argument, context)?);
+    }
+    function.call(context, &values)
 }
 
 fn evaluate_slots(
@@ -137,10 +158,10 @@ fn inline_function(
 }
 
 fn require_function(value: &XpathValue) -> XPathResult<XpathFunction> {
-    if value.is_singleton() {
-        if let Some(function) = value.first().and_then(XpathItem::as_callable) {
-            return Ok(function);
-        }
+    if value.is_singleton()
+        && let Some(function) = value.first().and_then(XpathItem::as_callable)
+    {
+        return Ok(function);
     }
     Err(XPathError::type_error(
         "a dynamic function call needs exactly one function item on its left",
@@ -192,15 +213,17 @@ fn array_constructor(
     ))))
 }
 
-fn lookup(
-    base: Option<&Expr>,
+/// `E?K`, of which `input` is the value of `E`.
+///
+/// # Errors
+///
+/// `XPTY0004` for an item that is neither a map nor an array, `FOAY0001` for a position an array
+/// does not have.
+pub(super) fn lookup(
+    input: &XpathValue,
     key: &KeySpecifier,
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    let input = match base {
-        Some(expression) => super::evaluate(expression, context)?,
-        None => XpathValue::singleton(context.context_item()?.clone()),
-    };
     let keys = match key {
         KeySpecifier::Wildcard => None,
         KeySpecifier::Name(name) => Some(vec![AtomicValue::string(name.clone())]),
@@ -357,19 +380,15 @@ mod tests {
             )],
             &context,
         )?;
-        let map_expression = Expr::Literal(AtomicValue::integer(0_i64));
-        let _ = map_expression;
-        let bound = context.clone().with_variable("m", map);
-        let base = Expr::VarRef(oxixml_infoset::ExpandedName::new(None::<String>, "m"));
         assert_eq!(
-            lookup(Some(&base), &KeySpecifier::Name("a".to_owned()), &bound)?.to_string(),
+            lookup(&map, &KeySpecifier::Name("a".to_owned()), &context)?.to_string(),
             "7"
         );
         assert_eq!(
-            lookup(Some(&base), &KeySpecifier::Wildcard, &bound)?.to_string(),
+            lookup(&map, &KeySpecifier::Wildcard, &context)?.to_string(),
             "7"
         );
-        assert!(lookup(Some(&base), &KeySpecifier::Name("z".to_owned()), &bound)?.is_empty());
+        assert!(lookup(&map, &KeySpecifier::Name("z".to_owned()), &context)?.is_empty());
         Ok(())
     }
 }

@@ -113,7 +113,7 @@ pub(super) fn expand_inclusions(text: &str, base_uri: &str) -> Option<String> {
 ///
 /// A member is usually a whole document, but it need not be: the catalogue writes
 /// `<source file="doc15.xml#frag2" uri="doc15.xml#frag2"/>`, and [F&O 3.1
-/// §14.7.3](https://www.w3.org/TR/xpath-functions-31/#func-collection) maps a collection URI to a
+/// §14.6.3](https://www.w3.org/TR/xpath-functions-31/#func-collection) maps a collection URI to a
 /// sequence of *items*, so a member with a fragment identifier is the one element that fragment
 /// names rather than the document containing it. `collection-004` copies such a collection and
 /// expects exactly `<a xml:id="frag2"/>` where that member is.
@@ -152,7 +152,8 @@ impl CollectionMember {
 pub(super) struct SuiteResolver {
     /// The stylesheet modules `xsl:include`/`xsl:import` retrieve, left to the engine's own file
     /// resolver: a module is read as a stylesheet, not as a source document, and nothing about
-    /// the two rules below applies to one.
+    /// the two rules below applies to one. It is not confined to that directory: a case that
+    /// walks the catalogue retrieves modules from every other test set.
     modules: FileResolver,
     /// The test set's directory, which a relative reference is resolved against.
     directory: PathBuf,
@@ -178,7 +179,7 @@ impl SuiteResolver {
         collections: BTreeMap<String, Vec<CollectionMember>>,
     ) -> Self {
         Self {
-            modules: FileResolver::new(directory.to_path_buf()),
+            modules: FileResolver::unconfined(directory.to_path_buf()),
             directory: directory.to_path_buf(),
             documents,
             collections,

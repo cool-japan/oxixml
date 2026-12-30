@@ -15,7 +15,12 @@ use std::fmt;
 /// `<<`, `>>`, `||`, `!`, `=>`, `for`, `let`, `some`, `every`, `if`, `instance of`, `treat as`,
 /// `cast`/`castable as`, kind tests other than `node()`, `text()`, `comment()` and
 /// `processing-instruction()`, `Q{uri}local` names, `*:local` wildcards, inline functions,
-/// named function references, dynamic function calls, maps, arrays and lookups.
+/// named function references, dynamic function calls, maps, arrays and lookups. So it does the
+/// forms whose names or symbols XPath 1.0 has and whose place in the grammar it has not: the
+/// keyword `union`, unary `+`, `(: … :)` comments, `()`, a doubled quotation mark in a literal,
+/// and a step after `/` or `//` that is a literal, a variable, a call or a parenthesized
+/// expression. And it reads `- a | b` as `-(a | b)`, and `1 = 1 = 1` as `(1 = 1) = 1`, which
+/// later versions read as `(- a) | b` and not at all.
 ///
 /// # What changes at evaluation
 ///
@@ -25,13 +30,14 @@ use std::fmt;
 /// | `+ - * div mod` | both operands go through `number()`, so `"3" + 4` is `7` | operands are atomized, `xs:untypedAtomic` becomes `xs:double`, and `xs:string` is a type error |
 /// | `= != < <= > >=` | node-set/node-set, node-set/number, node-set/string, node-set/boolean and scalar/scalar each have their own rule | one rule: atomize, then look for a pair that satisfies the corresponding value comparison |
 /// | `number()` of a node-set | the first node in document order | every atomized item must be castable, and a sequence of more than one item is a type error |
+/// | `string()` of a number | decimal digits at any magnitude, and `Infinity` | an exponent from a million on and below a millionth, and `INF` |
 /// | division by zero | `INF`, `-INF` or `NaN` — never an error | `FOAR0001` for `xs:decimal` and `xs:integer` |
 /// | `last()`, `position()` | 1-based within the step's node-list | unchanged |
 ///
 /// [`XPathVersion::XPath20`], [`XPathVersion::XPath30`] and [`XPathVersion::XPath31`] share the
 /// XDM semantics and differ only in which grammar productions are accepted: 3.0 adds inline
-/// functions, named function references, dynamic function calls, `let`, `||` and `=>`; 3.1 adds
-/// maps, arrays, lookup (`?`) and the arrow operator's map/array targets.
+/// functions, named function references, dynamic function calls, `let`, `||` and `!`; 3.1 adds
+/// maps, arrays, lookup (`?`) and the arrow operator `=>`.
 ///
 /// # Examples
 ///
@@ -58,9 +64,9 @@ pub enum XPathVersion {
     /// [XPath 2.0](https://www.w3.org/TR/xpath20/): sequences, typed values and the type
     /// operators.
     XPath20,
-    /// [XPath 3.0](https://www.w3.org/TR/xpath-30/): function items, `let`, `||` and `=>`.
+    /// [XPath 3.0](https://www.w3.org/TR/xpath-30/): function items, `let`, `||` and `!`.
     XPath30,
-    /// [XPath 3.1](https://www.w3.org/TR/xpath-31/): maps, arrays and lookup. The default.
+    /// [XPath 3.1](https://www.w3.org/TR/xpath-31/): maps, arrays, lookup and `=>`. The default.
     #[default]
     XPath31,
 }

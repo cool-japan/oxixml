@@ -26,7 +26,7 @@ pub(crate) fn encode_hex(bytes: &[u8]) -> String {
 /// specification's lexical space `([0-9a-fA-F]{2})*`.
 pub(crate) fn decode_hex(lexical: &str) -> Result<Vec<u8>, XdmError> {
     let bytes = lexical.as_bytes();
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err(invalid("xs:hexBinary", lexical, "odd number of hex digits"));
     }
     let mut out = Vec::with_capacity(bytes.len() / 2);
@@ -134,7 +134,7 @@ pub(crate) fn decode_base64(lexical: &str) -> Result<Vec<u8>, XdmError> {
         })?;
         symbols.push(index);
     }
-    if (symbols.len() + padding) % 4 != 0 {
+    if !(symbols.len() + padding).is_multiple_of(4) {
         return Err(invalid(
             "xs:base64Binary",
             lexical,

@@ -2,22 +2,22 @@
 //!
 //! [`LATIN1_CODEPOINTS`] and [`WINDOWS_1252_CODEPOINTS`] are the two original 256-entry tables
 //! (kept exactly as they were: full `0x00..=0xFF` coverage, since that predates the rest of this
-//! module and downstream code in [`crate::decoder::single_byte`] and [`crate::encoder`] already
+//! module and downstream code in `crate::decoder` and [`crate::encoder`] already
 //! depends on their exact shape). Every other single-byte encoding is instead represented as a
 //! 128-entry *upper-half* table (bytes `0x80..=0xFF` only, at index `byte - 0x80`) in
 //! [`legacy_single_byte`], since bytes `0x00..=0x7F` are ASCII in all of them and tabulating that
 //! identity half again would just be waste. See [`legacy_single_byte`] for the data sources.
 //!
 //! The three Japanese multi-byte encodings (Shift_JIS, EUC-JP, ISO-2022-JP) share the JIS X 0208
-//! index ([`jis0208_decode`], [`jis0208_encode_full`], [`jis0208_encode_shift_jis`]); EUC-JP
-//! additionally uses the JIS X 0212 index ([`jis0212_decode`]) for its `0x8F`-prefixed (SS3)
+//! index ([`jis0208_decode()`], [`jis0208_encode_full()`], [`jis0208_encode_shift_jis()`]); EUC-JP
+//! additionally uses the JIS X 0212 index ([`jis0212_decode()`]) for its `0x8F`-prefixed (SS3)
 //! sequences, and ISO-2022-JP's encoder additionally uses [`iso2022jp_katakana`]. The actual
 //! decoder/encoder state machines for those three live in [`crate::jis`]; this module only holds
 //! their generated data and the small amount of lookup logic that is naturally table-shaped.
 //!
 //! The four CJK legacy encodings (GBK, gb18030, Big5, EUC-KR) follow the same split: their
 //! generated indexes live here ([`gb18030_decode`], [`gb18030_encode`], [`gb18030_ranges`],
-//! [`big5_decode`], [`big5_encode`], [`euc_kr_decode`], [`euc_kr_encode`]), and their
+//! [`big5_decode()`], [`big5_encode()`], [`euc_kr_decode()`], [`euc_kr_encode()`]), and their
 //! decoder/encoder state machines live in [`crate::cjk`].
 
 mod big5_decode;
@@ -178,7 +178,7 @@ pub(crate) fn encode_single_byte_upper(table: &[u32; 128], scalar: u32) -> Optio
 /// wildcard arm, so that adding a new variant to the enum without updating this function is a
 /// compile error (a "non-exhaustive patterns" diagnostic naming the missing variant) rather than
 /// a debug-only assertion that no-ops in release and leaves the panic below for a future caller
-/// to hit at runtime. [`crate::decoder::DecoderKind::LegacySingleByte`] is the only caller, and
+/// to hit at runtime. The single-byte decoder in [`crate::decoder`] is the only caller, and
 /// it is constructed only for the single-byte-table-backed variants (see `Decoder::new`, which
 /// enumerates the same 26 variants for the same reason), so the panic itself stays unreachable
 /// today; the exhaustiveness is what keeps it that way as the enum grows.

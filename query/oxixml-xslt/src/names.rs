@@ -2,6 +2,41 @@
 
 use oxixml_infoset::{NodeRef, XdmNode};
 
+/// The white space of XML ([XML 1.0 §2.3](https://www.w3.org/TR/xml/#NT-S)): space, tab, line feed
+/// and carriage return. Rust's own `trim` and `split_whitespace` know that of Unicode, which has
+/// a no-break space among others that are characters like any other to XML.
+const XML_WHITE_SPACE: [char; 4] = [' ', '\t', '\n', '\r'];
+
+/// Reading text by the white space of XML.
+pub(crate) trait XmlText {
+    /// The text without its leading and trailing white space.
+    fn xml_trim(&self) -> &str;
+    /// The text without its leading white space.
+    fn xml_trim_start(&self) -> &str;
+    /// The parts of the text that white space separates.
+    fn xml_words(&self) -> impl Iterator<Item = &str>;
+    /// Whether the text is white space alone, or nothing.
+    fn is_xml_blank(&self) -> bool;
+}
+
+impl XmlText for str {
+    fn xml_trim(&self) -> &str {
+        self.trim_matches(XML_WHITE_SPACE)
+    }
+
+    fn xml_trim_start(&self) -> &str {
+        self.trim_start_matches(XML_WHITE_SPACE)
+    }
+
+    fn xml_words(&self) -> impl Iterator<Item = &str> {
+        self.split(XML_WHITE_SPACE).filter(|word| !word.is_empty())
+    }
+
+    fn is_xml_blank(&self) -> bool {
+        self.xml_trim().is_empty()
+    }
+}
+
 /// The XSLT namespace, `http://www.w3.org/1999/XSL/Transform`.
 pub const XSLT_NAMESPACE: &str = "http://www.w3.org/1999/XSL/Transform";
 

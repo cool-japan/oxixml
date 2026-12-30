@@ -207,3 +207,31 @@ async fn short_reads_recognize_the_encoding_signature() {
     }
     assert_eq!(read_async_with_capacity(&with_bom, 1).await, without_bom);
 }
+
+/// The asynchronous skipping methods close the namespace scopes of the elements
+/// read since the start tag of the one skipped, as the synchronous ones do.
+#[tokio::test]
+async fn skipping_closes_the_scopes_of_the_descendants_read_before() -> Result<(), Error> {
+    use oxixml_xml::name::QName;
+    use oxixml_xml::reader::NsReader;
+
+    let document = format!("<r>{}</r>", "<i><c>t</c></i>".repeat(3_000));
+    let mut reader = NsReader::from_reader(document.as_bytes());
+    let mut buf = Vec::new();
+    reader.read_event_into_async(&mut buf).await?;
+    for turn in 0..3_000 {
+        for _ in 0..2 {
+            buf.clear();
+            reader.read_event_into_async(&mut buf).await?;
+        }
+        buf.clear();
+        if turn % 2 == 0 {
+            reader.read_to_end_into_async(QName(b"i"), &mut buf).await?;
+        } else {
+            let text = reader.read_text_into_async(QName(b"i"), &mut buf).await?;
+            assert_eq!(text.as_ref(), b"t</c>");
+        }
+        assert_eq!(reader.resolver().level(), 1);
+    }
+    Ok(())
+}

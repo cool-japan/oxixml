@@ -6,6 +6,7 @@
 //! because a type is only ever needed as an XPath `instance of` or `treat as` operand.
 
 use crate::ast::Syntax;
+use crate::bookkeeping::TalliedVec;
 use crate::context::{BoundarySpace, ConstructionMode, CopyNamespaces, EmptyOrder, OrderingMode};
 
 /// A parsed main or library module.
@@ -26,7 +27,7 @@ pub(crate) struct Module {
 pub(crate) struct Prolog {
     pub(crate) version: Option<String>,
     pub(crate) encoding: Option<String>,
-    pub(crate) namespaces: Vec<(String, String)>,
+    pub(crate) namespaces: TalliedVec<(String, String)>,
     pub(crate) default_element_namespace: Option<String>,
     pub(crate) default_function_namespace: Option<String>,
     pub(crate) boundary_space: Option<BoundarySpace>,
@@ -36,13 +37,13 @@ pub(crate) struct Prolog {
     pub(crate) ordering: Option<OrderingMode>,
     pub(crate) empty_order: Option<EmptyOrder>,
     pub(crate) copy_namespaces: Option<CopyNamespaces>,
-    pub(crate) decimal_formats: Vec<DecimalFormatDeclaration>,
+    pub(crate) decimal_formats: TalliedVec<DecimalFormatDeclaration>,
     pub(crate) schema_imports: Vec<SchemaImport>,
-    pub(crate) module_imports: Vec<ModuleImport>,
+    pub(crate) module_imports: TalliedVec<ModuleImport>,
     pub(crate) context_item: Option<ContextItemDeclaration>,
-    pub(crate) variables: Vec<VariableDeclaration>,
-    pub(crate) functions: Vec<FunctionDeclaration>,
-    pub(crate) options: Vec<(String, String)>,
+    pub(crate) variables: TalliedVec<VariableDeclaration>,
+    pub(crate) functions: TalliedVec<FunctionDeclaration>,
+    pub(crate) options: TalliedVec<(String, String)>,
 }
 
 /// `declare decimal-format` or `declare default decimal-format`.

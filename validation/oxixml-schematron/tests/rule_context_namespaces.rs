@@ -31,8 +31,8 @@ const LATER_BINDINGS: [Option<&str>; 5] = [
     Some("xpath31"),
 ];
 
-/// The bindings that compile to XPath 3.0 or later.
-const XPATH_3_BINDINGS: [Option<&str>; 3] = [Some("xslt3"), Some("xpath3"), Some("xpath31")];
+/// The bindings that compile to XPath 3.1, which has the arrow operator.
+const XPATH_3_1_BINDINGS: [Option<&str>; 2] = [Some("xslt3"), Some("xpath31")];
 
 /// The bindings under which an error raised while matching a node means that it does not match.
 const NO_MATCH_BINDINGS: [Option<&str>; 2] = [Some("xslt2"), Some("xslt3")];
@@ -145,7 +145,7 @@ fn the_default_element_namespace_of_the_schema_applies_to_every_rule_context() -
         assert_fires(&LATER_BINDINGS, namespaces, context, document, &expected)?;
     }
     assert_fires(
-        &XPATH_3_BINDINGS,
+        &XPATH_3_1_BINDINGS,
         namespaces,
         "item => head()",
         document,
@@ -278,11 +278,11 @@ fn a_prefix_the_schema_does_not_bind_is_an_error_wherever_it_stands() -> TestRes
         "a[zz:f()]",
         "descendant::zz:a | p:b",
         "p:a | b[ancestor::zz:c]",
-        "p:a[(: zz:b :) child::zz:b]",
     ] {
         check(&EVERY_BINDING, context)?;
     }
     for context in [
+        "p:a[(: zz:b :) child::zz:b]",
         "element(zz:a)",
         "a[. instance of element(zz:b)]",
         "a union zz:b",
@@ -308,7 +308,13 @@ fn a_variable_not_in_scope_is_an_error_wherever_the_prefixes_stand() -> TestResu
         "descendant::p:a[@k = $nope]",
         "p:a | b[$nope]",
     ] {
-        for binding in EVERY_BINDING {
+        // XPath 1.0 has no comments.
+        let bindings = if context.contains("(:") {
+            &LATER_BINDINGS[..]
+        } else {
+            &EVERY_BINDING[..]
+        };
+        for &binding in bindings {
             let error = Schematron::compile(&schema(binding, namespaces, &pattern(context)), None)
                 .err()
                 .ok_or_else(|| format!("{context} compiled under {binding:?}"))?;

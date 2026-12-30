@@ -148,3 +148,12 @@ fn errors_at_the_end_of_the_input_are_reported_once_in_the_terms_of_trix() {
         .unwrap_or_default();
     assert!(error.contains("missing document element"), "{error}");
 }
+
+/// XML 1.0 §2.8: "When an XML 1.0 processor encounters a document that specifies a 1.x version number
+/// other than '1.0', it will process it as a 1.0 document."
+#[test]
+fn a_document_of_another_version_1_x_is_read_as_1_0() {
+    let declared = |version: &str| outcome(&edited("version=\"1.0\"", version));
+    assert_eq!(declared("version=\"1.5\""), Ok(2));
+    assert!(declared("version=\"2.0\"").is_err());
+}

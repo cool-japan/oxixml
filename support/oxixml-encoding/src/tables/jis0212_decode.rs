@@ -10,7 +10,7 @@
 use super::UNMAPPED;
 
 /// `JIS0212_DECODE[pointer]` is the JIS X 0212 code point at `pointer`, or
-/// [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+/// [`UNMAPPED`] if `pointer` has no assigned character.
 /// Pointer range: `0..=7210` (source: index-jis0212.txt, 2024-09-18).
 #[rustfmt::skip]
 pub(crate) static JIS0212_DECODE: [u32; 7211] = [

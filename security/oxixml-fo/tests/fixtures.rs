@@ -11,7 +11,7 @@ use oxixml_fo::area::{
     LineBreakingStrategy,
 };
 use oxixml_fo::fo::FoElement;
-use oxixml_fo::property::{Length, Measure, PropertyId, RefineOptions, Value};
+use oxixml_fo::property::{Length, Linear, Measure, PercentBase, PropertyId, RefineOptions, Value};
 use oxixml_fo::{FoDocument, FoTree, NodeId, ParseOptions};
 
 /// A paginated article: page masters, a header, a numbered flow and a table.
@@ -365,8 +365,14 @@ fn the_enumerated_list_fixture_matches_the_specifications_example() {
         ));
         assert_eq!(
             tree.properties(label).value(PropertyId::EndIndent),
-            &Value::Absent,
-            "label-end() needs a reference area width"
+            // 100% - (15mm + 0mm - 5mm)
+            &Value::Linear(Linear {
+                length: Length::from_points(5.0 * millimetre)
+                    - Length::from_points(15.0 * millimetre),
+                percent: 100.0,
+                base: PercentBase::InlineProgressionDimension,
+            }),
+            "label-end() stays relative to the reference area"
         );
     }
 

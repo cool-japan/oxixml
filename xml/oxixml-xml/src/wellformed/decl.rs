@@ -37,12 +37,18 @@ pub(crate) struct Declaration {
 /// Validates the body of an XML declaration — the text between `<?` and `?>`,
 /// which always starts with `xml` — and returns the declared version together
 /// with the standalone status.
-pub(crate) fn validate(body: &str) -> Result<Declaration, WellFormedError> {
+///
+/// An error comes with how many bytes of `body` precede the part that breaks the grammar.
+pub(crate) fn validate(body: &str) -> Result<Declaration, (WellFormedError, usize)> {
     let rest = body
         .strip_prefix("xml")
-        .ok_or_else(|| err("the declaration must start with `xml`"))?;
+        .ok_or_else(|| (err("the declaration must start with `xml`"), 0))?;
+    let mut cursor = Cursor { rest, value: rest };
+    declaration(&mut cursor).map_err(|error| (error, body.len() - cursor.rest.len()))
+}
 
-    let mut cursor = Cursor { rest };
+/// Validates what follows `xml` in the declaration, leaving `cursor` at what is wrong.
+fn declaration(cursor: &mut Cursor<'_>) -> Result<Declaration, WellFormedError> {
     cursor.require_space("before `version`")?;
     let version = cursor.pseudo_attribute("version")?;
     let version = match version {
@@ -50,7 +56,7 @@ pub(crate) fn validate(body: &str) -> Result<Declaration, WellFormedError> {
         "1.1" => XmlVersion::Explicit1_1,
         other if is_version_num(other) => XmlVersion::Explicit1_0,
         other => {
-            return Err(err(format!(
+            return Err(cursor.value_error(format!(
                 "`{}` does not match the `VersionNum` production",
                 other
             )));
@@ -62,7 +68,7 @@ pub(crate) fn validate(body: &str) -> Result<Declaration, WellFormedError> {
     if saw_space && cursor.rest.starts_with("encoding") {
         let encoding = cursor.pseudo_attribute("encoding")?;
         if !is_enc_name(encoding) {
-            return Err(err(format!(
+            return Err(cursor.value_error(format!(
                 "`{}` does not match the `EncName` production",
                 encoding
             )));
@@ -75,7 +81,7 @@ pub(crate) fn validate(body: &str) -> Result<Declaration, WellFormedError> {
             "yes" => standalone = true,
             "no" => standalone = false,
             other => {
-                return Err(err(format!(
+                return Err(cursor.value_error(format!(
                     "`standalone` must be `yes` or `no`, found `{}`",
                     other
                 )));
@@ -100,6 +106,8 @@ pub(crate) fn validate(body: &str) -> Result<Declaration, WellFormedError> {
 struct Cursor<'a> {
     /// Text that has not been consumed yet.
     rest: &'a str,
+    /// The text from the start of the value read last.
+    value: &'a str,
 }
 
 impl<'a> Cursor<'a> {
@@ -120,6 +128,12 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    /// The error of the value read last, at which the scan now ends.
+    fn value_error(&mut self, message: String) -> WellFormedError {
+        self.rest = self.value;
+        err(message)
+    }
+
     /// Consumes `name Eq QuotedValue` and returns the quoted value.
     fn pseudo_attribute(&mut self, name: &'static str) -> Result<&'a str, WellFormedError> {
         self.rest = self
@@ -137,6 +151,7 @@ impl<'a> Cursor<'a> {
             _ => return Err(err(format!("the value of `{}` must be quoted", name))),
         };
         let body = &self.rest[1..];
+        self.value = body;
         match body.find(quote) {
             Some(end) => {
                 self.rest = &body[end + 1..];
@@ -152,7 +167,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn accepts_well_formed_declarations() -> Result<(), WellFormedError> {
+    fn accepts_well_formed_declarations() -> Result<(), (WellFormedError, usize)> {
         assert_eq!(
             validate("xml version=\"1.0\"")?.version,
             XmlVersion::Explicit1_0

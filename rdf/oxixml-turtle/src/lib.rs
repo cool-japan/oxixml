@@ -91,3 +91,10 @@ pub(crate) const MIN_BUFFER_SIZE: usize = 4096;
 /// rdf data
 pub(crate) const DEFAULT_MAX_BUFFER_SIZE: usize = 4096 * 4096;
 pub(crate) const MIN_PARALLEL_CHUNK_SIZE: usize = 16384;
+/// How deep triple terms may be nested, as in the term parser of `oxixml-model`: comparing, writing
+/// and dropping a term recurses into it.
+#[cfg(feature = "rdf-12")]
+pub(crate) const MAX_TRIPLE_TERM_NESTING: usize = 128;
+/// What is wrong with a triple term nested deeper than that.
+#[cfg(feature = "rdf-12")]
+pub(crate) const TRIPLE_TERM_NESTING_ERROR: &str = "Triple terms are nested more than 128 deep";

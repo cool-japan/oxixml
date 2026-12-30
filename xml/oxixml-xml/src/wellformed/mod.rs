@@ -51,6 +51,7 @@ use crate::utils::SeenNames;
 use crate::wellformed::chars::{
     is_literal_char, is_name, is_name_char, is_name_start_char, is_ncname, is_qname, is_space,
 };
+pub(crate) use crate::wellformed::dtd::NamespaceDefault;
 use crate::wellformed::dtd::{Dtd, Entity};
 use crate::wellformed::limits::{Budget, Limits};
 
@@ -98,6 +99,9 @@ pub(crate) struct WellFormed {
     /// The internal entities whose replacement text has been checked as content,
     /// and what each took, kept by the checker of the document entity.
     checked: Option<Box<CheckedEntities>>,
+    /// How many bytes of the event's content precede the part that is wrong, when the last error
+    /// was found inside a declaration.
+    error_offset: Option<usize>,
 }
 
 /// What checking the replacement text of an internal entity as content took, the
@@ -138,6 +142,7 @@ impl Default for WellFormed {
             fragment: false,
             namespace_aware: false,
             checked: None,
+            error_offset: None,
         }
     }
 }
@@ -157,11 +162,14 @@ impl WellFormed {
     }
 
     /// Creates a checker for the replacement text of an entity, sharing this
-    /// checker's declarations and expansion stack.
-    fn nested(&self) -> Self {
+    /// checker's declarations and expansion budget.
+    ///
+    /// The names of the open entities are the caller's to hand over; between two
+    /// events of the document, none are open.
+    pub(crate) fn nested(&self) -> Self {
         Self {
             dtd: Arc::clone(&self.dtd),
-            stack: self.stack.clone(),
+            stack: Vec::new(),
             budget: Arc::clone(&self.budget),
             limits: self.limits,
             version: self.version,
@@ -173,6 +181,7 @@ impl WellFormed {
             fragment: true,
             namespace_aware: self.namespace_aware,
             checked: None,
+            error_offset: None,
         }
     }
 
@@ -186,10 +195,24 @@ impl WellFormed {
         }
     }
 
+    /// The namespace declarations that the internal subset supplies as attribute
+    /// defaults, in the order they are declared.
+    #[inline]
+    pub(crate) fn namespace_defaults(&self) -> &[NamespaceDefault] {
+        &self.dtd.namespace_defaults
+    }
+
     /// Switches on the extra name constraints of Namespaces in XML.
     #[inline]
     pub(crate) const fn set_namespace_aware(&mut self) {
         self.namespace_aware = true;
+    }
+
+    /// How many bytes of the content of the XML or document type declaration checked last precede
+    /// the part that its error is about; `None` for an error of the event as a whole. Asking
+    /// takes the answer.
+    pub(crate) const fn take_error_offset(&mut self) -> Option<usize> {
+        self.error_offset.take()
     }
 
     /// Rejects a name that must be an `NCName` while namespace processing is on:
@@ -225,7 +248,10 @@ impl WellFormed {
                     return Err(WellFormedError::MisplacedXmlDeclaration.into());
                 }
                 let text = decoder.decode(declaration)?;
-                let declaration = decl::validate(&text)?;
+                let declaration = decl::validate(&text).map_err(|(error, offset)| {
+                    self.error_offset = Some(input_offset(&text, offset, declaration, decoder));
+                    error
+                })?;
                 self.version = declaration.version;
                 self.standalone = declaration.standalone;
                 Ok(())
@@ -237,13 +263,24 @@ impl WellFormed {
                 self.seen_doctype = true;
                 self.checked = None;
                 let text = decoder.decode(doctype)?;
-                self.dtd = Arc::new(dtd::validate_doctype(
-                    &text,
-                    self.version,
-                    self.namespace_aware,
-                    self.standalone,
-                    self.limits,
-                )?);
+                self.dtd = Arc::new(
+                    dtd::validate_doctype(
+                        &text,
+                        self.version,
+                        self.namespace_aware,
+                        self.standalone,
+                        self.limits,
+                    )
+                    .map_err(|(error, offset)| {
+                        self.error_offset = Some(input_offset(&text, offset, doctype, decoder));
+                        match text {
+                            // Decoding changed nothing: the bytes of the text are those of the
+                            // input.
+                            Cow::Borrowed(_) => error,
+                            Cow::Owned(_) => with_input_bytes(error, doctype, decoder),
+                        }
+                    })?,
+                );
                 Ok(())
             }
             Event::Start(start) => {
@@ -521,8 +558,10 @@ impl WellFormed {
     }
 
     /// The frame in which the replacement text of the entity `name`, referred to
-    /// where this checker is, is checked.
-    fn frame<'d>(&self, name: &str, replacement: &'d str) -> Frame<'d> {
+    /// where this checker is, is checked. The names of the open entities move to
+    /// the checker of the frame, [`Frame::close`] gives them back: a copy for each
+    /// entity would take memory in the square of the depth.
+    fn frame<'d>(&mut self, name: &str, replacement: &'d str) -> Frame<'d> {
         let open = self.stack.len();
         let outer_deepest = self.budget.swap_deepest(open + 1);
         let charged = self.budget.totals();
@@ -531,8 +570,10 @@ impl WellFormed {
             .texts_read
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut checker = self.nested();
+        checker.stack = std::mem::take(&mut self.stack);
         checker.stack.push(name.to_owned());
         Frame {
+            name: name.to_owned(),
             reader: crate::reader::Reader::from_str(replacement),
             checker,
             open,
@@ -554,7 +595,7 @@ impl WellFormed {
     ///
     /// [`content`]: https://www.w3.org/TR/xml/#NT-content
     fn check_replacement_content(
-        &self,
+        &mut self,
         dtd: &Dtd,
         name: &str,
         replacement: &str,
@@ -586,9 +627,16 @@ impl WellFormed {
                 }
                 Ok(None) if matches!(event, Event::Eof) => {
                     frame.record(checked);
+                    let open = frame.close();
                     match around.pop() {
-                        Some(outer) => frame = outer,
-                        None => return Ok(()),
+                        Some(outer) => {
+                            frame = outer;
+                            frame.checker.stack = open;
+                        }
+                        None => {
+                            self.stack = open;
+                            return Ok(());
+                        }
                     }
                 }
                 Ok(None) => {}
@@ -613,10 +661,13 @@ impl WellFormed {
 /// The replacement text of an entity being checked as content, with the
 /// checker that follows it.
 struct Frame<'d> {
+    /// The name of the entity.
+    name: String,
     /// A reader over the replacement text.
     reader: crate::reader::Reader<&'d [u8]>,
     /// The checker of the replacement text, which knows the entities open
-    /// around it, the entity itself last.
+    /// around it, the entity itself last, unless one of those it refers to is
+    /// being checked.
     checker: WellFormed,
     /// How many entities are open around the entity.
     open: usize,
@@ -637,13 +688,18 @@ impl Frame<'_> {
         let (expansions, bytes) = budget.totals();
         let deepest = budget.deepest();
         budget.swap_deepest(deepest.max(self.outer_deepest));
-        if let Some(name) = self.checker.stack.last() {
-            checked.entry(name.clone()).or_insert(CheckedEntity {
-                depth: deepest.saturating_sub(self.open),
-                expansions: 1 + expansions.saturating_sub(self.charged.0),
-                bytes: self.len + bytes.saturating_sub(self.charged.1),
-            });
-        }
+        checked.entry(self.name.clone()).or_insert(CheckedEntity {
+            depth: deepest.saturating_sub(self.open),
+            expansions: 1 + expansions.saturating_sub(self.charged.0),
+            bytes: self.len + bytes.saturating_sub(self.charged.1),
+        });
+    }
+
+    /// The names of the entities open around the entity, which is closed.
+    fn close(self) -> Vec<String> {
+        let mut open = self.checker.stack;
+        open.pop();
+        open
     }
 }
 
@@ -662,10 +718,9 @@ fn in_entities(around: &[Frame<'_>], frame: &Frame<'_>, error: Error) -> Error {
         .iter()
         .chain(std::iter::once(frame))
         .rev()
-        .filter_map(|open| open.checker.stack.last())
-        .fold(error, |error, entity| {
+        .fold(error, |error, open| {
             Error::from(WellFormedError::IllFormedEntity {
-                entity: entity.clone(),
+                entity: open.name.clone(),
                 reason: error.to_string(),
             })
         })
@@ -764,6 +819,71 @@ impl<'a> TagCursor<'a> {
             return Err(WellFormedError::LessThanInAttributeValue(attribute.to_owned()).into());
         }
         Ok(value)
+    }
+}
+
+/// Where in `input`, which `decoder` decodes to `decoded`, the byte `offset` of `decoded` stands: the
+/// end of the shortest beginning of `input` that decodes to as much.
+fn input_offset(decoded: &str, offset: usize, input: &[u8], decoder: Decoder) -> usize {
+    if decoded.as_bytes() == input {
+        return offset;
+    }
+    let decodes_to = |end: usize| {
+        // A beginning that ends inside a character decodes to what precedes the character, which
+        // takes four bytes at most.
+        (0..4)
+            .find_map(|cut| decoder.decode(input.get(..end.checked_sub(cut)?)?).ok())
+            .map_or(0, |text| text.len())
+    };
+    let (mut low, mut high) = (0, input.len());
+    while low < high {
+        let middle = low + (high - low) / 2;
+        if decodes_to(middle) < offset {
+            low = middle + 1;
+        } else {
+            high = middle;
+        }
+    }
+    low
+}
+
+/// `error`, met in `doctype`, the text of a document type declaration that `decoder` decodes, with
+/// the bytes before the declaration it places counted in `doctype` instead of in the decoded text.
+fn with_input_bytes(error: WellFormedError, doctype: &[u8], decoder: Decoder) -> WellFormedError {
+    let WellFormedError::ContentModelTooDeep {
+        element,
+        limit,
+        mut declaration,
+    } = error
+    else {
+        return error;
+    };
+    // The declaration begins at one of the places where `<!ELEMENT` stands. The text before a
+    // later one decodes to more, so that the one before which it decodes to as much as there was
+    // before the declaration is found by halving.
+    let keyword = b"<!ELEMENT";
+    let starts: Vec<usize> = doctype
+        .windows(keyword.len())
+        .enumerate()
+        .filter(|(_, bytes)| bytes == keyword)
+        .map(|(start, _)| start)
+        .collect();
+    let decoded_before = |start: usize| {
+        let before = doctype.get(..start).unwrap_or_default();
+        decoder
+            .decode(before)
+            .map_or(0, |text| u64::try_from(text.len()).unwrap_or(u64::MAX))
+    };
+    let found = starts.partition_point(|&start| decoded_before(start) < declaration.bytes);
+    if let Some(&start) = starts.get(found)
+        && decoded_before(start) == declaration.bytes
+    {
+        declaration.bytes = u64::try_from(start).unwrap_or(u64::MAX);
+    }
+    WellFormedError::ContentModelTooDeep {
+        element,
+        limit,
+        declaration,
     }
 }
 

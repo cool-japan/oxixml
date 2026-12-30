@@ -33,6 +33,8 @@ use std::io;
 use std::ops::Range;
 
 use crate::encoding::Decoder;
+#[cfg(feature = "encoding")]
+use crate::encoding::DetectedEncoding;
 use crate::errors::{Error, SyntaxError};
 use crate::parser::{DtdParser, Parser};
 use crate::reader::lookahead::{Lookahead, LookaheadReader};
@@ -97,6 +99,14 @@ pub struct Config {
     /// the grammar of the XML declaration and of the (internal) document type
     /// declaration, and the entity-related constraints are all enforced, and
     /// violations are reported as [`Error::NotWellFormed`].
+    ///
+    /// With the `encoding` feature, so are the constraints of [section 4.3.3] on
+    /// a document whose bytes the reader decodes: an XML declaration that names
+    /// an encoding this crate does not have, or another one than the byte order
+    /// mark says, is an error. Without this flag the mark holds, and a name that
+    /// is not known is passed over.
+    ///
+    /// [section 4.3.3]: https://www.w3.org/TR/xml/#charencoding
     ///
     /// *Validity* constraints are never enforced — that would require reading the
     /// external DTD subset, which this crate does not do.
@@ -301,15 +311,18 @@ macro_rules! read_event_impl {
                     // feature enabled path
                     #[cfg(feature = "encoding")]
                     if let Some(encoding) = $self.$sniff() $(.$await)? ? {
+                        $self.state.byte_order_mark_len = encoding.bom_len() as u8;
                         if $self.state.encoding.can_be_refined() {
                             $self.state.encoding =
-                                crate::reader::EncodingRef::BomDetected(encoding.encoding());
+                                crate::reader::EncodingRef::from_signature(encoding);
                         }
                     }
 
                     // Removes UTF-8 BOM if it is present
                     #[cfg(not(feature = "encoding"))]
-                    $self.$sniff() $(.$await)? ?;
+                    if let Some(encoding) = $self.$sniff() $(.$await)? ? {
+                        $self.state.byte_order_mark_len = encoding.bom_len() as u8;
+                    }
 
                     $self.state.state = ParseState::InsideText;
                     continue;
@@ -450,7 +463,7 @@ macro_rules! read_event_impl {
 
 /// Read bytes up to the `>` and skip it. This macro is expected to be used after
 /// seeing the `<` symbol and skipping it. It inspects the next (current) symbol
-/// and returns an appropriate [`Event`]:
+/// and returns an appropriate [`Event`](crate::events::Event):
 ///
 /// |Symbol |Event
 /// |-------|-------------------------------------
@@ -640,7 +653,7 @@ pub(crate) enum ParseState {
     /// After generating one event the reader moves to the `InsideText` state.
     InsideMarkup,
     /// State in which reader searches the `<` symbol of a markup. All bytes before
-    /// that symbol will be returned in the [`Event::Text`]
+    /// that symbol will be returned in the [`Event::Text`](crate::events::Event::Text)
     /// event. After that the reader moves to the `InsideMarkup` state.
     InsideText,
     /// This state is used only if option [`expand_empty_elements`] is set to `true`.
@@ -665,7 +678,8 @@ pub(crate) enum ParseState {
 ///   Implicit    -- from_str       --> Explicit
 ///   Implicit    -- BOM            --> BomDetected
 ///   Implicit    -- "encoding=..." --> XmlDetected
-///   BomDetected -- "encoding=..." --> XmlDetected
+///   Implicit    -- "<?xm"         --> Guessed
+///   Guessed     -- "encoding=..." --> XmlDetected
 /// ```
 #[cfg(feature = "encoding")]
 #[derive(Clone, Copy, Debug)]
@@ -676,10 +690,13 @@ pub(crate) enum EncodingRef {
     /// Encoding was explicitly set to the desired value. It cannot be changed
     /// nor by BOM, nor by parsing XML declaration (`<?xml encoding=... ?>`)
     Explicit(Encoding),
-    /// Encoding was detected from a byte order mark (BOM) or by the first bytes
-    /// of the content. It can be refined by the XML declaration event
-    /// (`<?xml encoding=... ?>`)
+    /// Encoding was detected from a byte order mark (BOM). It can no longer change:
+    /// a declaration that names another one is wrong (XML 1.0 §4.3.3).
     BomDetected(Encoding),
+    /// Encoding was guessed from the first characters of the content, which tell
+    /// how wide a code unit is and no more. It can be refined by the XML
+    /// declaration event (`<?xml encoding=... ?>`)
+    Guessed(Encoding),
     /// Encoding was detected using XML declaration event (`<?xml encoding=... ?>`).
     /// It can no longer change.
     XmlDetected(Encoding),
@@ -687,18 +704,28 @@ pub(crate) enum EncodingRef {
 
 #[cfg(feature = "encoding")]
 impl EncodingRef {
+    /// What the signature at the start of the document says.
+    const fn from_signature(signature: DetectedEncoding) -> Self {
+        if signature.bom_len() == 0 {
+            Self::Guessed(signature.encoding())
+        } else {
+            Self::BomDetected(signature.encoding())
+        }
+    }
     #[inline]
     const fn encoding(&self) -> Encoding {
         match self {
-            Self::Implicit(e) | Self::Explicit(e) | Self::BomDetected(e) | Self::XmlDetected(e) => {
-                *e
-            }
+            Self::Implicit(e)
+            | Self::Explicit(e)
+            | Self::BomDetected(e)
+            | Self::Guessed(e)
+            | Self::XmlDetected(e) => *e,
         }
     }
     #[inline]
     const fn can_be_refined(&self) -> bool {
         match self {
-            Self::Implicit(_) | Self::BomDetected(_) => true,
+            Self::Implicit(_) | Self::Guessed(_) | Self::BomDetected(_) => true,
             Self::Explicit(_) | Self::XmlDetected(_) => false,
         }
     }
@@ -920,6 +947,18 @@ impl<R> Reader<R> {
         self.state.declared_entity(name)
     }
 
+    /// How many elements have been opened and not closed yet.
+    pub(super) fn open_elements(&self) -> usize {
+        self.state.open_elements()
+    }
+
+    /// The namespace declarations the internal subset supplies as attribute
+    /// defaults. Only populated while [`Config::check_well_formedness`] is
+    /// enabled.
+    pub(super) fn namespace_defaults(&self) -> &[crate::wellformed::NamespaceDefault] {
+        self.state.namespace_defaults()
+    }
+
     /// Tells the optional well-formedness checker that this reader is driven by
     /// an [`NsReader`], so that the extra name constraints of Namespaces in XML
     /// apply.
@@ -982,6 +1021,9 @@ impl<R> Reader<R> {
     /// (` `, `\t`, `\r`, and `\n`) if [`Config::trim_text_end`] is set this is position
     /// before trim, not the position of the last byte of the
     /// [`Event::Text`](crate::events::Event::Text) content.
+    ///
+    /// A byte order mark at the start of the input is not counted: see
+    /// [`byte_order_mark_len()`](Self::byte_order_mark_len).
     pub const fn buffer_position(&self) -> u64 {
         self.state.offset
     }
@@ -996,9 +1038,31 @@ impl<R> Reader<R> {
     /// to the last byte of input which is not very useful. `error_position()` will
     /// point to the start of corresponding markup element (i. e. to the `<` character).
     ///
+    /// An error that [`Config::check_well_formedness`] finds in the grammar of the XML
+    /// declaration or of the document type declaration is reported where the grammar is
+    /// broken, inside the declaration.
+    ///
     /// This position is always `<= buffer_position()`.
     pub const fn error_position(&self) -> u64 {
         self.state.last_error_offset
+    }
+
+    /// The number of bytes of the byte order mark at the start of the input, `0` when it has
+    /// none or when nothing has been read yet.
+    ///
+    /// The mark is not part of the document, so [`buffer_position()`](Self::buffer_position)
+    /// and [`error_position()`](Self::error_position) do not count it; adding this number
+    /// makes either an offset into the input as it was given.
+    ///
+    /// ```
+    /// use oxixml_xml::reader::Reader;
+    ///
+    /// let mut reader = Reader::from_str("\u{feff}<a>");
+    /// reader.read_event().expect("start");
+    /// assert_eq!((reader.buffer_position(), reader.byte_order_mark_len()), (3, 3));
+    /// ```
+    pub const fn byte_order_mark_len(&self) -> u64 {
+        self.state.byte_order_mark_len as u64
     }
 
     /// Get the decoder, used to decode bytes, read by this reader, to the strings.

@@ -2,14 +2,14 @@
 //!
 //! Source: <https://encoding.spec.whatwg.org/index-euc-kr.txt> (WHATWG data dated
 //! 2024-09-18), transcribed mechanically: `EUC_KR_DECODE[pointer]` is the decoded code
-//! point, or [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+//! point, or [`UNMAPPED`] if `pointer` has no assigned character.
 //!
 //! Pointer range: `0..=23749`.
 
 use super::UNMAPPED;
 
 /// `EUC_KR_DECODE[pointer]` is the code point at `pointer`, or
-/// [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+/// [`UNMAPPED`] if `pointer` has no assigned character.
 /// Pointer range: `0..=23749` (source: index-euc-kr.txt, 2024-09-18).
 #[rustfmt::skip]
 pub(crate) static EUC_KR_DECODE: [u32; 23750] = [

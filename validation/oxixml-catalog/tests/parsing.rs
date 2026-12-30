@@ -243,3 +243,64 @@ fn unclosed_entry_element_is_an_error() {
     "#;
     assert!(Catalog::parse(xml, "http://example.org/catalog.xml").is_err());
 }
+
+/// Every well-formedness constraint of XML 1.0 and of Namespaces in XML is enforced, before, in
+/// and after the root element.
+#[test]
+fn input_that_is_not_well_formed_is_refused() {
+    let catalog = |content: &str| {
+        format!(
+            r#"<catalog xmlns="urn:oasis:names:tc:entity:xmlns:xml:catalog">{content}</catalog>"#
+        )
+    };
+    for (xml, expected) in [
+        // XML 1.0 WFC Unique Att Spec.
+        (
+            catalog(r#"<uri name="a" name="b" uri="c"/>"#),
+            "not well-formed document: the attribute `name` is specified more than once",
+        ),
+        // [14] CharData.
+        (
+            catalog("a]]>b"),
+            "not well-formed document: the sequence `]]>` is not allowed in character data",
+        ),
+        // WFC Entity Declared.
+        (
+            catalog("&undeclared;"),
+            "not well-formed document: reference to the undeclared entity `undeclared`",
+        ),
+        // [15] Comment.
+        (
+            catalog("<!-- a -- b -->"),
+            "ill-formed document: forbidden string `--` was found in a comment",
+        ),
+        // [2] Char.
+        (
+            catalog("\u{1}"),
+            "not well-formed document: character U+0001 is not allowed by the `Char` production",
+        ),
+        // Namespaces in XML 1.0, NSC Prefix Declared.
+        (catalog("<p:ext/>"), "unknown namespace prefix \"p\""),
+        // [1] document: a second root element, and character data, after the root element.
+        (
+            catalog("") + "<catalog/>",
+            "not well-formed document: the document has more than one root element",
+        ),
+        (
+            catalog("") + "text",
+            "not well-formed document: character data is not allowed outside of the root element",
+        ),
+        // [22] prolog.
+        (
+            "text".to_owned() + &catalog(""),
+            "not well-formed document: character data is not allowed outside of the root element",
+        ),
+    ] {
+        let error = Catalog::parse(&xml, "http://example.org/cat/catalog.xml")
+            .expect_err("not well-formed");
+        let CatalogError::Xml(cause) = &error else {
+            panic!("{xml}: {error:?}");
+        };
+        assert_eq!(cause.to_string(), expected, "{xml}");
+    }
+}

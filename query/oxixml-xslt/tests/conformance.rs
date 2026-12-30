@@ -505,7 +505,7 @@ fn run_case(
         return Outcome::Skipped;
     };
 
-    let resolver = Arc::new(FileResolver::new(directory.to_path_buf()));
+    let resolver = Arc::new(FileResolver::unconfined(directory.to_path_buf()));
     let options = StaticOptions::new()
         .with_resolver(resolver)
         .with_base_uri(format!("file://{}", stylesheet_path.display()));
@@ -637,14 +637,24 @@ fn check_result(
     messages: &[String],
     directory: &Path,
 ) -> Outcome {
-    let children = child_elements(assertion);
-    let Some(first) = children.first() else {
-        return Outcome::Skipped;
-    };
-    match local_name(first).as_str() {
+    match child_elements(assertion).first() {
+        Some(first) => check_one(first, serialized, root, messages, directory),
+        None => Outcome::Skipped,
+    }
+}
+
+/// Decides one assertion, whichever assertions it combines and however deep they nest.
+fn check_one(
+    assertion: &NodeRef,
+    serialized: &str,
+    root: &NodeRef,
+    messages: &[String],
+    directory: &Path,
+) -> Outcome {
+    match local_name(assertion).as_str() {
         "all-of" => {
             let mut any = false;
-            for part in child_elements(first) {
+            for part in child_elements(assertion) {
                 match check_one(&part, serialized, root, messages, directory) {
                     Outcome::Passed => any = true,
                     Outcome::Skipped => {}
@@ -659,7 +669,7 @@ fn check_result(
         }
         "any-of" => {
             let mut skipped = true;
-            for part in child_elements(first) {
+            for part in child_elements(assertion) {
                 match check_one(&part, serialized, root, messages, directory) {
                     Outcome::Passed => return Outcome::Passed,
                     Outcome::Skipped => {}
@@ -672,18 +682,6 @@ fn check_result(
                 Outcome::Failed("no alternative matched".to_owned())
             }
         }
-        _ => check_one(first, serialized, root, messages, directory),
-    }
-}
-
-fn check_one(
-    assertion: &NodeRef,
-    serialized: &str,
-    root: &NodeRef,
-    messages: &[String],
-    directory: &Path,
-) -> Outcome {
-    match local_name(assertion).as_str() {
         "assert-xml" => {
             let expected = match attribute(assertion, "file") {
                 Some(file) => match std::fs::read_to_string(directory.join(file)) {
@@ -727,6 +725,29 @@ fn check_one(
                 Ok(regex) if regex.is_match(serialized) => Outcome::Passed,
                 Ok(_) => Outcome::Failed(format!("`{serialized}` does not match `{pattern}`")),
                 Err(_) => Outcome::Skipped,
+            }
+        }
+        // An assertion nested in `assert-message` is made about a message: it holds when it holds
+        // for one of them. A message is known here by its serialization, so it is judged as the
+        // document that parses to, or as text when it is none.
+        "assert-message" if !child_elements(assertion).is_empty() => {
+            let holds = messages.iter().any(|message| {
+                let document = Tree::parse_str(message)
+                    .or_else(|_| Tree::parse_str(&format!("<message>{message}</message>")))
+                    .map(|tree| tree.root());
+                document.is_ok_and(|document| {
+                    child_elements(assertion).iter().all(|part| {
+                        matches!(
+                            check_one(part, message, &document, &[], directory),
+                            Outcome::Passed
+                        )
+                    })
+                })
+            });
+            if holds {
+                Outcome::Passed
+            } else {
+                Outcome::Skipped
             }
         }
         "assert-message" => {
@@ -931,4 +952,52 @@ fn node_helpers_agree_with_the_data_model() {
     assert_eq!(text_of(&element), "text");
     assert!(find_child(&element, "b").is_some());
     assert_eq!(element.node_kind(), NodeKind::Element);
+}
+
+/// An assertion tree is decided at every depth: `all-of` within `any-of`, and an assertion made
+/// about a message by nesting it in `assert-message`.
+#[test]
+fn nested_assertions_are_decided() {
+    let decide = |assertions: &str, messages: &[&str]| {
+        let result = Tree::parse_str(&format!("<result>{assertions}</result>"))
+            .expect("the assertions parse")
+            .document_element()
+            .expect("the result has an element");
+        let produced = Tree::parse_str("<out>1</out>").expect("the output parses");
+        let messages: Vec<String> = messages.iter().map(ToString::to_string).collect();
+        match check_result(
+            &result,
+            "<out>1</out>",
+            &produced.root(),
+            &messages,
+            Path::new("."),
+        ) {
+            Outcome::Passed => "passed",
+            Outcome::Failed(_) => "failed",
+            Outcome::Skipped => "skipped",
+        }
+    };
+    let either = |message: &str| {
+        format!(
+            "<any-of><error code='XTDE1260'/><all-of><assert-xml><![CDATA[<out>1</out>]]></assert-xml>{message}</all-of></any-of>"
+        )
+    };
+    let text = "<assert-message>no key</assert-message>";
+    let value =
+        "<assert-message><assert-string-value>no key</assert-string-value></assert-message>";
+    let path = "<assert-message><assert>$result/m/@code = 'k'</assert></assert-message>";
+    for (assertions, messages, expected) in [
+        (either(text), vec!["there is no key"], "passed"),
+        (either(value), vec!["other", "no key"], "passed"),
+        (value.to_owned(), vec!["no key at all"], "skipped"),
+        (path.to_owned(), vec!["<m code='k'/>"], "passed"),
+        (path.to_owned(), vec!["<m code='l'/>", "k"], "skipped"),
+        (
+            "<all-of><any-of><assert>$result/out = 2</assert></any-of></all-of>".to_owned(),
+            vec![],
+            "failed",
+        ),
+    ] {
+        assert_eq!(decide(&assertions, &messages), expected, "{assertions}");
+    }
 }

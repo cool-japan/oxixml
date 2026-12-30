@@ -163,10 +163,6 @@ fn a_parenthesized_union_is_matched_from_every_node_under_every_binding() -> Tes
                 "((/a) | b)",
                 &["/a[1]", "/a[1]/b[1]", "/a[1]/c[1]/b[1]"][..],
             ),
-            (
-                "(/a union b)",
-                &["/a[1]", "/a[1]/b[1]", "/a[1]/c[1]/b[1]"][..],
-            ),
             ("(//c | d)", &["/a[1]/c[1]", "/a[1]/c[1]/d[1]"][..]),
             (
                 "/a | (/a/c | b)",
@@ -181,6 +177,24 @@ fn a_parenthesized_union_is_matched_from_every_node_under_every_binding() -> Tes
                 "{context} under {binding:?}"
             );
         }
+    }
+    // XPath 1.0 §3.3 writes a union with `|` alone.
+    for binding in LATER_BINDINGS {
+        assert_eq!(
+            firings(binding, "(/a union b)", NESTED)?,
+            ["/a[1]", "/a[1]/b[1]", "/a[1]/c[1]/b[1]"],
+            "{binding:?}"
+        );
+    }
+    for binding in XPATH_1_0_BINDINGS {
+        let error = firings(binding, "(/a union b)", NESTED)
+            .err()
+            .ok_or("`union` compiled as XPath 1.0")?;
+        assert_eq!(
+            compile_error_code(&error),
+            Some(XPathErrorCode::Xpst0003),
+            "{binding:?}: {error}"
+        );
     }
     // Inside a longer context, under first-match-wins: the parenthesized alternative matches every
     // element, so every element goes to the first rule, none to the second.
@@ -273,10 +287,60 @@ fn a_context_that_cannot_select_a_node_is_read_as_before() -> TestResult {
             );
         }
     }
-    // A sign before a path gets `//` in front of it, which does not compile, as it never has.
-    for binding in EVERY_BINDING {
+    // A sign before a path cannot have `//` in front of it; the whole is read from every node
+    // instead, has no node to give, and matches nothing. In XPath 1.0 §3.5 a sign applies to a
+    // whole union, and there is no unary plus.
+    for context in ["-/list", "-.", "- /list/a", "-(/list)", "- a", "-a | b"] {
+        for binding in XPATH_1_0_BINDINGS {
+            assert_eq!(
+                firings(binding, context, document)?,
+                Vec::<String>::new(),
+                "{context} under {binding:?}"
+            );
+        }
+    }
+    for binding in [Some("xslt2"), Some("xslt3")] {
         for context in ["-/list", "+/list", "-.", "- /list/a", "-(/list)", "- a"] {
-            let error = firings(binding, context, document).expect_err("`//-…` does not compile");
+            assert_eq!(
+                firings(binding, context, document)?,
+                Vec::<String>::new(),
+                "{context} under {binding:?}"
+            );
+        }
+        // In XPath 2.0 and later a sign binds tighter than `|`: `(-a) | b` and `a | (-1)`, whose
+        // other operand still matches where an error means no match.
+        for (context, expected) in [
+            (
+                "-a | b",
+                &["/list[1]/a[1]/b[1]", "/list[1]/b[1]", "/list[1]/c[1]/b[1]"][..],
+            ),
+            ("c | -1", &["/list[1]/c[1]"][..]),
+        ] {
+            assert_eq!(
+                firings(binding, context, document)?,
+                expected,
+                "{context} under {binding:?}"
+            );
+        }
+    }
+    // XPath 2.0 §3.3.3: an operand of `|` that is not a sequence of nodes is a type error.
+    for binding in [Some("xpath2"), Some("xpath3"), Some("xpath31")] {
+        for context in ["c | -1", "-1 | c"] {
+            let error = firings(binding, context, document)
+                .err()
+                .ok_or_else(|| format!("{context} under {binding:?} raised nothing"))?;
+            assert_eq!(
+                evaluation_error_code(&error),
+                Some(XPathErrorCode::Xpty0004),
+                "{context} under {binding:?}: {error}"
+            );
+        }
+    }
+    for binding in XPATH_1_0_BINDINGS {
+        for context in ["+/list", "a | -1", "a | -b"] {
+            let error = firings(binding, context, document)
+                .err()
+                .ok_or_else(|| format!("{context} compiled under {binding:?}"))?;
             assert_eq!(
                 compile_error_code(&error),
                 Some(XPathErrorCode::Xpst0003),
@@ -600,7 +664,7 @@ fn a_deep_or_wide_context_needs_no_deep_stack() -> TestResult {
         for (binding, context) in [
             (Some("xslt2"), format!("a intersect {}", path(22_000))),
             (Some("xslt2"), format!("a union {}", path(22_000))),
-            (None, format!("a union {}", path(22_000))),
+            (None, format!("a | {}", path(22_000))),
             (Some("xslt3"), format!("a | {}", path(22_000))),
             (Some("xpath31"), format!("{} except b", path(22_000))),
         ] {
@@ -612,6 +676,20 @@ fn a_deep_or_wide_context_needs_no_deep_stack() -> TestResult {
                 "{binding:?}"
             );
             drop(compiled);
+        }
+        // A predicate evaluated on each node a set operation selects from every node, and one
+        // evaluated on the document's own `item`s.
+        let predicate = (0..4_000)
+            .map(|n| format!("@key = 'x{n}'"))
+            .collect::<Vec<_>>()
+            .join(" or ");
+        for context in [
+            format!("a intersect item[{predicate}]"),
+            format!("item[{predicate}]"),
+            format!("item[{}]", predicate.replace(" or ", " and ")),
+        ] {
+            let compiled = Schematron::compile(&schema(Some("xslt3"), &rule(&context)), None)?;
+            assert!(fired_locations(&compiled.validate(&document)?).is_empty());
         }
         // A wide union whose one evaluation raises an error, so that it is taken apart.
         let mut alternatives: Vec<String> = (0..10_000).map(|n| format!("a{n}")).collect();
@@ -687,7 +765,7 @@ fn a_context_that_cannot_hold_a_node_is_split_at_every_bar_as_before() -> TestRe
     // `b` of the document is 1, as it always did.
     let error_bindings = [Some("xpath2"), Some("xpath3"), Some("xpath31")];
     let document = "<r><x><b>t</b></x></r>";
-    for context in ["a | b = 1", "b | a = 1", "a | b + 1", "(: c :) a | b = 1"] {
+    for context in ["a | b = 1", "b | a = 1", "a | b + 1"] {
         for binding in XPATH_1_0_BINDINGS
             .into_iter()
             .chain([Some("xslt2"), Some("xslt3")])
@@ -740,7 +818,7 @@ fn a_leading_dot_is_the_root_wherever_the_syntax_tree_puts_it() -> TestResult {
     let document = r#"<a k="x"><b/><c><b/><d/></c></a>"#;
     let tree = element_rooted_a()?;
     // `./b => head()` is `head(./b)`, whose `.` is the root: evaluated once, as written.
-    for binding in [Some("xslt3"), Some("xpath3"), Some("xpath31")] {
+    for binding in [Some("xslt3"), Some("xpath31")] {
         assert_eq!(firings_on(binding, "./b => head()", &tree)?, ["/a[1]/b[1]"]);
         assert_eq!(
             firings(binding, "./b => head()", document)?,
@@ -817,6 +895,7 @@ fn compiling_a_context_costs_what_its_size_does_with_many_namespaces() -> TestRe
         )
     };
     let axis_union = joined(" union ", &|n| format!("child::p{n}:a"));
+    let axis_bars = joined(" | ", &|n| format!("child::p{n}:a"));
     let qnames = format!(
         "(p0:QName | p1:QName) | {}",
         (2..count)
@@ -829,7 +908,7 @@ fn compiling_a_context_costs_what_its_size_does_with_many_namespaces() -> TestRe
         joined(" | ", &|n| format!("child::p{n}:a"))
     );
     for (shape, text, document) in [
-        ("union of steps", schema_with("", &axis_union), None),
+        ("union of steps", schema_with("", &axis_bars), None),
         (
             "union of steps, xslt2",
             schema_with(r#" queryBinding="xslt2""#, &axis_union),

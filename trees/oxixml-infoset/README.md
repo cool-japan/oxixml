@@ -23,7 +23,7 @@ is no expression tree or function library here.
 
 ```toml
 [dependencies]
-oxixml-infoset = "0.1.3"
+oxixml-infoset = "0.1.4"
 ```
 
 ## Usage

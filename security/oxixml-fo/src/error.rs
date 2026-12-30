@@ -3,22 +3,22 @@
 use core::fmt;
 
 use crate::fo::FoElement;
+use crate::property::PercentBase;
 
 /// Result alias for the fallible operations of this crate.
 pub type Result<T> = core::result::Result<T, FoError>;
 
 /// Position of an error inside the source document, as a byte offset.
 ///
-/// The offset is the one the underlying [`oxixml_xml`] reader reported just
-/// before it read the event that was being processed, so it points at the first
-/// byte of the offending markup, or of the offending character data, rather
-/// than at its end. Like every offset that reader reports, it leaves a leading
-/// byte order mark out: in a document that begins with one, the same markup is
-/// three bytes further into the text than the offset says.
+/// It points at the first byte of the offending markup, or of the offending
+/// character data, rather than at its end. An error in the grammar of the XML
+/// declaration or of the document type declaration is placed inside it, where the
+/// grammar is broken. The offset is one in the text as it was given: a leading
+/// byte order mark counts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct SourcePosition {
-    /// Byte offset from the beginning of the document, as the [`oxixml_xml`]
-    /// reader counts it: a leading byte order mark is not counted.
+    /// Byte offset from the beginning of the text the document was given as, a
+    /// leading byte order mark included.
     pub offset: usize,
 }
 
@@ -131,6 +131,33 @@ pub enum FoError {
         /// The rejected component name.
         component: String,
     },
+    /// A computed value adds up percentages of different reference values, for
+    /// example a `margin-left` in percent of the containing block and an
+    /// inherited `start-indent` in percent of the reference area.
+    ///
+    /// The specification allows this, but only layout can carry it out. It is
+    /// therefore a warning: refinement goes on with a value in which all the
+    /// percentages refer to `assumed`. It does not occur when
+    /// [`RefineOptions`](crate::property::RefineOptions) supplies the reference
+    /// values.
+    MixedPercentages {
+        /// The property whose value is approximated.
+        property: String,
+        /// The reference value all the percentages are taken to refer to.
+        assumed: PercentBase,
+    },
+    /// A system font was asked for, with `font="caption"` for example, that
+    /// nobody could describe.
+    ///
+    /// This is a warning as well: the font properties are set to their initial
+    /// values. See [`StyleScope::function`](crate::property::StyleScope::function)
+    /// for how a caller supplies system fonts.
+    SystemFontUnavailable {
+        /// The property as written, such as `font`.
+        property: String,
+        /// The name of the system font, such as `caption`.
+        font: String,
+    },
 }
 
 impl fmt::Display for FoError {
@@ -191,6 +218,16 @@ impl fmt::Display for FoError {
                 property,
                 component,
             } => write!(f, "`{property}` has no `.{component}` component"),
+            Self::MixedPercentages { property, assumed } => write!(
+                f,
+                "`{property}` adds up percentages of different reference values; \
+                 all of them are taken to refer to {assumed:?}"
+            ),
+            Self::SystemFontUnavailable { property, font } => write!(
+                f,
+                "the system font `{font}` of `{property}` is not available; \
+                 initial values are used instead"
+            ),
         }
     }
 }
@@ -198,6 +235,16 @@ impl fmt::Display for FoError {
 impl std::error::Error for FoError {}
 
 impl FoError {
+    /// Whether this only reports an approximation. Refinement went on, and the
+    /// attribute it is about has not been ignored.
+    #[must_use]
+    pub const fn is_warning(&self) -> bool {
+        matches!(
+            self,
+            Self::MixedPercentages { .. } | Self::SystemFontUnavailable { .. }
+        )
+    }
+
     /// Builds an [`FoError::Xml`] from an [`oxixml_xml`] error and a reader offset.
     pub(crate) fn xml(error: &oxixml_xml::Error, offset: usize) -> Self {
         Self::Xml {

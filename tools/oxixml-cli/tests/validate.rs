@@ -53,6 +53,40 @@ fn xsd_happy_path_and_validation_failure() {
 }
 
 #[test]
+fn xsd_errors_name_the_line_and_column_of_the_instance_and_of_the_schema() {
+    let schema = TempFile::new(
+        "validate-xsd-located",
+        "xsd",
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>
+           <xs:element name='root'><xs:complexType>
+             <xs:attribute name='n' type='xs:date'/>
+           </xs:complexType></xs:element>
+         </xs:schema>",
+    );
+    let (status, stdout, stderr) = run(
+        &["validate", "--xsd", schema.path(), "-"],
+        b"<!-- c -->\n<root\n  n='x'/>",
+    );
+    assert_eq!(status, 3, "{stderr}");
+    assert!(
+        stdout.starts_with("<stdin>:3:3: error: [cvc-datatype-valid.1.2.1] /root[1]/@n: "),
+        "{stdout}"
+    );
+
+    let bad = TempFile::new(
+        "validate-xsd-bad",
+        "xsd",
+        "<xs:schema xmlns:xs='http://www.w3.org/2001/XMLSchema'>\n  <xs:element name='root' type='nope'/>\n</xs:schema>",
+    );
+    let (status, _, stderr) = run(&["validate", "--xsd", bad.path(), "-"], b"<root/>");
+    assert_eq!(status, 2, "{stderr}");
+    assert!(
+        stderr.contains(&format!("line 2, column 3 of `{}`", bad.path())),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn xsd_instance_can_be_read_from_stdin() {
     let schema = TempFile::new("validate-xsd-stdin", "xsd", XSD_FIXTURE);
     let (status, stdout, stderr) = run(
@@ -417,7 +451,11 @@ fn a_control_character_in_an_xsd_schema_is_located_where_its_text_begins() {
         run_no_stdin(&["validate", "--xsd", schema.path(), instance.path()]);
     assert_eq!(status, 2, "{stderr}");
     assert!(stdout.is_empty(), "{stdout}");
-    assert!(stderr.contains("INVALID_CHARACTER_ERR"), "{stderr}");
+    // XML 1.0, production 2; in the words `lint` has for it.
+    assert!(
+        stderr.contains("character U+0001 is not allowed by the `Char` production"),
+        "{stderr}"
+    );
     assert!(stderr.contains("(at line 2, column 36)"), "{stderr}");
 }
 

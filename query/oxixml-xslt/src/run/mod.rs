@@ -7,31 +7,46 @@ mod cost_tests;
 mod emit;
 mod exec;
 pub(crate) mod functions;
+mod globals;
 mod group;
 mod keys;
 mod maps;
+mod messages;
 mod number;
 mod populated;
+mod simple;
 mod sort;
+mod strip;
 mod transform;
 
 pub(crate) use context_item::apply_global_context_item;
 pub(crate) use emit::Emitter;
+pub(crate) use strip::{strip_whitespace, strips_whitespace};
 
 use crate::compile::{Instruction, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
+use crate::origin::Origins;
 use crate::output::OutputProperties;
 use crate::resolve::{DocumentStripper, Resolver, XPathResolver};
 use crate::run::exec::Flow;
 use crate::tree::ResultTree;
+use globals::Globals;
+pub(crate) use globals::global_failure;
+use messages::Messages;
 use oxixml_fn::FnContext;
-use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeKind, NodeRef, Sequence, XdmNode};
-use oxixml_xpath::{CompiledXPath, DocumentResolver, DynamicContext, Focus, XpathValue};
+use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, Sequence, XdmNode};
+use oxixml_xpath::{
+    CompiledXPath, DocumentResolver, DynamicContext, Focus, ResourceError, TextRetrievalError,
+    XpathValue,
+};
 use oxixml_xsd::TimezoneOffset;
+use simple::simple_content;
+pub(crate) use simple::simple_content_of;
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
+use strip::locate_in_stripped;
 
 thread_local! {
     /// What is being evaluated on this thread, innermost last: a transformation in progress, or
@@ -71,10 +86,22 @@ pub(crate) fn current_runtime() -> Option<Rc<Runtime>> {
     })
 }
 
+/// What records the origins of result nodes, when the running transformation keeps them.
+pub(crate) fn current_origins() -> Option<Rc<Origins>> {
+    ACTIVE.with(|stack| match stack.borrow().last() {
+        Some(Frame::Runtime(runtime)) => runtime.origins.get().map(Rc::clone),
+        Some(Frame::StaticExpression(_)) | None => None,
+    })
+}
+
 /// The static context of the expression the function now running was called from: the one the
 /// running transformation published for the expression it is evaluating, or that of the static
-/// expression the compiler is evaluating — whichever is innermost.
+/// expression the compiler is evaluating — whichever is innermost. A function item keeps the one
+/// of the expression it was made in, which the evaluator knows.
 pub(crate) fn calling_static_context() -> Option<Arc<oxixml_xpath::StaticContext>> {
+    if let Some(context) = oxixml_xpath::calling_static_context() {
+        return Some(context);
+    }
     ACTIVE.with(|stack| match stack.borrow().last() {
         Some(Frame::Runtime(runtime)) => runtime.calling_static_context(),
         Some(Frame::StaticExpression(context)) => Some(Arc::clone(context)),
@@ -82,14 +109,27 @@ pub(crate) fn calling_static_context() -> Option<Arc<oxixml_xpath::StaticContext
     })
 }
 
+/// The transformation, among those in progress on this thread, that `globals` belong to.
+fn runtime_of(globals: &Globals) -> Option<Rc<Runtime>> {
+    ACTIVE.with(|stack| {
+        stack.borrow().iter().rev().find_map(|frame| match frame {
+            Frame::Runtime(runtime)
+                if std::ptr::eq(Arc::as_ptr(&runtime.globals.borrow()), globals) =>
+            {
+                Some(Rc::clone(runtime))
+            }
+            _ => None,
+        })
+    })
+}
+
 /// Runs `body` with `runtime` published as the active transformation.
 pub(crate) fn with_runtime<R>(runtime: Rc<Runtime>, body: impl FnOnce() -> R) -> R {
     ACTIVE.with(|stack| stack.borrow_mut().push(Frame::Runtime(runtime)));
-    let result = body();
-    ACTIVE.with(|stack| {
-        stack.borrow_mut().pop();
-    });
-    result
+    // A guard, because a function or a message sink of the host may panic, and the host may catch
+    // that: the next transformation on this thread must not find this one running.
+    let _published = Published;
+    body()
 }
 
 /// Publishes `context` as the static context of the static expression about to be evaluated,
@@ -99,17 +139,15 @@ pub(crate) fn with_runtime<R>(runtime: Rc<Runtime>, body: impl FnOnce() -> R) ->
 /// ([`ACTIVE`]): the availability functions expand a name against its namespaces, and
 /// `system-property` reports the properties of the processor rather than those of a
 /// transformation that may be running around the compilation.
-pub(crate) fn enter_static_expression(
-    context: Arc<oxixml_xpath::StaticContext>,
-) -> StaticExpressionScope {
+pub(crate) fn enter_static_expression(context: Arc<oxixml_xpath::StaticContext>) -> Published {
     ACTIVE.with(|stack| stack.borrow_mut().push(Frame::StaticExpression(context)));
-    StaticExpressionScope
+    Published
 }
 
-/// The guard [`enter_static_expression`] returns; dropping it withdraws the static context.
-pub(crate) struct StaticExpressionScope;
+/// The guard of the innermost entry of [`ACTIVE`], which is withdrawn when the guard is dropped.
+pub(crate) struct Published;
 
-impl Drop for StaticExpressionScope {
+impl Drop for Published {
     fn drop(&mut self) {
         ACTIVE.with(|stack| {
             stack.borrow_mut().pop();
@@ -128,6 +166,17 @@ struct Binding {
     parent: Option<Rc<Binding>>,
 }
 
+/// Frees a chain with a loop: a template body binds one variable after another without limit, and
+/// the drop glue would recurse once for each.
+impl Drop for Binding {
+    fn drop(&mut self) {
+        let mut parent = self.parent.take();
+        while let Some(mut binding) = parent.and_then(Rc::into_inner) {
+            parent = binding.parent.take();
+        }
+    }
+}
+
 impl Bindings {
     /// Extends the chain, shadowing any earlier binding of the same name.
     pub(crate) fn bind(&self, name: ExpandedName, value: XpathValue) -> Self {
@@ -136,6 +185,24 @@ impl Bindings {
             value,
             parent: self.0.clone(),
         })))
+    }
+
+    /// The chain with `name` bound to `value` *instead of* what it is bound to.
+    ///
+    /// For a chain that is handed on from call to call: a million last calls that each pass the
+    /// same tunnel parameter would otherwise keep a million values.
+    pub(crate) fn rebind(&self, name: ExpandedName, value: XpathValue) -> Self {
+        if self.get(&name).is_none() {
+            return self.bind(name, value);
+        }
+        self.visible()
+            .into_iter()
+            .rev()
+            .filter(|(bound, _)| **bound != name)
+            .fold(Self::default(), |chain, (bound, value)| {
+                chain.bind(bound.clone(), value.clone())
+            })
+            .bind(name, value)
     }
 
     /// The value bound to `name`, if any.
@@ -269,6 +336,12 @@ impl DocumentResolver for RecordingResolver {
         self.inner.document(uri)
     }
 
+    fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
+        self.log
+            .record(&self.resolver.resolve_uri(uri, self.base.as_deref()));
+        self.inner.document_result(uri)
+    }
+
     fn collection(&self, uri: Option<&str>) -> Option<Vec<NodeRef>> {
         self.inner.collection(uri)
     }
@@ -281,6 +354,16 @@ impl DocumentResolver for RecordingResolver {
         self.log
             .record(&self.resolver.resolve_uri(uri, self.base.as_deref()));
         self.inner.unparsed_text(uri, encoding)
+    }
+
+    fn unparsed_text_result(
+        &self,
+        uri: &str,
+        encoding: Option<&str>,
+    ) -> Result<String, TextRetrievalError> {
+        self.log
+            .record(&self.resolver.resolve_uri(uri, self.base.as_deref()));
+        self.inner.unparsed_text_result(uri, encoding)
     }
 }
 
@@ -309,31 +392,34 @@ pub(crate) struct Runtime {
     /// The stripped counterpart of every tree an initial match selection reached into, so that
     /// a selection of many nodes from one document strips that document once.
     pub(crate) stripped_selections: RefCell<Vec<(NodeRef, NodeRef)>>,
-    pub(crate) globals: RefCell<Vec<(ExpandedName, XpathValue)>>,
-    /// How many times [`Runtime::globals`] has changed, against which [`Runtime::globals_context`]
-    /// is judged stale.
-    ///
-    /// The list is filled by a fixpoint over the declarations, so it grows — and, where a
-    /// supplied parameter is replaced by a declaration of the same name, changes — while
-    /// expressions are already being evaluated against it.
-    pub(crate) globals_generation: std::cell::Cell<u64>,
-    /// A dynamic context with one binding per global variable, built once per generation and
-    /// shared by every expression and every pattern.
-    ///
-    /// Binding the globals afresh for each evaluation is the obvious reading and is what this
-    /// used to do — but a global's value is an ordinary sequence, and a stylesheet that reads a
-    /// file into one holds tens of thousands of items in it, every one of which was then copied
-    /// per expression. The binding chain is immutable and shared, so one copy serves the whole
-    /// transformation; each site retargets the copy at its own static context and XPath version,
-    /// both of which are properties of the expression rather than of the bindings.
-    pub(crate) globals_context: RefCell<Option<(u64, DynamicContext)>>,
-    /// The dynamic context the patterns written under one static context are matched in, built
-    /// at most once per generation of [`Runtime::globals`] and keyed by the address of that
-    /// static context — which the entry holds, so the address cannot be reused while the entry
-    /// exists. See [`Runtime::pattern_base_context`].
-    pub(crate) pattern_contexts: RefCell<HashMap<usize, (u64, DynamicContext)>>,
+    /// The global variables and parameters, each evaluated when it is first referred to.
+    globals: RefCell<Arc<Globals>>,
+    /// The globals being evaluated, one within the other: a reference to one of them is circular.
+    pub(crate) globals_in_progress: RefCell<HashSet<ExpandedName>>,
+    /// The global context item, which every global is evaluated with.
+    pub(crate) global_item: RefCell<Option<Item>>,
+    /// The error the last reference to a global raised, until something has caught it. A pattern
+    /// tells by it that an error is that of a global rather than of the item it is matched with.
+    pub(crate) global_failure: RefCell<Option<XsltError>>,
+    /// Whether the globals that one of them refers to are being evaluated ahead of it, in the
+    /// order of their references.
+    pub(crate) settling_in_order: std::cell::Cell<bool>,
+    /// How many times something came to a circle of globals or to the end of what recursion may
+    /// take, whether or not the error was caught.
+    pub(crate) dead_ends: std::cell::Cell<usize>,
+    /// The dynamic context every expression and every pattern starts from, which resolves
+    /// variables in [`Runtime::globals`]. Each site puts its own static context and XPath version
+    /// over it, both of which are properties of the expression.
+    globals_context: RefCell<Option<DynamicContext>>,
+    /// The dynamic context the patterns written under one static context are matched in, keyed by
+    /// the address of that static context — which the entry holds, so the address cannot be
+    /// reused while the entry exists. See [`Runtime::pattern_base_context`].
+    pub(crate) pattern_contexts: RefCell<HashMap<usize, DynamicContext>>,
     /// What the patterns matched as expressions select from each tree — see `pattern::selections`.
     pub(crate) pattern_selections: RefCell<crate::pattern::Selections>,
+    /// How far the counts have come that the predicates of pattern steps ask for, by step and
+    /// context node.
+    pub(crate) pattern_positions: RefCell<crate::pattern::Positions>,
     pub(crate) current: RefCell<Vec<Option<Item>>>,
     /// The static context of every expression being evaluated, innermost last.
     ///
@@ -364,7 +450,15 @@ pub(crate) struct Runtime {
     /// atomic values are cached, so a [`FunctionCacheKey`] captures the call completely.
     pub(crate) function_cache:
         RefCell<HashMap<(ExpandedName, usize), HashMap<FunctionCacheKey, Sequence>>>,
-    pub(crate) messages: RefCell<Vec<String>>,
+    pub(crate) messages: Messages,
+    /// Set when the transformation keeps the origins of the nodes it makes.
+    pub(crate) origins: std::cell::OnceCell<Rc<Origins>>,
+    /// The error a stylesheet function, or a key, last raised into the expression calling it.
+    ///
+    /// The function library knows an error by its name and description alone; this keeps the
+    /// rest — where it is written, the value it carries — for [`Transformer::evaluate`], which
+    /// takes it up again when the expression fails with that same error.
+    pub(crate) escaped: RefCell<Option<XsltError>>,
     pub(crate) result_documents: RefCell<Vec<(String, String)>>,
     /// Serialization properties an `xsl:result-document` without an `href` imposed on the
     /// principal result, which [XSLT 3.0
@@ -402,6 +496,8 @@ pub(crate) struct Runtime {
     /// `XTDE1480` are decided by that state rather than by this. Keeping the two counts apart is
     /// what keeps each rule readable at its own site.
     pub(crate) output_uri_cleared: std::cell::Cell<usize>,
+    /// How many calls of function items were running when the transformation started.
+    dynamic_calls_around: usize,
     /// Instructions executed so far, against [`Runtime::step_limit`].
     pub(crate) steps: std::cell::Cell<u64>,
     /// The budget a caller set, or `None` for an unlimited transformation.
@@ -410,6 +506,9 @@ pub(crate) struct Runtime {
     /// [`Parameters::with_recursion_limit`](crate::Parameters::with_recursion_limit) or
     /// [`MAX_RECURSION`].
     pub(crate) recursion_limit: usize,
+    /// How many templates one after the other may end in a call of the next, see
+    /// [`MAX_TAIL_CALLS`].
+    pub(crate) tail_call_limit: usize,
     /// The stack of the thread the transformation runs on, from
     /// [`Parameters::with_stack_size`](crate::Parameters::with_stack_size) or
     /// [`DEFAULT_STACK_SIZE`].
@@ -483,26 +582,30 @@ impl Runtime {
             .and_then(|groups| groups.get(index).cloned())
     }
 
-    /// A dynamic context holding one binding per global variable, and nothing else.
+    /// The global variables and parameters.
+    pub(crate) fn globals(&self) -> Arc<Globals> {
+        Arc::clone(&self.globals.borrow())
+    }
+
+    /// Installs the global variables and parameters.
+    pub(crate) fn set_globals(&self, globals: Arc<Globals>) {
+        *self.globals.borrow_mut() = globals;
+        *self.globals_context.borrow_mut() = None;
+        self.pattern_contexts.borrow_mut().clear();
+    }
+
+    /// A dynamic context that resolves the global variables, and nothing else.
     ///
-    /// It is built at most once per generation of [`Runtime::globals`] and handed out by value;
-    /// a [`DynamicContext`] is a handful of reference-counted handles, so the copy is free where
-    /// rebuilding the chain was not. See [`Runtime::globals_context`].
+    /// It is built once and handed out by value: a [`DynamicContext`] is a handful of
+    /// reference-counted handles. See [`Runtime::globals_context`].
     pub(crate) fn globals_bound_context(&self) -> DynamicContext {
-        let generation = self.globals_generation.get();
-        if let Some((built, context)) = self.globals_context.borrow().as_ref()
-            && *built == generation
-        {
-            return context.clone();
-        }
-        let mut context = DynamicContext::new(Arc::clone(&self.pattern_static));
-        for (name, value) in self.globals.borrow().iter() {
-            #[cfg(test)]
-            cost_tests::note_items_bound(value.len());
-            context = context.with_variable_name(name.clone(), value.clone());
-        }
-        *self.globals_context.borrow_mut() = Some((generation, context.clone()));
-        context
+        self.globals_context
+            .borrow_mut()
+            .get_or_insert_with(|| {
+                DynamicContext::new(Arc::clone(&self.pattern_static))
+                    .with_variable_resolver(self.globals())
+            })
+            .clone()
     }
 
     /// The function context an expression compiled under `static_context` is evaluated with.
@@ -563,11 +666,8 @@ impl Runtime {
         static_context: Option<&Arc<oxixml_xpath::StaticContext>>,
     ) -> DynamicContext {
         let static_context = static_context.unwrap_or(&self.pattern_static);
-        let generation = self.globals_generation.get();
         let key = Arc::as_ptr(static_context) as usize;
-        if let Some((built, context)) = self.pattern_contexts.borrow().get(&key)
-            && *built == generation
-        {
+        if let Some(context) = self.pattern_contexts.borrow().get(&key) {
             return context.clone();
         }
         let mut context = self
@@ -579,14 +679,8 @@ impl Runtime {
         }
         self.pattern_contexts
             .borrow_mut()
-            .insert(key, (generation, context.clone()));
+            .insert(key, context.clone());
         context
-    }
-
-    /// Records that [`Runtime::globals`] has changed, so that the shared context is rebuilt.
-    pub(crate) fn note_globals_changed(&self) {
-        self.globals_generation
-            .set(self.globals_generation.get().wrapping_add(1));
     }
 
     /// Declares the base output URI — see [`crate::Parameters::with_base_output_uri`].
@@ -614,7 +708,12 @@ impl Runtime {
     /// a rule may be selected by whether the transformation has one — see
     /// [`Runtime::output_uri_cleared`].
     pub(crate) fn current_output_uri(&self) -> Option<String> {
-        if self.temporary_output.get() > 0 || self.output_uri_cleared.get() > 0 {
+        // "The current output URI is cleared … while evaluating … dynamic function calls": those
+        // of this transformation, which `fn:transform` may have started within another.
+        if self.temporary_output.get() > 0
+            || self.output_uri_cleared.get() > 0
+            || oxixml_xpath::dynamic_call_depth() > self.dynamic_calls_around
+        {
             return None;
         }
         match self.open_result_document_uris.borrow().last() {
@@ -736,19 +835,38 @@ impl Drop for PublishedStaticContext {
 /// that shape. A caller that simply wants to bound the work should use
 /// [`Parameters::with_step_limit`](crate::Parameters::with_step_limit) instead.
 ///
-/// The depth a *thread* can carry is a separate question, and a much smaller number. One level
-/// of template instantiation costs roughly 6.5–7 KiB of native stack in an optimized build of
-/// this workspace, and around 90 KiB in a build without optimization, where every arm of the
-/// instruction dispatch holds a stack slot of its own; so a thread with Rust's default 2 MiB
-/// stack carries a few hundred levels at best and a few dozen while debugging. That ceiling
-/// belongs to [`Runtime::stack_budget`], which measures the stack actually consumed instead of
-/// guessing a depth from it, and which a caller adjusts by declaring the thread it runs on with
+/// The depth a *thread* can carry is a separate question, and a smaller number. One level of a
+/// template that calls itself, and has something left to do afterwards, costs about 2.5 KiB of
+/// native stack in an optimized build of this workspace, 5 KiB when the call is in a variable or
+/// comes from `xsl:apply-templates`, and 20 to 40 KiB in a build without optimization; so a
+/// thread with Rust's default 2 MiB stack carries some hundreds of levels, and some dozens while
+/// debugging. That ceiling belongs to [`Runtime::stack_budget`], which measures the stack
+/// actually consumed instead of guessing a depth from it, and which a caller adjusts by declaring
+/// the thread it runs on with
 /// [`Parameters::with_stack_size`](crate::Parameters::with_stack_size).
+///
+/// A template whose last instruction is the call is not nested in this sense at all, see
+/// [`MAX_TAIL_CALLS`].
 pub(crate) const MAX_RECURSION: usize = 1_000;
+
+/// How many times, by default, a template may end in calling the next one.
+///
+/// Such calls take no stack, so [`MAX_RECURSION`] says nothing about them; this is what ends a
+/// template that calls itself for ever. It allows for a call per character of a long text. A
+/// caller that sets [`Parameters::with_recursion_limit`](crate::Parameters::with_recursion_limit)
+/// has named the depth it wants, and these calls count towards that as any others do.
+pub(crate) const MAX_TAIL_CALLS: usize = 1_000_000;
 
 /// The engine.
 pub(crate) struct Transformer {
     pub(crate) runtime: Rc<Runtime>,
+}
+
+impl Runtime {
+    /// Counts one more of [`Runtime::dead_ends`].
+    pub(crate) fn note_dead_end(&self) {
+        self.dead_ends.set(self.dead_ends.get() + 1);
+    }
 }
 
 impl Transformer {
@@ -841,11 +959,16 @@ impl Transformer {
                 base_output_uri: RefCell::new(None),
                 global_root: RefCell::new(None),
                 stripped_selections: RefCell::new(Vec::new()),
-                globals: RefCell::new(Vec::new()),
-                globals_generation: std::cell::Cell::new(0),
+                globals: RefCell::default(),
+                globals_in_progress: RefCell::default(),
+                global_item: RefCell::new(None),
+                global_failure: RefCell::new(None),
+                settling_in_order: std::cell::Cell::new(false),
+                dead_ends: std::cell::Cell::new(0),
                 globals_context: RefCell::new(None),
                 pattern_contexts: RefCell::new(HashMap::new()),
                 pattern_selections: RefCell::default(),
+                pattern_positions: RefCell::default(),
                 current: RefCell::new(Vec::new()),
                 static_contexts: RefCell::new(Vec::new()),
                 groups: RefCell::new(Vec::new()),
@@ -853,7 +976,9 @@ impl Transformer {
                 keys: RefCell::new(HashMap::new()),
                 keys_in_progress: RefCell::new(Vec::new()),
                 function_cache: RefCell::new(HashMap::new()),
-                messages: RefCell::new(Vec::new()),
+                messages: Messages::default(),
+                origins: std::cell::OnceCell::new(),
+                escaped: RefCell::new(None),
                 result_documents: RefCell::new(Vec::new()),
                 principal_output: RefCell::new(None),
                 principal_result: RefCell::new(None),
@@ -863,9 +988,11 @@ impl Transformer {
                 recursion: RefCell::new(0),
                 temporary_output: std::cell::Cell::new(0),
                 output_uri_cleared: std::cell::Cell::new(0),
+                dynamic_calls_around: oxixml_xpath::dynamic_call_depth(),
                 steps: std::cell::Cell::new(0),
                 step_limit,
                 recursion_limit: recursion_limit.unwrap_or(MAX_RECURSION),
+                tail_call_limit: recursion_limit.unwrap_or(MAX_TAIL_CALLS),
                 stack_size,
                 // The mark is taken here, one frame below the caller that is about to run the
                 // transformation, which is as close to its start as the engine can stand.
@@ -885,7 +1012,7 @@ impl Transformer {
         compiled: &CompiledXPath,
         context: &Context,
     ) -> DynamicContext {
-        // The globals are already bound, in declaration order, on the context the runtime shares;
+        // The globals are already resolved by the context the runtime shares;
         // the static context and the XPath version are the expression's own, so they are put back
         // over it. See [`Runtime::globals_context`].
         let mut dynamic = self
@@ -927,14 +1054,20 @@ impl Transformer {
         let result = compiled.evaluate_value_in(&dynamic);
         self.runtime.static_contexts.borrow_mut().pop();
         self.runtime.current.borrow_mut().pop();
-        Ok(result?)
+        let escaped = self.runtime.escaped.borrow_mut().take();
+        result.map_err(|error| {
+            let error = XsltError::from(error);
+            escaped
+                .filter(|escaped| escaped.is_same_failure(&error))
+                .unwrap_or(error)
+        })
     }
 
-    /// Evaluates an expression to its string value, following the version's rules.
+    /// Evaluates an expression to the string its items make, with `separator` between them.
     ///
     /// # Errors
     ///
-    /// Any dynamic error the expression raises.
+    /// Any dynamic error the expression raises, and whatever atomizing an item raises.
     pub(crate) fn evaluate_string(
         &self,
         compiled: &CompiledXPath,
@@ -942,7 +1075,34 @@ impl Transformer {
         separator: &str,
     ) -> XsltResult<String> {
         let value = self.evaluate(compiled, context)?;
-        self.simple_content_of(&value, separator)
+        simple_content_of(compiled, value, separator)
+    }
+
+    /// Evaluates an expression to the string of its first item alone, or to a zero-length string
+    /// when it selects nothing.
+    ///
+    /// This is what an attribute value template and `xsl:value-of/@select` have with XSLT 1.0
+    /// behavior: "all items other than the first item in the resulting sequence are discarded"
+    /// ([XSLT 3.0 §5.6.1](https://www.w3.org/TR/xslt-30/#attribute-value-templates)).
+    ///
+    /// # Errors
+    ///
+    /// As [`Transformer::evaluate_string`].
+    pub(crate) fn evaluate_first_string(
+        &self,
+        compiled: &CompiledXPath,
+        context: &Context,
+    ) -> XsltResult<String> {
+        let value = self.evaluate(compiled, context)?;
+        for item in value.iter() {
+            if let Some(node) = item.as_node() {
+                return Ok(node.string_value());
+            }
+            if let Some(first) = item.atomize()?.first() {
+                return Ok(compiled.atomic_string(first));
+            }
+        }
+        Ok(String::new())
     }
 
     /// The item an initial match selection contributes, space-stripped.
@@ -998,31 +1158,6 @@ impl Transformer {
         }
     }
 
-    /// The string an already-evaluated sequence reduces to under the simple-content rule.
-    ///
-    /// [XSLT 3.0 §5.7.2](https://www.w3.org/TR/xslt-30/#constructing-simple-content) discards
-    /// zero-length text nodes, merges what is left of adjacent text nodes and only then atomizes
-    /// and joins with `separator`; XSLT 1.0 took the string value of the first item alone, which
-    /// backwards-compatible behaviour keeps.
-    ///
-    /// # Errors
-    ///
-    /// Whatever atomizing an item raises — a map, an array or a function item has no string
-    /// value.
-    pub(crate) fn simple_content_of(
-        &self,
-        value: &XpathValue,
-        separator: &str,
-    ) -> XsltResult<String> {
-        if self.ir().version == crate::compile::XsltVersion::V10 {
-            return Ok(match value.first() {
-                Some(item) => item.string_value()?,
-                None => String::new(),
-            });
-        }
-        simple_content(value.iter(), separator)
-    }
-
     /// Evaluates an expression to its effective boolean value.
     ///
     /// # Errors
@@ -1048,6 +1183,37 @@ impl Transformer {
         template: &crate::compile::Avt,
         context: &Context,
     ) -> XsltResult<String> {
+        Self::expand(template, |compiled| {
+            if compiled.version().is_xpath_10() {
+                self.evaluate_first_string(compiled, context)
+            } else {
+                self.evaluate_string(compiled, context, " ")
+            }
+        })
+    }
+
+    /// Evaluates a text value template, which XSLT 1.0 behavior does not reach
+    /// ([XSLT 3.0 §3.9.1](https://www.w3.org/TR/xslt-30/#backwards-1.0)): every item counts, and
+    /// not the first alone.
+    ///
+    /// # Errors
+    ///
+    /// Any dynamic error an embedded expression raises.
+    pub(crate) fn evaluate_text_template(
+        &self,
+        template: &crate::compile::Avt,
+        context: &Context,
+    ) -> XsltResult<String> {
+        Self::expand(template, |compiled| {
+            self.evaluate_string(compiled, context, " ")
+        })
+    }
+
+    /// The text of `template`, with what `value` gives for each of its expressions.
+    fn expand(
+        template: &crate::compile::Avt,
+        value: impl Fn(&CompiledXPath) -> XsltResult<String>,
+    ) -> XsltResult<String> {
         if let Some(constant) = template.constant() {
             return Ok(constant.to_owned());
         }
@@ -1055,9 +1221,7 @@ impl Transformer {
         for part in template.parts() {
             match part {
                 crate::compile::AvtPart::Literal(text) => out.push_str(text),
-                crate::compile::AvtPart::Expression(compiled) => {
-                    out.push_str(&self.evaluate_string(compiled, context, " ")?);
-                }
+                crate::compile::AvtPart::Expression(compiled) => out.push_str(&value(compiled)?),
             }
         }
         Ok(out)
@@ -1181,6 +1345,16 @@ impl Transformer {
     ) -> XsltResult<(ResultTree, Sequence)> {
         let mut emitter = Emitter::sequence();
         emitter.set_base_uri(base.map(str::to_owned));
+        self.run_into_sequence(instructions, context, emitter)
+    }
+
+    /// Runs a sequence constructor into `emitter`, which collects a sequence.
+    fn run_into_sequence(
+        &mut self,
+        instructions: &[Instruction],
+        context: &Context,
+        mut emitter: Emitter,
+    ) -> XsltResult<(ResultTree, Sequence)> {
         self.runtime
             .temporary_output
             .set(self.runtime.temporary_output.get() + 1);
@@ -1274,7 +1448,8 @@ impl Transformer {
         context: &Context,
         separator: &str,
     ) -> XsltResult<String> {
-        let (_tree, sequence) = self.run_to_sequence(instructions, None, context)?;
+        let (_tree, sequence) =
+            self.run_into_sequence(instructions, context, Emitter::simple_content())?;
         simple_content(sequence.iter(), separator)
     }
 
@@ -1302,6 +1477,7 @@ impl Transformer {
         *depth += 1;
         if *depth > self.runtime.recursion_limit {
             *depth -= 1;
+            self.runtime.note_dead_end();
             return Err(XsltError::dynamic(
                 "XTDE0640",
                 "template instantiation nested too deeply; the stylesheet is probably recursive",
@@ -1310,6 +1486,7 @@ impl Transformer {
         let used = self.runtime.stack_base.abs_diff(stack_mark());
         if used > self.runtime.stack_budget {
             *depth -= 1;
+            self.runtime.note_dead_end();
             return Err(XsltError::dynamic(
                 "XTDE0640",
                 format!(
@@ -1328,8 +1505,9 @@ impl Transformer {
     /// # Errors
     ///
     /// `OXIXML0001` when the budget a caller set is exhausted. The code is not one the
-    /// specification defines: a step limit is an implementation-defined resource limit, which
-    /// [XSLT 3.0 §2.9](https://www.w3.org/TR/xslt-30/#conformance) explicitly permits.
+    /// specification defines: a step limit is a resource limit, which
+    /// [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets an
+    /// implementation impose.
     pub(crate) fn charge(&self) -> XsltResult<()> {
         // A caller-supplied deadline stops the transformation between instructions, which is the
         // only place a running transformation can be stopped without leaving a half-built result
@@ -1353,195 +1531,29 @@ impl Transformer {
         Ok(())
     }
 
+    /// Guards against a template that ends in calling itself for ever, `made` calls so far.
+    ///
+    /// # Errors
+    ///
+    /// `XTDE0640` when that is more than the limit allows.
+    pub(crate) fn check_tail_calls(&self, made: usize) -> XsltResult<()> {
+        let limit = self.runtime.tail_call_limit;
+        if made.saturating_add(*self.runtime.recursion.borrow()) <= limit {
+            return Ok(());
+        }
+        Err(XsltError::dynamic(
+            "XTDE0640",
+            format!(
+                "the stylesheet made {limit} template calls one inside the other, each the last \
+                 instruction of the template before; it is probably recursive"
+            ),
+        ))
+    }
+
     /// Leaves a template instantiation.
     pub(crate) fn leave(&self) {
         let mut depth = self.runtime.recursion.borrow_mut();
         *depth = depth.saturating_sub(1);
-    }
-
-    /// Evaluates every global variable, deferring the ones whose dependencies are not ready.
-    ///
-    /// # Errors
-    ///
-    /// `XTDE0640` when the declarations are circular, plus any dynamic error they raise.
-    pub(crate) fn evaluate_globals(
-        &mut self,
-        supplied: &[(ExpandedName, XpathValue)],
-        initial: Option<Item>,
-    ) -> XsltResult<()> {
-        for (name, value) in supplied {
-            self.runtime
-                .globals
-                .borrow_mut()
-                .push((name.clone(), value.clone()));
-        }
-        self.runtime.note_globals_changed();
-        // The tree the global context item belongs to has already been space-stripped by the
-        // caller; remembering it keeps `apply_to_initial` from stripping it a second time into
-        // a tree of its own.
-        *self.runtime.global_root.borrow_mut() = initial
-            .as_ref()
-            .and_then(Item::as_node)
-            .map(oxixml_infoset::XdmNode::root);
-        let mut pending: Vec<usize> = (0..self.runtime.ir.globals.len()).collect();
-        let context = Context::new(initial);
-        while !pending.is_empty() {
-            let mut deferred = Vec::new();
-            let mut progressed = false;
-            let mut failures = Vec::new();
-            let pending_names: Vec<ExpandedName> = pending
-                .iter()
-                .filter_map(|index| self.runtime.ir.globals.get(*index))
-                .filter(|global| !global.is_static)
-                .map(|global| global.name.clone())
-                .collect();
-            for index in pending {
-                let ir = Arc::clone(&self.runtime.ir);
-                let Some(global) = ir.globals.get(index) else {
-                    continue;
-                };
-                let already_supplied = self
-                    .runtime
-                    .globals
-                    .borrow()
-                    .iter()
-                    .any(|(name, _)| *name == global.name);
-                // A static declaration keeps the value the *compilation* settled on, whether it
-                // was written as a parameter or as a variable: XSLT 3.0 §9.6 evaluates it once,
-                // before anything else exists, and the shadow attributes and `use-when`
-                // expressions that read it were resolved against that value. Re-evaluating its
-                // `select` here would answer from the run-time bindings instead — where an
-                // ordinary global of the same name may be in scope, which is exactly what
-                // `static-027` writes (`$p` is 1 statically and 0 at run time).
-                if already_supplied && (global.is_parameter || global.is_static) {
-                    progressed = true;
-                    continue;
-                }
-                if global.is_parameter && global.required && !already_supplied {
-                    return Err(XsltError::dynamic(
-                        "XTDE0050",
-                        format!(
-                            "the stylesheet parameter `{}` is required but was not supplied",
-                            global.name
-                        ),
-                    ));
-                }
-                // A stylesheet parameter that is only *implicitly* mandatory (XSLT 3.0 §9.3: no
-                // explicit default, and an `as` that does not admit the empty sequence) is
-                // reported under `XTDE0700`, the missing-value code the suite's error-0610d
-                // asks for, rather than as a failed conversion of a default that the spec says
-                // does not exist. `XTDE0050` stays for `required="yes"`, which is the only
-                // shape any other case in the suite exercises.
-                if global.is_implicitly_mandatory() && !already_supplied {
-                    return Err(XsltError::dynamic(
-                        "XTDE0700",
-                        format!(
-                            "no value was supplied for the stylesheet parameter `{}`, whose \
-                             declared type does not admit the empty sequence",
-                            global.name
-                        ),
-                    ));
-                }
-                match self.global_value(global, &context) {
-                    Ok(value) => {
-                        let mut globals = self.runtime.globals.borrow_mut();
-                        globals.retain(|(name, _)| *name != global.name);
-                        globals.push((global.name.clone(), value));
-                        drop(globals);
-                        self.runtime.note_globals_changed();
-                        progressed = true;
-                    }
-                    Err(error) => {
-                        // A declaration that refers to its own name never reaches here:
-                        // `Compiler::check_global_self_reference` has already rejected it as
-                        // the static error `XPST0008` (XSLT 3.0 §9.9). What is left is either
-                        // a dependency on another declaration that has no value yet, or a
-                        // failure of the declaration's own.
-                        //
-                        // A reference to a global that has no value yet reads as `XPST0008`
-                        // naming it; a reference to a name the stylesheet never declares names
-                        // no pending global, and is a failure like any other.
-                        let waiting_on = if error.is("XPST0008") {
-                            pending_names
-                                .iter()
-                                .find(|name| error.message().contains(&format!("`${name}`")))
-                                .cloned()
-                        } else {
-                            None
-                        };
-                        failures.push((
-                            global.name.clone(),
-                            match waiting_on {
-                                Some(name) => GlobalFailure::Waiting(name),
-                                None => GlobalFailure::Failed(error),
-                            },
-                        ));
-                        deferred.push(index);
-                    }
-                }
-            }
-            if deferred.is_empty() {
-                break;
-            }
-            if !progressed {
-                return Err(unsettled_globals_error(failures));
-            }
-            pending = deferred;
-        }
-        Ok(())
-    }
-
-    fn global_value(
-        &mut self,
-        global: &crate::compile::GlobalVariable,
-        context: &Context,
-    ) -> XsltResult<XpathValue> {
-        let value = self.global_raw_value(global, context)?;
-        match &global.as_type {
-            // XSLT 3.0 §9.1: a global variable's value is `XTTE0570`; the default value of a
-            // stylesheet parameter that does not match is `XTTE0600`.
-            Some(required) if global.is_parameter => required.convert(
-                value,
-                "XTTE0600",
-                &format!("the default value of the parameter `{}`", global.name),
-            ),
-            Some(required) => required.convert(
-                value,
-                "XTTE0570",
-                &format!("the value of the variable `{}`", global.name),
-            ),
-            None => Ok(value),
-        }
-    }
-
-    fn global_raw_value(
-        &mut self,
-        global: &crate::compile::GlobalVariable,
-        context: &Context,
-    ) -> XsltResult<XpathValue> {
-        match &global.select {
-            Some(select) => self.evaluate(select, context),
-            // With neither a `select` attribute nor content, a variable's value "is a zero-length
-            // string", or "an empty sequence" when it has an `as` attribute (XSLT 3.0 §9.3), and
-            // a parameter's implicit default is likewise "the empty sequence if there is an `as`
-            // attribute, or a zero-length string if not" (§9.2.2). The static-parameter path
-            // (`compile/statics.rs`) and `with_param_value` apply the same rule, and XSLT 1.0
-            // §11.2 gives the same zero-length string. Only content builds a document node.
-            None if global.content.is_empty() => Ok(match global.as_type {
-                Some(_) => XpathValue::from(Sequence::empty()),
-                None => XpathValue::from(AtomicValue::string("")),
-            }),
-            None if global.as_type.is_some() => {
-                let (_, sequence) =
-                    self.run_to_sequence(&global.content, global.base_uri.as_deref(), context)?;
-                Ok(XpathValue::from(sequence))
-            }
-            None => {
-                let tree =
-                    self.run_to_tree(&global.content, global.base_uri.as_deref(), context)?;
-                Ok(XpathValue::from(Sequence::from(tree.root())))
-            }
-        }
     }
 
     /// Runs `body` with the captured substrings of `fn:regex-group` empty.
@@ -1555,11 +1567,6 @@ impl Transformer {
         let result = body(self);
         self.runtime.regex_groups.borrow_mut().pop();
         result
-    }
-
-    /// The messages `xsl:message` produced.
-    pub(crate) fn messages(&self) -> Vec<String> {
-        self.runtime.messages.borrow().clone()
     }
 
     /// The secondary result documents, as `(href, serialized text)` pairs.
@@ -1579,288 +1586,13 @@ impl Transformer {
     }
 }
 
-/// Reduces a sequence to the string
-/// [XSLT 3.0 §5.7.2](https://www.w3.org/TR/xslt-30/#constructing-simple-content) prescribes.
-///
-/// The steps of *constructing simple content* run in a fixed order, and the order is the whole
-/// point: **first** every zero-length text node is discarded, **then** adjacent text nodes are
-/// merged into one, and only **then** is what survives atomized, cast to strings and joined with
-/// `separator` between adjacent values. Joining item by item — the obvious implementation —
-/// separates text nodes that the merge would have made one, so a function returning the three
-/// text nodes `'`, `test` and `'` comes out as `' test '` where `'test'` is required
-/// (`whitespace-025`), and a text value template over a recursive function acquires a space
-/// between every character (`seqtor-029`, `seqtor-034`, `seqtor-035`).
-///
-/// Discarding runs before merging, so a zero-length text node between two others does not keep
-/// them apart: `avt-1205` builds `<xsl:text/>[<xsl:value-of select="$p"/>]<xsl:text/>` and wants
-/// `[0]`.
-///
-/// # Errors
-///
-/// Whatever atomizing an item raises.
-fn simple_content<'a, I: SimpleContentItem + 'a>(
-    items: impl Iterator<Item = &'a I>,
-    separator: &str,
-) -> XsltResult<String> {
-    let mut parts: Vec<String> = Vec::new();
-    let mut previous_was_text = false;
-    for item in items {
-        let text_value = item.text_node_value();
-        match text_value {
-            Some(text) => {
-                if text.is_empty() {
-                    continue;
-                }
-                match parts.last_mut() {
-                    Some(last) if previous_was_text => last.push_str(&text),
-                    _ => parts.push(text),
-                }
-                previous_was_text = true;
-            }
-            None => {
-                parts.extend(item.atomized_strings()?);
-                previous_was_text = false;
-            }
-        }
-    }
-    Ok(parts.join(separator))
-}
-
-/// What [`simple_content`] needs of an item.
-///
-/// Simple content is constructed both from the data-model items a sequence constructor yields
-/// and from the result of an expression, which may additionally hold a function item; the two
-/// item types are distinct, so the shared step asks for the two operations it uses rather than
-/// for one of them.
-trait SimpleContentItem {
-    /// The string value of this item when it is a text node, and nothing otherwise.
-    fn text_node_value(&self) -> Option<String>;
-
-    /// The strings this item contributes once the sequence has been atomized — one per atomic
-    /// value, which is *not* always one per item: an array atomizes to the atomized values of
-    /// all its members, so `array{1, 2, 3}` contributes three strings and is joined with the
-    /// separator like any other three values (the suite's `arrays-303`, `cvt-041`).
-    ///
-    /// Taking the item's string value instead would report `FOTY0014` — "a function item has no
-    /// string value" — for an array, which does have one member-wise, and would report it for a
-    /// map where §5.7.2's atomization step raises `FOTY0013` (`maps-907`).
-    ///
-    /// # Errors
-    ///
-    /// Whatever atomizing the item raises — `FOTY0013` for a map or a function item.
-    fn atomized_strings(&self) -> XsltResult<Vec<String>>;
-}
-
-impl SimpleContentItem for Item {
-    fn text_node_value(&self) -> Option<String> {
-        self.as_node()
-            .and_then(|node| (node.node_kind() == NodeKind::Text).then(|| node.string_value()))
-    }
-
-    fn atomized_strings(&self) -> XsltResult<Vec<String>> {
-        let mut strings = Vec::new();
-        for atomic in self.atomize()? {
-            strings.push(atomic.string_value()?);
-        }
-        Ok(strings)
-    }
-}
-
-impl SimpleContentItem for oxixml_xpath::XpathItem {
-    fn text_node_value(&self) -> Option<String> {
-        self.as_node()
-            .and_then(|node| (node.node_kind() == NodeKind::Text).then(|| node.string_value()))
-    }
-
-    fn atomized_strings(&self) -> XsltResult<Vec<String>> {
-        Ok(self
-            .atomize()?
-            .into_iter()
-            .map(|atomic| atomic.string_value())
-            .collect())
-    }
-}
-
 /// Whether the processor recognizes `uri` as a collation.
 ///
-/// [XSLT 3.0 §5.4.4](https://www.w3.org/TR/xslt-30/#collations) makes an unrecognized
+/// [XSLT 3.0 §3.7.1](https://www.w3.org/TR/xslt-30/#default-collation-attribute) makes an unrecognized
 /// collation URI a static error wherever a collation is named, so the compiler asks the
 /// function library — the one authority on which URIs resolve — before accepting one.
 pub(crate) fn is_recognized_collation(uri: &str) -> bool {
     FnContext::new().with_default_collation(uri).is_ok()
-}
-
-/// Whether whitespace-only text under `parent` is stripped, per `xsl:strip-space`.
-pub(crate) fn strips_whitespace(ir: &StylesheetIr, element: &NodeRef) -> bool {
-    let Some(name) = element.node_name() else {
-        return false;
-    };
-    let mut best: Option<(usize, f64, bool)> = None;
-    for control in &ir.space_controls {
-        let matched = match &control.test {
-            crate::compile::SpaceTest::Any => true,
-            crate::compile::SpaceTest::AnyLocal(namespace) => {
-                name.namespace().unwrap_or_default() == namespace
-            }
-            crate::compile::SpaceTest::AnyNamespace(local) => name.local_name() == local,
-            crate::compile::SpaceTest::Name(wanted) => *wanted == name,
-        };
-        if !matched {
-            continue;
-        }
-        let candidate = (control.import_precedence, control.priority, control.strip);
-        best = match best {
-            Some(current) if (current.0, current.1) >= (candidate.0, candidate.1) => Some(current),
-            _ => Some(candidate),
-        };
-    }
-    best.is_some_and(|(_, _, strip)| strip)
-}
-
-/// The counterpart of `target` inside `stripped`, the whitespace-stripped copy of `source`.
-///
-/// The walk mirrors [`copy_stripped`] step for step — the same `xml:space` state, the same
-/// [`strips_whitespace`] decision — so the correspondence it reports is the one the copy was
-/// actually built with rather than a guess reconstructed from the two trees.
-fn locate_in_stripped(
-    ir: &StylesheetIr,
-    source: &NodeRef,
-    stripped: &NodeRef,
-    target: &NodeRef,
-    preserve: bool,
-) -> Option<NodeRef> {
-    if source == target {
-        return Some(stripped.clone());
-    }
-    if !matches!(source.node_kind(), NodeKind::Document | NodeKind::Element) {
-        return None;
-    }
-    let mut preserve_here = preserve;
-    if source.node_kind() == NodeKind::Element {
-        for (position, attribute) in source.attributes().into_iter().enumerate() {
-            if attribute.node_name().is_some_and(|name| {
-                name.namespace() == Some(oxixml_qname::XML_NAMESPACE)
-                    && name.local_name() == "space"
-            }) {
-                preserve_here = attribute.string_value() == "preserve";
-            }
-            if &attribute == target {
-                // The attributes are copied in order and none is ever dropped.
-                return stripped.attributes().get(position).cloned();
-            }
-        }
-    }
-    let strip =
-        source.node_kind() == NodeKind::Element && !preserve_here && strips_whitespace(ir, source);
-    let mut copies = stripped.children().into_iter();
-    for child in source.children() {
-        if strip && child.node_kind() == NodeKind::Text && child.string_value().trim().is_empty() {
-            continue;
-        }
-        let copy = copies.next()?;
-        if let Some(found) = locate_in_stripped(ir, &child, &copy, target, preserve_here) {
-            return Some(found);
-        }
-    }
-    None
-}
-
-/// Applies the whitespace-stripping rules to a source tree, producing a stripped copy.
-///
-/// [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip) removes a whitespace-only text node
-/// unless its parent preserves space, `xml:space="preserve"` is in force, or the node is the
-/// only text in an element that `xsl:preserve-space` names.
-///
-/// # Errors
-///
-/// `XTDE0001` when the copy cannot be built.
-pub(crate) fn strip_whitespace(ir: &StylesheetIr, root: &NodeRef) -> XsltResult<ResultTree> {
-    let mut builder = crate::tree::ResultBuilder::new();
-    builder.set_document_uri(root.document_uri());
-    // The stripped tree is the same document, retrieved from the same place, so it keeps both
-    // URIs; its DTD declared the same unparsed entities and notations, which
-    // `fn:unparsed-entity-uri` and `fn:unparsed-entity-public-id` read.
-    builder.set_base_uri(root.base_uri().or_else(|| root.document_uri()));
-    builder.carry_declarations(&root.root());
-    copy_stripped(ir, root, &mut builder, false)?;
-    Ok(builder.build()?.0)
-}
-
-fn copy_stripped(
-    ir: &StylesheetIr,
-    node: &NodeRef,
-    builder: &mut crate::tree::ResultBuilder,
-    preserve: bool,
-) -> XsltResult<()> {
-    match node.node_kind() {
-        NodeKind::Document => {
-            for child in node.children() {
-                copy_stripped(ir, &child, builder, preserve)?;
-            }
-        }
-        NodeKind::Element => {
-            let name = node
-                .node_name()
-                .unwrap_or_else(|| ExpandedName::new(None::<&str>, "element"));
-            let prefix = node.namespaces().into_iter().find_map(|binding| {
-                (Some(binding.string_value().as_str()) == name.namespace())
-                    .then(|| binding.node_name().map(|n| n.local_name().to_owned()))
-                    .flatten()
-            });
-            builder.start_element(name, prefix);
-            for binding in node.namespaces() {
-                let prefix = binding.node_name().map(|n| n.local_name().to_owned());
-                if prefix.as_deref() == Some("xml") {
-                    continue;
-                }
-                builder.namespace(prefix, &binding.string_value())?;
-            }
-            let mut preserve_here = preserve;
-            for attribute in node.attributes() {
-                let attribute_name = attribute
-                    .node_name()
-                    .unwrap_or_else(|| ExpandedName::new(None::<&str>, "attribute"));
-                if attribute_name.namespace() == Some(oxixml_qname::XML_NAMESPACE)
-                    && attribute_name.local_name() == "space"
-                {
-                    preserve_here = attribute.string_value() == "preserve";
-                }
-                // Stripping whitespace does not make a new document: §4.4.2 removes text nodes
-                // from the one that was parsed, so an attribute the DTD declared `ID` is still
-                // an ID here. `fn:id` and an `id(…)` pattern read exactly that property
-                // (`id-028` … `id-031` strip space and then match on `id('id2')`).
-                builder.typed_attribute(
-                    attribute_name,
-                    None,
-                    attribute.string_value(),
-                    attribute.is_id(),
-                    attribute.is_idref(),
-                )?;
-            }
-            let strip = !preserve_here && strips_whitespace(ir, node);
-            for child in node.children() {
-                if strip
-                    && child.node_kind() == NodeKind::Text
-                    && child.string_value().trim().is_empty()
-                {
-                    continue;
-                }
-                copy_stripped(ir, &child, builder, preserve_here)?;
-            }
-            builder.end_element()?;
-        }
-        NodeKind::Text => builder.text(&node.string_value(), false),
-        NodeKind::Comment => builder.comment(&node.string_value()),
-        NodeKind::ProcessingInstruction => {
-            let target = node
-                .node_name()
-                .map(|name| name.local_name().to_owned())
-                .unwrap_or_default();
-            builder.processing_instruction(&target, &node.string_value())?;
-        }
-        NodeKind::Attribute | NodeKind::Namespace => {}
-    }
-    Ok(())
 }
 
 /// Serializes a result tree, after the serialization errors its parameter set can raise.
@@ -1873,53 +1605,77 @@ pub(crate) fn serialize(tree: &ResultTree, properties: &OutputProperties) -> Xsl
     Ok(crate::serialize::serialize(tree, properties))
 }
 
-/// Why a global variable or parameter has no value after a pass of
-/// [`Transformer::evaluate_globals`].
-enum GlobalFailure {
-    /// Its evaluation read another global that had no value yet, the one named.
-    Waiting(ExpandedName),
-    /// Its evaluation failed for a reason of its own, with this error.
-    Failed(XsltError),
-}
-
-/// The error a pass of [`Transformer::evaluate_globals`] that settled nothing reports, given why
-/// each global still without a value has none, in declaration order.
-///
-/// It is the error the first of them would raise if it were evaluated on its own, reading every
-/// global it depends on as it went — what a processor that evaluates a global on first use
-/// reports. A global that failed for a reason of its own reports that error, and so does one
-/// that waited on it, directly or through others: a global whose evaluation failed is no more
-/// "in progress" than one never started, so `$h + 1` over a `$h` that raises `FORG0001` raises
-/// `FORG0001`. Only a chain of globals that leads back to itself is a circularity, `XTDE0640`
-/// ([XSLT 3.0 §9.11](https://www.w3.org/TR/xslt-30/#circularity)).
-fn unsettled_globals_error(failures: Vec<(ExpandedName, GlobalFailure)>) -> XsltError {
-    let circular =
-        || XsltError::dynamic("XTDE0640", "the global variable declarations are circular");
-    let mut visited = Vec::new();
-    let mut at = 0;
-    loop {
-        match failures.get(at) {
-            Some((_, GlobalFailure::Failed(_))) => break,
-            Some((_, GlobalFailure::Waiting(on))) if !visited.contains(&at) => {
-                visited.push(at);
-                match failures.iter().position(|(name, _)| name == on) {
-                    Some(next) => at = next,
-                    None => return circular(),
-                }
-            }
-            _ => return circular(),
-        }
-    }
-    match failures.into_iter().nth(at) {
-        Some((_, GlobalFailure::Failed(error))) => error,
-        _ => circular(),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use oxixml_infoset::AtomicValue;
+
+    /// A sequence constructor may declare any number of variables, and a test thread has 2 MiB of
+    /// stack to free them on.
+    #[test]
+    fn a_long_chain_of_bindings_is_freed_without_recursion() {
+        let name = ExpandedName::new(None::<&str>, "x");
+        let value = XpathValue::from(AtomicValue::integer(1_i64));
+        let mut bindings = Bindings::default();
+        for _ in 0..200_000 {
+            bindings = bindings.bind(name.clone(), value.clone());
+        }
+        let shared = bindings.clone();
+        drop(bindings);
+        // Another holder keeps the whole chain.
+        let mut length = 0;
+        let mut current = shared.0.as_deref();
+        while let Some(binding) = current {
+            length += 1;
+            current = binding.parent.as_deref();
+        }
+        assert_eq!(length, 200_000);
+    }
+
+    /// The tunnel parameters go from call to call, so passing one again must not keep the value it
+    /// had: a last call may be made a million times.
+    #[test]
+    fn a_name_bound_again_replaces_its_value() {
+        let name = |local: &str| ExpandedName::new(None::<&str>, local);
+        let value = |number: i64| XpathValue::from(AtomicValue::integer(number));
+        let mut bindings = Bindings::default()
+            .rebind(name("before"), value(1))
+            .rebind(name("again"), value(0))
+            .rebind(name("after"), value(2));
+        for number in 1..=1_000 {
+            bindings = bindings.rebind(name("again"), value(number));
+        }
+        let mut chain = Vec::new();
+        let mut current = bindings.0.as_deref();
+        while let Some(binding) = current {
+            chain.push((binding.name.to_string(), binding.value.clone()));
+            current = binding.parent.as_deref();
+        }
+        let expected = [("again", 1_000), ("after", 2), ("before", 1)];
+        assert_eq!(
+            chain,
+            expected.map(|(name, number)| (name.to_owned(), value(number)))
+        );
+    }
+
+    /// A host may catch the panic of its own message sink and go on.
+    #[test]
+    fn a_sink_that_panics_leaves_no_transformation_running() {
+        let compiled = crate::Stylesheet::compile_str(
+            r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                 <xsl:template match="/"><xsl:message>one</xsl:message></xsl:template>
+               </xsl:stylesheet>"#,
+        )
+        .expect("compiles");
+        let source = oxixml_infoset::Tree::parse_str("<in/>").expect("well-formed");
+        let parameters = crate::Parameters::new()
+            .with_message_sink(|_| std::panic::resume_unwind(Box::new("the sink failed")));
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            compiled.transform_with(&source.root(), &parameters).is_ok()
+        }));
+        assert!(caught.is_err());
+        assert!(current_runtime().is_none());
+    }
 
     #[test]
     fn bindings_shadow_and_enumerate() {

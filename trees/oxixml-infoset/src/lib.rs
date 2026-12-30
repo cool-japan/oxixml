@@ -32,7 +32,7 @@
 //! its own order — document order for the eight forward axes, reverse document order for the
 //! five reverse ones — with no duplicates. [`compare_document_order`] and
 //! [`sort_document_order`] provide the normalization every path expression applies, and
-//! [`deep_equal`] implements `fn:deep-equal`.
+//! [`deep_equal()`] implements `fn:deep-equal`.
 //!
 //! # Example
 //!

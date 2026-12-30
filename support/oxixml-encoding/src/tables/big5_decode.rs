@@ -2,14 +2,14 @@
 //!
 //! Source: <https://encoding.spec.whatwg.org/index-big5.txt> (WHATWG data dated
 //! 2024-09-18), transcribed mechanically: `BIG5_DECODE[pointer]` is the decoded code
-//! point, or [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+//! point, or [`UNMAPPED`] if `pointer` has no assigned character.
 //!
 //! Pointer range: `0..=19781`.
 
 use super::UNMAPPED;
 
 /// `BIG5_DECODE[pointer]` is the code point at `pointer`, or
-/// [`UNMAPPED`](super::UNMAPPED) if `pointer` has no assigned character.
+/// [`UNMAPPED`] if `pointer` has no assigned character.
 /// Pointer range: `0..=19781` (source: index-big5.txt, 2024-09-18).
 #[rustfmt::skip]
 pub(crate) static BIG5_DECODE: [u32; 19782] = [

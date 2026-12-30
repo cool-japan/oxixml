@@ -13,6 +13,7 @@ use crate::compile::{is_stylesheet_element, xslt_local_name};
 use crate::content::{BreakPosition, Model, child_break_position, is_extension_element, model_of};
 use crate::error::{XsltError, XsltResult};
 use crate::names::XSLT_NAMESPACE;
+use crate::names::XmlText as _;
 use oxixml_infoset::{NodeKind, NodeRef, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
 
@@ -270,7 +271,7 @@ const SERIALIZATION_ATTRIBUTES: &[&str] = &[
     "use-character-maps",
 ];
 
-/// `xsl:result-document` takes the serialization parameters plus its own four.
+/// `xsl:result-document` takes the serialization parameters plus its own five.
 const RESULT_DOCUMENT_ATTRIBUTES: &[&str] = &[
     "format",
     "href",
@@ -293,6 +294,7 @@ const RESULT_DOCUMENT_ATTRIBUTES: &[&str] = &[
     "media-type",
     "normalization-form",
     "omit-xml-declaration",
+    "output-version",
     "parameter-document",
     "standalone",
     "suppress-indentation",
@@ -378,6 +380,11 @@ const YES_NO: &[&str] = &["yes", "no", "true", "false", "1", "0"];
 /// `XTSE0090` for an attribute the element may not carry, `XTSE0010` for a required attribute
 /// that is missing, `XTSE0020` for a value outside a closed set.
 pub(crate) fn validate_module(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
+    validate_unlocated(element, conditional).map_err(|error| error.at_node(element))
+}
+
+/// [`validate_module`], leaving an error about the module element itself without its location.
+fn validate_unlocated(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
     // A stylesheet written for a later version than this processor implements is read in
     // forwards-compatible mode, where an unrecognized attribute is ignored rather than
     // rejected — so nothing is checked there.
@@ -443,6 +450,7 @@ fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
         .into_iter()
         .filter(|child| child.node_kind() == NodeKind::Element)
         .filter(|child| xslt_local_name(child) != Some("fallback"))
+        .filter(|child| !crate::compile::is_user_data_element(child))
         .collect();
     // Every `xsl:catch` of an `xsl:try` ends the instruction just as its body does, so each
     // of them counts as the last child for this purpose.
@@ -453,7 +461,8 @@ fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
     for (index, child) in children.iter().enumerate() {
         let is_last =
             index == last || (local == Some("try") && xslt_local_name(child) == Some("catch"));
-        walk_breaks(child, child_break_position(local, position, is_last))?;
+        walk_breaks(child, child_break_position(local, position, is_last))
+            .map_err(|error| error.at_node(child))?;
     }
     Ok(())
 }
@@ -470,7 +479,7 @@ fn check_version_syntax(element: &NodeRef) -> XsltResult<()> {
             continue;
         }
         let value = attribute.string_value();
-        let value = value.trim();
+        let value = value.xml_trim();
         let digits = value.strip_prefix(['+', '-']).unwrap_or(value);
         let decimal = !digits.is_empty()
             && digits.chars().all(|c| c.is_ascii_digit() || c == '.')
@@ -492,7 +501,7 @@ fn declared_version(element: &NodeRef) -> Option<f64> {
         let name = attribute.node_name()?;
         let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
         (owned && name.local_name() == "version")
-            .then(|| attribute.string_value().trim().parse::<f64>().ok())
+            .then(|| attribute.string_value().xml_trim().parse::<f64>().ok())
             .flatten()
     })
 }
@@ -508,7 +517,7 @@ fn declared_version_and_condition(element: &NodeRef) -> (Option<f64>, bool) {
         };
         let owned = matches!(name.namespace(), None | Some(XSLT_NAMESPACE));
         if version.is_none() && owned && name.local_name() == "version" {
-            version = attribute.string_value().trim().parse::<f64>().ok();
+            version = attribute.string_value().xml_trim().parse::<f64>().ok();
         }
         conditional |= crate::compile::exclusion::is_condition(element, &name);
     }
@@ -523,6 +532,10 @@ fn walk(
     let (version, condition) = declared_version_and_condition(element);
     if condition {
         conditional.push(element.clone());
+    }
+    // A user-defined data element is ignored whatever it contains (§3.7.3).
+    if crate::compile::is_user_data_element(element) {
+        return Ok(());
     }
     // A subtree written for a later version is read in forwards-compatible mode, where an
     // element XSLT 3.0 does not define is left to the fallback machinery rather than rejected.
@@ -554,7 +567,10 @@ fn check_prefix_lists_within(element: &NodeRef, conditional: &mut Vec<NodeRef>) 
         if declared_version_and_condition(&child).1 {
             conditional.push(child.clone());
         }
-        check_prefix_lists_within(&child, conditional)?;
+        if crate::compile::is_user_data_element(&child) {
+            continue;
+        }
+        check_prefix_lists_within(&child, conditional).map_err(|error| error.at_node(&child))?;
     }
     Ok(())
 }
@@ -611,7 +627,7 @@ fn walk_checked(
     check_on_empty_is_last(element)?;
     for child in element.children() {
         if child.node_kind() == NodeKind::Element && !excluded_noting(&child, conditional) {
-            walk(&child, extensions, conditional)?;
+            walk(&child, extensions, conditional).map_err(|error| error.at_node(&child))?;
         }
     }
     Ok(())
@@ -717,7 +733,7 @@ fn validate_element(element: &NodeRef, local: &str) -> XsltResult<()> {
             });
         if let Some(allowed) = allowed.filter(|_| !shadow) {
             let value = attribute.string_value();
-            let trimmed = value.trim();
+            let trimmed = value.xml_trim();
             // A shadow attribute or an attribute value template carries an expression, not a
             // value from the closed set; only the computed result can be judged.
             if trimmed.contains('{') {
@@ -745,7 +761,7 @@ fn validate_element(element: &NodeRef, local: &str) -> XsltResult<()> {
                 continue;
             }
             let value = attribute.string_value();
-            if !value.contains('{') && is_reserved_namespace(value.trim()) {
+            if !value.contains('{') && is_reserved_namespace(value.xml_trim()) {
                 return Err(XsltError::stat1c(
                     "XTSE0080",
                     format!("`{value}` is a namespace a stylesheet may not construct a name in"),
@@ -790,7 +806,7 @@ fn literal_attribute(element: &NodeRef, name: &str) -> Option<String> {
 /// The truth value of a boolean XSLT attribute — `yes`, `true` and `1` against `no`, `false`
 /// and `0` ([XSLT 3.0 §2.2](https://www.w3.org/TR/xslt-30/#notation)).
 pub(crate) fn boolean_value(value: &str) -> Option<bool> {
-    match value.trim() {
+    match value.xml_trim() {
         "yes" | "true" | "1" => Some(true),
         "no" | "false" | "0" => Some(false),
         _ => None,

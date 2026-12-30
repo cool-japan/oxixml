@@ -598,6 +598,41 @@ fn the_file_resolver_reads_below_its_base_and_refuses_everything_else() -> Resul
 }
 
 #[test]
+#[cfg(unix)]
+fn a_symbolic_link_does_not_lead_the_file_resolver_out_of_its_base() -> Result<(), XdmError> {
+    use std::os::unix::fs::symlink;
+
+    let dir = std::env::temp_dir().join(format!("oxixml-infoset-links-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("base")).expect("a writable temporary directory");
+    std::fs::write(dir.join("secret"), "secret").expect("a writable temporary directory");
+    std::fs::write(dir.join("base/own"), "own").expect("a writable temporary directory");
+    symlink(dir.join("secret"), dir.join("base/file")).expect("a symbolic link");
+    symlink(&dir, dir.join("base/up")).expect("a symbolic link");
+    symlink("own", dir.join("base/inside")).expect("a symbolic link");
+    let read = |system_id: &str| {
+        let xml = format!(r#"<!DOCTYPE d [<!ENTITY e SYSTEM "{system_id}">]><d>&e;</d>"#);
+        parse_with(&xml, &mut FileEntityResolver::new(dir.join("base")))
+    };
+    for system_id in ["file", "up/secret"] {
+        let error = read(system_id).expect_err("the link leads out");
+        assert!(
+            error
+                .to_string()
+                .contains("leads out of the base directory"),
+            "{error}"
+        );
+    }
+    // One that stays inside is followed; a directory is not a file.
+    let tree = read("inside")?;
+    assert_eq!(tree.document_element().expect("root").string_value(), "own");
+    let error = read(".").expect_err("a directory");
+    assert!(error.to_string().contains("not a regular file"), "{error}");
+    let _ = std::fs::remove_dir_all(&dir);
+    Ok(())
+}
+
+#[test]
 fn an_element_declaration_beside_the_entity_does_not_get_in_the_way() -> Result<(), XdmError> {
     // The shape a document takes when it declares both the content model of its root and the
     // external entity that fills it: everything but the entity declarations is skipped, and the
@@ -623,5 +658,53 @@ fn an_element_declaration_beside_the_entity_does_not_get_in_the_way() -> Result<
     assert_eq!(bar.string_value(), "baz");
 
     let _ = std::fs::remove_file(dir.join("foo.entity"));
+    Ok(())
+}
+
+/// An `xml:base` within an external entity holds for everything below its element (XML Base §3),
+/// however deep that is in the content of the entity, and in an entity within the entity until
+/// that one says otherwise.
+#[test]
+fn an_xml_base_within_an_entity_holds_below_its_element() -> Result<(), XdmError> {
+    let tree = with_entities(
+        r#"<!DOCTYPE a [<!ENTITY e SYSTEM "e.ent"><!ENTITY f SYSTEM "f.ent">]><a>&e;</a>"#,
+        Some("http://example.com/a/doc.xml"),
+        &[
+            (
+                "e.ent",
+                r#"<b xml:base="deeper/"><c><d>&f;<g/></d></c></b>"#,
+            ),
+            ("f.ent", "<f><h/></f>"),
+        ],
+    )?;
+    let mut bases = Vec::new();
+    let mut stack = vec![tree.root()];
+    while let Some(node) = stack.pop() {
+        if let Some(name) = node.node_name() {
+            bases.push((
+                name.local_name().to_owned(),
+                node.base_uri().unwrap_or_default(),
+            ));
+        }
+        stack.extend(node.children().into_iter().rev());
+    }
+    let deeper = "http://example.com/a/deeper/";
+    let entity = "http://example.com/a/f.ent";
+    let expected = [
+        ("a", "http://example.com/a/doc.xml"),
+        ("b", deeper),
+        ("c", deeper),
+        ("d", deeper),
+        ("f", entity),
+        ("h", entity),
+        ("g", deeper),
+    ];
+    assert_eq!(
+        bases
+            .iter()
+            .map(|(name, base)| (name.as_str(), base.as_str()))
+            .collect::<Vec<_>>(),
+        expected
+    );
     Ok(())
 }

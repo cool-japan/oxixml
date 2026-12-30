@@ -61,7 +61,7 @@ fn check_namespace_names(doc: &Document, root: NodeId) -> Result<(), SchemaError
             "src-schema",
             "`targetNamespace` may not be the empty string, which is not a namespace name",
         )
-        .at(node_path(doc, root)));
+        .at_node(node_path(doc, root)));
     }
     for child in child_elements(doc, root) {
         if xsd_name(doc, child) != Some("import") {
@@ -75,7 +75,7 @@ fn check_namespace_names(doc: &Document, root: NodeId) -> Result<(), SchemaError
                 "the `namespace` of an `xs:import` may not be the empty string, which is not a \
                  namespace name",
             )
-            .at(node_path(doc, child)));
+            .at_node(node_path(doc, child)));
         }
     }
     Ok(())
@@ -118,7 +118,7 @@ fn check_content(doc: &Document, root: NodeId) -> Result<(), SchemaError> {
                                      inside it is not allowed"
                             ),
                         )
-                        .at(node_path(doc, node)));
+                        .at_node(node_path(doc, node)));
                     }
                 }
                 _ => {}
@@ -137,7 +137,7 @@ fn check_notation(doc: &Document, node: NodeId) -> Result<(), SchemaError> {
             "src-notation",
             "an `xs:notation` needs a `public` or a `system` identifier",
         )
-        .at(node_path(doc, node)));
+        .at_node(node_path(doc, node)));
     }
     Ok(())
 }
@@ -158,7 +158,7 @@ fn check_language(doc: &Document, node: NodeId) -> Result<(), SchemaError> {
         "src-attribute-value",
         format!("`{raw}` is not an `xs:language` value"),
     )
-    .at(node_path(doc, node)))
+    .at_node(node_path(doc, node)))
 }
 
 /// Whether `value` matches the lexical space of `xs:language`.

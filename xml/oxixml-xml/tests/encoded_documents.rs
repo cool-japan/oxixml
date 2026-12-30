@@ -547,3 +547,150 @@ fn decoding_utf8_changes_nothing() -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// A UTF-8 document with a byte order mark that declares `label`.
+fn marked(label: &str) -> Vec<u8> {
+    let mut bytes = vec![0xEF, 0xBB, 0xBF];
+    bytes.extend_from_slice(declaring(label).as_bytes());
+    bytes
+}
+
+/// A UTF-8 document that declares `label`.
+fn declaring(label: &str) -> String {
+    format!("<?xml version='1.0' encoding='{label}'?><r>é</r>")
+}
+
+/// XML 1.0 §4.3.3: "it is a fatal error for an entity including an encoding
+/// declaration to be presented to the XML processor in an encoding other than
+/// that named in the declaration", and the byte order mark tells which it is.
+#[test]
+fn a_byte_order_mark_of_another_encoding_than_declared_is_an_error() {
+    for (label, conflicts) in [
+        ("ISO-8859-1", true),
+        ("UTF-16", true),
+        ("Shift_JIS", true),
+        ("UTF-8", false),
+        ("utf-8", false),
+    ] {
+        let bytes = marked(label);
+        let checked = read_with_reader(bytes.as_slice(), true);
+        if conflicts {
+            let Err(Error::NotWellFormed(error)) = &checked else {
+                panic!("{label}: {checked:?}");
+            };
+            assert_eq!(
+                error,
+                &WellFormedError::ConflictingEncoding {
+                    byte_order_mark: "UTF-8",
+                    declared: label.to_owned(),
+                }
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "the XML declaration names the encoding `{label}`, but the document starts \
+                     with the byte order mark of UTF-8"
+                )
+            );
+            // It is an error of the document, so both kinds of reader find it.
+            assert!(read_with_ns_reader(bytes.as_slice(), true).is_err());
+        } else {
+            assert_eq!(checked.ok(), Some(expected()), "{label}");
+        }
+        // Without the checks the mark is what counts.
+        assert_eq!(
+            read_with_reader(bytes.as_slice(), false).ok(),
+            Some(expected()),
+            "{label}"
+        );
+    }
+}
+
+/// What [`read_with_reader`] makes of the documents above.
+fn expected() -> Vec<String> {
+    ["<r", "é", "</r"].map(str::to_owned).to_vec()
+}
+
+/// XML 1.0 §4.3.3: "It is a fatal error when an XML processor encounters an
+/// entity with an encoding that it is unable to process."
+#[test]
+fn a_declared_encoding_that_is_not_supported_is_an_error() {
+    for label in ["UTF-32", "UTF-7", "IBM037", "x-user-defined"] {
+        for bytes in [declaring(label).into_bytes(), marked(label)] {
+            let checked = read_with_reader(bytes.as_slice(), true);
+            assert!(
+                matches!(
+                    &checked,
+                    Err(Error::NotWellFormed(WellFormedError::UnsupportedEncoding(name)))
+                        if name == label
+                ),
+                "{label}: {checked:?}"
+            );
+            assert_eq!(
+                read_with_reader(bytes.as_slice(), false).ok(),
+                Some(expected()),
+                "{label}"
+            );
+        }
+    }
+    // A name that is not an `EncName` at all breaks the grammar first.
+    assert!(matches!(
+        read_with_reader(declaring("8 bit").as_bytes(), true),
+        Err(Error::NotWellFormed(
+            WellFormedError::InvalidXmlDeclaration(_)
+        ))
+    ));
+}
+
+/// A document that is a string already, or that was transcoded, is in UTF-8
+/// whatever it declares, so the name declared is not looked at.
+#[test]
+fn the_declared_encoding_of_a_transcoded_document_is_passed_over() {
+    for label in ["UTF-32", "UTF-16", "ISO-8859-1"] {
+        let bytes = marked(label);
+        assert_eq!(
+            read_events(Reader::from_utf8_reader(bytes.as_slice()), true).ok(),
+            Some(expected()),
+            "{label}"
+        );
+    }
+}
+
+/// The position of a declaration that is refused counts the bytes of the document, not those its
+/// text takes in UTF-8.
+#[test]
+fn a_position_in_an_event_counts_the_bytes_of_the_input() {
+    let model = format!("{}a{}", "(".repeat(2_000), ")".repeat(2_000));
+    for &(encoding, first, first_bytes, second, second_bytes) in ENCODINGS {
+        let mut document = format!("<?xml version='1.0' encoding='{encoding}'?>").into_bytes();
+        let event = document.len();
+        document.extend_from_slice(b"<!DOCTYPE  r [<!ELEMENT a EMPTY><!-- ");
+        document.extend_from_slice(first_bytes);
+        document.extend_from_slice(b" -->\r\n<!-- ");
+        document.extend_from_slice(second_bytes);
+        document.extend_from_slice(b" --> ");
+        let declaration = document.len();
+        document
+            .extend_from_slice(format!("<!ELEMENT r {model}><!ELEMENT b ANY>]><r/>").as_bytes());
+
+        let mut reader = Reader::from_reader(document.as_slice());
+        reader.config_mut().check_well_formedness = true;
+        let mut buffer = Vec::new();
+        let error = loop {
+            match reader.read_event_into(&mut buffer) {
+                Ok(Event::Eof) => panic!("{encoding}: the content model is accepted"),
+                Ok(_) => {}
+                Err(error) => break error,
+            }
+        };
+        let position = error
+            .position_in_event()
+            .unwrap_or_else(|| panic!("{encoding}: {error}"));
+        assert_eq!(position.bytes, (declaration - event) as u64, "{encoding}");
+        assert_eq!(
+            (position.lines, position.column),
+            (1, 11),
+            "{encoding}: {first} {second}"
+        );
+    }
+}

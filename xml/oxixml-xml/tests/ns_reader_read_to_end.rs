@@ -438,3 +438,97 @@ fn read_to_end_restores_the_enclosing_scope() -> TestResult {
     assert_eq!(reader.read_resolved_event()?.0, Unknown(b"i".to_vec()));
     Ok(())
 }
+
+/// How many elements the tests below skip: more than an element may be deep.
+const MANY: usize = 3_000;
+
+/// `<r>` holding [`MANY`] elements, each with a binding of its own and a child
+/// that is read before the element is skipped, then an element that must not see
+/// those bindings.
+fn skipped_elements() -> String {
+    format!(
+        "<r>{}<p:last/></r>",
+        "<i xmlns:p='urn:p'><c><d/></c></i>".repeat(MANY)
+    )
+}
+
+/// The end tags of the elements read since the start tag of the one skipped are
+/// consumed with its own, so their namespace scopes close too.
+#[test]
+fn skipping_closes_the_scopes_of_the_descendants_read_before() -> TestResult {
+    let document = skipped_elements();
+    // Up to three events are read inside `<i>` first: `<c>`, `<d/>` and `</c>`.
+    for read_before in 0..=3 {
+        let mut reader = NsReader::from_str(&document);
+        assert!(matches!(reader.read_event()?, Start(_)));
+        for _ in 0..MANY {
+            assert!(matches!(reader.read_event()?, Start(e) if e.name().as_ref() == b"i"));
+            for _ in 0..read_before {
+                reader.read_event()?;
+            }
+            reader.read_to_end(QName(b"i"))?;
+            assert_eq!(reader.resolver().level(), 1, "{read_before}");
+            assert_eq!(reader.resolver().bindings().count(), 0, "{read_before}");
+        }
+        let (namespace, event) = reader.read_resolved_event()?;
+        assert_eq!(namespace, Unknown(b"p".to_vec()), "{read_before}");
+        assert_eq!(event, Empty(BytesStart::new("p:last")), "{read_before}");
+        assert!(matches!(reader.read_event()?, End(_)));
+        assert!(matches!(reader.read_event()?, Eof));
+        assert_eq!(reader.resolver().level(), 0, "{read_before}");
+    }
+    Ok(())
+}
+
+/// The other methods that read an element to its end do the same.
+#[test]
+fn reading_text_closes_the_scopes_of_the_descendants_read_before() -> TestResult {
+    let document = skipped_elements();
+    let mut borrowed = NsReader::from_str(&document);
+    let mut buffered = NsReader::from_reader(document.as_bytes());
+    let mut skipped = NsReader::from_reader(document.as_bytes());
+    let mut buf = Vec::new();
+    borrowed.read_event()?;
+    buffered.read_event_into(&mut buf)?;
+    skipped.read_event_into(&mut buf)?;
+    for _ in 0..MANY {
+        for _ in 0..2 {
+            buf.clear();
+            borrowed.read_event()?;
+            buffered.read_event_into(&mut buf)?;
+            skipped.read_event_into(&mut buf)?;
+        }
+        assert_eq!(borrowed.read_text(QName(b"i"))?.as_ref(), b"<d/></c>");
+        buf.clear();
+        assert_eq!(
+            buffered.read_text_into(QName(b"i"), &mut buf)?.as_ref(),
+            b"<d/></c>"
+        );
+        buf.clear();
+        skipped.read_to_end_into(QName(b"i"), &mut buf)?;
+        for reader_level in [
+            borrowed.resolver().level(),
+            buffered.resolver().level(),
+            skipped.resolver().level(),
+        ] {
+            assert_eq!(reader_level, 1);
+        }
+    }
+    Ok(())
+}
+
+/// Scopes that a caller opened itself, around a fragment say, stay open.
+#[test]
+fn skipping_keeps_the_scopes_a_caller_opened() -> TestResult {
+    let mut reader = NsReader::from_str("<i><c>t</c></i><p:last/>");
+    reader
+        .resolver_mut()
+        .push(&BytesStart::from_content("context xmlns:p='urn:p'", 7))?;
+    reader.read_event()?;
+    reader.read_event()?;
+    reader.read_to_end(QName(b"i"))?;
+    assert_eq!(reader.resolver().level(), 1);
+    let (namespace, _) = reader.read_resolved_event()?;
+    assert_eq!(namespace, Bound(Namespace(b"urn:p")));
+    Ok(())
+}

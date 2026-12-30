@@ -1,13 +1,10 @@
 //! The recursive-descent parser for the XPath 3.1 grammar.
 //!
-//! One function per production, in the order the specification numbers them, with the operator
-//! precedence encoded in the call chain rather than in a table:
+//! One function per production, except for the operators from `or` to `=>`, which are parsed by
+//! precedence climbing over the table in `operators`:
 //!
 //! ```text
-//! ExprSingle → OrExpr → AndExpr → ComparisonExpr → StringConcatExpr → RangeExpr
-//!            → AdditiveExpr → MultiplicativeExpr → UnionExpr → IntersectExceptExpr
-//!            → InstanceofExpr → TreatExpr → CastableExpr → CastExpr → ArrowExpr
-//!            → UnaryExpr → SimpleMapExpr → PathExpr → StepExpr
+//! ExprSingle → operators → UnaryExpr → SimpleMapExpr → PathExpr → StepExpr
 //! ```
 //!
 //! Because XPath has no reserved words, every keyword operator is recognized by *position*: the
@@ -21,7 +18,10 @@
 //! exists at the arity it is called with (`XPST0017`), and rejects every construct that is not
 //! part of the [`XPathVersion`] being compiled (`XPST0003`).
 
+mod operators;
 mod steps;
+#[cfg(test)]
+mod tests;
 mod typing;
 
 use crate::ast::{
@@ -29,7 +29,8 @@ use crate::ast::{
 };
 use crate::context::StaticContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
-use crate::lexer::{Spanned, Token, is_ncname, tokenize_with_references};
+use crate::lexer::{Spanned, Token, is_ncname, tokenize_with_references, tokenize_xpath10};
+use crate::parser::operators::{Level, Operator};
 use crate::parser::typing::CastTarget;
 use crate::types::{ItemType, Occurrence, SequenceType, SingleType};
 use crate::version::XPathVersion;
@@ -94,32 +95,88 @@ fn is_reserved_function_name(name: &str, version: XPathVersion) -> bool {
 /// not have, `XPST0008` for an out-of-scope variable, `XPST0017` for an unknown function,
 /// `XPST0051` for an unknown atomic type, `XPST0080` for an illegal cast target, and `XPST0081`
 /// for an unbound namespace prefix.
+pub(crate) fn parse_source(
+    source: &str,
+    version: XPathVersion,
+    context: &StaticContext,
+) -> XPathResult<Parsed> {
+    let tokens = if version.is_xpath_10() {
+        tokenize_xpath10(source)?
+    } else {
+        tokenize_with_references(source, context.is_xquery_host_language())?
+    };
+    parse_tokens(tokens, source.len(), version, context, false)
+}
+
+/// As [`parse_source`], for text that a host derived from an expression rather than one a user wrote: with
+/// XPath 1.0 it may have what [`crate::XPath::compile_derived`] says.
+pub(crate) fn parse_derived(
+    source: &str,
+    version: XPathVersion,
+    context: &StaticContext,
+) -> XPathResult<Parsed> {
+    let tokens = tokenize_with_references(source, context.is_xquery_host_language())?;
+    parse_tokens(tokens, source.len(), version, context, true)
+}
+
+/// The expression [`parse_source`] reads.
+#[cfg(test)]
 pub(crate) fn parse(
     source: &str,
     version: XPathVersion,
     context: &StaticContext,
 ) -> XPathResult<Expr> {
-    let tokens = tokenize_with_references(source, context.is_xquery_host_language())?;
-    let mut parser = Parser {
-        tokens,
-        index: 0,
-        end: source.len(),
-        version,
-        context,
-        scopes: Vec::new(),
-        depth: 0,
+    parse_source(source, version, context).map(|parsed| parsed.expression)
+}
+
+/// An expression, and the variables it leaves to its host.
+pub(crate) struct Parsed {
+    pub(crate) expression: Expr,
+    /// The variables the expression refers to that neither it nor the static context declares, in
+    /// the order of their first use: some only where
+    /// [`StaticContext::allows_undeclared_variables`].
+    pub(crate) undeclared: Vec<ExpandedName>,
+}
+
+/// The expression `tokens` make up. An `XPST0081` gets the names of all the prefixes that are not
+/// bound, which takes a second pass: one that stands in a namespace for each of them and goes on.
+fn parse_tokens(
+    tokens: Vec<Spanned>,
+    end: usize,
+    version: XPathVersion,
+    context: &StaticContext,
+    derived: bool,
+) -> XPathResult<Parsed> {
+    let mut parser = Parser::new(tokens, end, version, context);
+    parser.derived = derived;
+    let error = match parser.parse_whole() {
+        Err(error) if error.is(XPathErrorCode::Xpst0081) => error,
+        parsed => {
+            return parsed.map(|expression| Parsed {
+                expression,
+                undeclared: parser.undeclared,
+            });
+        }
     };
-    let expression = parser.parse_expr()?;
-    if let Some(spanned) = parser.peek_spanned() {
-        return Err(XPathError::syntax(
-            spanned.offset,
-            format!(
-                "unexpected {} after a complete expression",
-                spanned.token.describe()
-            ),
-        ));
-    }
-    Ok(expression)
+    let mut parser = Parser::new(parser.tokens, end, version, context);
+    parser.derived = derived;
+    parser.unbound = Some(Vec::new());
+    // Whatever else is wrong with the expression ends the pass; the first error is what counts.
+    let _ = parser.parse_whole();
+    Err(match parser.unbound {
+        Some(prefixes) if !prefixes.is_empty() => error.with_unbound_prefixes(prefixes),
+        _ => error,
+    })
+}
+
+/// What the namespace that stands in for one of an unbound prefix starts with. XML allows it
+/// nowhere, so no namespace of a document or of a static context starts so.
+const STAND_IN: char = '\u{0}';
+
+/// Whether `name` is one whose prefix is not bound.
+fn is_stand_in(name: &ExpandedName) -> bool {
+    name.namespace()
+        .is_some_and(|namespace| namespace.starts_with(STAND_IN))
 }
 
 /// Parses a `SequenceType` on its own, for a host that declares types outside an expression.
@@ -130,15 +187,7 @@ pub(crate) fn parse(
 /// static errors [`parse`] lists for the names inside it.
 pub(crate) fn parse_type(source: &str, context: &StaticContext) -> XPathResult<SequenceType> {
     let tokens = tokenize_with_references(source, context.is_xquery_host_language())?;
-    let mut parser = Parser {
-        tokens,
-        index: 0,
-        end: source.len(),
-        version: XPathVersion::XPath31,
-        context,
-        scopes: Vec::new(),
-        depth: 0,
-    };
+    let mut parser = Parser::new(tokens, source.len(), XPathVersion::XPath31, context);
     let declared = parser.parse_sequence_type()?;
     if let Some(spanned) = parser.peek_spanned() {
         return Err(XPathError::syntax(
@@ -171,9 +220,56 @@ pub(crate) struct Parser<'a> {
     scopes: Vec<ExpandedName>,
     /// How many expressions are currently open around the one being parsed.
     depth: usize,
+    /// Whether the text is one a host derived ([`parse_derived`]).
+    derived: bool,
+    /// The prefixes found not to be bound, while [`parse_tokens`] looks for all of them.
+    unbound: Option<Vec<String>>,
+    /// What [`Parsed::undeclared`] will be.
+    undeclared: Vec<ExpandedName>,
 }
 
 impl<'a> Parser<'a> {
+    fn new(
+        tokens: Vec<Spanned>,
+        end: usize,
+        version: XPathVersion,
+        context: &'a StaticContext,
+    ) -> Self {
+        Self {
+            tokens,
+            index: 0,
+            end,
+            version,
+            context,
+            scopes: Vec::new(),
+            depth: 0,
+            derived: false,
+            unbound: None,
+            undeclared: Vec::new(),
+        }
+    }
+
+    /// The expression that all the tokens make up.
+    fn parse_whole(&mut self) -> XPathResult<Expr> {
+        let expression = self.parse_expr()?;
+        match self.peek_spanned() {
+            Some(spanned) => Err(XPathError::syntax(
+                spanned.offset,
+                format!(
+                    "unexpected {} after a complete expression",
+                    spanned.token.describe()
+                ),
+            )),
+            None => Ok(expression),
+        }
+    }
+
+    /// Whether a step of a path is only what
+    /// [XPath 1.0 §2.1](https://www.w3.org/TR/1999/REC-xpath-19991116/#section-Location-Steps) calls one.
+    pub(crate) const fn has_only_location_steps(&self) -> bool {
+        self.version.is_xpath_10() && !self.derived
+    }
+
     // --- token plumbing ------------------------------------------------------------------
 
     pub(crate) fn peek_spanned(&self) -> Option<&Spanned> {
@@ -347,7 +443,8 @@ impl<'a> Parser<'a> {
         match self.peek().cloned() {
             Some(Token::Name(lexical)) => {
                 self.advance();
-                resolve(self.context, &lexical).map_err(|error| error.at(offset))
+                let resolved = resolve(self.context, &lexical);
+                self.or_stand_in(resolved, &lexical, offset)
             }
             Some(Token::BracedName { uri, local }) => {
                 self.require_version(XPathVersion::XPath30, "a `Q{uri}local` name")?;
@@ -370,6 +467,29 @@ impl<'a> Parser<'a> {
         }
     }
 
+    /// `resolved`, the outcome of resolving `lexical`, which starts at `offset` — or, while the
+    /// unbound prefixes are being looked for, a name in a namespace that stands in for the one
+    /// its prefix lacks.
+    fn or_stand_in(
+        &mut self,
+        resolved: XPathResult<ExpandedName>,
+        lexical: &str,
+        offset: usize,
+    ) -> XPathResult<ExpandedName> {
+        resolved.or_else(|error| match (&mut self.unbound, lexical.split_once(':')) {
+            (Some(unbound), Some((prefix, local))) if error.is(XPathErrorCode::Xpst0081) => {
+                if !unbound.iter().any(|known| known == prefix) {
+                    unbound.push(prefix.to_owned());
+                }
+                Ok(ExpandedName::new(
+                    Some(format!("{STAND_IN}{prefix}")),
+                    local,
+                ))
+            }
+            _ => Err(error.at(offset)),
+        })
+    }
+
     // --- variable scoping ----------------------------------------------------------------
 
     fn push_scope(&mut self, name: ExpandedName) {
@@ -380,11 +500,18 @@ impl<'a> Parser<'a> {
         self.scopes.truncate(self.scopes.len() - count);
     }
 
-    fn check_variable(&self, name: &ExpandedName, offset: usize) -> XPathResult<()> {
-        if self.context.allows_undeclared_variables()
-            || self.scopes.contains(name)
+    fn check_variable(&mut self, name: &ExpandedName, offset: usize) -> XPathResult<()> {
+        if is_stand_in(name)
+            // The innermost first: a variable is mostly used close to where it is bound.
+            || self.scopes.iter().rev().any(|scope| scope == name)
             || self.context.has_variable(name)
         {
+            return Ok(());
+        }
+        if self.context.allows_undeclared_variables() {
+            if !self.undeclared.contains(name) {
+                self.undeclared.push(name.clone());
+            }
             return Ok(());
         }
         Err(XPathError::new(
@@ -437,7 +564,7 @@ impl<'a> Parser<'a> {
         if self.at_word("if") && matches!(self.peek_at(1), Some(Token::LeftParen)) {
             return self.parse_if();
         }
-        self.parse_or()
+        self.parse_operators(Level::Or)
     }
 
     fn parse_for_or_let(&mut self, is_let: bool) -> XPathResult<Expr> {
@@ -518,307 +645,207 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `OrExpr ::= AndExpr ( "or" AndExpr )*`
-    fn parse_or(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_and()?;
-        while self.eat_word("or") {
-            let right = self.parse_and()?;
-            left = Expr::Or(Box::new(left), Box::new(right));
+    /// The operators between `OrExpr` and `ArrowExpr`, by precedence climbing: an operand, and
+    /// then every operator that binds at least as tightly as `minimum`.
+    ///
+    /// The grammar has a production for each level, and a function for each would put fourteen
+    /// frames on the stack for every parenthesis, whether an operator is there or not. An
+    /// operand with no operator behind it, which is what most levels of nesting have, returns
+    /// from here without the frame that builds the operators.
+    fn parse_operators(&mut self, minimum: Level) -> XPathResult<Expr> {
+        let left = self.parse_unary()?;
+        if self.peek_operator().is_none() {
+            return Ok(left);
         }
-        Ok(left)
+        self.parse_operators_after(left, minimum)
     }
 
-    /// `AndExpr ::= ComparisonExpr ( "and" ComparisonExpr )*`
-    fn parse_and(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_comparison()?;
-        while self.eat_word("and") {
-            let right = self.parse_comparison()?;
-            left = Expr::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    /// `ComparisonExpr ::= StringConcatExpr ( (ValueComp | GeneralComp | NodeComp) StringConcatExpr )?`
-    fn parse_comparison(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_string_concat()?;
-        if let Some(op) = self.peek_general_comparison() {
-            self.advance();
-            let right = self.parse_string_concat()?;
-            return Ok(Expr::General {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-        if let Some(op) = self.peek_node_comparison() {
-            self.require_version(XPathVersion::XPath20, "a node comparison")?;
-            self.advance();
-            let right = self.parse_string_concat()?;
-            return Ok(Expr::Node {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-        if let Some(op) = self.peek_value_comparison() {
-            self.require_version(XPathVersion::XPath20, "a value comparison")?;
-            self.advance();
-            let right = self.parse_string_concat()?;
-            return Ok(Expr::Value {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-        Ok(left)
-    }
-
-    fn peek_general_comparison(&self) -> Option<GeneralOp> {
-        match self.peek()? {
-            Token::Equal => Some(GeneralOp::Equal),
-            Token::NotEqual => Some(GeneralOp::NotEqual),
-            Token::Less => Some(GeneralOp::Less),
-            Token::LessEqual => Some(GeneralOp::LessEqual),
-            Token::Greater => Some(GeneralOp::Greater),
-            Token::GreaterEqual => Some(GeneralOp::GreaterEqual),
-            _ => None,
-        }
-    }
-
-    fn peek_node_comparison(&self) -> Option<NodeOp> {
-        match self.peek()? {
-            Token::Precedes => Some(NodeOp::Precedes),
-            Token::Follows => Some(NodeOp::Follows),
-            Token::Name(name) if name == "is" => Some(NodeOp::Is),
-            _ => None,
-        }
-    }
-
-    fn peek_value_comparison(&self) -> Option<ValueOp> {
-        let Token::Name(name) = self.peek()? else {
-            return None;
-        };
-        match name.as_str() {
-            "eq" => Some(ValueOp::Equal),
-            "ne" => Some(ValueOp::NotEqual),
-            "lt" => Some(ValueOp::Less),
-            "le" => Some(ValueOp::LessEqual),
-            "gt" => Some(ValueOp::Greater),
-            "ge" => Some(ValueOp::GreaterEqual),
-            _ => None,
-        }
-    }
-
-    /// `StringConcatExpr ::= RangeExpr ( "||" RangeExpr )*`
-    fn parse_string_concat(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_range()?;
-        while self.peek() == Some(&Token::Concat) {
-            self.require_version(
-                XPathVersion::XPath30,
-                "the string concatenation operator `||`",
-            )?;
-            self.advance();
-            let right = self.parse_range()?;
-            left = Expr::Binary {
-                op: BinaryOp::Concat,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-        Ok(left)
-    }
-
-    /// `RangeExpr ::= AdditiveExpr ( "to" AdditiveExpr )?`
-    fn parse_range(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_additive()?;
-        if self.at_word("to") {
-            self.require_version(XPathVersion::XPath20, "the range operator `to`")?;
-            self.advance();
-            let right = self.parse_additive()?;
-            return Ok(Expr::Binary {
-                op: BinaryOp::Range,
-                left: Box::new(left),
-                right: Box::new(right),
-            });
-        }
-        Ok(left)
-    }
-
-    /// `AdditiveExpr ::= MultiplicativeExpr ( ("+" | "-") MultiplicativeExpr )*`
-    fn parse_additive(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_multiplicative()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Plus) => BinaryOp::Add,
-                Some(Token::Minus) => BinaryOp::Subtract,
-                _ => return Ok(left),
-            };
-            self.advance();
-            let right = self.parse_multiplicative()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-    }
-
-    /// `MultiplicativeExpr ::= UnionExpr ( ("*" | "div" | "idiv" | "mod") UnionExpr )*`
-    fn parse_multiplicative(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_union()?;
-        loop {
-            let op = match self.peek() {
-                Some(Token::Star) => BinaryOp::Multiply,
-                Some(Token::Name(name)) if name == "div" => BinaryOp::Divide,
-                Some(Token::Name(name)) if name == "mod" => BinaryOp::Modulus,
-                Some(Token::Name(name)) if name == "idiv" => {
-                    self.require_version(XPathVersion::XPath20, "the operator `idiv`")?;
-                    BinaryOp::IntegerDivide
-                }
-                _ => return Ok(left),
-            };
-            self.advance();
-            let right = self.parse_union()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-    }
-
-    /// `UnionExpr ::= IntersectExceptExpr ( ("union" | "|") IntersectExceptExpr )*`
-    fn parse_union(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_intersect_except()?;
-        loop {
-            if self.peek() == Some(&Token::Pipe) || self.at_word("union") {
-                self.advance();
-            } else {
-                return Ok(left);
+    /// The operators behind `left`, their right operands included.
+    #[inline(never)]
+    fn parse_operators_after(&mut self, mut left: Expr, minimum: Level) -> XPathResult<Expr> {
+        // What an operator builds is an expression of that operator's level, so none that binds
+        // more tightly can take it as its left operand; nor can the operator itself where the
+        // grammar has it only once.
+        let mut binds_below = Level::Unary;
+        while let Some(operator) = self.peek_operator() {
+            let level = operator.level(self.version);
+            if level < minimum || level >= binds_below {
+                break;
             }
-            let right = self.parse_intersect_except()?;
-            left = Expr::Binary {
-                op: BinaryOp::Union,
-                left: Box::new(left),
-                right: Box::new(right),
-            };
-        }
-    }
-
-    /// `IntersectExceptExpr ::= InstanceofExpr ( ("intersect" | "except") InstanceofExpr )*`
-    fn parse_intersect_except(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_instance_of()?;
-        loop {
-            let op = if self.at_word("intersect") {
-                BinaryOp::Intersect
-            } else if self.at_word("except") {
-                BinaryOp::Except
+            left = self.parse_operator(operator, left)?;
+            binds_below = if level.repeats(self.version) {
+                level.next()
             } else {
-                return Ok(left);
-            };
-            self.require_version(XPathVersion::XPath20, "the operator `intersect`/`except`")?;
-            self.advance();
-            let right = self.parse_instance_of()?;
-            left = Expr::Binary {
-                op,
-                left: Box::new(left),
-                right: Box::new(right),
+                level
             };
         }
-    }
-
-    /// `InstanceofExpr ::= TreatExpr ( "instance" "of" SequenceType )?`
-    fn parse_instance_of(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_treat()?;
-        if self.at_word("instance") && self.at_word_ahead(1, "of") {
-            self.require_version(XPathVersion::XPath20, "the `instance of` operator")?;
-            self.advance();
-            self.advance();
-            let required = self.parse_sequence_type()?;
-            return Ok(Expr::InstanceOf(Box::new(left), required));
-        }
         Ok(left)
     }
 
-    /// `TreatExpr ::= CastableExpr ( "treat" "as" SequenceType )?`
-    fn parse_treat(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_castable()?;
-        if self.at_word("treat") && self.at_word_ahead(1, "as") {
-            self.require_version(XPathVersion::XPath20, "the `treat as` operator")?;
-            self.advance();
-            self.advance();
-            let required = self.parse_sequence_type()?;
-            return Ok(Expr::TreatAs(Box::new(left), required));
+    /// One operator, which the parser is at, with the operand on its right.
+    fn parse_operator(&mut self, operator: Operator, left: Expr) -> XPathResult<Expr> {
+        if let Some((minimum, what)) = operator.since() {
+            self.require_version(minimum, what)?;
         }
-        Ok(left)
+        if operator == Operator::Binary(BinaryOp::Union) && self.at_word("union") {
+            self.require_version(XPathVersion::XPath20, "the operator `union`")?;
+        }
+        self.advance();
+        let next = operator.level(self.version).next();
+        match operator {
+            Operator::Or => {
+                let right = self.parse_operators(next)?;
+                Ok(Expr::Or(Box::new(left), Box::new(right)))
+            }
+            Operator::And => {
+                let right = self.parse_operators(next)?;
+                Ok(Expr::And(Box::new(left), Box::new(right)))
+            }
+            Operator::General(op) => {
+                let right = self.parse_operators(next)?;
+                Ok(Expr::General {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                })
+            }
+            Operator::Node(op) => {
+                let right = self.parse_operators(next)?;
+                Ok(Expr::Node {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                })
+            }
+            Operator::Value(op) => {
+                let right = self.parse_operators(next)?;
+                Ok(Expr::Value {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                })
+            }
+            Operator::Binary(op) => {
+                // `UnionExpr ::= PathExpr | UnionExpr '|' PathExpr` (XPath 1.0 §3.3).
+                let right = if op == BinaryOp::Union && self.version.is_xpath_10() {
+                    self.parse_path()?
+                } else {
+                    self.parse_operators(next)?
+                };
+                Ok(Expr::Binary {
+                    op,
+                    left: Box::new(left),
+                    right: Box::new(right),
+                })
+            }
+            Operator::InstanceOf => {
+                self.advance();
+                let required = self.parse_sequence_type()?;
+                Ok(Expr::InstanceOf(Box::new(left), required))
+            }
+            Operator::TreatAs => {
+                self.advance();
+                let required = self.parse_sequence_type()?;
+                Ok(Expr::TreatAs(Box::new(left), required))
+            }
+            Operator::CastableAs => {
+                self.advance();
+                self.parse_castable_target(left)
+            }
+            Operator::CastAs => {
+                self.advance();
+                self.parse_cast_as_target(left)
+            }
+            Operator::Arrow => self.parse_arrow_application(left),
+        }
     }
 
-    /// `CastableExpr ::= CastExpr ( "castable" "as" SingleType )?`
-    fn parse_castable(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_cast()?;
-        if self.at_word("castable") && self.at_word_ahead(1, "as") {
-            self.require_version(XPathVersion::XPath20, "the `castable as` operator")?;
-            self.advance();
-            self.advance();
-            return Ok(match self.parse_cast_target()? {
-                CastTarget::Single(target) => Expr::Castable(Box::new(left), target),
-                CastTarget::List(target) => Expr::CastableList(Box::new(left), target),
-                // XPath 3.1 §19.3: a value is castable to a union type when it is already an
-                // instance of one of its member types, or castable to one of them. `xs:double`
-                // is the widest of `xs:numeric`'s three members and the one its cast produces.
-                CastTarget::Numeric(optional) => Expr::Or(
-                    Box::new(Expr::InstanceOf(
-                        Box::new(left.clone()),
-                        numeric_sequence_type(optional),
-                    )),
-                    Box::new(Expr::Castable(
-                        Box::new(left),
-                        SingleType::new(AtomicType::Double, optional),
-                    )),
-                ),
-            });
-        }
-        Ok(left)
+    /// The operator the parser is at, if it is at one.
+    fn peek_operator(&self) -> Option<Operator> {
+        let operator = match self.peek()? {
+            Token::Equal => Operator::General(GeneralOp::Equal),
+            Token::NotEqual => Operator::General(GeneralOp::NotEqual),
+            Token::Less => Operator::General(GeneralOp::Less),
+            Token::LessEqual => Operator::General(GeneralOp::LessEqual),
+            Token::Greater => Operator::General(GeneralOp::Greater),
+            Token::GreaterEqual => Operator::General(GeneralOp::GreaterEqual),
+            Token::Precedes => Operator::Node(NodeOp::Precedes),
+            Token::Follows => Operator::Node(NodeOp::Follows),
+            Token::Concat => Operator::Binary(BinaryOp::Concat),
+            Token::Plus => Operator::Binary(BinaryOp::Add),
+            Token::Minus => Operator::Binary(BinaryOp::Subtract),
+            Token::Star => Operator::Binary(BinaryOp::Multiply),
+            Token::Pipe => Operator::Binary(BinaryOp::Union),
+            Token::Arrow => Operator::Arrow,
+            Token::Name(name) => match name.as_str() {
+                "or" => Operator::Or,
+                "and" => Operator::And,
+                "is" => Operator::Node(NodeOp::Is),
+                "eq" => Operator::Value(ValueOp::Equal),
+                "ne" => Operator::Value(ValueOp::NotEqual),
+                "lt" => Operator::Value(ValueOp::Less),
+                "le" => Operator::Value(ValueOp::LessEqual),
+                "gt" => Operator::Value(ValueOp::Greater),
+                "ge" => Operator::Value(ValueOp::GreaterEqual),
+                "to" => Operator::Binary(BinaryOp::Range),
+                "div" => Operator::Binary(BinaryOp::Divide),
+                "mod" => Operator::Binary(BinaryOp::Modulus),
+                "idiv" => Operator::Binary(BinaryOp::IntegerDivide),
+                "union" => Operator::Binary(BinaryOp::Union),
+                "intersect" => Operator::Binary(BinaryOp::Intersect),
+                "except" => Operator::Binary(BinaryOp::Except),
+                "instance" if self.at_word_ahead(1, "of") => Operator::InstanceOf,
+                "treat" if self.at_word_ahead(1, "as") => Operator::TreatAs,
+                "castable" if self.at_word_ahead(1, "as") => Operator::CastableAs,
+                "cast" if self.at_word_ahead(1, "as") => Operator::CastAs,
+                _ => return None,
+            },
+            _ => return None,
+        };
+        Some(operator)
     }
 
-    /// `CastExpr ::= ArrowExpr ( "cast" "as" SingleType )?`
-    fn parse_cast(&mut self) -> XPathResult<Expr> {
-        let left = self.parse_arrow()?;
-        if self.at_word("cast") && self.at_word_ahead(1, "as") {
-            self.require_version(XPathVersion::XPath20, "the `cast as` operator")?;
-            self.advance();
-            self.advance();
-            return Ok(match self.parse_cast_target()? {
-                CastTarget::Single(target) => Expr::Cast(Box::new(left), target),
-                CastTarget::List(target) => Expr::CastList(Box::new(left), target),
-                // Casting to the union type `xs:numeric` leaves a value that is already one of
-                // its member types — or a subtype, so `xs:short(256)` stays an `xs:short` —
-                // untouched, and otherwise casts to `xs:double`.
-                CastTarget::Numeric(optional) => Expr::If {
-                    condition: Box::new(Expr::InstanceOf(
-                        Box::new(left.clone()),
-                        numeric_sequence_type(optional),
-                    )),
-                    then_branch: Box::new(left.clone()),
-                    else_branch: Box::new(Expr::Cast(
-                        Box::new(left),
-                        SingleType::new(AtomicType::Double, optional),
-                    )),
-                },
-            });
-        }
-        Ok(left)
+    /// `CastableExpr ::= CastExpr ( "castable" "as" SingleType )?`, from the type on.
+    fn parse_castable_target(&mut self, left: Expr) -> XPathResult<Expr> {
+        Ok(match self.parse_cast_target()? {
+            CastTarget::Single(target) => Expr::Castable(Box::new(left), target),
+            CastTarget::List(target) => Expr::CastableList(Box::new(left), target),
+            // XPath 3.1 §19.3: a value is castable to a union type when it is already an
+            // instance of one of its member types, or castable to one of them. `xs:double`
+            // is the widest of `xs:numeric`'s three members and the one its cast produces.
+            CastTarget::Numeric(optional) => Expr::Or(
+                Box::new(Expr::InstanceOf(
+                    Box::new(left.clone()),
+                    numeric_sequence_type(optional),
+                )),
+                Box::new(Expr::Castable(
+                    Box::new(left),
+                    SingleType::new(AtomicType::Double, optional),
+                )),
+            ),
+        })
     }
 
-    /// `ArrowExpr ::= UnaryExpr ( "=>" ArrowFunctionSpecifier ArgumentList )*`
-    fn parse_arrow(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_unary()?;
-        while self.peek() == Some(&Token::Arrow) {
-            self.require_version(XPathVersion::XPath30, "the arrow operator `=>`")?;
-            self.advance();
-            left = self.parse_arrow_application(left)?;
-        }
-        Ok(left)
+    /// `CastExpr ::= ArrowExpr ( "cast" "as" SingleType )?`, from the type on.
+    fn parse_cast_as_target(&mut self, left: Expr) -> XPathResult<Expr> {
+        Ok(match self.parse_cast_target()? {
+            CastTarget::Single(target) => Expr::Cast(Box::new(left), target),
+            CastTarget::List(target) => Expr::CastList(Box::new(left), target),
+            // Casting to the union type `xs:numeric` leaves a value that is already one of
+            // its member types — or a subtype, so `xs:short(256)` stays an `xs:short` —
+            // untouched, and otherwise casts to `xs:double`.
+            CastTarget::Numeric(optional) => Expr::If {
+                condition: Box::new(Expr::InstanceOf(
+                    Box::new(left.clone()),
+                    numeric_sequence_type(optional),
+                )),
+                then_branch: Box::new(left.clone()),
+                else_branch: Box::new(Expr::Cast(
+                    Box::new(left),
+                    SingleType::new(AtomicType::Double, optional),
+                )),
+            },
+        })
     }
 
     fn parse_arrow_application(&mut self, operand: Expr) -> XPathResult<Expr> {
@@ -850,7 +877,19 @@ impl<'a> Parser<'a> {
     }
 
     /// `UnaryExpr ::= ("-" | "+")* ValueExpr`
+    ///
+    /// [XPath 1.0 §3.5](https://www.w3.org/TR/1999/REC-xpath-19991116/#numbers) has
+    /// `UnaryExpr ::= UnionExpr | '-' UnaryExpr` instead: `|` binds more tightly than the sign, so
+    /// `- a | b` is the negation of a union there, and cannot have a signed operand.
     fn parse_unary(&mut self) -> XPathResult<Expr> {
+        if matches!(self.peek(), Some(Token::Minus | Token::Plus)) {
+            return self.parse_signed();
+        }
+        self.parse_simple_map()
+    }
+
+    #[inline(never)]
+    fn parse_signed(&mut self) -> XPathResult<Expr> {
         let mut negate = false;
         let mut signed = false;
         loop {
@@ -861,15 +900,26 @@ impl<'a> Parser<'a> {
                     self.advance();
                 }
                 Some(Token::Plus) => {
+                    self.require_version(XPathVersion::XPath20, "unary `+`")?;
                     signed = true;
                     self.advance();
                 }
                 _ => break,
             }
         }
-        let operand = self.parse_simple_map()?;
+        let mut operand = self.parse_simple_map()?;
         if !signed {
             return Ok(operand);
+        }
+        if self.version.is_xpath_10() {
+            while self.eat(&Token::Pipe) {
+                let right = self.parse_path()?;
+                operand = Expr::Binary {
+                    op: BinaryOp::Union,
+                    left: Box::new(operand),
+                    right: Box::new(right),
+                };
+            }
         }
         Ok(Expr::Unary {
             negate,
@@ -879,7 +929,15 @@ impl<'a> Parser<'a> {
 
     /// `SimpleMapExpr ::= PathExpr ("!" PathExpr)*`
     fn parse_simple_map(&mut self) -> XPathResult<Expr> {
-        let mut left = self.parse_path()?;
+        let left = self.parse_path()?;
+        if self.peek() != Some(&Token::Bang) {
+            return Ok(left);
+        }
+        self.parse_simple_map_after(left)
+    }
+
+    #[inline(never)]
+    fn parse_simple_map_after(&mut self, mut left: Expr) -> XPathResult<Expr> {
         while self.peek() == Some(&Token::Bang) {
             self.require_version(XPathVersion::XPath30, "the simple map operator `!`")?;
             self.advance();
@@ -893,7 +951,17 @@ impl<'a> Parser<'a> {
 
     /// `PostfixExpr ::= PrimaryExpr (Predicate | ArgumentList | Lookup)*`
     pub(crate) fn parse_postfix(&mut self) -> XPathResult<Expr> {
-        let mut expression = self.parse_primary()?;
+        let expression = self.parse_primary()?;
+        match self.peek() {
+            Some(Token::LeftBracket | Token::LeftParen | Token::Question) => {
+                self.parse_postfix_after(expression)
+            }
+            _ => Ok(expression),
+        }
+    }
+
+    #[inline(never)]
+    fn parse_postfix_after(&mut self, mut expression: Expr) -> XPathResult<Expr> {
         loop {
             match self.peek() {
                 Some(Token::LeftBracket) => {
@@ -927,6 +995,52 @@ impl<'a> Parser<'a> {
     /// `PrimaryExpr ::= Literal | VarRef | ParenthesizedExpr | ContextItemExpr | FunctionCall
     ///                | FunctionItemExpr | MapConstructor | ArrayConstructor | UnaryLookup`
     fn parse_primary(&mut self) -> XPathResult<Expr> {
+        match self.peek() {
+            Some(Token::LeftParen) => self.parse_parenthesized(),
+            Some(Token::Name(_)) => self.parse_named_primary(),
+            Some(Token::LeftBracket) => self.parse_square_array(),
+            _ => self.parse_simple_primary(),
+        }
+    }
+
+    /// `ParenthesizedExpr ::= "(" Expr? ")"`
+    fn parse_parenthesized(&mut self) -> XPathResult<Expr> {
+        self.expect(&Token::LeftParen)?;
+        if self.peek() == Some(&Token::RightParen) {
+            if !self.derived {
+                self.require_version(XPathVersion::XPath20, "the empty sequence `()`")?;
+            }
+            self.advance();
+            return Ok(Expr::empty_sequence());
+        }
+        let inner = self.parse_expr()?;
+        self.expect(&Token::RightParen)?;
+        Ok(inner)
+    }
+
+    /// `SquareArrayConstructor ::= "[" (ExprSingle ("," ExprSingle)*)? "]"`
+    fn parse_square_array(&mut self) -> XPathResult<Expr> {
+        self.require_version(XPathVersion::XPath31, "an array constructor")?;
+        self.advance();
+        let mut members = Vec::new();
+        if !self.eat(&Token::RightBracket) {
+            loop {
+                members.push(self.parse_expr_single()?);
+                if !self.eat(&Token::Comma) {
+                    break;
+                }
+            }
+            self.expect(&Token::RightBracket)?;
+        }
+        Ok(Expr::ArrayConstructor {
+            curly: false,
+            members,
+        })
+    }
+
+    /// The primary expressions that are a token or two, and the unary lookup.
+    #[inline(never)]
+    fn parse_simple_primary(&mut self) -> XPathResult<Expr> {
         let offset = self.offset();
         match self.peek().cloned() {
             Some(Token::Integer(text)) => {
@@ -960,36 +1074,9 @@ impl<'a> Parser<'a> {
                 self.check_variable(&name, offset)?;
                 Ok(Expr::VarRef(name))
             }
-            Some(Token::LeftParen) => {
-                self.advance();
-                if self.eat(&Token::RightParen) {
-                    return Ok(Expr::empty_sequence());
-                }
-                let inner = self.parse_expr()?;
-                self.expect(&Token::RightParen)?;
-                Ok(inner)
-            }
             Some(Token::Dot) => {
                 self.advance();
                 Ok(Expr::ContextItem)
-            }
-            Some(Token::LeftBracket) => {
-                self.require_version(XPathVersion::XPath31, "an array constructor")?;
-                self.advance();
-                let mut members = Vec::new();
-                if !self.eat(&Token::RightBracket) {
-                    loop {
-                        members.push(self.parse_expr_single()?);
-                        if !self.eat(&Token::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(&Token::RightBracket)?;
-                }
-                Ok(Expr::ArrayConstructor {
-                    curly: false,
-                    members,
-                })
             }
             Some(Token::Question) => {
                 self.require_version(XPathVersion::XPath31, "the lookup operator `?`")?;
@@ -997,7 +1084,6 @@ impl<'a> Parser<'a> {
                 let key = self.parse_key_specifier()?;
                 Ok(Expr::Lookup { base: None, key })
             }
-            Some(Token::Name(name)) => self.parse_named_primary(&name, offset),
             Some(Token::BracedName { .. }) => {
                 let name = self.parse_function_name()?;
                 self.parse_call_or_reference(name, offset)
@@ -1006,7 +1092,11 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn parse_named_primary(&mut self, name: &str, offset: usize) -> XPathResult<Expr> {
+    fn parse_named_primary(&mut self) -> XPathResult<Expr> {
+        let offset = self.offset();
+        let Some(Token::Name(name)) = self.peek() else {
+            return Err(self.unexpected("a name"));
+        };
         // `function` only becomes a keyword with the inline function expressions of XPath 3.0;
         // before that it is an ordinary function name, so `function()` is a call to a function
         // that does not exist (`XPST0017`), not a malformed inline function.
@@ -1038,34 +1128,7 @@ impl<'a> Parser<'a> {
 
     fn parse_call_or_reference(&mut self, name: ExpandedName, offset: usize) -> XPathResult<Expr> {
         if self.peek() == Some(&Token::Hash) {
-            self.require_version(XPathVersion::XPath30, "a named function reference")?;
-            self.advance();
-            let arity_offset = self.offset();
-            let Some(Token::Integer(text)) = self.peek().cloned() else {
-                return Err(self.unexpected("an arity"));
-            };
-            self.advance();
-            // `NamedFunctionRef ::= EQName "#" IntegerLiteral`, and an `IntegerLiteral` is an
-            // unbounded `xs:integer`: `fn:concat#340282366920938463463374607431768211456` is
-            // *syntactically* a named function reference, not a syntax error. No function item
-            // of that arity can be built, and F&O 3.1 gives an out-of-range numeric value its
-            // own code — `FOAR0002`, which is what the suite accepts here.
-            let arity: usize = text.parse().map_err(|_| {
-                if text.chars().all(|digit| digit.is_ascii_digit()) {
-                    XPathError::new(
-                        XPathErrorCode::Foar0002,
-                        format!(
-                            "the arity {text} is larger than any function item this processor \
-                             can build"
-                        ),
-                    )
-                    .at(arity_offset)
-                } else {
-                    XPathError::syntax(arity_offset, format!("`{text}` is not a valid arity"))
-                }
-            })?;
-            self.check_function_exists(&name, arity, offset, false)?;
-            return Ok(Expr::NamedFunctionRef { name, arity });
+            return self.parse_function_reference(name, offset);
         }
         if self.peek() == Some(&Token::LeftParen) {
             let arguments = self.parse_argument_list()?;
@@ -1075,6 +1138,39 @@ impl<'a> Parser<'a> {
             offset,
             format!("the name `{name}` is used where an expression is expected"),
         ))
+    }
+
+    /// `NamedFunctionRef ::= EQName "#" IntegerLiteral`, from the `#` on.
+    #[inline(never)]
+    fn parse_function_reference(&mut self, name: ExpandedName, offset: usize) -> XPathResult<Expr> {
+        self.require_version(XPathVersion::XPath30, "a named function reference")?;
+        self.advance();
+        let arity_offset = self.offset();
+        let Some(Token::Integer(text)) = self.peek().cloned() else {
+            return Err(self.unexpected("an arity"));
+        };
+        self.advance();
+        // `NamedFunctionRef ::= EQName "#" IntegerLiteral`, and an `IntegerLiteral` is an
+        // unbounded `xs:integer`: `fn:concat#340282366920938463463374607431768211456` is
+        // *syntactically* a named function reference, not a syntax error. No function item
+        // of that arity can be built, and F&O 3.1 gives an out-of-range numeric value its
+        // own code — `FOAR0002`, which is what the suite accepts here.
+        let arity: usize = text.parse().map_err(|_| {
+            if text.chars().all(|digit| digit.is_ascii_digit()) {
+                XPathError::new(
+                    XPathErrorCode::Foar0002,
+                    format!(
+                        "the arity {text} is larger than any function item this processor \
+                             can build"
+                    ),
+                )
+                .at(arity_offset)
+            } else {
+                XPathError::syntax(arity_offset, format!("`{text}` is not a valid arity"))
+            }
+        })?;
+        self.check_function_exists(&name, arity, offset, false)?;
+        Ok(Expr::NamedFunctionRef { name, arity })
     }
 
     fn build_static_call(
@@ -1292,8 +1388,9 @@ impl<'a> Parser<'a> {
         text: &str,
         offset: usize,
     ) -> XPathResult<AtomicValue> {
-        // XPath 1.0 has exactly one numeric type, and it is the IEEE double.
-        let effective = if self.version.is_xpath_10() {
+        // XPath 1.0 has exactly one numeric type, and it is the IEEE double. The XPath 1.0
+        // compatibility mode of later versions leaves the type of a literal as it is.
+        let effective = if self.version.is_xpath_10() && !self.context.has_exponent_numbers() {
             AtomicType::Double
         } else {
             atomic_type
@@ -1313,7 +1410,7 @@ impl<'a> Parser<'a> {
         offset: usize,
         deferrable: bool,
     ) -> XPathResult<()> {
-        if crate::builtins::is_known(self.context, name, arity, self.version) {
+        if is_stand_in(name) || crate::builtins::is_known(self.context, name, arity, self.version) {
             return Ok(());
         }
         if deferrable
@@ -1338,233 +1435,5 @@ fn dynamic_call(target: Expr, operand: Expr, arguments: Vec<Option<Expr>>) -> Ex
     Expr::DynamicCall {
         target: Box::new(target),
         arguments: full,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::ast::NodeTest;
-    use crate::types::NameTest;
-    use oxixml_infoset::Axis;
-
-    fn parse31(source: &str) -> XPathResult<Expr> {
-        parse(source, XPathVersion::XPath31, &StaticContext::new())
-    }
-
-    fn parse_at(source: &str, version: XPathVersion) -> XPathResult<Expr> {
-        parse(source, version, &StaticContext::new())
-    }
-
-    /// A name is only reserved once the version gives it another meaning, and a function only
-    /// exists once the version adds it — both make an earlier version report `XPST0017` where
-    /// 3.1 reports something else entirely.
-    #[test]
-    fn the_function_catalogue_and_the_reserved_names_follow_the_version() {
-        for source in ["map()", "array()", "switch()", "function()"] {
-            let failure = parse_at(source, XPathVersion::XPath20)
-                .expect_err("not a function anyone has declared");
-            assert_eq!(
-                failure.code(),
-                Some(XPathErrorCode::Xpst0017),
-                "for `{source}` under XPath 2.0"
-            );
-        }
-        assert_eq!(
-            parse_at("map()", XPathVersion::XPath31)
-                .expect_err("reserved in 3.1")
-                .code(),
-            Some(XPathErrorCode::Xpst0003)
-        );
-        assert!(parse_at("map{1:2}", XPathVersion::XPath31).is_ok());
-
-        for source in ["format-number(3, '0000')", "round(1, 2)", "data()"] {
-            assert_eq!(
-                parse_at(source, XPathVersion::XPath20)
-                    .expect_err("added after 2.0")
-                    .code(),
-                Some(XPathErrorCode::Xpst0017),
-                "for `{source}`"
-            );
-            assert!(parse_at(source, XPathVersion::XPath31).is_ok(), "{source}");
-        }
-        // `namespace-node()` is a kind test from 3.0 only; before that it is a function name.
-        assert_eq!(
-            parse_at("namespace-node(1)", XPathVersion::XPath20)
-                .expect_err("no such function")
-                .code(),
-            Some(XPathErrorCode::Xpst0017)
-        );
-    }
-
-    #[test]
-    fn an_inline_function_may_not_repeat_a_parameter_name() {
-        let failure = parse31("function($a, $a) { $a }").expect_err("a repeated parameter");
-        assert_eq!(failure.code(), Some(XPathErrorCode::Xqst0039));
-        assert!(parse31("function($a, $b) { $a }").is_ok());
-        // The body may be empty from 3.1 onwards, and not before.
-        assert!(parse31("function($a) {}").is_ok());
-        assert_eq!(
-            parse_at("function($a) {}", XPathVersion::XPath30)
-                .expect_err("3.0 requires an expression")
-                .code(),
-            Some(XPathErrorCode::Xpst0003)
-        );
-    }
-
-    #[test]
-    fn abbreviations_normalize() -> XPathResult<()> {
-        let expression = parse31("//b")?;
-        let Expr::Path(left, right) = &expression else {
-            panic!("expected a path");
-        };
-        assert!(matches!(**left, Expr::Path(_, _)));
-        let Expr::Step(step) = &**right else {
-            panic!("expected a step");
-        };
-        assert_eq!(step.axis, Axis::Child);
-        assert_eq!(
-            step.node_test,
-            NodeTest::Name(NameTest::Name(ExpandedName::new(None::<String>, "b")))
-        );
-        Ok(())
-    }
-
-    #[test]
-    fn precedence_binds_as_the_grammar_says() -> XPathResult<()> {
-        // `1 + 2 * 3` is `1 + (2 * 3)`.
-        let expression = parse31("1 + 2 * 3")?;
-        let Expr::Binary { op, right, .. } = &expression else {
-            panic!("expected a binary expression");
-        };
-        assert_eq!(*op, BinaryOp::Add);
-        assert!(matches!(
-            **right,
-            Expr::Binary {
-                op: BinaryOp::Multiply,
-                ..
-            }
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn keywords_are_only_operators_in_operator_position() -> XPathResult<()> {
-        assert!(matches!(parse31("child::div")?, Expr::Step(_)));
-        assert!(matches!(
-            parse31("a div b")?,
-            Expr::Binary {
-                op: BinaryOp::Divide,
-                ..
-            }
-        ));
-        assert!(matches!(parse31("/div")?, Expr::Path(_, _)));
-        Ok(())
-    }
-
-    #[test]
-    fn version_gates_reject_later_constructs() {
-        let context = StaticContext::new();
-        for source in [
-            "1 to 3",
-            "1 idiv 2",
-            "a intersect b",
-            "a eq b",
-            "a is b",
-            "'a' || 'b'",
-            "a ! b",
-            "for $x in 1 return $x",
-            "if (1) then 2 else 3",
-            "1 instance of xs:integer",
-            "1 cast as xs:string",
-            "map { 1 : 2 }",
-            "[1, 2]",
-            "fn:abs#1",
-            "function($x) { $x }",
-        ] {
-            assert!(
-                parse(source, XPathVersion::XPath10, &context).is_err(),
-                "`{source}` must not parse as XPath 1.0"
-            );
-            assert!(
-                parse(source, XPathVersion::XPath31, &context).is_ok(),
-                "`{source}` must parse as XPath 3.1"
-            );
-        }
-    }
-
-    #[test]
-    fn static_errors_are_reported() {
-        let context = StaticContext::new();
-        assert_eq!(
-            parse("$nope", XPathVersion::XPath31, &context)
-                .expect_err("undeclared")
-                .code(),
-            Some(XPathErrorCode::Xpst0008)
-        );
-        assert_eq!(
-            parse("nope:x", XPathVersion::XPath31, &context)
-                .expect_err("unbound prefix")
-                .code(),
-            Some(XPathErrorCode::Xpst0081)
-        );
-        assert_eq!(
-            parse("fn:no-such-function()", XPathVersion::XPath31, &context)
-                .expect_err("unknown function")
-                .code(),
-            Some(XPathErrorCode::Xpst0017)
-        );
-        assert_eq!(
-            parse("1 +", XPathVersion::XPath31, &context)
-                .expect_err("truncated")
-                .code(),
-            Some(XPathErrorCode::Xpst0003)
-        );
-        assert!(parse("1 2", XPathVersion::XPath31, &context).is_err());
-    }
-
-    #[test]
-    fn bindings_are_in_scope_for_later_bindings_and_the_body() -> XPathResult<()> {
-        parse31("for $x in (1, 2), $y in $x return $x + $y")?;
-        parse31("let $x := 1, $y := $x + 1 return $y")?;
-        parse31("some $x in (1, 2) satisfies $x = 1")?;
-        parse31("function($x) { $x + 1 }")?;
-        assert!(parse31("(for $x in 1 return $x) + $x").is_err());
-        Ok(())
-    }
-
-    #[test]
-    fn placeholders_become_partial_applications() -> XPathResult<()> {
-        assert!(matches!(
-            parse31("fn:substring(?, 2)")?,
-            Expr::PartialCall { .. }
-        ));
-        assert!(matches!(
-            parse31("fn:substring('abc', 2)")?,
-            Expr::FunctionCall { .. }
-        ));
-        // `?a` inside an argument list is a unary lookup, not a placeholder.
-        assert!(matches!(
-            parse31("fn:count(?a)")?,
-            Expr::FunctionCall { .. }
-        ));
-        Ok(())
-    }
-
-    #[test]
-    fn the_arrow_operator_rewrites_to_a_call() -> XPathResult<()> {
-        let expression = parse31("'abc' => fn:upper-case()")?;
-        let Expr::FunctionCall { name, arguments } = &expression else {
-            panic!("expected a function call");
-        };
-        assert_eq!(name.local_name(), "upper-case");
-        assert_eq!(arguments.len(), 1);
-        Ok(())
-    }
-
-    #[test]
-    fn comments_and_whitespace_are_ignored() -> XPathResult<()> {
-        assert_eq!(parse31("1 (: two :) + 2")?, parse31("1+2")?);
-        Ok(())
     }
 }

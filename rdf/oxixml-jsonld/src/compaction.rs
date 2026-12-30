@@ -196,10 +196,9 @@ impl Compactor<'_> {
         if context.previous_context.is_some()
             && !element.contains_key("@value")
             && !(element.len() == 1 && element.contains_key("@id"))
+            && let Some(previous) = context.previous_context.clone()
         {
-            if let Some(previous) = context.previous_context.clone() {
-                context = *previous;
-            }
+            context = *previous;
         }
         // 6) the property-scoped context is looked up in the *input* context and applied on top of
         // the reverted one, so a term-scoped definition still governs its own values.
@@ -444,11 +443,11 @@ impl Compactor<'_> {
                     let list_alias = self.compact_iri(active, "@list", None, true, false);
                     let mut list_object = JsonObject::new();
                     list_object.insert(list_alias, compacted_item);
-                    if let JsonValue::Object(object) = &expanded_item {
-                        if let Some(index) = object.get("@index") {
-                            let index_alias = self.compact_iri(active, "@index", None, true, false);
-                            list_object.insert(index_alias, index.clone());
-                        }
+                    if let JsonValue::Object(object) = &expanded_item
+                        && let Some(index) = object.get("@index")
+                    {
+                        let index_alias = self.compact_iri(active, "@index", None, true, false);
+                        list_object.insert(index_alias, index.clone());
                     }
                     let nest_result = self.nest_result(active, &item_active_property, result);
                     add_value(
@@ -592,10 +591,10 @@ impl Compactor<'_> {
             .unwrap_or_else(|| "@index".to_owned());
         let mut map_key: Option<String> = None;
         if has("@language") {
-            if let Some(object) = compacted_item.as_object() {
-                if let Some(value) = object.get("@value") {
-                    compacted_item = value.clone();
-                }
+            if let Some(object) = compacted_item.as_object()
+                && let Some(value) = object.get("@value")
+            {
+                compacted_item = value.clone();
             }
             map_key = expanded_object
                 .and_then(|object| object.get("@language"))
@@ -633,18 +632,17 @@ impl Compactor<'_> {
                             == Some("@id")
                     })
             });
-            if single_id {
-                if let Some(JsonValue::String(id)) =
+            if single_id
+                && let Some(JsonValue::String(id)) =
                     expanded_object.and_then(|object| object.get("@id"))
-                {
-                    let mut single = JsonObject::new();
-                    single.insert("@id", JsonValue::String(id.clone()));
-                    compacted_item = self.compact(
-                        active,
-                        Some(item_active_property),
-                        JsonValue::Object(single),
-                    );
-                }
+            {
+                let mut single = JsonObject::new();
+                single.insert("@id", JsonValue::String(id.clone()));
+                compacted_item = self.compact(
+                    active,
+                    Some(item_active_property),
+                    JsonValue::Object(single),
+                );
             }
         }
         let map_key = match map_key {
@@ -738,19 +736,15 @@ impl Compactor<'_> {
             // 8) value compaction is disabled; only the datatype IRI is compacted
         } else if value.get("@value").is_some_and(|inner| !inner.is_string()) {
             // 9)
-            if index_ok {
-                if let Some(inner) = value.get("@value") {
-                    return inner.clone();
-                }
+            if index_ok && let Some(inner) = value.get("@value") {
+                return inner.clone();
             }
         } else if language_matches(value_language, language.as_deref())
             && direction_matches(value_direction, direction)
         {
             // 10)
-            if index_ok {
-                if let Some(inner) = value.get("@value") {
-                    return inner.clone();
-                }
+            if index_ok && let Some(inner) = value.get("@value") {
+                return inner.clone();
             }
         }
         // 11) compact the remaining keys (and any `@type` / `@id` IRI)
@@ -1020,18 +1014,14 @@ impl Compactor<'_> {
             }
         }
         // 5) relative to the vocabulary mapping
-        if vocab {
-            if let Some(vocabulary_mapping) = &context.vocabulary_mapping {
-                if var.len() > vocabulary_mapping.len()
-                    && var.starts_with(vocabulary_mapping.as_str())
-                {
-                    if let Some(suffix) = var.get(vocabulary_mapping.len()..) {
-                        if context.term(suffix).is_none() {
-                            return suffix.to_owned();
-                        }
-                    }
-                }
-            }
+        if vocab
+            && let Some(vocabulary_mapping) = &context.vocabulary_mapping
+            && var.len() > vocabulary_mapping.len()
+            && var.starts_with(vocabulary_mapping.as_str())
+            && let Some(suffix) = var.get(vocabulary_mapping.len()..)
+            && context.term(suffix).is_none()
+        {
+            return suffix.to_owned();
         }
         // 6-8) a compact IRI
         let mut compact_iri: Option<String> = None;
@@ -1070,25 +1060,24 @@ impl Compactor<'_> {
         // document. Bare lookups — keyword aliases, `@type` values, and the index key of a
         // property-valued index container — legitimately pass strings that are already written in
         // compact form and must survive unchanged.
-        if let (Some((scheme, rest)), true) = (var.split_once(':'), value.is_some()) {
-            if !rest.starts_with("//")
-                && context
-                    .term(scheme)
-                    .is_some_and(|definition| definition.prefix_flag)
-            {
-                self.error(
-                    format!("<{var}> would be confused with the compact IRI {scheme}:…"),
-                    JsonLdErrorCode::IriConfusedWithPrefix,
-                );
-            }
+        if let (Some((scheme, rest)), true) = (var.split_once(':'), value.is_some())
+            && !rest.starts_with("//")
+            && context
+                .term(scheme)
+                .is_some_and(|definition| definition.prefix_flag)
+        {
+            self.error(
+                format!("<{var}> would be confused with the compact IRI {scheme}:…"),
+                JsonLdErrorCode::IriConfusedWithPrefix,
+            );
         }
         // 10) a relative reference against the base
-        if !vocab && self.options.compact_to_relative {
-            if let Some(base) = &context.base_iri {
-                if let Some(relative) = relativize(base, var) {
-                    return relative;
-                }
-            }
+        if !vocab
+            && self.options.compact_to_relative
+            && let Some(base) = &context.base_iri
+            && let Some(relative) = relativize(base, var)
+        {
+            return relative;
         }
         // 11)
         var.to_owned()

@@ -15,6 +15,8 @@
 //!   [`LineColTracker`](pos::LineColTracker)) that understands `LF`, `CRLF` and lone `CR`
 //!   line breaks, and can leave a leading byte order mark out of line and column while the
 //!   byte offset still counts it.
+//! * [`fs`] — reading a file from below one directory, and nothing outside it, for the
+//!   resolvers of external entities.
 //! * [`rng`] — deterministic, non-cryptographic pseudo-random generators
 //!   ([`SplitMix64`](rng::SplitMix64) and [`Pcg32`](rng::Pcg32)) used for property testing
 //!   and reproducible fuzzing seeds.
@@ -58,6 +60,7 @@
 pub mod bigint;
 pub mod bytes;
 pub mod ec;
+pub mod fs;
 pub mod hash;
 pub mod pos;
 pub mod rng;

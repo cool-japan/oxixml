@@ -15,7 +15,7 @@ use oxixml_xml::XmlVersion;
 use crate::error::{DomError, DomResult, NotFound};
 use crate::names::{
     check_attribute_ns, check_cdata, check_chars, check_comment, check_element_ns, check_name,
-    check_pi_data, check_pi_target, expanded, split_qualified_name,
+    check_pi_data, check_pi_target, expanded, split_name, split_qualified_name,
 };
 use crate::node::{
     AttrData, DocumentTypeData, ElementData, NodeContent, NodeData, NodeId, NodeKind,
@@ -559,13 +559,10 @@ impl Document {
     /// Returns [`DomError::InvalidCharacter`] when `name` is not an XML `Name`.
     pub fn create_element(&mut self, name: &str) -> DomResult<NodeId> {
         check_name(name)?;
-        let (prefix, local) = match name.split_once(':') {
-            Some((prefix, local)) => (Some(prefix.to_owned()), local.to_owned()),
-            None => (None, name.to_owned()),
-        };
+        let (prefix, local) = split_name(name);
         self.allocate(NodeContent::Element(ElementData {
-            name: expanded(None, &local),
-            prefix,
+            name: expanded(None, local),
+            prefix: prefix.map(str::to_owned),
             attributes: Vec::new(),
         }))
     }
@@ -603,13 +600,10 @@ impl Document {
     /// Returns [`DomError::InvalidCharacter`] when `name` is not an XML `Name`.
     pub fn create_attribute(&mut self, name: &str) -> DomResult<NodeId> {
         check_name(name)?;
-        let (prefix, local) = match name.split_once(':') {
-            Some((prefix, local)) => (Some(prefix.to_owned()), local.to_owned()),
-            None => (None, name.to_owned()),
-        };
+        let (prefix, local) = split_name(name);
         self.allocate(NodeContent::Attr(AttrData {
-            name: expanded(None, &local),
-            prefix,
+            name: expanded(None, local),
+            prefix: prefix.map(str::to_owned),
             value: String::new(),
             specified: true,
             is_id: false,

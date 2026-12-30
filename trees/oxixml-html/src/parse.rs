@@ -267,7 +267,7 @@ impl ParseOutput {
     /// containing `--` and a nameless `<!DOCTYPE>`; XML allows none of them, so
     /// the node in the document carries a rewritten value and this method
     /// returns what the source actually said. It returns `None` — the usual
-    /// case — when nothing had to be rewritten. [`crate::serialize`] and
+    /// case — when nothing had to be rewritten. [`crate::serialize()`] and
     /// [`crate::dump_tree`] consult it, so a round trip is faithful even when
     /// the DOM itself cannot be.
     ///

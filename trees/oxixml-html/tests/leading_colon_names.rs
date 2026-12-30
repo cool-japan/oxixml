@@ -1,10 +1,9 @@
-//! Attribute names that begin with a colon. An XML DOM reads what comes before the first colon
-//! of a name as its prefix, so `:a` has an empty prefix, which the qualified name leaves out:
-//! the attribute is `a` there, and `::a` is `:a`. Whether a later attribute of the same tag, or
-//! of a repeated `<html>` or `<body>` tag, is added depends on the qualified names the element's
-//! attributes have in the DOM, and must not depend on how many attributes the element has: past
-//! the first 32, the tree builder keeps track of the names it has given in a set rather than
-//! looking through the element's attributes.
+//! Attribute names that begin with a colon. `:a` is a name of its own, which HTML §13.2.5.33
+//! compares with the other names of the tag as written, and not a spelling of `a`. Whether a
+//! later attribute of the same tag, or of a repeated `<html>` or `<body>` tag, is added depends
+//! on the names the element's attributes have in the DOM, and must not depend on how many
+//! attributes the element has: past the first 32, the tree builder keeps track of the names it
+//! has given in a set rather than looking through the element's attributes.
 
 use oxixml_dom::NodeId;
 use oxixml_html::{
@@ -87,58 +86,62 @@ fn pairs(list: &[(&str, &str)]) -> Vec<(String, String)> {
 }
 
 #[test]
-fn a_name_and_the_same_name_after_a_colon_keep_the_first_on_a_wide_element() {
-    let x = filler(WIDE);
-    for (source, namespace, name, expected) in [
-        (
-            format!("<p :a=1 a=2{x}>"),
-            HTML_NAMESPACE,
-            "p",
-            vec![("a", "1")],
-        ),
-        (
-            format!("<p{x} :a=1 a=2>"),
-            HTML_NAMESPACE,
-            "p",
-            vec![("a", "1")],
-        ),
-        (
-            format!("<svg :a=1 a=2{x}></svg>"),
-            SVG_NAMESPACE,
-            "svg",
-            vec![("a", "1")],
-        ),
-        (
-            format!("<p ::a=1 :a=2{x}>"),
-            HTML_NAMESPACE,
-            "p",
-            vec![(":a", "1")],
-        ),
-        (
-            format!("<html{x}><html :a=1><html a=2>"),
-            HTML_NAMESPACE,
-            "html",
-            vec![("a", "1")],
-        ),
-        (
-            format!("<body{x}><body :a=1><body a=2>"),
-            HTML_NAMESPACE,
-            "body",
-            vec![("a", "1")],
-        ),
-        (
-            format!("<html :a=1{x}><html a=2><html :a=3>"),
-            HTML_NAMESPACE,
-            "html",
-            vec![("a", "1"), ("a", "3")],
-        ),
-    ] {
-        let parsed = parse_document(&source);
-        let found = elements(&parsed, namespace, name);
-        assert_eq!(found.len(), 1, "{source}");
-        assert_eq!(named(&parsed, found[0]), pairs(&expected), "{source}");
-        let text = serialize(&parsed);
-        assert!(!text.contains("a=\"2\""), "{source}: {text}");
+fn a_name_and_the_same_name_after_a_colon_are_two_names() {
+    for x in [String::new(), filler(WIDE)] {
+        for (source, namespace, name, expected) in [
+            (
+                format!("<p :a=1 a=2{x}>"),
+                HTML_NAMESPACE,
+                "p",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+            (
+                format!("<p{x} :a=1 a=2>"),
+                HTML_NAMESPACE,
+                "p",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+            (
+                format!("<svg :a=1 a=2{x}></svg>"),
+                SVG_NAMESPACE,
+                "svg",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+            (
+                format!("<p ::a=1 :a=2{x}>"),
+                HTML_NAMESPACE,
+                "p",
+                vec![("::a", "1"), (":a", "2")],
+            ),
+            (
+                format!("<html{x}><html :a=1><html a=2>"),
+                HTML_NAMESPACE,
+                "html",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+            (
+                format!("<body{x}><body :a=1><body a=2>"),
+                HTML_NAMESPACE,
+                "body",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+            (
+                format!("<html :a=1{x}><html a=2><html :a=3>"),
+                HTML_NAMESPACE,
+                "html",
+                vec![(":a", "1"), ("a", "2")],
+            ),
+        ] {
+            let parsed = parse_document(&source);
+            let found = elements(&parsed, namespace, name);
+            assert_eq!(found.len(), 1, "{source}");
+            assert_eq!(named(&parsed, found[0]), pairs(&expected), "{source}");
+            let text = serialize(&parsed);
+            for (name, value) in expected {
+                let written = format!(" {name}=\"{value}\"");
+                assert_eq!(text.matches(&written).count(), 1, "{source}: {text}");
+            }
+        }
     }
 }
 

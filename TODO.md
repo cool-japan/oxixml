@@ -4,7 +4,8 @@
 processing in COOLJAPAN — present and future. Natively: Apache **Xerces + Xalan + FOP** +
 **Saxon** + **Oxigraph**, in one workspace. **Foundation-pure:** 0 external crates in default
 features (serde/tokio only behind off-by-default features). Budget ~200–300k LOC — 0.1.0 shipped
-at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k, 0.1.3 stands at 436k.
+at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k, 0.1.3 stands at 436k,
+0.1.4 stands at 458k.
 
 **Key decisions:** bundle the Xerces/Xalan tier from the start · spec depth = 1.0→3.x staircase ·
 lead the processing tier with DOM+XPath+c14n · OxiXML owns syntax/model/validation, execution
@@ -24,7 +25,7 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 
 ## Phase 0 — Scaffold  ✅
 
-- [x] Virtual workspace (resolver 3, edition 2024, rust-version 1.85), 46 crate skeletons (45 at 0.1.0; `oxixml-svg` added in 0.1.1).
+- [x] Virtual workspace (resolver 3, edition 2024, rust-version 1.85; 1.88 since 0.1.4), 46 crate skeletons (45 at 0.1.0; `oxixml-svg` added in 0.1.1).
 - [x] Workspace package/deps/lints (`unsafe_code = "deny"`, `clippy::unwrap_used = "deny"`).
 - [x] `deny.toml` bans (quick-xml + Oxigraph stack → oxixml-*); umbrella facade; CLI; testsuite.
 - [x] All gates green (check / clippy / deny). LICENSE present.
@@ -88,7 +89,7 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] `oxixml-fn` — F&O 3.1 function library over XDM values (strings/numbers/dates/sequences/regex funcs), collation framework (codepoint + UCA-lite), err:* codes.
 - [x] `oxixml-xpath` — lexer/parser for 1.0→3.1 grammar (path exprs, predicates, FLWOR-lite for 3.1 `let`, maps/arrays), static context (ns/vars/functions), dynamic eval over infoset, number/string/boolean coercion rules per version.
 - [x] `oxixml-xquery` — XQuery 3.1 on the xpath core: FLWOR (+ window/group by), constructors, modules, typeswitch. Gate: QT3/FOTS via the workspace driver (`testsuite/oxixml-testsuite`) — XQuery 29744/29744 passed, 0 failed, 2077 skipped (100.0%); XPath 21731/21731 passed, 0 failed, 10090 skipped (100.0%). Both denominators reconcile to the 31821-case catalogue. The run is gated on **zero wrong answers** rather than zero failures: a per-case timeout measures the machine, a wrong answer measures the processor. XQUF remains a documented gap.
-- [x] `oxixml-xslt` — XSLT 1.0 complete (template rules, apply/call, keys, number, sort, output method) then 2.0/3.0 (grouping, regex instrs, functions, initial-template, xsl:context-item, xsl:map, JSON/adaptive output, `fn:transform`, `fn:current-output-uri`; streaming out of scope this cycle). Gate: xslt30-test over the **whole 14601-case catalogue** — 7349/7428 adjudicated passed, 79 failed, 7173 skipped (98.9% of adjudicated cases). All 79 failures are in the expected-failure ledger, which each run compares in both directions; 35 of them are this workspace's own backlog and are listed under "Roadmap" below. The crate's own `tests/conformance.rs` additionally guards a per-test-set floor for each area the work has concentrated on, so a regression cannot hide behind the total.
+- [x] `oxixml-xslt` — XSLT 1.0 complete (template rules, apply/call, keys, number, sort, output method) then 2.0/3.0 (grouping, regex instrs, functions, initial-template, xsl:context-item, xsl:map, JSON/adaptive output, `fn:transform`, `fn:current-output-uri`; streaming out of scope this cycle). Gate: xslt30-test over the **whole 14601-case catalogue** — 7377/7448 adjudicated passed, 71 failed, 7153 skipped (99.0% of adjudicated cases). All 71 failures are in the expected-failure ledger, which each run compares in both directions; 24 of them are this workspace's own backlog and are listed under "Roadmap" below. The crate's own `tests/conformance.rs` additionally guards a per-test-set floor for each area the work has concentrated on, so a regression cannot hide behind the total.
 
 ## Phase 6 — Security & formatting  ✅
 
@@ -96,6 +97,16 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 - [x] `oxixml-dsig` — XMLDSig Core: Reference/Transforms (enveloped, c14n, base64, XPath filter), digest via support::hash, HMAC/RSA PKCS#1 v1.5/RSASSA-PSS/DSA/ECDSA sign+verify via support::bigint, SignedInfo canonicalization; KeyInfo model; X.509 parsing + RFC 5280 §6.1 certification-path validation. Gaps: XSLT transform, EC curves beyond P-256/P-384, certificate revocation (CRL/OCSP) and policy/name-constraint checks. Gate: W3C interop 45 docs incl. forged/tampered negative sweeps.
 - [x] `oxixml-enc` — XMLEnc structure model + AES-128/256-CBC/GCM (pure, safe) encrypt/decrypt, RSA-OAEP + PKCS#1 v1.5 key transport + RSA key generation, key wrap (AES-KW), ECDH-ES/DH key agreement with ConcatKDF derivation. Gaps: Triple DES + PBKDF2 (disallowed/deferred by policy), curves beyond P-256/P-384, building a `dh`/`dh-es` AgreementMethod by hand.
 - [x] `oxixml-fo` — XSL-FO 1.1 object/property model, FO tree building + property resolution (inheritance, shorthands), simple area-model line-breaking primitives; **rendering stays in `fop`**.
+  - [x] Refinement for FOP: ranges of values, percentages of baselines, opt-in extensions, sharing of initial and
+    inherited values (0.1.4).
+  - [ ] `from-nearest-specified-value(line-height.optimum)` multiplies a number with the font size of the
+    parent, because `StyleScope` does not tell that of the ancestor.
+  - [ ] Relative lengths, `1em`, are not rejected for `change-bar-offset` and `change-bar-width` (§7.30.3, §7.30.6).
+  - [ ] The padding and border widths of the regions must be zero (§6.4.14); they are kept as specified, and
+    the formula of §5.3.2 then makes the margins of an `fo:region-body` negative.
+  - [ ] A property function inside a border shorthand, `border="1pt solid from-parent(border-top-color)"`, is
+    not recognised as a colour, width or style.
+  - [ ] `change-bar-width="medium"` stays a keyword, unlike the border widths; its length is that of §7.8.9.
 
 ## Phase 7 — Umbrella, CLI, testsuite harness
 
@@ -116,7 +127,8 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
   (At 0.1.1: 1,114 Rust files, 396,372 LoC Rust, 398,021 total SLoC; ~$14.5M / 38.0 months /
   33.9 people.) (At 0.1.2: 1,114 Rust files, 396,895 LoC Rust, 398,544 total SLoC; ~$14.5M /
   38.0 months / 33.9 people.) (At 0.1.3: 1,201 Rust files, 436,333 LoC Rust, 438,026 total SLoC;
-  ~$16.0M / 39.5 months / 36.1 people.)
+  ~$16.0M / 39.5 months / 36.1 people.) (At 0.1.4: 1,288 Rust files, 458,457 LoC Rust, 460,162 total
+  SLoC; ~$16.9M / 40.3 months / 37.3 people.)
 - [x] Final stub sweep: no `todo!`/`unimplemented!`/empty pub fns anywhere (4 quick-xml-heritage FIXME comments in oxixml-xml tracked separately).
 - [x] LICENSE copied into each of the 44 publishable crate dirs (verified packaged via `cargo package --list`). The crates.io `oxixml` 0.0.1 placeholder is superseded by the 0.1.0 release version.
 - [x] Version bump to **0.1.0** (2026-07-29): `[workspace.package] version` + all 44 `[workspace.dependencies]` entries, README install snippets, facade/compat doc snippets, RELEASING.md baseline, CHANGELOG heading, Cargo.lock.
@@ -204,39 +216,24 @@ is skipped under `not-implemented:transform`.
 | 10 | `xsl:evaluate` |
 | 7 | the `parameter-document` serialization parameter |
 
-- [ ] `xsl:package` / `xsl:use-package` — 462 of the 704, plus six ledgered failures
-  (`package-001r`, `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007`).
+- [ ] `xsl:package` / `xsl:use-package` — 462 of the 704, plus five ledgered failures
+  (`package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007`).
 - [ ] `xsl:merge` (90) · `xsl:source-document` (59) · `xsl:accumulator` (53) · `xsl:fork` (23) —
   the streaming-adjacent declarations, which also unblock part of the 2899 `dependency:streaming`
   cases the catalogue itself gates on.
 - [ ] `xsl:evaluate` (10) and the `parameter-document` serialization parameter (7).
 
-### R2 — the 35 named engine gaps, by what closes them
+### R2 — the named engine gaps, by what closes them
+
+24 of them in the run of 28 December 2026 (xslt30-test of 10 June 2026).
 
 | what it needs | ids |
 |---|---|
-| `xsl:package` / `xsl:use-package` (R1) | `package-001r`, `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007` |
+| `xsl:package` / `xsl:use-package` (R1) | `package-100`, `package-101`, `transform-005`, `transform-006`, `transform-007` |
 | a scope-aware rewrite of the compiler's attribute-permission table (which decides 465 passing `error` cases) | `namespace-2633`, `shadow-008`, `static-025`, `static-026` |
-| preserving whitespace-only source text nodes (R4) | `id-016`, `xml-version-021` |
-| the XML parser rather than the XSLT engine (R5) | `catalog-004`, `catalog-012` |
 | the compile-time construct backlog itself, which these two cases *measure* | `catalog-006`, `catalog-006b` |
-| a code disagreement where the reference processor raises what this one raises | `static-012`, `static-013`, `static-013c` |
-| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `current-output-uri-017`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `shadow-001`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134`, `use-when-0136`, `xml-version-041` |
-
-Two have been narrowed to one named relation each and are the cheapest to close:
-
-- [ ] `use-when-0136` — `element_env` in the XSLT compiler consults a node's own base URI only
-  when the module has none, so a module URI shadows the base URI of content contributed by an
-  external general entity and `static-base-uri()` inside it answers the wrong one
-  (XSLT 3.0 §5.4.3 over XML 1.0 §4.2.2). The module already compiles; the case now fails one step
-  later.
-- [ ] `current-output-uri-017` — the last of XSLT 3.0 §24.3's three ids. `oxixml-xpath` builds an
-  inline function as a native function item, and that arm of `Function::call` publishes no call
-  site, so a host function cannot tell it is inside a function-item invocation. Needs either that
-  arm to publish a dynamic call site *plus* a new any-frame predicate — **not** a change to
-  `invoked_through_function_item()`, which `fn:current`, `fn:current-group` and
-  `fn:current-grouping-key` depend on being innermost-only — or a public reader of the open-call
-  depth.
+| the code for a default value that does not match its declared type | `static-013` |
+| one rule each, the mechanism recorded in the ledger entry | `accessor-008`, `accessor-026`, `higher-order-functions-066`, `initial-function-905`, `json-to-xml-typed-010`, `merge-085`, `namespace-6202`, `snapshot-0102a`, `snapshot-0103`, `snapshot-0103a`, `transform-004`, `use-when-0134` |
 
 ### R3 — `cost:unicode-90`: 1460 declined cases, and the decline needs re-measuring
 
@@ -262,32 +259,20 @@ whole-catalogue run. Naming the set lifts the decline with no code change —
   C-class, and one is the 30-second timeout above. The raw trace is reproducible with
   `OXIXML_XSLT30_SETS=unicode-90`.
 
-### R4 — XML 1.1 and whitespace-only text nodes
+### R4 — XML 1.1 and whitespace-only text nodes  ✅
 
-- [ ] Preserve whitespace-only source text nodes (XSLT 3.0 §4.4) unless `xsl:strip-space` says
-  otherwise. Closes `id-016` (ten runs of three spaces missing from the result and nothing else)
-  and `xml-version-021` (one text node whose content is a LINE SEPARATOR between two spaces — XML
-  1.1 normalizes U+2028 to a line feed, after which the node is whitespace-only and is dropped).
-  Both resemble the suite's whitespace-defect cluster and are **not** suite defects: the reference
-  processor records a plain `result="pass"` for each with no normalization comment. This touches
-  the code path 7000+ passing cases run through, which is why it wants a change of its own rather
-  than a corner of another one.
-- [ ] `xml-version-041` — undeclaring a prefixed namespace binding with an empty URI requires
-  Namespaces in XML 1.1. The diagnosis is right and the code is wrong: `XTSE0165` is raised where
-  `XTSE0020` is expected, on a stylesheet the parser is entitled to reject.
+- [x] `id-016`: text on the two sides of a comment in the body of a template is one text node
+  (XSLT 3.0 §4.3); the white space was missing from the stylesheet, not from the source document.
+- [x] `xml-version-021`: passes since the last of two equal space declarations counts (§4.4.2).
+- [x] `xml-version-041`: a document that declares XML 1.1 may undeclare a prefix, so the case reaches
+  the attribute it is about.
 
-### R5 — two ids away from the XML parser (`oxixml-infoset`)
+### R5 — what follows a parameter entity that was not read (`oxixml-infoset`)
 
-`catalog-004` and `catalog-012` retrieve every stylesheet module in the suite with `fn:document`,
-so one unparseable module fails them. The base-URI resolution they were once blamed on is correct;
-two parser gaps remain.
-
-- [ ] Expand external **parameter** entities: `<!ENTITY % ext SYSTEM "entity.ent">%ext;` in a
-  document's internal subset is not expanded, so `whitespace-011.xsl` fails to parse.
-- [ ] Give `ExternalEntity` the base URI of its declaration. It carries `name`, `public_id` and
-  `system_id` and no base URI, so a resolver cannot chain: an external subset's own system
-  identifiers are relative to that subset rather than to the document (XML 1.0 §4.2.2), which is
-  what `include-0101b.xsl` needs. This is a breaking change to `oxixml-infoset`'s public type.
+- [ ] After a parameter entity that was not read, `oxixml-infoset` still processes the entity and
+  attribute-list declarations that follow, where XML 1.0 §5.1 says not to (unless
+  `standalone="yes"`). Following the rule makes documents that load today fail, so it needs a
+  decision.
 
 ### R6 — ledger entries that must **not** be "fixed"
 
@@ -322,279 +307,144 @@ change.
 Measured or observed while 0.1.3 was prepared and not closed in it. Each item says whether 0.1.2
 already behaved this way or whether it is the known cost of a 0.1.3 change.
 
-**`oxixml-xpath`**
-
-- [ ] The XPath 1.0 parser accepts the `union` keyword, `//(…)`, unary plus, `(: … :)` comments
-  and a literal as a step, and reads `- a | b` as `(-a) | b`. Present in 0.1.2.
-- [ ] The arrow operator `=>`, an XPath 3.1 operator, compiles under XPath 3.0. Present in 0.1.2.
-- [ ] The evaluator recurses along operator chains: `a0 and … and a3485` overflows a 2 MiB
-  stack. Present in 0.1.2.
-- [ ] Bound variables are kept as a chain: about 40,000 nested `let`s overflow a 2 MiB stack.
-  Present in 0.1.2.
-- [ ] The parser needs more than 2 MiB of stack in debug builds from about 30 nesting levels.
-  Present in 0.1.2.
-- [ ] `XPath::compile` takes its static context by value, so each compiled expression keeps its
-  own namespace table and function registry. Present in 0.1.2.
-- [ ] XPST0081 names the unbound prefix only in its message text; a structured report of every
-  unbound prefix is wanted (Schematron item (c) below). Present in 0.1.2.
-
 **`oxixml-xslt`**
 
-- [ ] Static contexts are not shared between elements (through `XPath::compile`): about 115 KB
-  per element, about 700 MB to compile a DocBook stylesheet. Present in 0.1.2.
-- [ ] Keyword-valued attributes are trimmed of Unicode rather than XML white space;
-  namespace-alias prefixes are not trimmed at all. Present in 0.1.2.
-- [ ] The initial mode ignores `default-mode`. Present in 0.1.2.
-- [ ] A shadow attribute may refer to a static variable declared later. Present in 0.1.2.
+- [ ] A stylesheet parameter that is mandatory only by its type raises `XTDE0050` when it is static and
+  `XTDE0700` when it is not. XSLT 3.0 §2.3.2 has `XTDE0050` for both; `static-012` and `error-0610d` of
+  the suite expect `XTDE0700` for both. To be settled one way.
+- [ ] A part of a later stylesheet that says `version="1.0"` is compiled as XPath 1.0, whose grammar has
+  no `()` or `instance of`; XSLT 3.0 §3.9.1 asks for the XPath 1.0 compatibility mode of XPath 3.1 there,
+  which keeps them. A whole stylesheet of `version="1.0"` is in the same position when it is read as one
+  of XSLT 3.0. Of the 121 suite cases behind `dependency:backwards_compatibility`, which the run skips,
+  72 pass when they are let through and 8 fail; `backwards-023` and `math-3317` passed before XPath 1.0
+  had its own grammar here, and are errors since, `backwards-045`, `-046` and `xpath-compat-0102` too. The
+  other failures: `backwards-019`, `-032`, `docbook-001`, `-002`, `system-property-019`.
+- [ ] Compiling a stylesheet recurses along its elements and aborts when the stack is used up: on
+  2 MiB about 33 nested elements fit in a debug build and about 400 in a release build (22 and 350
+  in 0.1.3). An error instead needs a way for a host to declare the stack of a compilation; the
+  2 MiB assumed today would refuse what compiles on a larger thread.
+- [ ] Stripping or copying a source document recurses along its depth: about 360 levels fit on
+  2 MiB in a debug build and 1,900 in a release build. Present in 0.1.3.
 - [ ] `xsl:package` is rejected up front. Present in 0.1.2.
-- [ ] Top-level user data elements are validated. Present in 0.1.2.
-- [ ] Static parameters are not checked against their `as` type. Present in 0.1.2.
-- [ ] An undeclared variable in a pattern raises XPST0008 only when the pattern is first matched.
-  Present in 0.1.2.
-- [ ] An empty AVT expression is XPST0003. Present in 0.1.2.
-- [ ] An error inside an expression-matched pattern alternative surfaces as XTSE0340. Present in
-  0.1.2.
-- [ ] Computed `error-code` values differ between `xsl:message` and `xsl:assert`. Present in
-  0.1.2.
-- [ ] A circularity caught by `xsl:try` inside a global variable surfaces as XPST0008. Present in
-  0.1.2.
-- [ ] `fn:transform` in `use-when` raises FOXT0004. Present in 0.1.2.
-- [ ] A computed `cdata-section-elements` raises SEPM0016 where XTDE0030 is due. Present in 0.1.2.
-- [ ] Global variables are evaluated eagerly. Present in 0.1.2.
-- [ ] Function items that close over the availability functions or `key()` answer with the static
-  context of the call. Present in 0.1.2.
-- [ ] A rooted head call with context-dependent arguments (`fn:id(string(@ref))`) standing alone
-  in a pattern is evaluated once from the root, not from each node. Present in 0.1.2.
-- [ ] In a `(fn:id(string(.)))[1]`-shaped head, an error at any node makes the whole selection a
-  non-match. Present in 0.1.2.
-- [ ] `(fn:id(concat('p', position())) | x)[1]` is evaluated with position and size 1, giving
-  0.1.2's answer, which is wrong by the definition. Present in 0.1.2.
-- [ ] `item[@k = 3][1]` is quadratic in the sibling count: 963 M instructions at 3,000 siblings.
-  Present in 0.1.2 (106,619 M there).
-- [ ] `(/list/item | x)[1]` is quadratic when `x` selects at most nodes: 119 M → 39,113 M
-  instructions at 4,000 items with an `x` child each. Known cost of the 0.1.3 whole-tree matching.
-- [ ] A predicated parenthesized step takes two levels of the XPath nesting ceiling: 60 nest as
-  first steps, 30 after `/` (63 in 0.1.2). Known cost of a 0.1.3 change.
-- [ ] Past that ceiling the error reads "a pattern step must have a node test" rather than naming
-  the nesting. Known cost of a 0.1.3 change.
-- [ ] The equivalent expression of a predicated chain after `/` grows with the square of its depth
-  (2,603 characters at 12 levels, 10,109 at 30). Known cost of a 0.1.3 change.
-- [ ] Under `xml:space="preserve"`, white space before an excluded `xsl:param` is kept in the
-  output. Present in 0.1.2.
-- [ ] The crate's W3C XSLT 3.0 driver cannot evaluate a nested `assert-message` (`error-1260d`).
-  Present in 0.1.2.
-- [ ] About 180 spec citations in comments (here and in `oxixml-xpath`) have mismatched section and
-  URL fragment; unambiguous ones are fixed in 0.1.3, the rest await checking. Present in 0.1.2.
+- [ ] A sequence constructor that binds n local variables and refers to each of them takes time in
+  proportion to n³ or so: 8 ms at 100, 123 ms at 400, 1.0 s at 800, 45 s at 3,000. The same before
+  0.1.4.
+- [ ] `(/list/item | x)[position() = 1]` — a union of rooted and relative paths whose first positional
+  predicate is neither a number nor `last()` — is evaluated from every node where `x` selects
+  something, reading `/list/item` each time.
+- [ ] A predicated parenthesized step after `/` takes two levels of the XPath nesting ceiling, so 30
+  of them nest where 60 do as first steps (63 in 0.1.2), and the equivalent expression grows with
+  the square of that depth, to some 10,000 characters at the ceiling. Both follow from §5.5.3: the
+  step counts a parentless node apart from the nodes below it, and the union of the two needs
+  parentheses of its own within a path. Only a higher ceiling (`MAX_NESTING_DEPTH`) would change
+  it, and that guards the native stack.
+- [ ] The crate's own W3C XSLT 3.0 driver (`tests/conformance.rs`) evaluates `assert` without a context
+  item, so `/out = 'x'` is skipped; the catalogue means the result document, as `oxixml-testsuite`
+  has it. Supplying it decides more cases and moves the driver's floors, which takes the suite.
+- [ ] About 50 linked spec citations in `oxixml-fn` name one section and link to another. Those of
+  the XPath, XQuery, XSLT, Schematron and test suite crates agree since 0.1.4, except that links to
+  XML 1.0, XML Schema, XInclude and similar documents were not compared. Present in 0.1.2.
 
 **`oxixml-testsuite`**
 
 - [ ] `catalog-003` and `catalog-007` run close to the 30-second per-case budget and time out
-  under heavy machine load, failing the XSLT 3.0 gate; alone they pass. Present in 0.1.2.
+  under heavy machine load, failing the XSLT 3.0 gate; alone they pass. Present in 0.1.2. Intended
+  as it stands (`xslt30::ledger`), and `OXIXML_QT3_CASE_BUDGET_SECS` raises the budget; what is left
+  is to profile the two cases, which needs the suite.
 
 **`oxixml-schematron`**
 
-Rule contexts compile in time proportional to the schema on every measured shape except these:
-
-- [ ] (a) n namespaces and n rules with an assertion each cost in proportion to n²: assertions,
-  `let`s and messages compile against the whole static context. As in 0.1.2.
-- [ ] (b) Prefixes bound to the XML Schema namespace, or written in a function reference, are
-  found one parser report at a time: k of them cost k compiles of the alternative's text.
-- [ ] (b, cost) That is linear in the schema but about 14 times the 0.1.2 cost for 20 such
-  prefixes per alternative. Known cost of a 0.1.3 change.
-- [ ] (b, limit) One alternative casting through thousands of such prefixes, after the schema's
-  copy budget is spent, costs more than in proportion to its text. Known cost of a 0.1.3 change.
-- [ ] (c) The prefix is read from the wording of the XPST0081 message; a structured report from
-  `oxixml-xpath` would remove (b) and (c). Known limit of a 0.1.3 change.
-- [ ] `a intersect item[@key='x0' or …]` (4,000 operands) validated on 0.1.2 and now overflows a
-  small stack: the predicate is evaluated from every node. Known cost of a 0.1.3 change.
 - [ ] Open question: whether to isolate an error to the alternative that raises it. Raised by the
   0.1.3 rule-context compilation.
 - [ ] Open question: how `(document-node() | a)/b` should compile. Raised by the 0.1.3
   rule-context compilation.
-- [ ] A rule context that selects no node compiles without a diagnostic. Known limit of the 0.1.3
-  rule-context compilation.
-- [ ] `pattern/@documents` is not supported. Present in 0.1.2.
-- [ ] `instantiate_pattern` still holds an `.expect`. Present in 0.1.2.
-- [ ] `-a | b` and `a | -1` raise XPST0003. Present in 0.1.2.
 
 **`oxixml-xml`**
 
-- [ ] A UTF-8 byte order mark followed by `encoding='ISO-8859-1'` switches the decoder, where XML
-  1.0 §4.3.3 makes it a fatal error. Present in 0.1.2.
-- [ ] An unknown encoding label (UTF-32, UTF-7, EBCDIC, `x-user-defined`) is read as UTF-8 with
-  no diagnostic, here and in `oxixml-cli`. Present in 0.1.2.
-- [ ] `NamespaceError`'s display quotes the prefix twice (`unknown namespace prefix '"q"'`).
-  Present in 0.1.2.
 - [ ] Deserializer: a heavy type overflows a 2 MiB debug stack below the default limit of 128
-  (63 levels of a 40-field struct). Overflow present in 0.1.2; the limit is new in 0.1.3.
+  (63 levels of a 40-field struct). Overflow present in 0.1.2; the limit is new in 0.1.3. The
+  frames are those of the `Deserialize` implementation of the type, which the deserializer cannot
+  move to the heap; `Deserializer::max_depth` is documented for it. A lower default is the owner's
+  to choose.
 - [ ] Deserializer: counting nesting levels costs about 11 % on small items (80,000 items: 785 M
-  → 871 M instructions). Known cost of the 0.1.3 depth limit.
-- [ ] `NsReader::read_to_end` leaves a read-ahead child's scope pushed: past about 1,020 such
-  skipped elements a document is refused as nested deeper than 1,024. Present in 0.1.2.
-- [ ] Line and column tracking costs more on chunks of 1–4 bytes (SAX +2–6 % on bare elements).
-  Known cost of the 0.1.3 position tracking.
-- [ ] `PositionInEvent::bytes` is approximate in encodings other than UTF-8. Known limit of the
-  0.1.3 position tracking.
+  → 871 M instructions). Known cost of the 0.1.3 depth limit. By time it is about 2 % (80,000
+  items: 50.1 → 51.1 ms with it, 0.1.4).
 - [ ] `decode_namespace` costs +0.6–1.0 % per prefixed attribute in a single-codegen-unit build
-  (none in the standard build). Known cost of a 0.1.3 change.
-
-**`oxixml-encoding`**
-
-- [ ] The label table lacks the WHATWG label `unicodefeff` (UTF-16LE), so such a document is read
-  as UTF-8. Present in 0.1.2.
-
-**`oxixml-sax`**
-
-- [ ] The limit of 256 namespace declarations per element cannot be raised. Present in 0.1.2.
-- [ ] No counterpart of the reader's `from_utf8_reader`, new in 0.1.3. Limit of a 0.1.3 addition.
-- [ ] `cargo doc --document-private-items` fails. Present in 0.1.2.
-
-**`oxixml-dom`**
-
-- [ ] The limit of 256 namespace declarations per element cannot be raised. Present in 0.1.2.
-- [ ] No counterpart of the reader's `from_utf8_reader`, new in 0.1.3. Limit of a 0.1.3 addition.
+  (none in the standard build). Known cost of a 0.1.3 change: one test for values bound as UTF-8.
 
 **`oxixml-infoset`**
 
 - [ ] Namespace nodes cost elements × in-scope bindings; declared attribute defaults amplify a
-  document through them. Present in 0.1.2.
-- [ ] Namespace declarations supplied as attribute defaults by the internal subset are not
-  applied. Present in 0.1.2.
-- [ ] Double and float map keys are compared through decimals, whose normalization divides once
-  per trailing zero: 6.5 G instructions for 4,903 digits. Present in 0.1.2.
-
-**`oxixml-support`**
-
-- [ ] `cargo doc --document-private-items` fails. Present in 0.1.2.
+  document through them (20,000 `<e/>` with 100 declared bindings, 82 KB: 2 M nodes, 930 MB).
+  Present in 0.1.2. Needs namespace nodes that are not materialized, or a limit for the owner to
+  choose; charging the defaults against the entity budget would refuse ordinary DITA documents.
 
 **`oxixml-html`**
 
-- [ ] `:a` collapses onto `a`: `<p a=1 :a=2>` serializes as `a="1" a="2"`. Present in 0.1.2.
+- [ ] An attribute name rewritten to fit XML can meet another of the same tag, and the later one is
+  dropped: `<p a<=1 a_=2>` keeps `a<="1"` only. Present in 0.1.2.
 
 **`oxixml-dtd`**
 
-- [ ] `<!ENTITY less "&#38;#60;">` in an attribute value is refused ("contains a `<`"), though
-  XML 1.0 §4.6 makes it well-formed. Present in 0.1.2.
-- [ ] Text declarations are not checked in the external subset or external parameter entities
-  (`sun/not-wf/decl01`, `dtd07`, `p09fail1`, `p30fail1`, `not-sa-008`). Present in 0.1.2.
-- [ ] `version="1.1"` in a text declaration is accepted in a 1.0 document. Present in 0.1.2.
-- [ ] The validator lacks XML 1.1 support. Present in 0.1.2.
-- [ ] Namespace validity (NE08) is not checked. Present in 0.1.2.
-- [ ] Entity constraints inside external entities are not checked. Present in 0.1.2.
-- [ ] An undeclared parameter entity in the internal subset is fatal (exit 2) where a validity
-  error (exit 3) is right. Present in 0.1.2.
-- [ ] Every validity error is located at 1:1, including detached `Error::Dtd` errors from
-  content. Present in 0.1.2.
-- [ ] Entity expansion recurses: a `max_depth` raised above about 400 does not fit a 2 MiB debug
-  stack; an iterative expansion is wanted. Present in 0.1.2.
+- [ ] An undeclared parameter entity in the external subset is fatal, though XML 1.0 §4.1 makes it a
+  violated validity constraint there as well; a test asks for the fatal error. The owner decides.
 - [ ] Each reference in an attribute value costs about 640 instructions in the well-formedness
-  check: 10,000 references +60 %, a billion laughs (refused) +73–75 %. Known cost of 0.1.3.
-- [ ] A 4 MB entity referred to twice costs up to 90 % more (613 M → 1,166 M instructions), its
-  text checked once. Known cost of a 0.1.3 change.
-- [ ] `FilesystemResolver` checks the file type before opening (new in 0.1.3), but a FIFO swapped
-  in between still blocks; closing it needs a non-blocking open. Limit of a 0.1.3 addition.
+  check: 10,000 references +60 %, a billion laughs (refused) +73–75 %. Known cost of 0.1.3. In
+  0.1.4 a reference takes about 45 ns there, of 61 to 67 ns for the whole validation.
 - [ ] The counted guards hold only while code uses the counting wrappers (a scan over the raw
-  field passes). Limit of a 0.1.3 addition.
-- [ ] Per-attribute `get`/`get_mut` lookups are linear scans. Present in 0.1.2.
-
-**`oxixml-xquery`**
-
-- [ ] The counted guards hold only through the counting wrappers; `units`, the `functions` map and
-  per-module prolog lists are not counted. Limit of a 0.1.3 addition.
+  field passes). Limit of a 0.1.3 addition: that a new scan goes through the wrappers is a matter
+  of review.
 
 **`oxixml-cli`**
 
-- [ ] `validate --dtd` silently ignores `--xinclude`, `--catalog` and `--base`. Present in 0.1.2.
-- [ ] Under `validate --dtd` the root element type constraint cannot fail: the DOCTYPE is renamed
-  to the root element. Present in 0.1.2.
-- [ ] No option widens the directory `validate --dtd` may read (W3C `ext02`). Present in 0.1.2.
-- [ ] `lint` cannot expand entities of an external DTD (`sun/valid/not-sa03`). Present in 0.1.2.
-- [ ] `lint` accepts attributes whose names are equal only after DTD normalization
-  (`rmt-ns10-012`). Present in 0.1.2.
-- [ ] `fmt`, `canon`, `query` and `transform` read UTF-8 only. Present in 0.1.2.
-- [ ] With `rdf-12`, `sparql --parse` still reads SPARQL 1.1 and rejects triple terms and
-  directional literals. Limit of the `rdf-12` feature, new in 0.1.3.
-
-**`oxixml-relaxng`**
-
-- [ ] Compact syntax locates a datatype error at the end of the pattern; `.rng` attribute errors
-  are located at the element. Known limit of the 0.1.3 error positions.
-- [ ] `validate_reader` reads UTF-8 only. Present in 0.1.2.
-
-**`oxixml-schema`**
-
-- [ ] The library entry point reports errors without a location. Known limit of the 0.1.3 error
-  positions.
-
-**`oxixml-fo`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-- [ ] Errors inside a declaration carry no exact position, and offsets do not count a byte order
-  mark. Known limit of the 0.1.3 error positions.
-
-**`oxixml-catalog`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-
-**`oxixml-svg`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
-
-**`oxixml-xinclude`**
-
-- [ ] Accepts some input that is not well-formed. Present in 0.1.2.
+- [ ] `validate --schematron` installs no document resolver, so a schema with `pattern/@documents`
+  (supported by `oxixml-schematron` since 0.1.4) is an error there, and it does not print
+  `Compiled::warnings`.
+- [ ] `validate --dtd` reads external entities as UTF-8, or as UTF-16 with a byte order mark:
+  `FilesystemResolver` of `oxixml-dtd` ignores the encoding a text declaration names. Present in 0.1.2.
 
 **`oxixml-rdfxml`**
 
-- [ ] Accepts some input that is not well-formed inside `rdf:parseType="Literal"`. Present in
-  0.1.2.
-- [ ] RDF 1.1 syntax only: `its:dir`, `rdf:parseType="Triple"` and `rdf:version` are read as RDF
-  1.1 reads them. Present in 0.1.2.
-- [ ] The serializer declares `xmlns:its` in every build. Present in 0.1.2.
-- [ ] The serializer writes `rdf:aboutEach`, `rdf:aboutEachPrefix` and `rdf:bagID` as property
-  elements, which the parser rejects. Present in 0.1.2.
-- [ ] An `rdf:type` object IRI without a local name that opens a subject is written as
-  `<oxprefix:>`, not well-formed, with no error. Present in 0.1.2.
-- [ ] The refusal message says "literal value contains U+…" also for a character in an IRI or a
-  blank node label. Present in 0.1.2.
-- [ ] Namespace names are decoded with the document's decoder, so a name its encoding cannot
-  spell is misread. Present in 0.1.2.
-- [ ] Offsets do not count a byte order mark. Known limit of the 0.1.3 error positions.
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
+- [ ] A reference to an entity whose replacement text holds markup is refused, not read.
+- [ ] An XML literal declares every namespace in scope on its outermost elements and leaves out comments
+  and processing instructions. RDF/XML 1.1 §7.2.17 asks for its exclusive canonical form with comments;
+  the RDF/XML 1.2 Working Draft of 10 December 2026 §6.2.17 for `fn:serialize`, which keeps the
+  declarations. The W3C tests followed the second from June 2025 to 23 July 2026 and follow the first
+  since: `xml-canon-test001` and `-test002`, and with `rdf-12` `rdf12-xml-an-13` and `-an-14`, fail with
+  the current rdf-tests. Which one to follow is a decision for the owner. Present in 0.1.2.
+- [ ] The serializer writes any blank node label as `rdf:nodeID`; one that is not an `NCName`, as
+  `_:0` of N-Triples, is rejected by the parser. Present in 0.1.2.
+- [ ] A document with more than 10,000 references to entities is refused unless the parser is `lenient`, as
+  since 0.1.3; large ontologies write `&xsd;string` more often than that. `RdfXmlParser` has no option
+  for the limits of the reader; whether to raise or to expose them is for the owner to decide.
+- [ ] A reference written out as text in a namespace name, `?a&amp;b;c`, is replaced a second time when the
+  document declares an entity of that name: the namespace resolver does not say whether it could
+  normalize the value. Present in 0.1.2.
 
-**`oxixml-trix`**
+**`oxixml-html`** (html5lib-tests after 20 June 2026, commit 9329e64, with which the recorded figures agree)
 
-- [ ] RDF 1.1 syntax only: RDF 1.2 constructs are read as RDF 1.1 reads them. Present in 0.1.2.
-- [ ] Errors inside a declaration carry no exact position, and offsets do not count a byte order
-  mark. Known limit of the 0.1.3 error positions.
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
+- [ ] The tokenizer tests of September 2026 expect `<?name data>` to be a processing instruction, which HTML
+  had no syntax for before: 7018 of 7046 pass, the other 28 get the comment that was the rule until then.
+- [ ] The tree construction tests have moved to web-platform-tests (`html/syntax/parsing`); the driver
+  reads the directory `tree-construction` and finds 23 blocks of other tests when that is not there.
 
-**`oxixml-turtle`**
+**`oxixml-sparql-syntax`** (four cases of the rdf-tests of 21 December 2026, all newer than 0.1.3)
 
-- [ ] The N3 parser rejects `<<( … )>>` with `rdf-12`. Present in 0.1.2.
-
-**`oxixml-jsonld`**
-
-- [ ] Dev-dependency `oxixml-turtle` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
-
-**`oxixml-rdfa`**
-
-- [ ] Dev-dependencies `oxixml-turtle` and `oxixml-sparql-syntax` are taken by `path`, not from
-  the workspace table. Present in 0.1.2.
-
-**`oxixml-c14n`**
-
-- [ ] Dev-dependency `oxixml-xml` is taken by `path`, not from the workspace table. Present in
-  0.1.2.
+- [ ] `syn-group-by-values-scope-01` and `-02`: a query with `GROUP BY` and a trailing `VALUES` is written
+  with the `VALUES` inside the pattern, and reading that gives another algebra.
+- [ ] `codepoint-esc-01-bad` and `-03-bad`: SPARQL 1.2 no longer allows a codepoint escape outside of IRIs
+  and strings; SPARQL 1.1 §19.2 does, and this parser decodes them anywhere in every version.
 
 **`oxixml-sparql-results`**
 
-- [ ] The XML reader accepts some input that is not well-formed. Present in 0.1.2.
-- [ ] Each namespace declaration costs about 2,000 instructions; a document of almost only
-  declarations costs up to 6 times 0.1.2, linearly. Known cost of a 0.1.3 change.
+- [ ] The well-formedness checks of the reader about double the time for ordinary results in XML (0.55 →
+  1.0 µs for each result with one IRI), and a namespace declaration still costs 12 times 0.1.2. Known
+  cost of a 0.1.4 change; the gain has to come from the checks in `oxixml-xml`.
+
+**`oxixml-trix`**
+
+- [ ] RDF 1.1 syntax only. TriX predates RDF 1.2 and no published draft gives it a triple term or a
+  base direction, so the serializer refuses both. A syntax of our own is a decision for the owner.
 
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·

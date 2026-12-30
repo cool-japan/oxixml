@@ -4,7 +4,12 @@
 //! `AttType` `[54]` and `DefaultDecl` `[60]` sub-productions.
 
 use core::fmt;
-use std::collections::HashSet;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
+use oxixml_support::pos::TextPosition;
+
+use super::DeclaredAt;
 
 /// The declared type of an attribute (XML 1.0 §3.3.1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,6 +179,7 @@ pub struct AttributeDecl {
     att_type: AttributeType,
     default: DefaultDecl,
     external: bool,
+    position: DeclaredAt,
 }
 
 impl AttributeDecl {
@@ -191,7 +197,19 @@ impl AttributeDecl {
             att_type,
             default,
             external,
+            position: DeclaredAt::default(),
         }
+    }
+
+    /// Records where the definition begins.
+    pub(crate) fn at(mut self, position: TextPosition) -> Self {
+        self.position = DeclaredAt(position);
+        self
+    }
+
+    /// Where the definition begins.
+    pub(crate) fn position(&self) -> TextPosition {
+        self.position.0
     }
 
     /// The attribute name.
@@ -268,8 +286,24 @@ pub struct AttributeList {
     /// duplicate name is rejected in O(1) instead of scanning every prior declaration. An
     /// element type with many `<!ATTLIST>` declarations would otherwise make DTD parsing
     /// quadratic in the number of attributes declared for it.
-    names: HashSet<String>,
+    ///
+    /// Each name comes with the index of its definition in `attributes`, for the lookups.
+    names: DefinitionIndex,
 }
+
+/// Where in the list the definition of each attribute is, by name.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct DefinitionIndex(HashMap<String, usize>);
+
+/// Formats as the set of the names, which is all this adds to the list.
+impl fmt::Debug for DefinitionIndex {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_set().entries(self.0.keys()).finish()
+    }
+}
+
+/// How many definitions are looked through one by one, which is quicker than hashing the name.
+const FEW: usize = 16;
 
 impl AttributeList {
     /// Creates an empty list for `element`.
@@ -278,7 +312,7 @@ impl AttributeList {
         Self {
             element: element.into(),
             attributes: super::ProbedList::default(),
-            names: HashSet::new(),
+            names: DefinitionIndex::default(),
         }
     }
 
@@ -293,9 +327,11 @@ impl AttributeList {
     ///
     /// Returns `true` when the declaration was kept.
     pub fn insert(&mut self, declaration: AttributeDecl) -> bool {
-        if !super::first_occurrence(&mut self.names, declaration.name().to_owned()) {
-            return false;
-        }
+        super::probes::tally(1);
+        match self.names.0.entry(declaration.name().to_owned()) {
+            Entry::Occupied(_) => return false,
+            Entry::Vacant(entry) => entry.insert(self.attributes.len()),
+        };
         self.attributes.push(declaration);
         true
     }
@@ -303,16 +339,18 @@ impl AttributeList {
     /// Looks an attribute definition up by name.
     #[must_use]
     pub fn get(&self, name: &str) -> Option<&AttributeDecl> {
-        self.attributes
-            .iter()
-            .find(|declaration| declaration.name() == name)
+        if self.attributes.len() <= FEW {
+            return self
+                .attributes
+                .iter()
+                .find(|declaration| declaration.name() == name);
+        }
+        self.attributes.get(*self.names.0.get(name)?)
     }
 
     /// Mutable access to an attribute definition, by name.
     pub(crate) fn get_mut(&mut self, name: &str) -> Option<&mut AttributeDecl> {
-        self.attributes
-            .iter_mut()
-            .find(|declaration| declaration.name == name)
+        self.attributes.get_mut(*self.names.0.get(name)?)
     }
 
     /// Every definition, in declaration order.
@@ -410,6 +448,34 @@ mod tests {
             assert_eq!(super::super::probes::take(), 1, "insertion {i}");
         }
         assert_eq!(list.len(), 20_000);
+    }
+
+    #[test]
+    fn an_attribute_is_found_without_a_look_at_the_others() {
+        for count in [1, FEW, FEW + 1, 1_000] {
+            let mut list = AttributeList::new("a");
+            for i in 0..count {
+                let default = DefaultDecl::Default(i.to_string());
+                list.insert(AttributeDecl::new(
+                    format!("a{i}"),
+                    AttributeType::Cdata,
+                    default,
+                    false,
+                ));
+            }
+            for i in 0..count {
+                let (name, value) = (format!("a{i}"), i.to_string());
+                super::super::probes::take();
+                let found = list.get(&name).and_then(|found| found.default().value());
+                assert_eq!(found, Some(value.as_str()));
+                assert!(super::super::probes::take() <= FEW, "{i} of {count}");
+                let found = list.get_mut(&name).map(|found| found.name().to_owned());
+                assert_eq!(found, Some(name));
+                assert!(super::super::probes::take() <= FEW, "{i} of {count}");
+            }
+            assert!(list.get("b").is_none());
+            assert!(list.get_mut("b").is_none());
+        }
     }
 
     #[test]

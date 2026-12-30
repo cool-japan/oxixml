@@ -2,7 +2,7 @@
 
 use oxixml_iri::{Iri, IriRef};
 use oxixml_xml::XmlVersion;
-use oxixml_xml::errors::Error as XmlError;
+use oxixml_xml::errors::{Error as XmlError, IllFormedError, WellFormedError};
 use oxixml_xml::events::attributes::AttrError;
 use oxixml_xml::events::{BytesStart, Event};
 use oxixml_xml::name::{Namespace, QName, ResolveResult};
@@ -45,10 +45,17 @@ pub(crate) fn parse_document(
 ) -> Result<CatalogFile, CatalogError> {
     let origin_uri = base.as_str().to_owned();
     let mut reader = NsReader::from_str(xml);
-    reader.config_mut().trim_text(true);
+    // A catalog is an XML document (OASIS XML Catalogs 1.1 §4), so that the reader holds it to
+    // the well-formedness constraints of XML 1.0 and of Namespaces in XML.
+    reader.config_mut().check_well_formedness = true;
 
     let (root, root_base, root_prefer, has_children) = loop {
-        match reader.read_resolved_event().map_err(CatalogError::Xml)? {
+        match reader.read_resolved_event().map_err(|error| match error {
+            XmlError::NotWellFormed(WellFormedError::MissingRootElement) => {
+                CatalogError::MissingRootElement
+            }
+            error => CatalogError::Xml(error),
+        })? {
             (ResolveResult::Bound(ns), Event::Start(start)) if ns == CATALOG_NS => {
                 let root_base = compute_base(&base, &start)?;
                 let root_prefer = compute_prefer(default_prefer, &start)?;
@@ -81,6 +88,11 @@ pub(crate) fn parse_document(
             0,
         )?;
     }
+    // What follows the root element is part of the document as well (XML 1.0 [1] `document`).
+    while !matches!(
+        reader.read_resolved_event().map_err(CatalogError::Xml)?,
+        (_, Event::Eof)
+    ) {}
 
     Ok(CatalogFile {
         uri: origin_uri,
@@ -104,7 +116,12 @@ fn parse_children(
     depth: usize,
 ) -> Result<(), CatalogError> {
     loop {
-        match reader.read_resolved_event().map_err(CatalogError::Xml)? {
+        match reader.read_resolved_event().map_err(|error| match error {
+            XmlError::IllFormed(IllFormedError::MissingEndTag(_)) => CatalogError::UnexpectedEof {
+                element: owner.to_owned(),
+            },
+            error => CatalogError::Xml(error),
+        })? {
             (_, Event::End(_)) => return Ok(()),
             (_, Event::Eof) => {
                 return Err(CatalogError::UnexpectedEof {

@@ -10,9 +10,7 @@ use std::sync::Arc;
 use oxixml_infoset::{NodeRef, Tree, XdmNode, descendant_or_self};
 use oxixml_xpath::{DynamicContext, Focus, StaticContext, XPath, XPathVersion};
 
-use super::{
-    AsWrittenContext, ContextRules, RuleContextScope, SchemaScope, compile_rule_context, current,
-};
+use super::{ContextRules, RuleContextScope, compile_rule_context, current};
 use crate::location::location_path;
 
 type TestResult = Result<(), Box<dyn Error>>;
@@ -66,18 +64,14 @@ const DOCUMENTS: [&str; 2] = [
 ];
 
 /// What the contexts of a pattern of a schema with no namespaces and one `let`, `$v`, see under
-/// `rules`: the pattern's scope, and the static context they compile against as written.
-fn scope(rules: &ContextRules) -> (RuleContextScope, AsWrittenContext) {
+/// `rules`.
+fn scope(rules: &ContextRules) -> RuleContextScope {
     let bare = if rules.offers_current() {
         current::with_current(StaticContext::new())
     } else {
         StaticContext::new()
     };
-    let schema = SchemaScope::new(&bare, bare.clone(), ["v".to_owned()]);
-    (
-        RuleContextScope::new(Arc::new(schema), []),
-        AsWrittenContext::new(bare),
-    )
+    RuleContextScope::new(bare, ["v".to_owned()])
 }
 
 /// The root of `tree` in focus, with `$v` bound to `//*[@x]`.
@@ -130,7 +124,7 @@ fn every_generated_context_is_matched_as_its_reading_says() -> TestResult {
     let bindings = [
         (ContextRules::XPath, XPathVersion::XPath10),
         (ContextRules::Xslt2, XPathVersion::XPath20),
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::XPath, XPathVersion::XPath31),
     ];
     let mut compared = 0usize;
@@ -161,9 +155,7 @@ fn every_generated_context_is_matched_as_its_reading_says() -> TestResult {
                 }
             }
             for (context, read_by_definition) in cases {
-                let (scope, mut as_written) = scope(rules);
-                let compiled =
-                    compile_rule_context(&context, &scope, &mut as_written, *version, rules);
+                let compiled = compile_rule_context(&context, &scope(rules), *version, rules);
                 let lenient = StaticContext::new().with_undeclared_variables();
                 if XPath::compile(&context, *version, lenient).is_err() {
                     // No expression, such as `a = b | a = b`: no context either.
@@ -358,7 +350,7 @@ fn every_generated_context_with_names_is_matched_as_the_schema_binds_them() -> T
     let bindings = [
         (ContextRules::XPath, XPathVersion::XPath10),
         (ContextRules::Xslt2, XPathVersion::XPath20),
-        (ContextRules::Xslt3, XPathVersion::XPath30),
+        (ContextRules::Xslt3, XPathVersion::XPath31),
         (ContextRules::XPath, XPathVersion::XPath31),
     ];
     let mut compared = 0usize;
@@ -370,13 +362,10 @@ fn every_generated_context_with_names_is_matched_as_the_schema_binds_them() -> T
             } else {
                 StaticContext::new()
             };
-            let schema = namespaces
-                .iter()
-                .fold(bare.clone(), |context, (prefix, uri)| {
-                    context.with_namespace(*prefix, *uri)
-                });
-            let scope = RuleContextScope::new(Arc::new(SchemaScope::new(&schema, bare, [])), []);
-            let mut as_written = AsWrittenContext::new(schema.clone());
+            let schema = namespaces.iter().fold(bare, |context, (prefix, uri)| {
+                context.with_namespace(*prefix, *uri)
+            });
+            let scope = RuleContextScope::new(schema.clone(), []);
             let lenient = schema.clone().with_undeclared_variables();
             let static_context = Arc::new(lenient.clone());
             // Each operand alone, and a sample of pairs — every operand with two others —
@@ -418,8 +407,7 @@ fn every_generated_context_with_names_is_matched_as_the_schema_binds_them() -> T
                             ),
                         }
                     };
-                    let compiled =
-                        compile_rule_context(context, &scope, &mut as_written, *version, rules);
+                    let compiled = compile_rule_context(context, &scope, *version, rules);
                     let found = match compiled {
                         Err(crate::SchematronError::XPath { source, .. }) => {
                             Outcome::NotCompiled(source.code())

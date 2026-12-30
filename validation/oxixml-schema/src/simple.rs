@@ -266,32 +266,32 @@ fn check_facets(
     value: &Value,
     relax_same_kind_bound: Option<&str>,
 ) -> Result<(), SimpleTypeViolation> {
-    if facets.length.is_some() || facets.min_length.is_some() || facets.max_length.is_some() {
-        if let Some(measure) = value.measure() {
-            if let Some(length) = facets.length
-                && measure != length
-            {
-                return Err(SimpleTypeViolation::new(
-                    "cvc-length-valid",
-                    format!("the length is {measure}, but `length` is {length}"),
-                ));
-            }
-            if let Some(min) = facets.min_length
-                && measure < min
-            {
-                return Err(SimpleTypeViolation::new(
-                    "cvc-minLength-valid",
-                    format!("the length is {measure}, but `minLength` is {min}"),
-                ));
-            }
-            if let Some(max) = facets.max_length
-                && measure > max
-            {
-                return Err(SimpleTypeViolation::new(
-                    "cvc-maxLength-valid",
-                    format!("the length is {measure}, but `maxLength` is {max}"),
-                ));
-            }
+    if (facets.length.is_some() || facets.min_length.is_some() || facets.max_length.is_some())
+        && let Some(measure) = value.measure()
+    {
+        if let Some(length) = facets.length
+            && measure != length
+        {
+            return Err(SimpleTypeViolation::new(
+                "cvc-length-valid",
+                format!("the length is {measure}, but `length` is {length}"),
+            ));
+        }
+        if let Some(min) = facets.min_length
+            && measure < min
+        {
+            return Err(SimpleTypeViolation::new(
+                "cvc-minLength-valid",
+                format!("the length is {measure}, but `minLength` is {min}"),
+            ));
+        }
+        if let Some(max) = facets.max_length
+            && measure > max
+        {
+            return Err(SimpleTypeViolation::new(
+                "cvc-maxLength-valid",
+                format!("the length is {measure}, but `maxLength` is {max}"),
+            ));
         }
     }
 

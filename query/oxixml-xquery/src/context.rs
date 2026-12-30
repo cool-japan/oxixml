@@ -1,6 +1,6 @@
 //! The static and dynamic contexts a query is compiled and evaluated against.
 //!
-//! [XQuery 3.1 §2.1](https://www.w3.org/TR/xquery-31/#eval_context) extends the XPath expression
+//! [XQuery 3.1 §2.1](https://www.w3.org/TR/xquery-31/#context) extends the XPath expression
 //! context with the components the prolog can set: boundary-space policy, construction mode,
 //! ordering mode, the default order for empty sequences, and the copy-namespaces mode.
 //! [`StaticQueryContext`] carries those alongside everything

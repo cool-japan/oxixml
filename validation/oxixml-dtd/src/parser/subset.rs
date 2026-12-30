@@ -5,6 +5,9 @@
 //! declarations, notation declarations, processing instructions, comments and
 //! (in the external subset) conditional sections.
 
+use oxixml_support::pos::TextPosition;
+
+use crate::entity::{entities_referred_to, resolve_char_ref_in};
 use crate::error::{DtdError, DtdErrorKind, ValidityError, ValidityErrorKind};
 use crate::limits::Budget;
 use crate::model::{
@@ -13,8 +16,9 @@ use crate::model::{
 };
 use crate::names::{is_name_char, is_name_start_char, is_pubid_char, is_whitespace};
 use crate::parser::content::MAX_CONTENT_MODEL_POSITIONS;
-use crate::parser::scanner::Scanner;
-use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest, ResolverError};
+use crate::parser::scanner::{Scanner, Source};
+use crate::parser::{resolve, source};
+use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest};
 
 /// What ends a run of markup declarations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,9 +42,60 @@ pub(crate) struct SubsetParser<'a> {
     /// opened in one entity and closed in another, violating VC: Proper
     /// Group/PE Nesting (XML 1.0 §3.2.1).
     pub(crate) group_nesting_error: bool,
+    /// Whether this is the external subset of a document type declaration, whose positions are
+    /// not positions in the declaration.
+    external_subset_of_declaration: bool,
+    /// Whether the document is `standalone="yes"`.
+    pub(crate) standalone: bool,
+    /// Where the markup declaration being read begins (see [`Self::declaration_position`]).
+    declaration: TextPosition,
 }
 
-impl SubsetParser<'_> {
+impl<'a> SubsetParser<'a> {
+    /// Starts reading what `scanner` holds into `dtd`.
+    pub(crate) fn new(
+        scanner: Scanner,
+        dtd: &'a mut Dtd,
+        resolver: &'a mut dyn EntityResolver,
+        budget: &'a mut Budget,
+        internal: bool,
+    ) -> Self {
+        Self {
+            scanner,
+            dtd,
+            resolver,
+            budget,
+            internal,
+            group_nesting_error: false,
+            external_subset_of_declaration: false,
+            standalone: false,
+            declaration: TextPosition::start(),
+        }
+    }
+
+    /// Reads what follows as the external subset a document type declaration names.
+    pub(crate) fn of_declaration(mut self) -> Self {
+        self.external_subset_of_declaration = true;
+        self
+    }
+
+    /// Where a violation in what comes next is reported: its position in the text of the subset
+    /// (for what a parameter entity supplies, that of the reference to it), or the start of the
+    /// document type declaration for the external subset the declaration names.
+    fn declaration_position(&mut self) -> TextPosition {
+        if self.external_subset_of_declaration {
+            TextPosition::start()
+        } else {
+            self.scanner.base_position()
+        }
+    }
+
+    /// Records a violated validity constraint in the markup declaration being read.
+    fn invalid(&mut self, kind: ValidityErrorKind) {
+        self.dtd
+            .push_declaration_error(ValidityError::new(kind, self.declaration));
+    }
+
     /// Builds an error at the current position.
     pub(crate) fn error(&self, kind: DtdErrorKind) -> DtdError {
         DtdError::new(kind, self.scanner.position(), self.scanner.entity_stack())
@@ -48,9 +103,7 @@ impl SubsetParser<'_> {
 
     /// Attaches position information to an error raised without any.
     pub(crate) fn locate(&self, error: DtdError) -> DtdError {
-        if error.position() == oxixml_support::pos::TextPosition::start()
-            && error.entity_stack().is_empty()
-        {
+        if error.position() == TextPosition::start() && error.entity_stack().is_empty() {
             return self.error(error.into_kind());
         }
         error
@@ -103,6 +156,7 @@ impl SubsetParser<'_> {
     /// from when it opens an `INCLUDE` section, whose declarations [`Self::run`] then reads.
     fn parse_markup_decl(&mut self) -> Result<Option<u64>, DtdError> {
         let opening_frame = self.scanner.current_frame_id();
+        self.declaration = self.declaration_position();
         if self.scanner.try_consume("<!--") {
             return self.skip_comment().map(|()| None);
         }
@@ -141,9 +195,7 @@ impl SubsetParser<'_> {
             return Ok(());
         }
         let entity = self.scanner.current_entity().unwrap_or_default().to_owned();
-        self.dtd.push_declaration_error(ValidityError::detached(
-            ValidityErrorKind::ImproperDeclarationNesting { entity },
-        ));
+        self.invalid(ValidityErrorKind::ImproperDeclarationNesting { entity });
         Ok(())
     }
 
@@ -181,11 +233,28 @@ impl SubsetParser<'_> {
 
     /// Consumes white space between markup declarations, expanding parameter
     /// entities, which is always allowed there.
+    ///
+    /// An undeclared one there violates VC: Entity Declared (XML 1.0 §4.1) in the internal
+    /// subset, and WFC: Entity Declared as well when the document is `standalone="yes"`. With a
+    /// reference to a parameter entity in it the subset is one whose undeclared entities are
+    /// left to the validity constraint.
     fn skip_whitespace_and_parameter_entities(&mut self) -> Result<(), DtdError> {
         loop {
             self.scanner.take_while(is_whitespace);
             if self.scanner.peek() != Some('%') || !self.looks_like_parameter_entity_reference() {
                 return Ok(());
+            }
+            if self.internal && !self.standalone {
+                let name = self.preview_parameter_entity_name();
+                if self.dtd.parameter_entity(&name).is_none() {
+                    self.declaration = self.declaration_position();
+                    self.scanner.try_consume("%");
+                    self.read_name()?;
+                    self.expect_char(';')?;
+                    self.dtd.note_parameter_entity_reference();
+                    self.invalid(ValidityErrorKind::ParameterEntityNotDeclared { name });
+                    continue;
+                }
             }
             self.expand_parameter_entity()?;
         }
@@ -194,16 +263,26 @@ impl SubsetParser<'_> {
     /// Requires at least one white-space character (or a parameter entity that
     /// supplies the separation).
     pub(crate) fn expect_whitespace(&mut self) -> Result<(), DtdError> {
-        let separated = matches!(self.scanner.peek(), Some(c) if is_whitespace(c))
-            || self.scanner.peek() == Some('%');
-        if !separated {
-            let found = self.describe_next();
-            return Err(self.error(DtdErrorKind::Unexpected {
-                expected: "white space".to_owned(),
-                found,
-            }));
-        }
+        let separated = self.is_separated();
+        self.require_separation(separated)?;
         self.skip_whitespace(true)
+    }
+
+    /// Whether white space comes next, or a parameter entity that supplies it.
+    fn is_separated(&mut self) -> bool {
+        matches!(self.scanner.peek(), Some(c) if is_whitespace(c) || c == '%')
+    }
+
+    /// Fails unless `separated`.
+    fn require_separation(&mut self, separated: bool) -> Result<(), DtdError> {
+        if separated {
+            return Ok(());
+        }
+        let found = self.describe_next();
+        Err(self.error(DtdErrorKind::Unexpected {
+            expected: "white space".to_owned(),
+            found,
+        }))
     }
 
     /// Whether `%` really starts a parameter-entity reference rather than being
@@ -319,6 +398,7 @@ impl SubsetParser<'_> {
         let frame = self.scanner.current_frame_id();
         let mut out = String::new();
         loop {
+            self.scanner.take_before(&['"', '\'', '<'], &mut out);
             let Some(c) = self.scanner.next_char() else {
                 return Err(self.error(DtdErrorKind::UnexpectedEof {
                     expected: format!("`{quote}`"),
@@ -349,6 +429,7 @@ impl SubsetParser<'_> {
         let frame = self.scanner.current_frame_id();
         let mut out = String::new();
         loop {
+            self.scanner.take_before(&['"', '\'', '%', '&'], &mut out);
             let Some(c) = self.scanner.peek() else {
                 return Err(self.error(DtdErrorKind::UnexpectedEof {
                     expected: format!("`{quote}`"),
@@ -362,6 +443,13 @@ impl SubsetParser<'_> {
             if c == quote && self.scanner.last_frame_id() == frame {
                 return Ok(out);
             }
+            // `EntityValue` [9] allows a `%` only as the start of a reference.
+            if c == '%' && self.scanner.last_frame_id() == frame {
+                return Err(self.error(DtdErrorKind::Unexpected {
+                    expected: "a parameter-entity reference".to_owned(),
+                    found: "`%`".to_owned(),
+                }));
+            }
             if c != '&' {
                 out.push(c);
                 continue;
@@ -370,7 +458,7 @@ impl SubsetParser<'_> {
                 self.scanner.next_char();
                 let body = self.scanner.take_while(|c| c != ';' && !is_whitespace(c));
                 self.expect_char(';')?;
-                let Some(resolved) = crate::entity::resolve_char_ref(&body) else {
+                let Some(resolved) = resolve_char_ref_in(&body, self.dtd.xml_version()) else {
                     return Err(self.error(DtdErrorKind::InvalidCharRef(body)));
                 };
                 out.push(resolved);
@@ -400,17 +488,13 @@ impl SubsetParser<'_> {
 
     /// Shared implementation of parameter-entity inclusion.
     fn expand_parameter_entity_with_padding(&mut self, padded: bool) -> Result<(), DtdError> {
+        self.scanner.begin_reference();
         self.expect_char('%')?;
         let name = self.read_name()?;
         self.expect_char(';')?;
         self.dtd.note_parameter_entity_reference();
 
-        if self
-            .scanner
-            .entity_stack()
-            .iter()
-            .any(|entry| entry == &name)
-        {
+        if self.scanner.is_open(&name) {
             return Err(self.error(DtdErrorKind::RecursiveEntity {
                 name,
                 chain: self.scanner.entity_stack(),
@@ -419,73 +503,40 @@ impl SubsetParser<'_> {
         let Some(entity) = self.dtd.parameter_entity(&name) else {
             return Err(self.error(DtdErrorKind::UndeclaredParameterEntity(name)));
         };
-        let declared_base = entity.base().map(str::to_owned);
-        let text = match entity.definition() {
-            EntityDefinition::Internal(text) => text.clone(),
+        let declared_base = entity.base().or_else(|| self.scanner.base());
+        let replacement = match entity.definition() {
+            EntityDefinition::Internal(text) => Source {
+                text: text.clone(),
+                start: TextPosition::start(),
+                base: entity.base().map(str::to_owned),
+            },
             EntityDefinition::External { id, .. } => {
-                let system_id = id.system_id().unwrap_or_default().to_owned();
-                let public_id = id.public_id().map(str::to_owned);
-                let resolved = self.fetch_external(
-                    ExternalKind::ParameterEntity,
-                    Some(&name),
-                    public_id.as_deref(),
-                    &system_id,
-                    declared_base.as_deref(),
-                )?;
-                self.budget
-                    .check_depth(self.scanner.entity_depth() + 1)
-                    .map_err(|e| self.locate(e))?;
-                self.budget
-                    .charge_expansion(resolved.0.chars().count())
-                    .map_err(|e| self.locate(e))?;
-                self.scanner
-                    .push_entity(name, &resolved.0, resolved.1, padded);
-                return Ok(());
+                let request = ResolveRequest {
+                    kind: ExternalKind::ParameterEntity,
+                    name: Some(&name),
+                    public_id: id.public_id(),
+                    system_id: id.system_id().unwrap_or_default(),
+                    base: declared_base,
+                };
+                let resolved =
+                    resolve(&mut *self.resolver, &request).map_err(|kind| self.error(kind))?;
+                let mut entities = self.scanner.entity_stack();
+                source(&resolved.text, resolved.base, self.dtd.xml_version(), true).map_err(
+                    |error| {
+                        entities.push(name.clone());
+                        DtdError::new(error.kind().clone(), error.position(), entities)
+                    },
+                )?
             }
         };
         self.budget
             .check_depth(self.scanner.entity_depth() + 1)
             .map_err(|e| self.locate(e))?;
         self.budget
-            .charge_expansion(text.chars().count())
+            .charge_expansion(replacement.text.chars().count())
             .map_err(|e| self.locate(e))?;
-        self.scanner.push_entity(name, &text, declared_base, padded);
+        self.scanner.push_entity(name, replacement, padded);
         Ok(())
-    }
-
-    /// Asks the resolver for an external entity, returning its text and base URI.
-    pub(crate) fn fetch_external(
-        &mut self,
-        kind: ExternalKind,
-        name: Option<&str>,
-        public_id: Option<&str>,
-        system_id: &str,
-        declared_base: Option<&str>,
-    ) -> Result<(String, Option<String>), DtdError> {
-        let base = declared_base.or_else(|| self.scanner.base());
-        let request = ResolveRequest {
-            kind,
-            name,
-            public_id,
-            system_id,
-            base,
-        };
-        match self.resolver.resolve(&request) {
-            Ok(resolved) => {
-                let text = crate::names::normalize_line_ends(&resolved.text);
-                let body = crate::parser::strip_text_declaration(&text).to_owned();
-                Ok((body, resolved.base))
-            }
-            Err(ResolverError::Denied) => Err(self.error(DtdErrorKind::ExternalEntityDenied {
-                system_id: system_id.to_owned(),
-            })),
-            Err(ResolverError::Unavailable(reason)) => {
-                Err(self.error(DtdErrorKind::ExternalEntityUnavailable {
-                    system_id: system_id.to_owned(),
-                    reason,
-                }))
-            }
-        }
     }
 
     // ---------------------------------------------------------- declarations
@@ -494,7 +545,8 @@ impl SubsetParser<'_> {
     fn skip_comment(&mut self) -> Result<(), DtdError> {
         match self.scanner.take_until("-->") {
             Some(body) => {
-                if body.contains("--") {
+                // A comment may not end in `--->` either.
+                if body.contains("--") || body.ends_with('-') {
                     return Err(self.error(DtdErrorKind::Unexpected {
                         expected: "`-->`".to_owned(),
                         found: "`--` inside a comment".to_owned(),
@@ -511,7 +563,7 @@ impl SubsetParser<'_> {
     /// Skips the rest of a processing instruction.
     fn skip_processing_instruction(&mut self) -> Result<(), DtdError> {
         let target = self.read_name()?;
-        if target.eq_ignore_ascii_case("xml") && !self.scanner.rest().starts_with("?>") {
+        if target.eq_ignore_ascii_case("xml") {
             // An `<?xml …?>` text declaration is only legal at the very start of
             // an external entity; the parser strips it before we get here.
             return Err(self.error(DtdErrorKind::Unexpected {
@@ -519,12 +571,19 @@ impl SubsetParser<'_> {
                 found: format!("`{target}`"),
             }));
         }
-        if self.scanner.take_until("?>").is_none() {
-            return Err(self.error(DtdErrorKind::UnexpectedEof {
+        let separated = self.scanner.rest().starts_with(is_whitespace);
+        match self.scanner.take_until("?>") {
+            None => Err(self.error(DtdErrorKind::UnexpectedEof {
                 expected: "`?>`".to_owned(),
-            }));
+            })),
+            Some(data) if !separated && !data.is_empty() => {
+                Err(self.error(DtdErrorKind::Unexpected {
+                    expected: format!("white space or `?>` after the target `{target}`"),
+                    found: format!("`{data}`"),
+                }))
+            }
+            Some(_) => Ok(()),
         }
-        Ok(())
     }
 
     /// Parses the start of an `INCLUDE` conditional section, whose declarations [`Self::run`]
@@ -555,9 +614,7 @@ impl SubsetParser<'_> {
     /// `<![`, `[` and `]]>` must come from the same entity.
     fn check_conditional_nesting(&mut self, open_frame: u64) {
         if self.scanner.last_frame_id() != open_frame {
-            self.dtd.push_declaration_error(ValidityError::detached(
-                ValidityErrorKind::ImproperConditionalSectionNesting,
-            ));
+            self.invalid(ValidityErrorKind::ImproperConditionalSectionNesting);
         }
     }
 
@@ -593,14 +650,14 @@ impl SubsetParser<'_> {
         self.expect_char('>')?;
         if self.group_nesting_error {
             self.group_nesting_error = false;
-            self.dtd.push_declaration_error(ValidityError::detached(
-                ValidityErrorKind::ImproperGroupNesting {
-                    element: name.clone(),
-                },
-            ));
+            self.invalid(ValidityErrorKind::ImproperGroupNesting {
+                element: name.clone(),
+            });
         }
+        let errors = self.dtd.declaration_errors().len();
         self.dtd
             .add_element(ElementDecl::new(name, content, external));
+        self.dtd.locate_declaration_errors(errors, self.declaration);
         Ok(())
     }
 
@@ -610,21 +667,57 @@ impl SubsetParser<'_> {
         self.expect_whitespace()?;
         let element = self.read_name()?;
         loop {
+            let separated = self.is_separated();
             self.skip_whitespace(true)?;
             if self.scanner.peek() == Some('>') {
                 self.scanner.next_char();
                 return Ok(());
             }
+            // `AttDef ::= S Name S AttType S DefaultDecl` [53].
+            self.require_separation(separated)?;
+            let position = self.declaration_position();
             let name = self.read_name()?;
             self.expect_whitespace()?;
             let att_type = self.parse_attribute_type()?;
             self.expect_whitespace()?;
             let default = self.parse_default_decl()?;
+            if let Some(value) = default.value() {
+                self.check_default_references(value, position)?;
+            }
             self.dtd.add_attribute(
                 &element,
-                AttributeDecl::new(name, att_type, default, external),
+                AttributeDecl::new(name, att_type, default, external).at(position),
             );
         }
+    }
+
+    /// Checks the references in `value`, the default of the attribute defined at `position`, as
+    /// it is written.
+    ///
+    /// "The declaration of a general entity must precede any reference to it which appears in a
+    /// default value" (XML 1.0 §4.1, VC: Entity Declared; the same is a well-formedness
+    /// constraint in a document that is `standalone="yes"`).
+    fn check_default_references(
+        &mut self,
+        value: &str,
+        position: TextPosition,
+    ) -> Result<(), DtdError> {
+        let names =
+            entities_referred_to(value, self.dtd.xml_version()).map_err(|kind| self.error(kind))?;
+        for name in names {
+            if self.dtd.general_entity(name).is_some() {
+                continue;
+            }
+            let name = name.to_owned();
+            if self.standalone {
+                return Err(self.error(DtdErrorKind::UndeclaredGeneralEntity(name)));
+            }
+            self.dtd.push_declaration_error(ValidityError::new(
+                ValidityErrorKind::EntityNotDeclared { name },
+                position,
+            ));
+        }
+        Ok(())
     }
 
     /// Parses a `DefaultDecl` (XML 1.0 §3.3.2 `[60]`).
@@ -661,8 +754,12 @@ impl SubsetParser<'_> {
         } else {
             let id = self.read_external_id(false)?;
             let mut notation = None;
+            let separated = self.is_separated();
             self.skip_whitespace(true)?;
-            if kind == EntityKind::General && self.scanner.try_consume("NDATA") {
+            if kind == EntityKind::General && self.scanner.rest().starts_with("NDATA") {
+                // `NDataDecl ::= S 'NDATA' S Name` [76].
+                self.require_separation(separated)?;
+                self.scanner.try_consume("NDATA");
                 self.expect_whitespace()?;
                 notation = Some(self.read_name()?);
             }
@@ -671,8 +768,11 @@ impl SubsetParser<'_> {
         self.skip_whitespace(true)?;
         self.expect_char('>')?;
         let base = self.scanner.base().map(str::to_owned);
-        self.dtd
-            .add_entity(EntityDecl::new(name, kind, definition, external).with_base(base));
+        self.dtd.add_entity(
+            EntityDecl::new(name, kind, definition, external)
+                .with_base(base)
+                .at(self.declaration),
+        );
         Ok(())
     }
 
@@ -703,10 +803,12 @@ impl SubsetParser<'_> {
             self.expect_whitespace()?;
             let public_id = self.read_pubid_literal()?;
             if allow_public_only {
+                let separated = self.is_separated();
                 self.skip_whitespace(true)?;
                 if !matches!(self.scanner.peek(), Some('"' | '\'')) {
                     return Ok(ExternalId::public_only(public_id));
                 }
+                self.require_separation(separated)?;
             } else {
                 self.expect_whitespace()?;
             }

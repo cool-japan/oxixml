@@ -160,10 +160,10 @@ pub(crate) fn decode_lossy(
             }
             Err(e) => {
                 let valid_up_to = e.valid_up_to();
-                if valid_up_to > 0 {
-                    if let Ok(s) = core::str::from_utf8(&rest[..valid_up_to]) {
-                        dst.push_str(s);
-                    }
+                if valid_up_to > 0
+                    && let Ok(s) = core::str::from_utf8(&rest[..valid_up_to])
+                {
+                    dst.push_str(s);
                 }
                 match e.error_len() {
                     Some(bad_len) => {

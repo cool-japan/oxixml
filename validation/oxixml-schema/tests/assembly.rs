@@ -1332,11 +1332,15 @@ fn a_schema_document_that_is_not_well_formed_is_located() {
 }
 
 #[test]
-fn a_character_a_schema_document_may_not_hold_is_located_where_its_text_begins() {
+fn a_character_a_schema_document_may_not_hold_is_located() {
     // Written as itself or as a character reference, in documentation that runs
     // over several lines: the text begins on line 2, column 36, and the end tag
-    // that closes it is on line 5.
-    for character in ["\u{1}", "&#1;", "&#xFFFE;"] {
+    // that closes it is on line 5. A reference is located at itself, after `bad `.
+    for (character, place) in [
+        ("\u{1}", "line 2, column 36"),
+        ("&#1;", "line 2, column 40"),
+        ("&#xFFFE;", "line 2, column 40"),
+    ] {
         let error = compile(&format!(
             "<xs:schema xmlns:xs=\"http://www.w3.org/2001/XMLSchema\">\n\
              \x20 <xs:annotation><xs:documentation>bad {character} here\n\n\n\
@@ -1346,10 +1350,6 @@ fn a_character_a_schema_document_may_not_hold_is_located_where_its_text_begins()
         ))
         .expect_err("the documentation holds a character no text may hold");
         assert_eq!(error.code(), "src-schema", "{character:?}: {error}");
-        assert_eq!(
-            error.location(),
-            Some("line 2, column 36"),
-            "{character:?}: {error}"
-        );
+        assert_eq!(error.location(), Some(place), "{character:?}: {error}");
     }
 }

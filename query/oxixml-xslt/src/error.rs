@@ -11,8 +11,10 @@
 //! codes when they are converted: an `XPTY0004` raised inside a `select` expression stays
 //! `XPTY0004`.
 
+use crate::location::Location;
+use crate::message::Message;
 use oxixml_fn::FnError;
-use oxixml_infoset::{Sequence, SourcePosition, XdmError};
+use oxixml_infoset::{NodeRef, Sequence, XdmError};
 use oxixml_xpath::XPathError;
 use std::error::Error;
 use std::fmt;
@@ -59,6 +61,9 @@ impl fmt::Display for ErrorPhase {
 /// assert_eq!(failure.phase(), ErrorPhase::Static);
 /// assert!(failure.to_string().starts_with("XTSE0010"));
 /// ```
+///
+/// An error of a stylesheet that knows where it is written is displayed with its
+/// [location](Self::location) in front: `styles/main.xsl:4:5: XTSE0010: …`.
 #[derive(Debug, Clone)]
 pub struct XsltError {
     code: Option<String>,
@@ -70,11 +75,18 @@ pub struct XsltError {
     /// Only a construct that *has* such a value carries one: a terminating `xsl:message` passes
     /// its content, and every condition the specification names on its own passes nothing.
     value: Option<Sequence>,
-    /// Where in the stylesheet the failing instruction is written, which an `xsl:catch` body
-    /// reads as `$err:line-number` and `$err:column-number`. It is present only when the
-    /// stylesheet was parsed with source positions recorded and the failure travelled through
-    /// an instruction that carries them.
-    position: Option<SourcePosition>,
+    /// Where the error is and what was said before it. Boxed: an error travels through every
+    /// frame of the interpreter, and this is only read once it has arrived.
+    context: Option<Box<ErrorContext>>,
+}
+
+/// The part of an [`XsltError`] that is about where and when it happened.
+#[derive(Debug, Clone, Default)]
+struct ErrorContext {
+    /// Where the failing instruction or declaration is written.
+    location: Option<Location>,
+    /// What the transformation said before it failed.
+    messages: Vec<Message>,
 }
 
 impl XsltError {
@@ -89,7 +101,7 @@ impl XsltError {
             message: message.into(),
             phase: ErrorPhase::Static,
             value: None,
-            position: None,
+            context: None,
         }
     }
 
@@ -102,7 +114,7 @@ impl XsltError {
             message: message.into(),
             phase: ErrorPhase::Dynamic,
             value: None,
-            position: None,
+            context: None,
         }
     }
 
@@ -120,7 +132,7 @@ impl XsltError {
             message: message.into(),
             phase: ErrorPhase::Dynamic,
             value: None,
-            position: None,
+            context: None,
         }
     }
 
@@ -179,27 +191,79 @@ impl XsltError {
         self.value.as_ref()
     }
 
-    /// Records that the error passed out of an instruction written at `position`.
+    /// Records that the error passed out of a construct written at `location`.
     ///
     /// The *first* attachment wins, because an error travels outwards: the instruction that
-    /// raised it attaches its own position before any of the instructions containing it get the
-    /// chance, so keeping the first is what makes the position the innermost one. The position an
+    /// raised it attaches its own location before any of the instructions containing it get the
+    /// chance, so keeping the first is what makes the location the innermost one. The position an
     /// `xsl:catch` body is meant to see is that of the failing instruction rather than of the
     /// construct that happens to catch it, which the suite's try-022 settles: with an
     /// `xsl:value-of` that divides by zero inside an `xsl:result-document` inside an `xsl:try`,
     /// the line it asserts is the `xsl:value-of`'s.
     #[must_use]
-    pub(crate) fn at(mut self, position: SourcePosition) -> Self {
-        if self.position.is_none() {
-            self.position = Some(position);
+    pub(crate) fn at(mut self, location: Option<Location>) -> Self {
+        if self.location().is_none() && location.is_some() {
+            self.context.get_or_insert_default().location = location;
         }
         self
     }
 
-    /// Where the failing instruction is written, when the stylesheet recorded source positions.
+    /// The same, for a construct that is still at hand as a node of the stylesheet.
     #[must_use]
-    pub(crate) const fn position(&self) -> Option<SourcePosition> {
-        self.position
+    pub(crate) fn at_node(self, node: &NodeRef) -> Self {
+        match self.location() {
+            Some(_) => self,
+            None => self.at(Location::of(node)),
+        }
+    }
+
+    /// Whether `other` reports the same failure: the same name and the same message.
+    pub(crate) fn is_same_failure(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.namespace == other.namespace
+            && self.message == other.message
+    }
+
+    /// Names the resource the location is in, when the location does not.
+    #[must_use]
+    pub(crate) fn within(mut self, system_id: Option<&str>) -> Self {
+        if let Some(context) = &mut self.context {
+            context.location = context
+                .location
+                .take()
+                .map(|location| location.within(system_id));
+        }
+        self
+    }
+
+    /// Attaches what the transformation said before it failed.
+    #[must_use]
+    pub(crate) fn with_messages(mut self, messages: Vec<Message>) -> Self {
+        if !messages.is_empty() {
+            self.context.get_or_insert_default().messages = messages;
+        }
+        self
+    }
+
+    /// Where the instruction, declaration or stylesheet text the error is about is written.
+    ///
+    /// It is the innermost one: an error in a template says where in the template, not where the
+    /// template was called. An error in a stylesheet module that is not well-formed is located in
+    /// that module. An error about the invocation, such as an unknown initial template, has no
+    /// location.
+    #[must_use]
+    pub fn location(&self) -> Option<&Location> {
+        self.context.as_ref()?.location.as_ref()
+    }
+
+    /// The messages the transformation produced before it failed, in order, a terminating one
+    /// included. They are what [`Transformation::messages`](crate::Transformation::messages) is
+    /// for a transformation that succeeds.
+    #[must_use]
+    pub fn messages(&self) -> &[Message] {
+        self.context
+            .as_ref()
+            .map_or(&[], |context| context.messages.as_slice())
     }
 
     /// Prefixes the message with `context`, keeping the code.
@@ -212,6 +276,9 @@ impl XsltError {
 
 impl fmt::Display for XsltError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(location) = self.location() {
+            write!(f, "{location}: ")?;
+        }
         match &self.code {
             Some(code) => write!(f, "{code}: {}", self.message),
             None => f.write_str(&self.message),
@@ -233,8 +300,8 @@ impl From<XPathError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.message().to_owned(),
             phase,
-            value: None,
-            position: None,
+            value: error.error_object().cloned(),
+            context: None,
         }
     }
 }
@@ -246,8 +313,8 @@ impl From<FnError> for XsltError {
             namespace: error.name().namespace().map(str::to_owned),
             message: error.description().to_owned(),
             phase: ErrorPhase::Dynamic,
-            value: None,
-            position: None,
+            value: error.error_object().cloned(),
+            context: None,
         }
     }
 }
@@ -260,7 +327,7 @@ impl From<XdmError> for XsltError {
             message: error.message().to_owned(),
             phase: ErrorPhase::Dynamic,
             value: None,
-            position: None,
+            context: None,
         }
     }
 }

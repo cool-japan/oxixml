@@ -18,6 +18,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 oxixml-support = { workspace = true }
+oxixml-encoding = { workspace = true }
 oxixml-infoset = { workspace = true }
 oxixml-xsd = { workspace = true }
 oxixml-fn = { workspace = true }
@@ -29,7 +30,7 @@ oxixml-iri = { workspace = true }
 oxixml-unicode = { workspace = true }
 
 [dev-dependencies]
-oxixml-regex = { path = "../../support/oxixml-regex" }
+oxixml-regex = { workspace = true }
 
 [lints]
 workspace = true

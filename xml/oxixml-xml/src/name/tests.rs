@@ -277,7 +277,7 @@ fn assert_answers_as_a_search(resolver: &NamespaceResolver, prefixes: &[Vec<u8>]
     }
     // Listing the bindings in effect looks, for each one, for a binding of its prefix further in:
     // with a few hundred in scope that is the most expensive check, made at every fourth step.
-    if step % 4 == 0 {
+    if step.is_multiple_of(4) {
         assert_eq!(
             resolver.bindings().collect::<Vec<_>>(),
             searching.bindings().collect::<Vec<_>>(),
@@ -803,4 +803,30 @@ fn a_clone_holds_the_bindings_its_count_says() -> Result<(), NamespaceError> {
         assert!(far_of(resolver).indexed > 0, "the index was not made");
     }
     Ok(())
+}
+
+/// Every message that quotes a name quotes it once.
+#[test]
+fn messages_quote_a_name_once() {
+    let message = |error: NamespaceError| error.to_string();
+    assert_eq!(
+        message(NamespaceError::UnknownPrefix(b"q".to_vec())),
+        r#"unknown namespace prefix "q""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidXmlPrefixBind(b"urn:a".to_vec())),
+        r#"the namespace prefix "xml" cannot be bound to "urn:a""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidXmlnsPrefixBind(b"urn:a".to_vec())),
+        r#"the namespace prefix "xmlns" cannot be bound to "urn:a""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidPrefixForXml(b"q".to_vec())),
+        r#"the namespace prefix "q" cannot be bound to "http://www.w3.org/XML/1998/namespace""#
+    );
+    assert_eq!(
+        message(NamespaceError::InvalidPrefixForXmlns(b"q".to_vec())),
+        r#"the namespace prefix "q" cannot be bound to "http://www.w3.org/2000/xmlns/""#
+    );
 }

@@ -4,13 +4,12 @@ use std::io::{Read, Write};
 use std::sync::mpsc;
 use std::time::Duration;
 
-use oxixml_sax::{ErrorHandler, Handlers, SaxError, SaxParseException, XMLReader};
-
 use crate::args::{self, FlagSpec};
 use crate::diagnostics::Diagnostic;
 use crate::global;
 use crate::io_util;
 use crate::report;
+use crate::well_formed::first_problem;
 
 const HELP: &str = "\
 oxixml lint — check that an XML document is well-formed
@@ -35,6 +34,10 @@ default namespace declared as the `xml` or the `xmlns` namespace, and an element
 `xmlns` prefix, are accepted. Each problem found is printed to stdout as
 `<path>:<line>:<col>: error: <message>`. A well-formedness violation is fatal per XML 1.0 §1.2,
 so parsing stops at the first one: fix it and run again to see the next.
+
+External entities, the external subset of the DTD among them, are not read: a reference to an
+entity that may be declared there is accepted. The internal subset is, so that attributes are
+compared with the default values and the normalization it declares.
 
 EXIT STATUS:
     0    the document is well-formed.
@@ -106,43 +109,6 @@ pub fn run(
     }
 }
 
-/// Collects every parse warning/error the SAX reader reports, each paired with its position.
-struct Collector {
-    path: String,
-    diagnostics: Vec<Diagnostic>,
-}
-
-impl Collector {
-    fn record(&mut self, exception: &SaxParseException, build: fn(String, String) -> Diagnostic) {
-        let locator = exception.locator();
-        self.diagnostics.push(
-            build(self.path.clone(), exception.message().to_owned())
-                .at(locator.line_number(), locator.column_number()),
-        );
-    }
-}
-
-impl ErrorHandler for Collector {
-    // Never called by `XMLReader` itself today (see the trait's own documentation: this crate
-    // does not perform DTD validation, the usual source of a SAX2 warning) — implemented anyway
-    // so that a handler layered on top of this one, or a future reader, has somewhere to send a
-    // warning rather than it being silently dropped.
-    fn warning(&mut self, exception: &SaxParseException) -> Result<(), SaxError> {
-        self.record(exception, Diagnostic::warning);
-        Ok(())
-    }
-
-    fn error(&mut self, exception: &SaxParseException) -> Result<(), SaxError> {
-        self.record(exception, Diagnostic::error);
-        Ok(())
-    }
-
-    fn fatal_error(&mut self, exception: &SaxParseException) -> Result<(), SaxError> {
-        self.record(exception, Diagnostic::error);
-        Ok(())
-    }
-}
-
 /// Runs `work` on a worker thread, waiting at most `timeout` for it to finish.
 ///
 /// On timeout, the worker thread is simply abandoned (there is no way to interrupt it
@@ -168,83 +134,39 @@ where
         .map_err(|_| "the well-formedness check did not complete in time".to_owned())
 }
 
-/// The check: the `line:col`-precise diagnostics `lint` reports, from [`XMLReader`] with
-/// [`Config::check_well_formedness`][cwf] enabled — every well-formedness constraint XML 1.0/1.1
-/// and Namespaces in XML define (document structure, the `Char`/`Name` productions, matching
-/// start/end tags, attribute uniqueness, entity constraints, and more; see
-/// [`Config::check_well_formedness`][cwf]'s own documentation for the exact list) — alongside
-/// [`Config::check_comments`][cc], which that flag does not itself cover.
+/// The check: the first problem [`first_problem`] finds in `text`, as a diagnostic.
 ///
-/// A well-formedness violation is a *fatal* error (XML 1.0 §1.2/§5.1: the processor must not
-/// continue normal processing past one), and [`XMLReader`] enforces exactly that, so this
-/// reports at most one error per run. Warnings, which are recoverable, would accumulate — but
-/// this crate performs no DTD validation, so [`XMLReader`] never produces one today.
-///
-/// # History
-///
-/// This used to run in two phases, because `oxixml_xml`'s reader — with `check_well_formedness`
-/// enabled — did not terminate on some unbalanced-tag inputs (a mismatched end tag, `<a><b></a>`,
-/// and an unclosed one, `<a><b>`): every read past the first violation re-raised the identical
-/// error at the identical position forever, rather than ever reaching `Eof`. A second phase, via
-/// [`oxixml_dom::build::parse_str_with`] and
-/// [`oxixml_dom::BuilderOptions::with_well_formedness_checks`], recovered the coverage this check
-/// alone would have missed while `check_well_formedness` stayed off, through a code path the
-/// reader defect did not reach. That defect is now fixed
-/// (`oxixml_xml::reader::state::ReaderState::check_well_formedness` reaches `Eof` after reporting
-/// the violation once — see its own history — rather than re-deriving it on every subsequent
-/// read), so a single phase with the flag on now safely covers everything the two phases together
-/// used to.
-///
-/// [cwf]: oxixml_xml::reader::Config::check_well_formedness
-/// [cc]: oxixml_xml::reader::Config::check_comments
+/// A violation of a well-formedness constraint is a *fatal* error (XML 1.0 §1.2/§5.1: the
+/// processor must not continue normal processing past one), so there is at most one.
 ///
 /// # Errors
 ///
-/// The message [`with_timeout`] produces if `timeout` elapses first — kept as a defensive
-/// backstop even though nothing in this workspace is known to trip it any more.
+/// The message [`with_timeout`] produces if `timeout` elapses first, a defensive backstop: the
+/// reader once did not terminate on some unbalanced tags (`<a><b></a>`, `<a><b>`), which it has
+/// since been fixed to report once, like any other problem.
 fn check_well_formed(
     text: String,
     path: String,
     timeout: Duration,
-) -> Result<(bool, Vec<Diagnostic>), String> {
+) -> Result<Option<Diagnostic>, String> {
     with_timeout(timeout, move || {
-        let mut reader = XMLReader::new();
-        reader.xml_config_mut().check_comments = true;
-        reader.xml_config_mut().check_well_formedness = true;
-        let mut collector = Collector {
-            path: path.clone(),
-            diagnostics: Vec::new(),
-        };
-        let outcome = {
-            let mut handlers = Handlers::new().with_error(&mut collector);
-            reader.parse_str(&text, &mut handlers)
-        };
-        if collector.diagnostics.is_empty()
-            && let Err(error) = outcome
-        {
-            collector
-                .diagnostics
-                .push(Diagnostic::error(path, error.to_string()));
-        }
-        let well_formed = !collector.diagnostics.iter().any(Diagnostic::is_error);
-        (well_formed, collector.diagnostics)
+        first_problem(&text).map(|problem| {
+            Diagnostic::error(path, problem.message).at(problem.line, problem.column)
+        })
     })
 }
 
-/// Returns `Ok(true)` when `input` is well-formed, `Ok(false)` with every diagnostic already
-/// printed when it is not. A warning alone (see [`ErrorHandler::warning`]) does not fail the
-/// check, but is still printed. See [`check_well_formed`] for the check this runs.
+/// Returns `Ok(true)` when `input` is well-formed, `Ok(false)` with the diagnostic already printed
+/// when it is not. See [`check_well_formed`] for the check this runs.
 fn execute(input: &str, stdin: &mut dyn Read, stdout: &mut dyn Write) -> Result<bool, String> {
     let text = io_util::read_xml_text(input, stdin)
         .map_err(|error| format!("cannot read `{}`: {error}", io_util::display_path(input)))?;
     let path = io_util::display_path(input).to_owned();
-
-    let (well_formed, diagnostics) = check_well_formed(text, path, CHECK_TIMEOUT)?;
-
-    for diagnostic in &diagnostics {
+    let diagnostic = check_well_formed(text, path, CHECK_TIMEOUT)?;
+    if let Some(diagnostic) = &diagnostic {
         let _ = writeln!(stdout, "{diagnostic}");
     }
-    Ok(well_formed)
+    Ok(diagnostic.is_none())
 }
 
 #[cfg(test)]
@@ -345,15 +267,9 @@ mod tests {
     fn a_large_unclosed_document_stays_well_inside_the_timeout() {
         let text = "<a>".repeat(50_000);
         let generous_but_bounded = Duration::from_secs(5);
-        let (well_formed, diagnostics) =
-            check_well_formed(text, "<stdin>".to_owned(), generous_but_bounded)
-                .expect("50,000 unclosed elements must not come anywhere near a 5s budget");
-        assert!(!well_formed);
-        assert_eq!(
-            diagnostics.len(),
-            1,
-            "one fatal error, not one per open element"
-        );
+        let diagnostic = check_well_formed(text, "<stdin>".to_owned(), generous_but_bounded)
+            .expect("50,000 unclosed elements must not come anywhere near a 5s budget");
+        assert!(diagnostic.is_some());
     }
 
     #[test]

@@ -5,6 +5,8 @@ use crate::lexer::{
     N3Lexer, N3LexerMode, N3LexerOptions, N3Token, resolve_local_name, to_lowercase,
 };
 use crate::toolkit::{Lexer, Parser, RuleRecognizer, RuleRecognizerError, TokenOrLineJump};
+#[cfg(feature = "rdf-12")]
+use crate::{MAX_TRIPLE_TERM_NESTING, TRIPLE_TERM_NESTING_ERROR};
 use oxixml_iri::Iri;
 #[cfg(feature = "rdf-12")]
 use oxixml_model::Triple;
@@ -1208,7 +1210,7 @@ impl RuleRecognizer for TriGRecognizer {
                             .push(BlankNode::new_unchecked(OxString::new_owned(label)).into());
                         self
                     }
-                    N3Token::String(value) => {
+                    N3Token::String(value) | N3Token::LongString(value) => {
                         self.stack
                             .push(TriGState::LiteralPossibleSuffix { value, emit: false });
                         self
@@ -1242,6 +1244,15 @@ impl RuleRecognizer for TriGRecognizer {
                         self
                     }
                     N3Token::Punctuation("<<(") => {
+                        // Nothing but a triple term can be around one inside a triple term.
+                        let around = self.stack.iter().rev();
+                        if around
+                            .take_while(|state| matches!(state, TriGState::TripleTermEnd { .. }))
+                            .count()
+                            >= MAX_TRIPLE_TERM_NESTING
+                        {
+                            return self.error(errors, TRIPLE_TERM_NESTING_ERROR);
+                        }
                         self.stack.push(TriGState::TripleTermEnd { emit: false });
                         self.stack
                             .push(TriGState::ReifiedTripleObject { is_reified: false });

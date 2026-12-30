@@ -72,10 +72,10 @@ pub fn flatten_expanded(
         }
         let mut nodes = Vec::new();
         for subject in subjects {
-            if let Some(node) = graph.get(&subject).and_then(JsonValue::as_object) {
-                if !is_bare_reference(node) {
-                    nodes.push(JsonValue::Object(node.clone()));
-                }
+            if let Some(node) = graph.get(&subject).and_then(JsonValue::as_object)
+                && !is_bare_reference(node)
+            {
+                nodes.push(JsonValue::Object(node.clone()));
             }
         }
         if let Some(JsonValue::Object(entry)) = default_graph.get_mut(&graph_name) {
@@ -90,10 +90,10 @@ pub fn flatten_expanded(
     }
     let mut result = Vec::new();
     for subject in subjects {
-        if let Some(node) = default_graph.get(&subject).and_then(JsonValue::as_object) {
-            if !is_bare_reference(node) {
-                result.push(JsonValue::Object(node.clone()));
-            }
+        if let Some(node) = default_graph.get(&subject).and_then(JsonValue::as_object)
+            && !is_bare_reference(node)
+        {
+            result.push(JsonValue::Object(node.clone()));
         }
     }
     Ok(JsonValue::Array(result))
