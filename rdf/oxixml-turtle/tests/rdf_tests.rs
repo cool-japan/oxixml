@@ -171,10 +171,10 @@ fn collect_from_manifest(
         object,
     } in &triples
     {
-        if predicate.as_str() == MF_ASSUMED_BASE {
-            if let Term::NamedNode(node) = object {
-                assumed_base = Some(node.as_str().to_owned());
-            }
+        if predicate.as_str() == MF_ASSUMED_BASE
+            && let Term::NamedNode(node) = object
+        {
+            assumed_base = Some(node.as_str().to_owned());
         }
         if predicate.as_str() == MF_INCLUDE {
             include_heads.push(object.clone());
@@ -537,10 +537,10 @@ fn partial_consistent(
     right_keys: &HashSet<String>,
 ) -> bool {
     for stmt in left {
-        if let Some(key) = render(stmt, mapping) {
-            if !right_keys.contains(&key) {
-                return false;
-            }
+        if let Some(key) = render(stmt, mapping)
+            && !right_keys.contains(&key)
+        {
+            return false;
         }
     }
     true

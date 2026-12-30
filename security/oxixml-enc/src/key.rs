@@ -362,10 +362,10 @@ impl KeyStore {
                 .cloned()
                 .ok_or_else(|| EncError::KeyNotFound(format!("the key named `{name}`")));
         }
-        if let Some(recipient) = recipient {
-            if let Some(found) = self.named_key_encryption_keys.get(recipient) {
-                return Ok(found.clone());
-            }
+        if let Some(recipient) = recipient
+            && let Some(found) = self.named_key_encryption_keys.get(recipient)
+        {
+            return Ok(found.clone());
         }
         self.default_key_encryption_key
             .clone()

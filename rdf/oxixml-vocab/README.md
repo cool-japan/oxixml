@@ -14,7 +14,7 @@ per property/class, and an `ALL` slice for introspection.
 
 ```toml
 [dependencies]
-oxixml-vocab = "0.1.3"
+oxixml-vocab = "0.1.4"
 ```
 
 ## Example

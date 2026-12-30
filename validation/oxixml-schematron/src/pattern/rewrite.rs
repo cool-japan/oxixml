@@ -201,16 +201,16 @@ fn edited(tree: &Expr, reference: &Expr, edit: Edit) -> bool {
         if edit == Edit::AsWritten {
             return syntax::same_tree(tree, reference);
         }
-        if matches!(edit, Edit::Prefix | Edit::PrefixSelfAxis) {
-            if let Some(grafted) = after_descendants(tree) {
-                tree = grafted;
-                edit = if edit == Edit::Prefix {
-                    Edit::AsWritten
-                } else {
-                    Edit::SelfAxis
-                };
-                continue;
-            }
+        if matches!(edit, Edit::Prefix | Edit::PrefixSelfAxis)
+            && let Some(grafted) = after_descendants(tree)
+        {
+            tree = grafted;
+            edit = if edit == Edit::Prefix {
+                Edit::AsWritten
+            } else {
+                Edit::SelfAxis
+            };
+            continue;
         }
         match (edit, tree, reference) {
             (Edit::SelfAxis, Expr::Step(step), Expr::Step(expected)) => {
@@ -611,13 +611,13 @@ impl PatternCompiler<'_> {
     /// no axis, as XSLT 2.0 and 3.0 §5.5.3 take it; or nothing.
     fn adjusted(&self, text: &str, tree: &Expr) -> (String, Edit) {
         let text = text.trim();
-        if syntax::leading_dot(text, tree).is_some() {
-            if let Some(offset) = syntax::first_token(text) {
-                return (
-                    format!("{}root(.){}", &text[..offset], &text[offset + 1..]),
-                    Edit::Root,
-                );
-            }
+        if syntax::leading_dot(text, tree).is_some()
+            && let Some(offset) = syntax::first_token(text)
+        {
+            return (
+                format!("{}root(.){}", &text[..offset], &text[offset + 1..]),
+                Edit::Root,
+            );
         }
         match syntax::leading_document_node_test(text, tree) {
             Some(offset) => (with_self_axis(text, offset), Edit::SelfAxis),

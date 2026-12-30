@@ -307,11 +307,11 @@ impl<W: Write> Writer<W> {
 
     #[inline]
     fn write_wrapped(&mut self, before: &[u8], value: &[u8], after: &[u8]) -> io::Result<()> {
-        if let Some(ref i) = self.indent {
-            if i.should_line_break {
-                self.writer.write_all(b"\n")?;
-                self.writer.write_all(i.current())?;
-            }
+        if let Some(ref i) = self.indent
+            && i.should_line_break
+        {
+            self.writer.write_all(b"\n")?;
+            self.writer.write_all(i.current())?;
         }
         self.write(before)?;
         self.write(value)?;

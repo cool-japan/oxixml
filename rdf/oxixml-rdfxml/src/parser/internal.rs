@@ -195,10 +195,10 @@ impl<R> InternalRdfXmlParser<R> {
                     }
                     version => version?,
                 };
-                if let Some(encoding) = event.encoding() {
-                    if !is_utf8(&encoding?) {
-                        return Err(RdfXmlSyntaxError::unsupported_encoding().into());
-                    }
+                if let Some(encoding) = event.encoding()
+                    && !is_utf8(&encoding?)
+                {
+                    return Err(RdfXmlSyntaxError::unsupported_encoding().into());
                 }
                 Ok(())
             }
@@ -1113,11 +1113,11 @@ impl<R> InternalRdfXmlParser<R> {
     /// Emits the triples requested by the names a property element gives its statement: the four of
     /// RDF 1.1 reification for `rdf:ID`, and the one of RDF 1.2 for an annotation.
     fn reify(triple: &Triple, names: StatementNames, results: &mut Vec<Triple>) {
-        if let Some(reifier) = names.reifier {
-            if let Ok(term) = rdf_12::triple_term(vec![triple.clone()]) {
-                let reifies = NamedNode::new_unchecked(OxString::new(rdf_12::RDF_REIFIES));
-                results.push(Triple::new(reifier, reifies, term));
-            }
+        if let Some(reifier) = names.reifier
+            && let Ok(term) = rdf_12::triple_term(vec![triple.clone()])
+        {
+            let reifies = NamedNode::new_unchecked(OxString::new(rdf_12::RDF_REIFIES));
+            results.push(Triple::new(reifier, reifies, term));
         }
         let statement_id = names.id;
         let Some(statement_id) = statement_id else {

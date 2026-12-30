@@ -514,23 +514,21 @@ impl SubPicture {
         let integer_last_optional = integer.iter().rposition(|c| *c == format.digit);
         let integer_first_mandatory = integer.iter().position(|c| format.is_family_digit(*c));
         if let (Some(optional), Some(mandatory)) = (integer_last_optional, integer_first_mandatory)
+            && mandatory < optional
         {
-            if mandatory < optional {
-                return Err(picture_error(
-                    "an optional digit follows a mandatory digit in the integer part",
-                ));
-            }
+            return Err(picture_error(
+                "an optional digit follows a mandatory digit in the integer part",
+            ));
         }
         let fraction_first_optional = fraction.iter().position(|c| *c == format.digit);
         let fraction_last_mandatory = fraction.iter().rposition(|c| format.is_family_digit(*c));
         if let (Some(optional), Some(mandatory)) =
             (fraction_first_optional, fraction_last_mandatory)
+            && optional < mandatory
         {
-            if optional < mandatory {
-                return Err(picture_error(
-                    "a mandatory digit follows an optional digit in the fractional part",
-                ));
-            }
+            return Err(picture_error(
+                "a mandatory digit follows an optional digit in the fractional part",
+            ));
         }
 
         // The exponent part must be nothing but mandatory digits.
@@ -821,7 +819,7 @@ fn group_integer(digits: &[u8], sub_picture: &SubPicture, format: &DecimalFormat
 
 fn grouped_at(position: usize, sub_picture: &SubPicture) -> bool {
     match sub_picture.regular_grouping {
-        Some(size) => size > 0 && position % size == 0,
+        Some(size) => size > 0 && position.is_multiple_of(size),
         None => sub_picture.integer_grouping.contains(&position),
     }
 }

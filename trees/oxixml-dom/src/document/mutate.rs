@@ -178,11 +178,11 @@ impl Document {
                 },
             ));
         }
-        if let NodeContent::Attr(data) = &node.content {
-            if let Some(owner) = data.owner {
-                self.remove_attribute_node(owner, id)?;
-                return Ok(());
-            }
+        if let NodeContent::Attr(data) = &node.content
+            && let Some(owner) = data.owner
+        {
+            self.remove_attribute_node(owner, id)?;
+            return Ok(());
         }
         self.unlink(id);
         Ok(())
@@ -259,19 +259,19 @@ impl Document {
                         }
                     }
                     _ => {
-                        if let Some(target) = merge_target.take() {
-                            if self.character_data(target).is_some_and(str::is_empty) {
-                                self.unlink(target);
-                            }
+                        if let Some(target) = merge_target.take()
+                            && self.character_data(target).is_some_and(str::is_empty)
+                        {
+                            self.unlink(target);
                         }
                         stack.push(child);
                     }
                 }
             }
-            if let Some(target) = merge_target {
-                if self.character_data(target).is_some_and(str::is_empty) {
-                    self.unlink(target);
-                }
+            if let Some(target) = merge_target
+                && self.character_data(target).is_some_and(str::is_empty)
+            {
+                self.unlink(target);
             }
         }
         Ok(())
@@ -454,13 +454,13 @@ impl Document {
                 HierarchyRequest::WouldCreateCycle { parent, child },
             ));
         }
-        if let Some(reference) = reference {
-            if self.node(reference)?.parent != Some(parent) {
-                return Err(DomError::NotFound(NotFound::NotAChild {
-                    parent,
-                    child: reference,
-                }));
-            }
+        if let Some(reference) = reference
+            && self.node(reference)?.parent != Some(parent)
+        {
+            return Err(DomError::NotFound(NotFound::NotAChild {
+                parent,
+                child: reference,
+            }));
         }
 
         if child_kind == NodeKind::DocumentFragment {
@@ -548,12 +548,12 @@ impl Document {
                 }
                 // The document element may not be placed before the document type
                 // declaration, i.e. the reference child must lie strictly after it.
-                if let (Some(doctype), Some(reference)) = (existing_doctype, reference) {
-                    if self.follows_or_equals(doctype, reference) {
-                        return Err(DomError::HierarchyRequest(
-                            HierarchyRequest::DoctypeAfterDocumentElement,
-                        ));
-                    }
+                if let (Some(doctype), Some(reference)) = (existing_doctype, reference)
+                    && self.follows_or_equals(doctype, reference)
+                {
+                    return Err(DomError::HierarchyRequest(
+                        HierarchyRequest::DoctypeAfterDocumentElement,
+                    ));
                 }
             }
             NodeKind::DocumentType => {
@@ -595,25 +595,25 @@ impl Document {
         let Some(node) = self.get(child) else { return };
         let (parent, previous, next) = (node.parent, node.prev_sibling, node.next_sibling);
 
-        if let Some(parent) = parent {
-            if let Some(parent_node) = self.get_mut(parent) {
-                if parent_node.first_child == Some(child) {
-                    parent_node.first_child = next;
-                }
-                if parent_node.last_child == Some(child) {
-                    parent_node.last_child = previous;
-                }
+        if let Some(parent) = parent
+            && let Some(parent_node) = self.get_mut(parent)
+        {
+            if parent_node.first_child == Some(child) {
+                parent_node.first_child = next;
+            }
+            if parent_node.last_child == Some(child) {
+                parent_node.last_child = previous;
             }
         }
-        if let Some(previous) = previous {
-            if let Some(node) = self.get_mut(previous) {
-                node.next_sibling = next;
-            }
+        if let Some(previous) = previous
+            && let Some(node) = self.get_mut(previous)
+        {
+            node.next_sibling = next;
         }
-        if let Some(next) = next {
-            if let Some(node) = self.get_mut(next) {
-                node.prev_sibling = previous;
-            }
+        if let Some(next) = next
+            && let Some(node) = self.get_mut(next)
+        {
+            node.prev_sibling = previous;
         }
         if let Some(node) = self.get_mut(child) {
             node.parent = None;

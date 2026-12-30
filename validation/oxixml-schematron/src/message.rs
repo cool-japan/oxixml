@@ -39,15 +39,15 @@ pub(crate) fn render_message(
                         .next(),
                     None => Some(node.clone()),
                 };
-                if let Some(named) = named {
-                    if let Some(name) = named.node_name() {
-                        let scope = if named.node_kind() == NodeKind::Attribute {
-                            named.parent().unwrap_or_else(|| named.clone())
-                        } else {
-                            named.clone()
-                        };
-                        out.push_str(&prefixed_name(&scope, &name));
-                    }
+                if let Some(named) = named
+                    && let Some(name) = named.node_name()
+                {
+                    let scope = if named.node_kind() == NodeKind::Attribute {
+                        named.parent().unwrap_or_else(|| named.clone())
+                    } else {
+                        named.clone()
+                    };
+                    out.push_str(&prefixed_name(&scope, &name));
                 }
             }
         }

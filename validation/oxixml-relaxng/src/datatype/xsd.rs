@@ -722,7 +722,7 @@ fn parse_binary_float(value: &str) -> Option<f64> {
 }
 
 fn parse_hex_binary(value: &str) -> Option<Vec<u8>> {
-    if value.len() % 2 != 0 || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !value.len().is_multiple_of(2) || !value.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let bytes = value.as_bytes();
@@ -737,7 +737,7 @@ fn parse_hex_binary(value: &str) -> Option<Vec<u8>> {
 
 fn parse_base64(value: &str) -> Option<Vec<u8>> {
     let cleaned: Vec<u8> = value.bytes().filter(|b| *b != b' ').collect();
-    if cleaned.len() % 4 != 0 {
+    if !cleaned.len().is_multiple_of(4) {
         return None;
     }
     let mut out = Vec::with_capacity(cleaned.len() / 4 * 3);

@@ -276,10 +276,10 @@ impl DepthGuard {
         }
         // The budget is already in hand, so a thread with no declared deadline pays one branch
         // for this and never reads the clock.
-        if let Some(deadline) = budget.deadline {
-            if Instant::now() >= deadline {
-                return Err(Self::refuse(deadline_exceeded()));
-            }
+        if let Some(deadline) = budget.deadline
+            && Instant::now() >= deadline
+        {
+            return Err(Self::refuse(deadline_exceeded()));
         }
         Ok(Self)
     }

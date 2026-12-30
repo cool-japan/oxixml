@@ -19,7 +19,7 @@ alongside for round-tripping, and well-formed HTML is never rewritten at all.
 
 ```toml
 [dependencies]
-oxixml-html = "0.1.3"
+oxixml-html = "0.1.4"
 ```
 
 ## Usage

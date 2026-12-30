@@ -236,10 +236,11 @@ pub(crate) fn convert(
         // required type — otherwise every hand-off through a typed parameter would add another
         // wrapper, and a recursive function that passes one along would build an unbounded
         // chain of them.
-        if occurrence.allows(value.len()) && !required.matches(&value) {
-            if let Some(coerced) = coerce_functions(&value, item_type) {
-                return Ok(coerced);
-            }
+        if occurrence.allows(value.len())
+            && !required.matches(&value)
+            && let Some(coerced) = coerce_functions(&value, item_type)
+        {
+            return Ok(coerced);
         }
     }
     let SequenceType::Items {

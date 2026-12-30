@@ -128,20 +128,20 @@ fn parse_modifier(modifier: &str) -> FnResult<(bool, Option<String>)> {
     let mut rest = modifier;
     let mut ordinal = false;
     let mut variation = None;
-    if let Some(first) = rest.chars().next() {
-        if first == 'c' || first == 'o' {
-            ordinal = first == 'o';
-            rest = &rest[first.len_utf8()..];
-            if rest.starts_with('(') {
-                let close = rest
-                    .find(')')
-                    .ok_or_else(|| invalid("an unterminated variation selector"))?;
-                if close < 2 {
-                    return Err(invalid("an empty variation selector"));
-                }
-                variation = Some(rest[1..close].to_owned());
-                rest = &rest[close + 1..];
+    if let Some(first) = rest.chars().next()
+        && (first == 'c' || first == 'o')
+    {
+        ordinal = first == 'o';
+        rest = &rest[first.len_utf8()..];
+        if rest.starts_with('(') {
+            let close = rest
+                .find(')')
+                .ok_or_else(|| invalid("an unterminated variation selector"))?;
+            if close < 2 {
+                return Err(invalid("an empty variation selector"));
             }
+            variation = Some(rest[1..close].to_owned());
+            rest = &rest[close + 1..];
         }
     }
     match rest {
@@ -220,12 +220,12 @@ fn validate_decimal_digit_pattern(token: &str) -> FnResult<()> {
     // Optional digit signs may not follow mandatory ones.
     let first_mandatory = characters.iter().position(|c| is_digit_family_member(*c));
     let last_optional = characters.iter().rposition(|c| *c == '#');
-    if let (Some(mandatory), Some(optional)) = (first_mandatory, last_optional) {
-        if mandatory < optional {
-            return Err(invalid(
-                "an optional digit sign follows a mandatory digit sign",
-            ));
-        }
+    if let (Some(mandatory), Some(optional)) = (first_mandatory, last_optional)
+        && mandatory < optional
+    {
+        return Err(invalid(
+            "an optional digit sign follows a mandatory digit sign",
+        ));
     }
     Ok(())
 }
@@ -331,10 +331,10 @@ fn decimal_pattern(value: i64, token: &str, ordinal: bool) -> String {
         let from_the_right = digits.len() - index - 1;
         let value = digit.to_digit(10).unwrap_or(0);
         rendered.push(char::from_u32(u32::from(zero) + value).unwrap_or(digit));
-        if from_the_right > 0 {
-            if let Some((_, separator)) = separator_at(from_the_right, &separators, regular) {
-                rendered.push(separator);
-            }
+        if from_the_right > 0
+            && let Some((_, separator)) = separator_at(from_the_right, &separators, regular)
+        {
+            rendered.push(separator);
         }
     }
     let body: String = rendered.into_iter().collect();
@@ -376,7 +376,9 @@ fn separator_at(
     regular: Option<(usize, char)>,
 ) -> Option<(usize, char)> {
     match regular {
-        Some((size, character)) if size > 0 && position % size == 0 => Some((size, character)),
+        Some((size, character)) if size > 0 && position.is_multiple_of(size) => {
+            Some((size, character))
+        }
         Some(_) => None,
         None => separators
             .iter()

@@ -213,13 +213,13 @@ fn string_argument(sequence: &Sequence) -> FnResult<String> {
 /// the host language registered.
 fn decimal_format_name(lexical: &str) -> ExpandedName {
     let trimmed = lexical.trim();
-    if let Some(rest) = trimmed.strip_prefix("Q{") {
-        if let Some((namespace, local)) = rest.split_once('}') {
-            return ExpandedName::new(
-                (!namespace.is_empty()).then_some(namespace),
-                local.trim_start(),
-            );
-        }
+    if let Some(rest) = trimmed.strip_prefix("Q{")
+        && let Some((namespace, local)) = rest.split_once('}')
+    {
+        return ExpandedName::new(
+            (!namespace.is_empty()).then_some(namespace),
+            local.trim_start(),
+        );
     }
     ExpandedName::new(None::<&str>, trimmed)
 }

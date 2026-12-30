@@ -206,10 +206,10 @@ impl<'a> Processor<'a> {
             };
             // A fragment on the base reference is dropped: RFC 3986 §5.1 bases have none.
             let href = href.split('#').next().unwrap_or(href);
-            if let Some(resolved) = resolve_iri(href, &base) {
-                if let Ok(iri) = Iri::parse(resolved) {
-                    return iri;
-                }
+            if let Some(resolved) = resolve_iri(href, &base)
+                && let Ok(iri) = Iri::parse(resolved)
+            {
+                return iri;
             }
         }
         base
@@ -345,14 +345,12 @@ impl<'a> Processor<'a> {
 
         // A host-language extension rather than a numbered step: `@xml:base` re-bases the subtree
         // in XML and XHTML, and is ignored in `text/html`.
-        if self.host.uses_xml_base() {
-            if let Some(value) = attributes.xml_base {
-                if let Some(resolved) = resolve_iri(value, &base) {
-                    if let Ok(iri) = Iri::parse(resolved) {
-                        base = iri;
-                    }
-                }
-            }
+        if self.host.uses_xml_base()
+            && let Some(value) = attributes.xml_base
+            && let Some(resolved) = resolve_iri(value, &base)
+            && let Ok(iri) = Iri::parse(resolved)
+        {
+            base = iri;
         }
 
         // Step 2 — @vocab.
@@ -526,11 +524,11 @@ impl<'a> Processor<'a> {
         }
 
         // Step 7 — @typeof generates rdf:type triples on the typed resource.
-        if let Some(typed) = typed_resource.clone() {
-            if let Some(value) = attributes.type_of {
-                for class in self.types(value, &local) {
-                    self.emit(typed.clone(), rdf::TYPE.into_owned(), class.into());
-                }
+        if let Some(typed) = typed_resource.clone()
+            && let Some(value) = attributes.type_of
+        {
+            for class in self.types(value, &local) {
+                self.emit(typed.clone(), rdf::TYPE.into_owned(), class.into());
             }
         }
 
@@ -621,23 +619,21 @@ impl<'a> Processor<'a> {
         }
 
         // Step 12 — complete the incomplete triples inherited from the parent.
-        if !skip {
-            if let Some(subject) = new_subject.clone() {
-                let incomplete = Rc::clone(&context.incomplete);
-                for entry in incomplete.iter() {
-                    match entry {
-                        Incomplete::Forward(predicate) => self.emit(
-                            context.parent_subject.clone(),
-                            predicate.clone(),
-                            subject.clone().into(),
-                        ),
-                        Incomplete::Reverse(predicate) => self.emit(
-                            subject.clone(),
-                            predicate.clone(),
-                            context.parent_subject.clone().into(),
-                        ),
-                        Incomplete::List(list) => list.borrow_mut().push(subject.clone().into()),
-                    }
+        if !skip && let Some(subject) = new_subject.clone() {
+            let incomplete = Rc::clone(&context.incomplete);
+            for entry in incomplete.iter() {
+                match entry {
+                    Incomplete::Forward(predicate) => self.emit(
+                        context.parent_subject.clone(),
+                        predicate.clone(),
+                        subject.clone().into(),
+                    ),
+                    Incomplete::Reverse(predicate) => self.emit(
+                        subject.clone(),
+                        predicate.clone(),
+                        context.parent_subject.clone().into(),
+                    ),
+                    Incomplete::List(list) => list.borrow_mut().push(subject.clone().into()),
                 }
             }
         }
@@ -866,10 +862,11 @@ impl<'a> Processor<'a> {
             }
         }
 
-        if attributes.type_of.is_some() && attributes.about.is_none() {
-            if let Some(typed) = typed_resource {
-                return Some(typed.clone().into());
-            }
+        if attributes.type_of.is_some()
+            && attributes.about.is_none()
+            && let Some(typed) = typed_resource
+        {
+            return Some(typed.clone().into());
         }
 
         Some(plain(text, language))
@@ -952,12 +949,11 @@ impl<'a> Processor<'a> {
             .filter(|target| patterns.contains(target))
             .collect();
         self.triples.retain(|triple| {
-            if triple.predicate == copy {
-                if let Some(target) = object_as_resource(&triple.object) {
-                    if used.contains(&target) {
-                        return false;
-                    }
-                }
+            if triple.predicate == copy
+                && let Some(target) = object_as_resource(&triple.object)
+                && used.contains(&target)
+            {
+                return false;
             }
             !used.contains(&triple.subject)
         });

@@ -739,10 +739,10 @@ impl TreeBuilder<'_> {
     /// integer, if that succeeds; otherwise 4 if `multiple` is present, else
     /// 1.
     fn display_size(&self, select: NodeId) -> u32 {
-        if let Some(raw) = self.document.get_attribute(select, "size") {
-            if let Some(value) = parse_non_negative_integer(raw) {
-                return value;
-            }
+        if let Some(raw) = self.document.get_attribute(select, "size")
+            && let Some(value) = parse_non_negative_integer(raw)
+        {
+            return value;
         }
         if self.document.has_attribute(select, "multiple") {
             4

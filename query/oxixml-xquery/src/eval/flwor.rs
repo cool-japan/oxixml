@@ -374,10 +374,10 @@ fn group_by(
                     .clone()
                     .map_or_else(XpathValue::default, XpathValue::from),
             );
-            if let Some(index) = grouping_names.iter().position(|name| name == &spec.name) {
-                if let Some(slot) = key.get_mut(index) {
-                    *slot = component;
-                }
+            if let Some(index) = grouping_names.iter().position(|name| name == &spec.name)
+                && let Some(slot) = key.get_mut(index)
+            {
+                *slot = component;
             }
         }
         match groups

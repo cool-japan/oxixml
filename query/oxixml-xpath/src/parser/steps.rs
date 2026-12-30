@@ -193,20 +193,20 @@ impl Parser<'_> {
             let test = self.parse_node_test(Axis::Attribute)?;
             return Ok((Axis::Attribute, test));
         }
-        if let Some(Token::Name(name)) = self.peek().cloned() {
-            if matches!(self.peek_at(1), Some(Token::ColonColon)) {
-                let offset = self.offset();
-                let Some(axis) = Axis::from_name(&name) else {
-                    return Err(XPathError::syntax(
-                        offset,
-                        format!("`{name}` is not an axis"),
-                    ));
-                };
-                self.advance();
-                self.advance();
-                let test = self.parse_node_test(axis)?;
-                return Ok((axis, test));
-            }
+        if let Some(Token::Name(name)) = self.peek().cloned()
+            && matches!(self.peek_at(1), Some(Token::ColonColon))
+        {
+            let offset = self.offset();
+            let Some(axis) = Axis::from_name(&name) else {
+                return Err(XPathError::syntax(
+                    offset,
+                    format!("`{name}` is not an axis"),
+                ));
+            };
+            self.advance();
+            self.advance();
+            let test = self.parse_node_test(axis)?;
+            return Ok((axis, test));
         }
         // XPath 3.1 §3.3.2.1, `AbbrevForwardStep ::= "@"? NodeTest`: "if the NodeTest in an
         // AbbrevForwardStep is an AttributeTest or a SchemaAttributeTest, then the default axis
@@ -241,12 +241,11 @@ impl Parser<'_> {
 
     /// `NodeTest ::= KindTest | NameTest`
     fn parse_node_test(&mut self, axis: Axis) -> XPathResult<NodeTest> {
-        if let Some(Token::Name(name)) = self.peek().cloned() {
-            if is_kind_test(name.as_str(), self.version)
-                && matches!(self.peek_at(1), Some(Token::LeftParen))
-            {
-                return Ok(NodeTest::Kind(self.parse_kind_test()?));
-            }
+        if let Some(Token::Name(name)) = self.peek().cloned()
+            && is_kind_test(name.as_str(), self.version)
+            && matches!(self.peek_at(1), Some(Token::LeftParen))
+        {
+            return Ok(NodeTest::Kind(self.parse_kind_test()?));
         }
         Ok(NodeTest::Name(self.parse_name_test(axis)?))
     }

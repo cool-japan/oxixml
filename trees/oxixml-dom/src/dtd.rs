@@ -56,12 +56,11 @@ pub(crate) fn parse_doctype(body: &str) -> Doctype {
         cursor = skip_space(bytes, next);
     }
 
-    if bytes.get(cursor) == Some(&b'[') {
-        if let Some(end) = body.rfind(']') {
-            if end > cursor {
-                doctype.internal_subset = Some(body[cursor + 1..end].to_owned());
-            }
-        }
+    if bytes.get(cursor) == Some(&b'[')
+        && let Some(end) = body.rfind(']')
+        && end > cursor
+    {
+        doctype.internal_subset = Some(body[cursor + 1..end].to_owned());
     }
     doctype
 }

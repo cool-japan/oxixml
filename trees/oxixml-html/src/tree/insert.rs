@@ -85,14 +85,14 @@ impl TreeBuilder<'_> {
         let last_template = self.open.iter().rposition(|node| node.is_html("template"));
         let last_table = self.open.iter().rposition(|node| node.is_html("table"));
 
-        if let Some(template_index) = last_template {
-            if last_table.is_none_or(|table_index| template_index > table_index) {
-                let template = self.open[template_index].id;
-                return InsertionPoint {
-                    parent: self.content_of(template),
-                    before: None,
-                };
-            }
+        if let Some(template_index) = last_template
+            && last_table.is_none_or(|table_index| template_index > table_index)
+        {
+            let template = self.open[template_index].id;
+            return InsertionPoint {
+                parent: self.content_of(template),
+                before: None,
+            };
         }
 
         let Some(table_index) = last_table else {
@@ -401,18 +401,18 @@ impl TreeBuilder<'_> {
             Some(reference) => self.document.previous_sibling(reference),
             None => self.document.last_child(point.parent),
         };
-        if let Some(previous) = previous {
-            if self.document.kind(previous) == Some(NodeKind::Text) {
-                let result = self.document.append_data(previous, &clean);
-                debug_assert!(
-                    result.is_ok(),
-                    "`previous` was just confirmed to be a Text node above, which always \
+        if let Some(previous) = previous
+            && self.document.kind(previous) == Some(NodeKind::Text)
+        {
+            let result = self.document.append_data(previous, &clean);
+            debug_assert!(
+                result.is_ok(),
+                "`previous` was just confirmed to be a Text node above, which always \
                      accepts more character data, and `clean` already passed through \
                      dom::character_data, so it is made only of characters the XML Char \
                      production allows: {result:?}"
-                );
-                return;
-            }
+            );
+            return;
         }
         let Ok(node) = self.document.create_text_node(clean.into_owned()) else {
             self.error(codes::UNREPRESENTABLE_CHARACTER_DATA);

@@ -20,8 +20,9 @@ rustdoc-args = ["--cfg", "docsrs"]
 default = []
 # RDF 1.2 (RDF-star): triple terms and directional language-tagged strings, in the formats whose
 # grammar defines them (Turtle/TriG/N-Triples/N-Quads/N3); JSON-LD writes directional strings with
-# `@direction`. The RDF/XML and TriX backends report an error for both terms, and JSON-LD for a
-# triple term, since those syntaxes cannot express them.
+# `@direction`; RDF/XML reads and writes both terms in the syntax of RDF/XML 1.2. The TriX backend
+# reports an error for both terms, and JSON-LD for a triple term, since those syntaxes cannot
+# express them.
 rdf-12 = [
     "oxixml-model/rdf-12",
     "oxixml-turtle/rdf-12",

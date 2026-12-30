@@ -232,7 +232,7 @@ fn decode_directory_string(value_tag: u8, contents: &[u8]) -> Option<String> {
         0x14 => Some(contents.iter().map(|byte| char::from(*byte)).collect()),
         // BMPString: UTF-16 big-endian.
         0x1e => {
-            if contents.len() % 2 != 0 {
+            if !contents.len().is_multiple_of(2) {
                 return None;
             }
             let units: Vec<u16> = contents
@@ -247,7 +247,7 @@ fn decode_directory_string(value_tag: u8, contents: &[u8]) -> Option<String> {
         }
         // UniversalString: UTF-32 big-endian.
         0x1c => {
-            if contents.len() % 4 != 0 {
+            if !contents.len().is_multiple_of(4) {
                 return None;
             }
             contents

@@ -499,10 +499,10 @@ fn unify_for_extremum(values: &[AtomicValue], what: &str) -> FnResult<Vec<Atomic
     // among itself; there is no operator between the two, so a sequence holding both cannot be
     // ordered at all (QT3 `fn-max-8`, `fn-min-8`).
     let mut families = values.iter().filter_map(duration_family);
-    if let Some(first) = families.next() {
-        if families.any(|family| family != first) {
-            return Err(mismatch());
-        }
+    if let Some(first) = families.next()
+        && families.any(|family| family != first)
+    {
+        return Err(mismatch());
     }
     let numeric = values
         .iter()

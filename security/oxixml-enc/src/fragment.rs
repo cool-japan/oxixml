@@ -122,10 +122,10 @@ fn visibly_utilized(doc: &Document, node: NodeId) -> BTreeSet<Option<String>> {
             if attr.namespace_uri() == Some(XMLNS_NAMESPACE) {
                 continue;
             }
-            if attr.namespace_uri().is_some() {
-                if let Some(prefix) = attr.prefix() {
-                    used.insert(Some(prefix.to_owned()));
-                }
+            if attr.namespace_uri().is_some()
+                && let Some(prefix) = attr.prefix()
+            {
+                used.insert(Some(prefix.to_owned()));
             }
         }
     }

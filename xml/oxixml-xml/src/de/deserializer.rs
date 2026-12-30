@@ -459,10 +459,10 @@ where
     #[cfg(feature = "overlapped-lists")]
     #[inline]
     pub(crate) fn skip_event(&mut self, event: DeEvent<'de>) -> Result<(), DeError> {
-        if let Some(max) = self.limit {
-            if self.write.len() >= max.get() {
-                return Err(DeError::TooManyEvents(max));
-            }
+        if let Some(max) = self.limit
+            && self.write.len() >= max.get()
+        {
+            return Err(DeError::TooManyEvents(max));
         }
         self.write.push_back(event);
         Ok(())

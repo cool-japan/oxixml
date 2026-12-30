@@ -473,17 +473,16 @@ impl<'a> Builder<'a> {
         if !inside_foreign
             && self.options.validate_content_model
             && !self.current_model().is_some_and(|model| model.foreign)
+            && let Some(parent) = self.stack.last().and_then(|frame| frame.element)
         {
-            if let Some(parent) = self.stack.last().and_then(|frame| frame.element) {
-                return Err(FoError::ContentModel {
-                    parent,
-                    expected: format!(
-                        "{} does not allow elements outside the XSL-FO namespace",
-                        parent.content_model().describe()
-                    ),
-                    position: SourcePosition::new(position),
-                });
-            }
+            return Err(FoError::ContentModel {
+                parent,
+                expected: format!(
+                    "{} does not allow elements outside the XSL-FO namespace",
+                    parent.content_model().describe()
+                ),
+                position: SourcePosition::new(position),
+            });
         }
         let foreign = self.read_foreign(reader, &local_name, namespace, start, position)?;
         let id = self.push_node(NodeKind::Foreign(foreign));

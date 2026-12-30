@@ -66,7 +66,7 @@ use crate::random::RandomSource;
 ///
 /// Returns [`EncError::InvalidBlockLength`] when `plaintext` is not a whole number of blocks.
 pub fn encrypt(aes: &Aes, iv: &[u8; BLOCK_SIZE], plaintext: &[u8]) -> Result<Vec<u8>> {
-    if plaintext.len() % BLOCK_SIZE != 0 {
+    if !plaintext.len().is_multiple_of(BLOCK_SIZE) {
         return Err(EncError::InvalidBlockLength {
             block_size: BLOCK_SIZE,
             length: plaintext.len(),
@@ -91,7 +91,7 @@ pub fn encrypt(aes: &Aes, iv: &[u8; BLOCK_SIZE], plaintext: &[u8]) -> Result<Vec
 ///
 /// Returns [`EncError::InvalidBlockLength`] when `ciphertext` is not a whole number of blocks.
 pub fn decrypt(aes: &Aes, iv: &[u8; BLOCK_SIZE], ciphertext: &[u8]) -> Result<Vec<u8>> {
-    if ciphertext.len() % BLOCK_SIZE != 0 {
+    if !ciphertext.len().is_multiple_of(BLOCK_SIZE) {
         return Err(EncError::InvalidBlockLength {
             block_size: BLOCK_SIZE,
             length: ciphertext.len(),

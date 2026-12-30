@@ -375,10 +375,8 @@ impl StepMatcher {
             .get(index)
             .is_some_and(|step| !step.calls_current);
         let key = (index, context_node.clone());
-        if shared {
-            if let Some(selected) = run.positional.get(&key) {
-                return Ok(selected.contains(node));
-            }
+        if shared && let Some(selected) = run.positional.get(&key) {
+            return Ok(selected.contains(node));
         }
         let selected: HashSet<NodeRef> =
             match expression.evaluate_to_nodes_in(&matching.focus(context_node, current)) {

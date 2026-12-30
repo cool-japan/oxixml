@@ -193,10 +193,10 @@ impl NamespaceStack {
     /// assert!(namespaces.declare(None, "").is_ok()); // undeclaring the default ns is always ok
     /// ```
     pub fn declare(&mut self, prefix: Option<&str>, uri: &str) -> Result<(), NamespaceDeclError> {
-        if let Some(p) = prefix {
-            if !is_ncname(p) {
-                return Err(NamespaceDeclError::InvalidPrefixSyntax);
-            }
+        if let Some(p) = prefix
+            && !is_ncname(p)
+        {
+            return Err(NamespaceDeclError::InvalidPrefixSyntax);
         }
         if prefix == Some("xmlns") {
             return Err(NamespaceDeclError::ReservedXmlnsPrefix);

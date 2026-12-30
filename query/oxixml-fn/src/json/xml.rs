@@ -106,10 +106,11 @@ fn write_element(out: &mut String, value: &JsonValue, key: Option<&str>, escape:
         write_attribute_text(out, key);
         out.push('"');
     }
-    if let JsonValue::String(text) = value {
-        if escape && text.contains('\\') {
-            out.push_str(" escaped=\"true\"");
-        }
+    if let JsonValue::String(text) = value
+        && escape
+        && text.contains('\\')
+    {
+        out.push_str(" escaped=\"true\"");
     }
     match value {
         JsonValue::Null => out.push_str("/>"),

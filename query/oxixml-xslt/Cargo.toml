@@ -30,7 +30,7 @@ oxixml-iri = { workspace = true }
 oxixml-unicode = { workspace = true }
 
 [dev-dependencies]
-oxixml-regex = { path = "../../support/oxixml-regex" }
+oxixml-regex = { workspace = true }
 
 [lints]
 workspace = true

@@ -307,16 +307,17 @@ fn classify_name(
     previous_precedes_operator: bool,
 ) -> Result<Token, String> {
     // Rule 1: an operator name, but only where an operator can appear.
-    if previous_precedes_operator && prefix.is_none() {
-        if let Some(operator) = match local.as_str() {
+    if previous_precedes_operator
+        && prefix.is_none()
+        && let Some(operator) = match local.as_str() {
             "and" => Some("and"),
             "or" => Some("or"),
             "mod" => Some("mod"),
             "div" => Some("div"),
             _ => None,
-        } {
-            return Ok(Token::OperatorName(operator));
         }
+    {
+        return Ok(Token::OperatorName(operator));
     }
 
     let mut lookahead = index;

@@ -1155,10 +1155,10 @@ impl DynamicContext {
     #[must_use]
     pub fn with_fn_context(mut self, fn_context: FnContext) -> Self {
         let mut fn_context = fn_context;
-        if fn_context.static_base_uri().is_none() {
-            if let Some(base) = self.static_context.base_uri() {
-                fn_context = fn_context.with_static_base_uri(base);
-            }
+        if fn_context.static_base_uri().is_none()
+            && let Some(base) = self.static_context.base_uri()
+        {
+            fn_context = fn_context.with_static_base_uri(base);
         }
         if fn_context.default_collation().uri() == CODEPOINT_COLLATION
             && let Ok(updated) = fn_context

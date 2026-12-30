@@ -459,10 +459,10 @@ impl Driver {
                     .xml_content(self.xml_version)
                     .map_err(|e| SaxError::Xml(e.into()))?;
                 self.check_character_data_position(&decoded, position, handlers)?;
-                if !decoded.is_empty() {
-                    if let Some(content) = reborrow(&mut handlers.content) {
-                        content.characters(&decoded)?;
-                    }
+                if !decoded.is_empty()
+                    && let Some(content) = reborrow(&mut handlers.content)
+                {
+                    content.characters(&decoded)?;
                 }
                 Ok(())
             }
@@ -756,10 +756,10 @@ impl Driver {
                 if let Some(lexical) = reborrow(&mut handlers.lexical) {
                     lexical.start_entity(&name)?;
                 }
-                if !text.is_empty() {
-                    if let Some(content) = reborrow(&mut handlers.content) {
-                        content.characters(&text)?;
-                    }
+                if !text.is_empty()
+                    && let Some(content) = reborrow(&mut handlers.content)
+                {
+                    content.characters(&text)?;
                 }
                 if let Some(lexical) = reborrow(&mut handlers.lexical) {
                     lexical.end_entity(&name)?;
@@ -787,11 +787,11 @@ impl Driver {
         let content = doctype.decode().map_err(|e| SaxError::Xml(e.into()))?;
         let header = parse_doctype_header(&content);
 
-        if header.public_id.is_some() || header.system_id.is_some() {
-            if let Some(resolver) = reborrow(&mut handlers.entity_resolver) {
-                let _ = resolver
-                    .resolve_entity(header.public_id.as_deref(), header.system_id.as_deref());
-            }
+        if (header.public_id.is_some() || header.system_id.is_some())
+            && let Some(resolver) = reborrow(&mut handlers.entity_resolver)
+        {
+            let _ =
+                resolver.resolve_entity(header.public_id.as_deref(), header.system_id.as_deref());
         }
 
         if let Some(lexical) = reborrow(&mut handlers.lexical) {

@@ -181,37 +181,38 @@ impl<'a> Engine<'a> {
         match kind {
             NodeKind::Element => self.process_element(node, frame, stack),
             NodeKind::Text | NodeKind::CdataSection => {
-                if self.subset.contains(node) {
-                    if let Some(text) = self.document.character_data(node) {
-                        escape_text(&mut self.out, text);
-                    }
+                if self.subset.contains(node)
+                    && let Some(text) = self.document.character_data(node)
+                {
+                    escape_text(&mut self.out, text);
                 }
                 Ok(())
             }
             NodeKind::Comment => {
-                if self.with_comments && self.subset.contains(node) {
-                    if let Some(text) = self.document.character_data(node) {
-                        if position == RootPosition::Epilogue {
-                            self.out.push('\n');
-                        }
-                        write_comment(&mut self.out, text);
-                        if position == RootPosition::Prologue {
-                            self.out.push('\n');
-                        }
+                if self.with_comments
+                    && self.subset.contains(node)
+                    && let Some(text) = self.document.character_data(node)
+                {
+                    if position == RootPosition::Epilogue {
+                        self.out.push('\n');
+                    }
+                    write_comment(&mut self.out, text);
+                    if position == RootPosition::Prologue {
+                        self.out.push('\n');
                     }
                 }
                 Ok(())
             }
             NodeKind::ProcessingInstruction => {
-                if self.subset.contains(node) {
-                    if let Some(data) = self.document.processing_instruction(node) {
-                        if position == RootPosition::Epilogue {
-                            self.out.push('\n');
-                        }
-                        write_processing_instruction(&mut self.out, data.target(), data.data());
-                        if position == RootPosition::Prologue {
-                            self.out.push('\n');
-                        }
+                if self.subset.contains(node)
+                    && let Some(data) = self.document.processing_instruction(node)
+                {
+                    if position == RootPosition::Epilogue {
+                        self.out.push('\n');
+                    }
+                    write_processing_instruction(&mut self.out, data.target(), data.data());
+                    if position == RootPosition::Prologue {
+                        self.out.push('\n');
                     }
                 }
                 Ok(())

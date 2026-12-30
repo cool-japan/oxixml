@@ -533,10 +533,10 @@ pub(crate) fn range_at_position(
 
 /// A one-item comma-less sequence unwrapped to its element; every other expression unchanged.
 fn peel_singleton(expr: &Expr) -> &Expr {
-    if let Expr::Sequence(items) = expr {
-        if let [only] = items.as_slice() {
-            return peel_singleton(only);
-        }
+    if let Expr::Sequence(items) = expr
+        && let [only] = items.as_slice()
+    {
+        return peel_singleton(only);
     }
     expr
 }

@@ -22,7 +22,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xslt = "0.1.3"
+oxixml-xslt = "0.1.4"
 ```
 
 ## Example
@@ -65,14 +65,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Conformance
 
-Gated against the W3C *XSLT 3.0* test suite (`xslt30-test`), filtered by an allowlist to the
-test sets whose features this processor implements, via `tests/conformance.rs` whenever
-`OXIXML_XML_SUITES_DIR` is set. A bare percentage means little without stating the allowlist it
-was measured over, so the exact pass rate is tracked in the workspace `CHANGELOG.md` rather than
-frozen here; as of this release it is **99.9%** (756 of 757 cases attempted) over the 72-set
-core-language allowlist, which now includes `xsl:context-item` (the one residual failure is
-`xsl:function cache="yes"` memoization, an honest timeout). The crate's rustdoc lists what is
-implemented and what is a documented gap.
+Gated against the W3C *XSLT 3.0* test suite (`xslt30-test`) whenever `OXIXML_XML_SUITES_DIR` is
+set. The workspace driver, `testsuite/oxixml-testsuite`, runs the whole catalogue: **99.0%** of the
+adjudicated cases pass (7,377 of 7,448, measured for 0.1.4), and each failure is named in a ledger
+that the run is checked against. This crate's own `tests/conformance.rs` is a simpler driver over an
+allowlist of test sets: 4,738 of the 5,002 cases it attempts pass (94.7%). It evaluates `assert`
+without a context item and does not load every environment, so its rate understates the processor's.
+The crate's rustdoc lists what is implemented and what is a documented gap.
 
 ## License
 

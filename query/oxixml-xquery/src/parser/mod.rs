@@ -467,33 +467,36 @@ impl<'a> Parser<'a> {
     }
 
     fn expr_single_inner(&mut self) -> XQueryResult<Syntax> {
-        if self.at_keyword("for") || self.at_keyword("let") {
-            if let Some(parsed) = self.try_flwor()? {
-                return Ok(parsed);
-            }
+        if (self.at_keyword("for") || self.at_keyword("let"))
+            && let Some(parsed) = self.try_flwor()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("some") || self.at_keyword("every") {
-            if let Some(parsed) = self.try_quantified()? {
-                return Ok(parsed);
-            }
+        if (self.at_keyword("some") || self.at_keyword("every"))
+            && let Some(parsed) = self.try_quantified()?
+        {
+            return Ok(parsed);
         }
         if self.at_keyword("if") && self.next_is(&Token::LeftParen)? {
             return self.if_expr();
         }
-        if self.at_keyword("switch") && self.next_is(&Token::LeftParen)? {
-            if let Some(parsed) = self.try_switch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("switch")
+            && self.next_is(&Token::LeftParen)?
+            && let Some(parsed) = self.try_switch()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("typeswitch") && self.next_is(&Token::LeftParen)? {
-            if let Some(parsed) = self.try_typeswitch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("typeswitch")
+            && self.next_is(&Token::LeftParen)?
+            && let Some(parsed) = self.try_typeswitch()?
+        {
+            return Ok(parsed);
         }
-        if self.at_keyword("try") && self.next_is(&Token::LeftBrace)? {
-            if let Some(parsed) = self.try_catch()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("try")
+            && self.next_is(&Token::LeftBrace)?
+            && let Some(parsed) = self.try_catch()?
+        {
+            return Ok(parsed);
         }
         self.or_expr()
     }
@@ -740,10 +743,10 @@ impl<'a> Parser<'a> {
 
     /// `ValueExpr ::= ValidateExpr | ExtensionExpr | SimpleMapExpr`
     fn value_expr(&mut self) -> XQueryResult<Syntax> {
-        if self.at_keyword("validate") {
-            if let Some(parsed) = self.try_validate()? {
-                return Ok(parsed);
-            }
+        if self.at_keyword("validate")
+            && let Some(parsed) = self.try_validate()?
+        {
+            return Ok(parsed);
         }
         if self.peek() == &Token::PragmaOpen {
             return self.extension_expr();
@@ -1377,10 +1380,10 @@ impl<'a> Parser<'a> {
             // A `NamedFunctionRef` names a function just as a call does, and the same static
             // rules apply to it — a `%private` function of an imported library module may not
             // be reached through `defs:f#0` either.
-            if let Token::Integer(digits) = &arity.token {
-                if let Ok(arity) = digits.parse::<usize>() {
-                    self.record_call(start, name.to_owned(), arity);
-                }
+            if let Token::Integer(digits) = &arity.token
+                && let Ok(arity) = digits.parse::<usize>()
+            {
+                self.record_call(start, name.to_owned(), arity);
             }
             let end = arity.end;
             return Ok(Syntax::new(start, end, SyntaxKind::Generic(Vec::new())));
@@ -1403,10 +1406,10 @@ impl<'a> Parser<'a> {
             "array" if self.next_is(&Token::LeftBrace)? => return self.curly_array(),
             _ => {}
         }
-        if COMPUTED_CONSTRUCTORS.contains(&name) {
-            if let Some(parsed) = self.try_computed_constructor(name)? {
-                return Ok(parsed);
-            }
+        if COMPUTED_CONSTRUCTORS.contains(&name)
+            && let Some(parsed) = self.try_computed_constructor(name)?
+        {
+            return Ok(parsed);
         }
         if self.next_is(&Token::LeftParen)? {
             return self.function_call();

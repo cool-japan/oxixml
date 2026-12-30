@@ -158,10 +158,10 @@ fn inline_function(
 }
 
 fn require_function(value: &XpathValue) -> XPathResult<XpathFunction> {
-    if value.is_singleton() {
-        if let Some(function) = value.first().and_then(XpathItem::as_callable) {
-            return Ok(function);
-        }
+    if value.is_singleton()
+        && let Some(function) = value.first().and_then(XpathItem::as_callable)
+    {
+        return Ok(function);
     }
     Err(XPathError::type_error(
         "a dynamic function call needs exactly one function item on its left",

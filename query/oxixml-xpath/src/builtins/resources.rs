@@ -100,16 +100,16 @@ pub(crate) fn call(
                 Some(argument) => require_text(argument, "the $encoding of fn:unparsed-text")?,
                 None => None,
             };
-            if let Some(encoding) = &encoding {
-                if !is_known_encoding(encoding) {
-                    if local == "unparsed-text-available" {
-                        return Ok(XpathValue::from(AtomicValue::boolean(false)));
-                    }
-                    return Err(XPathError::new(
-                        XPathErrorCode::Fout1190,
-                        format!("the encoding `{encoding}` is not supported"),
-                    ));
+            if let Some(encoding) = &encoding
+                && !is_known_encoding(encoding)
+            {
+                if local == "unparsed-text-available" {
+                    return Ok(XpathValue::from(AtomicValue::boolean(false)));
                 }
+                return Err(XPathError::new(
+                    XPathErrorCode::Fout1190,
+                    format!("the encoding `{encoding}` is not supported"),
+                ));
             }
             let text = retrieve_text(context, &uri, encoding.as_deref())
                 .map_err(|reason| retrieval_error(&uri, reason))

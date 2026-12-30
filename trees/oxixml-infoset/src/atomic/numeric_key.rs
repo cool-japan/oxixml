@@ -204,7 +204,7 @@ fn cancel_fives(value: &mut u128, limit: u32) -> u32 {
     ];
     let mut cancelled = 0;
     for (exponent, power) in STEPS {
-        if cancelled + exponent <= limit && *value % power == 0 {
+        if cancelled + exponent <= limit && (*value).is_multiple_of(power) {
             *value /= power;
             cancelled += exponent;
         }

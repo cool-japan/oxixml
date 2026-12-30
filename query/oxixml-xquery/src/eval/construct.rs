@@ -674,11 +674,11 @@ impl<'a> Content<'a> {
                 if child.value.is_empty() {
                     continue;
                 }
-                if let Some(previous) = merged.last_mut() {
-                    if previous.kind == NodeKind::Text {
-                        previous.value.push_str(&child.value);
-                        continue;
-                    }
+                if let Some(previous) = merged.last_mut()
+                    && previous.kind == NodeKind::Text
+                {
+                    previous.value.push_str(&child.value);
+                    continue;
                 }
             }
             merged.push(child);

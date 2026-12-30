@@ -628,10 +628,10 @@ fn run_suite(root: &Path, only: Option<&[&str]>) -> Tally {
                 continue;
             }
         }
-        if let Some(prefixes) = only {
-            if !prefixes.iter().any(|prefix| file.starts_with(prefix)) {
-                continue;
-            }
+        if let Some(prefixes) = only
+            && !prefixes.iter().any(|prefix| file.starts_with(prefix))
+        {
+            continue;
         }
         let mut set_tally = Tally::default();
         run_test_set(&root.join(&file), &mut set_tally, narrowed.is_some());

@@ -52,7 +52,8 @@ members = [
 [workspace.package]
 version = "0.1.4"
 edition = "2024"
-rust-version = "1.85"
+# The lowest version that builds: `let` chains in `if` and `while` need 1.88.
+rust-version = "1.88"
 license = "Apache-2.0"
 authors = ["Team KitaSan"]
 repository = "https://github.com/cool-japan/oxixml"
@@ -105,9 +106,9 @@ oxixml-sparql-syntax = { version = "0.1.4", path = "sparql/oxixml-sparql-syntax"
 oxixml = { version = "0.1.4", path = "crates/oxixml" }
 
 # External crates: allowed ONLY behind off-by-default features (foundation purity).
-serde = { version = "1.0.229", default-features = false, features = ["std"] }
-tokio = { version = "1.53.1", default-features = false }
-arbitrary = { version = "1.4.2", default-features = false }
+serde = { version = "1.0.230", default-features = false, features = ["std"] }
+tokio = { version = "1.55.1", default-features = false }
+arbitrary = { version = "1.5.0", default-features = false }
 
 [workspace.lints.rust]
 unsafe_code = "deny"

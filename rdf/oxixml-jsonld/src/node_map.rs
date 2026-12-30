@@ -26,10 +26,10 @@ impl BlankNodeNamer {
     /// Returns the canonical blank node identifier for `identifier`, allocating a new one the
     /// first time a given identifier (or an anonymous node, when `identifier` is `None`) is seen.
     pub fn get(&mut self, identifier: Option<&str>) -> String {
-        if let Some(identifier) = identifier {
-            if let Some(existing) = self.map.get(identifier) {
-                return existing.clone();
-            }
+        if let Some(identifier) = identifier
+            && let Some(existing) = self.map.get(identifier)
+        {
+            return existing.clone();
         }
         let name = format!("_:b{}", self.counter);
         self.counter += 1;
@@ -197,13 +197,13 @@ pub fn generate_node_map(
     if let Some(index) = element.remove("@index") {
         let graph = graph_entry(node_map, active_graph);
         let node = node_entry(graph, &id);
-        if let Some(existing) = node.get("@index") {
-            if *existing != index {
-                errors.push(JsonLdSyntaxError::msg(
-                    "conflicting @index values",
-                    JsonLdErrorCode::ConflictingIndexes,
-                ));
-            }
+        if let Some(existing) = node.get("@index")
+            && *existing != index
+        {
+            errors.push(JsonLdSyntaxError::msg(
+                "conflicting @index values",
+                JsonLdErrorCode::ConflictingIndexes,
+            ));
         }
         node.insert("@index", index);
     }

@@ -206,7 +206,7 @@ fn qt3_root() -> Option<PathBuf> {
 // --- a very small reader over the catalogue's own XML -------------------------------------
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Option<String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = bytes
@@ -384,18 +384,15 @@ fn read_environment(node: &NodeRef) -> Environment {
                     // A `<param name="test:x" xmlns:test="…">` binds its own prefix, rather than
                     // going through the environment's `<namespace>` children, so the name is
                     // expanded against the catalogue element's own in-scope namespaces.
-                    if let Some((prefix, _)) = name.split_once(':') {
-                        if let Some(uri) =
+                    if let Some((prefix, _)) = name.split_once(':')
+                        && let Some(uri) =
                             oxixml_fn::qnames::namespace_uri_for_prefix(Some(prefix), &child)
-                        {
-                            if !environment
-                                .namespaces
-                                .iter()
-                                .any(|(bound, _)| bound == prefix)
-                            {
-                                environment.namespaces.push((prefix.to_owned(), uri));
-                            }
-                        }
+                        && !environment
+                            .namespaces
+                            .iter()
+                            .any(|(bound, _)| bound == prefix)
+                    {
+                        environment.namespaces.push((prefix.to_owned(), uri));
                     }
                     environment.parameters.push((name, select));
                 }
@@ -1444,10 +1441,10 @@ fn run_suite(root: &Path, only: Option<&[&str]>) -> Tally {
         let Some(file) = attribute(&entry, "file") else {
             continue;
         };
-        if let Some(prefixes) = only {
-            if !prefixes.iter().any(|prefix| file.starts_with(prefix)) {
-                continue;
-            }
+        if let Some(prefixes) = only
+            && !prefixes.iter().any(|prefix| file.starts_with(prefix))
+        {
+            continue;
         }
         if !requested.is_empty() && !requested.iter().any(|prefix| file.starts_with(prefix)) {
             continue;

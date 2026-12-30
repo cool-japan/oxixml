@@ -177,7 +177,7 @@ fn a_long_chain_of_globals_is_evaluated() {
     const LENGTH: usize = 3_000;
     let link = |index: usize| match index {
         0 => r#"<xsl:variable name="v0" select="0"/>"#.to_owned(),
-        _ if index % 2 == 0 => format!(
+        _ if index.is_multiple_of(2) => format!(
             r#"<xsl:variable name="v{index}"><xsl:value-of select="$v{} + 1"/></xsl:variable>"#,
             index - 1
         ),

@@ -328,10 +328,10 @@ impl CompiledQuery {
             for collation in self.collations.iter().chain(context.collations.iter()) {
                 merged = merged.with_collation(Arc::clone(collation));
             }
-            if merged.static_base_uri().is_none() {
-                if let Some(base) = &self.options.base_uri {
-                    merged = merged.with_static_base_uri(base.clone());
-                }
+            if merged.static_base_uri().is_none()
+                && let Some(base) = &self.options.base_uri
+            {
+                merged = merged.with_static_base_uri(base.clone());
             }
             if let Ok(updated) = merged
                 .clone()
@@ -607,16 +607,16 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                     ),
                 ));
             }
-            if let Some(target) = &unit.target_namespace {
-                if variable.name.namespace() != Some(target.as_str()) {
-                    return Err(XQueryError::new(
-                        XQueryErrorCode::Xqst0048,
-                        format!(
-                            "`${}` is not in the library module's target namespace",
-                            variable.name
-                        ),
-                    ));
-                }
+            if let Some(target) = &unit.target_namespace
+                && variable.name.namespace() != Some(target.as_str())
+            {
+                return Err(XQueryError::new(
+                    XQueryErrorCode::Xqst0048,
+                    format!(
+                        "`${}` is not in the library module's target namespace",
+                        variable.name
+                    ),
+                ));
             }
             variables.push(variable);
         }
@@ -636,16 +636,15 @@ fn compile_query(query: &str, context: StaticQueryContext) -> XQueryResult<Compi
                 Arc::new(function),
             );
         }
-        if unit.target_namespace.is_some() {
-            if let Some(declared) = unit
+        if unit.target_namespace.is_some()
+            && let Some(declared) = unit
                 .module
                 .prolog
                 .context_item
                 .as_ref()
                 .and_then(|declaration| declaration.declared_type.as_deref())
-            {
-                imported_context_item_types.push(compiler.compile_type_match(declared)?);
-            }
+        {
+            imported_context_item_types.push(compiler.compile_type_match(declared)?);
         }
         if unit.target_namespace.is_none() {
             if let Some(declaration) = &unit.module.prolog.context_item {
@@ -1181,13 +1180,13 @@ fn function_name(unit: &Unit, declaration: &FunctionDeclaration) -> XQueryResult
             format!("`{namespace}` is reserved and may not hold a declared function"),
         ));
     }
-    if let Some(target) = &unit.target_namespace {
-        if namespace != target {
-            return Err(XQueryError::new(
-                XQueryErrorCode::Xqst0048,
-                format!("`{name}` is not in the library module's target namespace"),
-            ));
-        }
+    if let Some(target) = &unit.target_namespace
+        && namespace != target
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0048,
+            format!("`{name}` is not in the library module's target namespace"),
+        ));
     }
     let mut seen: HashSet<&String> = HashSet::new();
     for (parameter, _) in &declaration.parameters {
@@ -1381,23 +1380,22 @@ fn prepare_unit(
     // whoever invokes the query. This is checked before the target namespace is matched, because
     // the suite pairs the two (`prod/ContextItemDecl.xml`'s `contextDecl-052` imports a module
     // that gets *both* wrong and expects `XQST0113`).
-    if module.module_namespace.is_some() {
-        if let Some(declaration) = &module.prolog.context_item {
-            if declaration.value.is_some() {
-                return Err(XQueryError::new(
-                    XQueryErrorCode::Xqst0113,
-                    "a library module's context item declaration may not supply a value",
-                ));
-            }
-        }
+    if module.module_namespace.is_some()
+        && let Some(declaration) = &module.prolog.context_item
+        && declaration.value.is_some()
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0113,
+            "a library module's context item declaration may not supply a value",
+        ));
     }
-    if let (Some(target), Some((_, declared))) = (&target_namespace, &module.module_namespace) {
-        if declared != target {
-            return Err(XQueryError::new(
-                XQueryErrorCode::Xqst0059,
-                format!("the imported module declares `{declared}`, not `{target}`"),
-            ));
-        }
+    if let (Some(target), Some((_, declared))) = (&target_namespace, &module.module_namespace)
+        && declared != target
+    {
+        return Err(XQueryError::new(
+            XQueryErrorCode::Xqst0059,
+            format!("the imported module declares `{declared}`, not `{target}`"),
+        ));
     }
     let mut context = base.clone();
     let prolog = &module.prolog;

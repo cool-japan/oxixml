@@ -211,10 +211,10 @@ fn parse_width(width: &str) -> FnResult<(Option<usize>, Option<usize>)> {
     if maximum == Some(0) {
         return Err(syntax_error("a maximum width of zero"));
     }
-    if let (Some(minimum), Some(maximum)) = (minimum, maximum) {
-        if maximum < minimum {
-            return Err(syntax_error("a maximum width below the minimum width"));
-        }
+    if let (Some(minimum), Some(maximum)) = (minimum, maximum)
+        && maximum < minimum
+    {
+        return Err(syntax_error("a maximum width below the minimum width"));
     }
     Ok((minimum, maximum))
 }
@@ -365,15 +365,15 @@ fn format_components(
     // the result with `[Language: xx]` or `[Calendar: AD]`. Silently answering in English
     // would leave the caller unable to tell the two cases apart (`format-date-en151`, `-en152`).
     let mut out = String::new();
-    if let Some(language) = language {
-        if !is_supported_language(language) {
-            out.push_str("[Language: en]");
-        }
+    if let Some(language) = language
+        && !is_supported_language(language)
+    {
+        out.push_str("[Language: en]");
     }
-    if let Some(calendar) = calendar {
-        if !is_supported_calendar(calendar) {
-            out.push_str("[Calendar: AD]");
-        }
+    if let Some(calendar) = calendar
+        && !is_supported_calendar(calendar)
+    {
+        out.push_str("[Calendar: AD]");
     }
     for piece in parse_picture(picture)? {
         match piece {

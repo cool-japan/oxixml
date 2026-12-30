@@ -68,7 +68,9 @@ const MIN_SEMIBLOCKS: usize = 2;
 /// long and at least sixteen octets — RFC 3394 is defined only for `n ≥ 2` semiblocks. Use
 /// [`wrap_padded`] for key material of any other length.
 pub fn wrap(kek: &Aes, key_material: &[u8]) -> Result<Vec<u8>> {
-    if key_material.len() % SEMIBLOCK != 0 || key_material.len() / SEMIBLOCK < MIN_SEMIBLOCKS {
+    if !key_material.len().is_multiple_of(SEMIBLOCK)
+        || key_material.len() / SEMIBLOCK < MIN_SEMIBLOCKS
+    {
         return Err(EncError::InvalidBlockLength {
             block_size: SEMIBLOCK,
             length: key_material.len(),
@@ -128,7 +130,7 @@ pub fn unwrap(kek: &Aes, wrapped: &[u8]) -> Result<Vec<u8>> {
 /// The shared body of [`unwrap`] and [`unwrap_padded`]: runs the schedule backwards and returns
 /// the recovered initial value alongside the key material, without judging either.
 fn unwrap_raw(kek: &Aes, wrapped: &[u8]) -> Result<([u8; SEMIBLOCK], Vec<u8>)> {
-    if wrapped.len() % SEMIBLOCK != 0 || wrapped.len() / SEMIBLOCK < MIN_SEMIBLOCKS + 1 {
+    if !wrapped.len().is_multiple_of(SEMIBLOCK) || wrapped.len() / SEMIBLOCK < MIN_SEMIBLOCKS + 1 {
         return Err(EncError::InvalidBlockLength {
             block_size: SEMIBLOCK,
             length: wrapped.len(),
@@ -207,7 +209,7 @@ pub fn wrap_padded(kek: &Aes, key_material: &[u8]) -> Result<Vec<u8>> {
 /// is shorter than two semiblocks, and [`EncError::DecryptionFailed`] when the alternative
 /// initial value, the message-length indicator or the zero padding does not check out.
 pub fn unwrap_padded(kek: &Aes, wrapped: &[u8]) -> Result<Vec<u8>> {
-    if wrapped.len() % SEMIBLOCK != 0 || wrapped.len() < 2 * SEMIBLOCK {
+    if !wrapped.len().is_multiple_of(SEMIBLOCK) || wrapped.len() < 2 * SEMIBLOCK {
         return Err(EncError::InvalidBlockLength {
             block_size: SEMIBLOCK,
             length: wrapped.len(),

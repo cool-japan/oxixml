@@ -108,14 +108,14 @@ impl EntityRegistry {
             };
             let (markup, after) = rest.split_at(end.unwrap_or(rest.len()));
             rest = after;
-            if let Some(declaration) = markup.strip_prefix("<!ENTITY") {
-                if let Some((name, value)) = internal_general_entity(declaration)? {
-                    // XML 1.0 §4.2: "If the same entity is declared more than once, the first
-                    // declaration encountered is binding".
-                    replacements
-                        .entry(name.to_owned())
-                        .or_insert(replace_character_references(value)?);
-                }
+            if let Some(declaration) = markup.strip_prefix("<!ENTITY")
+                && let Some((name, value)) = internal_general_entity(declaration)?
+            {
+                // XML 1.0 §4.2: "If the same entity is declared more than once, the first
+                // declaration encountered is binding".
+                replacements
+                    .entry(name.to_owned())
+                    .or_insert(replace_character_references(value)?);
             }
         }
 

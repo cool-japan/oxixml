@@ -107,10 +107,11 @@ fn longest_rewrite<'e>(
 ) -> Option<String> {
     let mut best: Option<(&str, &str)> = None;
     for entry in &file.entries {
-        if let Some((start, prefix)) = extract(entry) {
-            if subject.starts_with(start) && best.is_none_or(|(b, _)| start.len() > b.len()) {
-                best = Some((start, prefix));
-            }
+        if let Some((start, prefix)) = extract(entry)
+            && subject.starts_with(start)
+            && best.is_none_or(|(b, _)| start.len() > b.len())
+        {
+            best = Some((start, prefix));
         }
     }
     best.map(|(start, prefix)| format!("{prefix}{}", &subject[start.len()..]))
@@ -128,10 +129,11 @@ fn longest_suffix<'e>(
 ) -> Option<String> {
     let mut best: Option<(&str, &str)> = None;
     for entry in &file.entries {
-        if let Some((suffix, uri)) = extract(entry) {
-            if subject.ends_with(suffix) && best.is_none_or(|(b, _)| suffix.len() > b.len()) {
-                best = Some((suffix, uri));
-            }
+        if let Some((suffix, uri)) = extract(entry)
+            && subject.ends_with(suffix)
+            && best.is_none_or(|(b, _)| suffix.len() > b.len())
+        {
+            best = Some((suffix, uri));
         }
     }
     best.map(|(_, uri)| uri.to_owned())
@@ -165,10 +167,10 @@ fn prefix_delegates<'e>(
 /// longest-matching `uriSuffix`, then `delegateURI` delegation.
 fn scan_uri(file: &CatalogFile, target: &str) -> Option<Outcome> {
     for entry in &file.entries {
-        if let Entry::Uri { name, uri } = entry {
-            if name == target {
-                return Some(Outcome::Found(uri.clone()));
-            }
+        if let Entry::Uri { name, uri } = entry
+            && name == target
+        {
+            return Some(Outcome::Found(uri.clone()));
         }
     }
     if let Some(uri) = longest_rewrite(file, target, |e| match e {
@@ -208,10 +210,10 @@ fn scan_external(
 ) -> Option<Outcome> {
     if let Some(sid) = system_id {
         for entry in &file.entries {
-            if let Entry::System { system_id: id, uri } = entry {
-                if id == sid {
-                    return Some(Outcome::Found(uri.clone()));
-                }
+            if let Entry::System { system_id: id, uri } = entry
+                && id == sid
+            {
+                return Some(Outcome::Found(uri.clone()));
             }
         }
         if let Some(uri) = longest_rewrite(file, sid, |e| match e {
@@ -243,10 +245,10 @@ fn scan_external(
             uri,
             prefer,
         } = entry
+            && (*prefer == Prefer::Public || !system_present)
+            && id == pid
         {
-            if (*prefer == Prefer::Public || !system_present) && id == pid {
-                return Some(Outcome::Found(uri.clone()));
-            }
+            return Some(Outcome::Found(uri.clone()));
         }
     }
     let delegates = prefix_delegates(file, pid, |e| match e {

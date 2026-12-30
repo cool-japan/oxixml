@@ -238,12 +238,12 @@ pub(super) fn filter(
 /// A predicate that yields exactly one number is a *positional* test; anything else is tested by
 /// its effective boolean value.
 fn predicate_holds(value: &XpathValue, position: usize) -> XPathResult<bool> {
-    if let [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] = value.as_slice() {
-        if atomic.is_numeric() {
-            let number = atomic.as_f64().unwrap_or(f64::NAN);
-            #[allow(clippy::cast_precision_loss)]
-            return Ok(number == position as f64);
-        }
+    if let [XpathItem::Value(oxixml_infoset::Item::Atomic(atomic))] = value.as_slice()
+        && atomic.is_numeric()
+    {
+        let number = atomic.as_f64().unwrap_or(f64::NAN);
+        #[allow(clippy::cast_precision_loss)]
+        return Ok(number == position as f64);
     }
     effective_boolean_value(value)
 }

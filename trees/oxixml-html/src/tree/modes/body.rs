@@ -149,10 +149,10 @@ impl TreeBuilder<'_> {
         match tag.name.as_str() {
             "html" => {
                 self.error(codes::UNEXPECTED_START_TAG);
-                if !self.has_open_template() {
-                    if let Some(root) = self.open.first().map(|node| node.id) {
-                        self.add_missing_attributes(root, &tag.attributes);
-                    }
+                if !self.has_open_template()
+                    && let Some(root) = self.open.first().map(|node| node.id)
+                {
+                    self.add_missing_attributes(root, &tag.attributes);
                 }
                 Action::Done
             }

@@ -242,12 +242,10 @@ impl<'a> Expander<'a> {
                     let mut expanded =
                         self.expand(active_context, active_property, item, base_url, from_map);
                     // 5.2.2)
-                    if is_list_container {
-                        if let Some(JsonValue::Array(_)) = &expanded {
-                            let mut object = JsonObject::new();
-                            object.insert("@list", expanded.unwrap_or(JsonValue::Null));
-                            expanded = Some(JsonValue::Object(object));
-                        }
+                    if is_list_container && let Some(JsonValue::Array(_)) = &expanded {
+                        let mut object = JsonObject::new();
+                        object.insert("@list", expanded.unwrap_or(JsonValue::Null));
+                        expanded = Some(JsonValue::Object(object));
                     }
                     // 5.2.3)
                     match expanded {
@@ -298,10 +296,11 @@ impl<'a> Expander<'a> {
                     .keys()
                     .next()
                     .is_some_and(|key| self.key_is(&active_context, key, "@id"));
-            if !has_value && !single_id {
-                if let Some(previous) = active_context.previous_context.clone() {
-                    active_context = *previous;
-                }
+            if !has_value
+                && !single_id
+                && let Some(previous) = active_context.previous_context.clone()
+            {
+                active_context = *previous;
             }
         }
         // 8) property-scoped context
@@ -1094,25 +1093,25 @@ impl<'a> Expander<'a> {
         let definition = active_context.term(active_property);
         let type_mapping = definition.and_then(|d| d.type_mapping.clone());
         // 1-2)
-        if let (Some(type_mapping), JsonValue::String(text)) = (type_mapping.as_deref(), &value) {
-            if matches!(type_mapping, "@id" | "@vocab") {
-                let vocab = type_mapping == "@vocab";
-                if let Some(expanded) = self.iri(active_context, text, true, vocab) {
-                    let mut object = JsonObject::new();
-                    object.insert("@id", JsonValue::String(expanded));
-                    return JsonValue::Object(object);
-                }
+        if let (Some(type_mapping), JsonValue::String(text)) = (type_mapping.as_deref(), &value)
+            && matches!(type_mapping, "@id" | "@vocab")
+        {
+            let vocab = type_mapping == "@vocab";
+            if let Some(expanded) = self.iri(active_context, text, true, vocab) {
+                let mut object = JsonObject::new();
+                object.insert("@id", JsonValue::String(expanded));
+                return JsonValue::Object(object);
             }
         }
         // 3)
         let mut object = JsonObject::new();
         object.insert("@value", value.clone());
         // 4)
-        if let Some(type_mapping) = &type_mapping {
-            if !matches!(type_mapping.as_str(), "@id" | "@vocab" | "@none") {
-                object.insert("@type", JsonValue::String(type_mapping.clone()));
-                return JsonValue::Object(object);
-            }
+        if let Some(type_mapping) = &type_mapping
+            && !matches!(type_mapping.as_str(), "@id" | "@vocab" | "@none")
+        {
+            object.insert("@type", JsonValue::String(type_mapping.clone()));
+            return JsonValue::Object(object);
         }
         // 5)
         if matches!(value, JsonValue::String(_)) {

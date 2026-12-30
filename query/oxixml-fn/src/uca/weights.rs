@@ -145,23 +145,25 @@ pub(super) const CASE_WIDTH: usize = 1;
 /// The widest any level writes a single weight, which sizes the scratch buffer.
 pub(super) const MAX_WEIGHT_WIDTH: usize = PRIMARY_WIDTH;
 
-/// The largest value `width` base-255 digits can hold.
-const fn capacity(width: usize) -> u64 {
-    let mut value = 1_u64;
-    let mut remaining = width;
-    while remaining > 0 {
-        value *= 255;
-        remaining -= 1;
-    }
-    value - 1
-}
-
 // A sort key is only faithful to the comparison while every weight fits the width the key writes
 // it in, so the widths are checked against the table rather than trusted.
-const _: () = assert!(QUATERNARY_MAX <= capacity(PRIMARY_WIDTH));
-const _: () = assert!(SECONDARY_MARK + char::MAX as u64 <= capacity(SECONDARY_WIDTH));
-const _: () = assert!(tertiary_weight(1, u8::MAX) as u64 <= capacity(TERTIARY_WIDTH));
-const _: () = assert!(1 <= capacity(CASE_WIDTH));
+const _: () = {
+    /// The largest value `width` base-255 digits can hold.
+    const fn capacity(width: usize) -> u64 {
+        let mut value = 1_u64;
+        let mut remaining = width;
+        while remaining > 0 {
+            value *= 255;
+            remaining -= 1;
+        }
+        value - 1
+    }
+
+    assert!(QUATERNARY_MAX <= capacity(PRIMARY_WIDTH));
+    assert!(SECONDARY_MARK + char::MAX as u64 <= capacity(SECONDARY_WIDTH));
+    assert!(tertiary_weight(1, u8::MAX) as u64 <= capacity(TERTIARY_WIDTH));
+    assert!(1 <= capacity(CASE_WIDTH));
+};
 
 /// Whether `character` is a combining mark, which weighs at the secondary level only.
 pub(super) fn is_combining(character: char) -> bool {

@@ -587,12 +587,12 @@ impl PatternCompiler<'_> {
     /// for a call to `current()` under an XSLT 1.0 binding, where the pattern compiles with
     /// `current()` in scope.
     fn explained(&self, source: &str, failure: XPathError) -> XPathError {
-        if failure.code() == Some(XPathErrorCode::Xpst0017) {
-            if let ContextRules::Xslt1(binding) = self.rules {
-                let with_current = current::with_current(StaticContext::clone(&self.scope.context));
-                if XPath::compile(source, self.version, with_current).is_ok() {
-                    return current_forbidden_in_pattern(binding, &failure);
-                }
+        if failure.code() == Some(XPathErrorCode::Xpst0017)
+            && let ContextRules::Xslt1(binding) = self.rules
+        {
+            let with_current = current::with_current(StaticContext::clone(&self.scope.context));
+            if XPath::compile(source, self.version, with_current).is_ok() {
+                return current_forbidden_in_pattern(binding, &failure);
             }
         }
         failure

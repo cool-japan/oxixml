@@ -831,13 +831,13 @@ fn format_number(context: &DynamicContext, arguments: &[XpathValue]) -> XPathRes
 /// with optional surrounding whitespace.
 fn decimal_format_name(context: &StaticContext, lexical: &str) -> XPathResult<ExpandedName> {
     let trimmed = lexical.trim();
-    if let Some(rest) = trimmed.strip_prefix("Q{") {
-        if let Some((namespace, local)) = rest.split_once('}') {
-            return Ok(ExpandedName::new(
-                (!namespace.is_empty()).then_some(namespace),
-                local.trim_start(),
-            ));
-        }
+    if let Some(rest) = trimmed.strip_prefix("Q{")
+        && let Some((namespace, local)) = rest.split_once('}')
+    {
+        return Ok(ExpandedName::new(
+            (!namespace.is_empty()).then_some(namespace),
+            local.trim_start(),
+        ));
     }
     let Some((prefix, local)) = trimmed.split_once(':') else {
         return Ok(ExpandedName::new(None::<&str>, trimmed));
@@ -853,10 +853,10 @@ fn decimal_format_name(context: &StaticContext, lexical: &str) -> XPathResult<Ex
 }
 
 pub(crate) fn require_function(value: &XpathValue, what: &str) -> XPathResult<XpathFunction> {
-    if value.is_singleton() {
-        if let Some(function) = value.first().and_then(XpathItem::as_callable) {
-            return Ok(function);
-        }
+    if value.is_singleton()
+        && let Some(function) = value.first().and_then(XpathItem::as_callable)
+    {
+        return Ok(function);
     }
     Err(XPathError::type_error(format!(
         "{what} must be exactly one function item"

@@ -19,7 +19,7 @@ The off-by-default `rdf-12` feature adds RDF 1.2 in the syntax of the
 
 ```toml
 [dependencies]
-oxixml-rdfxml = "0.1.3"
+oxixml-rdfxml = "0.1.4"
 ```
 
 ## Example

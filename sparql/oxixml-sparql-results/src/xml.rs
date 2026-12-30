@@ -1549,12 +1549,12 @@ fn build_literal(
     if let Some(lang) = lang {
         #[cfg(feature = "rdf-12")]
         if let Some(direction) = direction {
-            if let Some(datatype) = datatype {
-                if datatype.as_ref() != rdf::DIR_LANG_STRING {
-                    return Err(QueryResultsSyntaxError::msg(format!(
-                        "its:dir value '{direction}' provided with the datatype {datatype}"
-                    )));
-                }
+            if let Some(datatype) = datatype
+                && datatype.as_ref() != rdf::DIR_LANG_STRING
+            {
+                return Err(QueryResultsSyntaxError::msg(format!(
+                    "its:dir value '{direction}' provided with the datatype {datatype}"
+                )));
             }
             return Literal::new_directional_language_tagged_literal(
                 value,
@@ -1565,12 +1565,12 @@ fn build_literal(
                 QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))
             });
         }
-        if let Some(datatype) = datatype {
-            if datatype.as_ref() != rdf::LANG_STRING {
-                return Err(QueryResultsSyntaxError::msg(format!(
-                    "xml:lang value '{lang}' provided with the datatype {datatype}"
-                )));
-            }
+        if let Some(datatype) = datatype
+            && datatype.as_ref() != rdf::LANG_STRING
+        {
+            return Err(QueryResultsSyntaxError::msg(format!(
+                "xml:lang value '{lang}' provided with the datatype {datatype}"
+            )));
         }
         Literal::new_language_tagged_literal(value, lang.clone()).map_err(|e| {
             QueryResultsSyntaxError::msg(format!("Invalid xml:lang value '{lang}': {e}"))

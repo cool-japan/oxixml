@@ -317,10 +317,10 @@ fn numeric_arithmetic(
 fn integer_arithmetic(op: ArithOp, left: &AtomicData, right: &AtomicData) -> FnResult<AtomicValue> {
     // Two fixed-width integers take the `i64` path unchanged; only an overflow, or an operand
     // that is already arbitrary-precision, falls through to the big path.
-    if let (AtomicData::Integer(a), AtomicData::Integer(b)) = (left, right) {
-        if let Some(result) = fixed_integer_op(op, *a, *b)? {
-            return label(result);
-        }
+    if let (AtomicData::Integer(a), AtomicData::Integer(b)) = (left, right)
+        && let Some(result) = fixed_integer_op(op, *a, *b)?
+    {
+        return label(result);
     }
     big_integer_arithmetic(op, left, right)
 }

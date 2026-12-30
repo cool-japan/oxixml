@@ -25,7 +25,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! oxixml = { version = "0.1.3", features = ["turtle", "xslt"] }
+//! oxixml = { version = "0.1.4", features = ["turtle", "xslt"] }
 //! ```
 //!
 //! or reach for everything at once with `features = ["full"]`. Enabling a feature also enables

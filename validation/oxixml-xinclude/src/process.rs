@@ -205,14 +205,14 @@ fn handle_include(
         ("accept", accept.as_deref()),
         ("accept-language", accept_language.as_deref()),
     ] {
-        if let Some(v) = value {
-            if !v.bytes().all(|b| (0x20..=0x7E).contains(&b)) {
-                return Err(XIncludeError::InvalidHeaderValue {
-                    attribute: name,
-                    value: v.to_owned(),
-                    at: include_id,
-                });
-            }
+        if let Some(v) = value
+            && !v.bytes().all(|b| (0x20..=0x7E).contains(&b))
+        {
+            return Err(XIncludeError::InvalidHeaderValue {
+                attribute: name,
+                value: v.to_owned(),
+                at: include_id,
+            });
         }
     }
     if parse_type == "text" {

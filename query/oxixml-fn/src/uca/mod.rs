@@ -376,21 +376,21 @@ impl UcaCollation {
                 index += 1;
                 continue;
             }
-            if self.numeric {
-                if let Some(value) = weights::decimal_digit(base) {
-                    let mut digits = vec![value];
+            if self.numeric
+                && let Some(value) = weights::decimal_digit(base)
+            {
+                let mut digits = vec![value];
+                index += 1;
+                while let Some(next) = characters
+                    .get(index)
+                    .copied()
+                    .and_then(weights::decimal_digit)
+                {
+                    digits.push(next);
                     index += 1;
-                    while let Some(next) = characters
-                        .get(index)
-                        .copied()
-                        .and_then(weights::decimal_digit)
-                    {
-                        digits.push(next);
-                        index += 1;
-                    }
-                    push_number(&digits, &mut elements);
-                    continue;
                 }
+                push_number(&digits, &mut elements);
+                continue;
             }
             index += 1;
             // The marks that follow the base character, which a tailoring may absorb into a letter

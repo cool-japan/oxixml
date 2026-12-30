@@ -609,7 +609,7 @@ fn decimal(
             let characters: Vec<char> = digits.chars().collect();
             let mut out = String::with_capacity(characters.len() * 2);
             for (index, character) in characters.iter().enumerate() {
-                if index > 0 && (characters.len() - index) % size == 0 {
+                if index > 0 && (characters.len() - index).is_multiple_of(size) {
                     out.push(separator);
                 }
                 out.push(*character);

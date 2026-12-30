@@ -455,14 +455,14 @@ fn compare_one(left: &KeyValue, right: &KeyValue, spec: &KeySpec) -> Ordering {
             // equal, so the attribute would be inert. When it is written and the collation is
             // the code point one, the comparison is made case-blind first and `case-order`
             // then decides, which is what the attribute is for.
-            if let Some(lower_first) = spec.case_order {
-                if spec.collation.uri() == oxixml_fn::CODEPOINT_COLLATION {
-                    let ordering = compare_case_blind(left, right);
-                    if ordering != Ordering::Equal {
-                        return ordering;
-                    }
-                    return case_order(left, right, lower_first);
+            if let Some(lower_first) = spec.case_order
+                && spec.collation.uri() == oxixml_fn::CODEPOINT_COLLATION
+            {
+                let ordering = compare_case_blind(left, right);
+                if ordering != Ordering::Equal {
+                    return ordering;
                 }
+                return case_order(left, right, lower_first);
             }
             let ordering = spec.collation.compare(left, right);
             if ordering != Ordering::Equal {

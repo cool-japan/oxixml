@@ -91,15 +91,15 @@ impl RdfConverter {
                     };
                     if property == "@type" {
                         for item in items {
-                            if let JsonValue::String(type_iri) = item {
-                                if let Some(object) = self.to_named_or_blank(&type_iri) {
-                                    self.push(
-                                        subject_term.clone(),
-                                        rdf::TYPE.into_owned(),
-                                        object.into(),
-                                        &graph_term,
-                                    );
-                                }
+                            if let JsonValue::String(type_iri) = item
+                                && let Some(object) = self.to_named_or_blank(&type_iri)
+                            {
+                                self.push(
+                                    subject_term.clone(),
+                                    rdf::TYPE.into_owned(),
+                                    object.into(),
+                                    &graph_term,
+                                );
                             }
                         }
                         continue;

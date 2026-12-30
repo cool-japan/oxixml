@@ -1108,16 +1108,16 @@ fn top_level_tokens(text: &str) -> Option<Vec<SetToken>> {
                     offset + character.len_utf8(),
                     is_name_character,
                 );
-                if &text[offset..end] == "Q" {
-                    if let Some(&(at, Piece::Atom, _)) = pieces.get(index) {
-                        if at == end && text[at..].starts_with('{') {
-                            index += 1;
-                            let close = text[at..]
-                                .find('}')
-                                .map_or(text.len(), |close| at + close + 1);
-                            end = run_on(&pieces, &mut index, close, is_name_character);
-                        }
-                    }
+                if &text[offset..end] == "Q"
+                    && let Some(&(at, Piece::Atom, _)) = pieces.get(index)
+                    && at == end
+                    && text[at..].starts_with('{')
+                {
+                    index += 1;
+                    let close = text[at..]
+                        .find('}')
+                        .map_or(text.len(), |close| at + close + 1);
+                    end = run_on(&pieces, &mut index, close, is_name_character);
                 }
                 Some(SetToken::Word(offset, end))
             }

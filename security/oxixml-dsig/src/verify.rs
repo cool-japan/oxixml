@@ -385,16 +385,15 @@ impl<'a> Verifier<'a> {
             if self.validate_manifests
                 && validity.valid()
                 && reference.reference_type() == Some(MANIFEST_TYPE)
+                && let Some(manifest) = self.locate_manifest(document, reference, &ids)
             {
-                if let Some(manifest) = self.locate_manifest(document, reference, &ids) {
-                    manifests.push(ManifestValidity {
-                        id: manifest.id().map(str::to_owned),
-                        references: manifest
-                            .references()
-                            .map(|inner| self.check_reference(document, inner, &context))
-                            .collect(),
-                    });
-                }
+                manifests.push(ManifestValidity {
+                    id: manifest.id().map(str::to_owned),
+                    references: manifest
+                        .references()
+                        .map(|inner| self.check_reference(document, inner, &context))
+                        .collect(),
+                });
             }
             references.push(validity);
         }
@@ -622,11 +621,11 @@ pub(crate) fn truncate_to_bits(mac: &mut Vec<u8>, bits: usize) {
     let spare_bits = bits % 8;
     let length = full_octets + usize::from(spare_bits != 0);
     mac.truncate(length);
-    if spare_bits != 0 {
-        if let Some(last) = mac.last_mut() {
-            let keep = u8::try_from(spare_bits).unwrap_or(8);
-            *last &= 0xff_u8 << (8 - keep);
-        }
+    if spare_bits != 0
+        && let Some(last) = mac.last_mut()
+    {
+        let keep = u8::try_from(spare_bits).unwrap_or(8);
+        *last &= 0xff_u8 << (8 - keep);
     }
 }
 

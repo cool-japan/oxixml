@@ -669,34 +669,34 @@ impl fmt::Display for Decimal {
 
         // Round to `precision` fractional digits -- when the value has more significant
         // fractional digits than that -- instead of truncating.
-        if let Some(precision) = f.precision() {
-            if precision < decimal_part_digits {
-                let keep_from = decimal_part_digits - precision;
-                if keep_from > first_non_zero {
-                    if digits[keep_from - 1] >= 5 {
-                        let mut i = keep_from;
-                        loop {
-                            let Some(digit) = digits.get_mut(i) else {
-                                // Unreachable for any in-range `Decimal`: its magnitude never
-                                // needs more than 39 decimal digits, one short of `digits.len()`.
-                                return Err(fmt::Error);
-                            };
-                            if *digit == 9 {
-                                *digit = 0;
-                                i += 1;
-                            } else {
-                                *digit += 1;
-                                break;
-                            }
-                        }
-                        if i > last_non_zero {
-                            last_non_zero = i;
+        if let Some(precision) = f.precision()
+            && precision < decimal_part_digits
+        {
+            let keep_from = decimal_part_digits - precision;
+            if keep_from > first_non_zero {
+                if digits[keep_from - 1] >= 5 {
+                    let mut i = keep_from;
+                    loop {
+                        let Some(digit) = digits.get_mut(i) else {
+                            // Unreachable for any in-range `Decimal`: its magnitude never
+                            // needs more than 39 decimal digits, one short of `digits.len()`.
+                            return Err(fmt::Error);
+                        };
+                        if *digit == 9 {
+                            *digit = 0;
+                            i += 1;
+                        } else {
+                            *digit += 1;
+                            break;
                         }
                     }
-                    // The dropped digits are no longer part of the printed value, whether or
-                    // not rounding them up carried into the digits that are kept.
-                    first_non_zero = keep_from;
+                    if i > last_non_zero {
+                        last_non_zero = i;
+                    }
                 }
+                // The dropped digits are no longer part of the printed value, whether or
+                // not rounding them up carried into the digits that are kept.
+                first_non_zero = keep_from;
             }
         }
 

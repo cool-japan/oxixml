@@ -205,15 +205,15 @@ impl CompoundSelector {
     /// name and attribute-value case sensitivity.
     #[must_use]
     pub fn matches(&self, name: &str, id: Option<&str>, classes: &[&str]) -> bool {
-        if let Some(element) = &self.element {
-            if element.as_ref() != name {
-                return false;
-            }
+        if let Some(element) = &self.element
+            && element.as_ref() != name
+        {
+            return false;
         }
-        if let Some(expected_id) = &self.id {
-            if id != Some(expected_id.as_ref()) {
-                return false;
-            }
+        if let Some(expected_id) = &self.id
+            && id != Some(expected_id.as_ref())
+        {
+            return false;
         }
         self.classes
             .iter()

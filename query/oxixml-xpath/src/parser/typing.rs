@@ -272,10 +272,10 @@ impl Parser<'_> {
         if is_stand_in(name) {
             return Ok(AtomicType::String);
         }
-        if name.namespace() == Some(XSD_NAMESPACE) {
-            if let Some(atomic_type) = AtomicType::from_local_name(name.local_name()) {
-                return Ok(atomic_type);
-            }
+        if name.namespace() == Some(XSD_NAMESPACE)
+            && let Some(atomic_type) = AtomicType::from_local_name(name.local_name())
+        {
+            return Ok(atomic_type);
         }
         Err(XPathError::new(
             XPathErrorCode::Xpst0051,

@@ -254,7 +254,7 @@ fn decode(bytes: &[u8]) -> Option<String> {
 }
 
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Option<String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return None;
     }
     let units: Vec<u16> = bytes

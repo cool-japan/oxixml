@@ -89,15 +89,15 @@ impl Selection {
 
 /// Joins two graph patterns, collapsing empty and adjacent basic graph patterns.
 pub(crate) fn new_join(l: GraphPattern, r: GraphPattern) -> GraphPattern {
-    if let GraphPattern::Bgp { patterns: pl } = &l {
-        if pl.is_empty() {
-            return r;
-        }
+    if let GraphPattern::Bgp { patterns: pl } = &l
+        && pl.is_empty()
+    {
+        return r;
     }
-    if let GraphPattern::Bgp { patterns: pr } = &r {
-        if pr.is_empty() {
-            return l;
-        }
+    if let GraphPattern::Bgp { patterns: pr } = &r
+        && pr.is_empty()
+    {
+        return l;
     }
 
     match (l, r) {

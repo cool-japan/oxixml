@@ -657,10 +657,10 @@ fn check_style_attribute(
                         node,
                     );
                 }
-                if options.checks_references() {
-                    if let Some(attr) = property_name_to_attr(&declaration.name) {
-                        collect_reference_sites(attr, host, &declaration.value, node, ref_sites);
-                    }
+                if options.checks_references()
+                    && let Some(attr) = property_name_to_attr(&declaration.name)
+                {
+                    collect_reference_sites(attr, host, &declaration.value, node, ref_sites);
                 }
             }
         }
@@ -742,13 +742,13 @@ fn collect_reference_sites(
 /// target; `<use>`'s specific empty-reference case has its own
 /// [`codes::EMPTY_USE_REFERENCE`] check elsewhere).
 fn push_local_reference(href: &str, node: NodeId, ref_sites: &mut Vec<RefSite>) {
-    if let Some(id) = local_reference(href) {
-        if !id.is_empty() {
-            ref_sites.push(RefSite {
-                node,
-                reference: id.into(),
-            });
-        }
+    if let Some(id) = local_reference(href)
+        && !id.is_empty()
+    {
+        ref_sites.push(RefSite {
+            node,
+            reference: id.into(),
+        });
     }
 }
 

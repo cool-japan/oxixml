@@ -18,7 +18,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-schematron = "0.1.3"
+oxixml-schematron = "0.1.4"
 ```
 
 ## Example

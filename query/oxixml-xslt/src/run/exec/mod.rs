@@ -373,16 +373,15 @@ impl Transformer {
         } else {
             None
         };
-        if let Some(key) = &cache_key {
-            if let Some(cached) = self
+        if let Some(key) = &cache_key
+            && let Some(cached) = self
                 .runtime
                 .function_cache
                 .borrow()
                 .get(&(name.clone(), arity))
                 .and_then(|table| table.get(key))
-            {
-                return Ok(cached.clone());
-            }
+        {
+            return Ok(cached.clone());
         }
         let mut bindings = Bindings::default();
         for (parameter, value) in function.params.iter().zip(arguments.iter()) {

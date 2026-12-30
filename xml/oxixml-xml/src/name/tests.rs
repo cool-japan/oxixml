@@ -277,7 +277,7 @@ fn assert_answers_as_a_search(resolver: &NamespaceResolver, prefixes: &[Vec<u8>]
     }
     // Listing the bindings in effect looks, for each one, for a binding of its prefix further in:
     // with a few hundred in scope that is the most expensive check, made at every fourth step.
-    if step % 4 == 0 {
+    if step.is_multiple_of(4) {
         assert_eq!(
             resolver.bindings().collect::<Vec<_>>(),
             searching.bindings().collect::<Vec<_>>(),

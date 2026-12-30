@@ -419,7 +419,7 @@ fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
 
 /// Decodes UTF-16 code units of the given endianness.
 fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, String> {
-    if bytes.len() % 2 != 0 {
+    if !bytes.len().is_multiple_of(2) {
         return Err("truncated UTF-16 input".to_owned());
     }
     let units = bytes.chunks_exact(2).map(|pair| {

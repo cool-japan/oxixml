@@ -493,10 +493,8 @@ fn build_group_levels(ordered: &[(u32, u32, u32)]) -> (Bitmap, Bitmap, BitArray,
         leaf_last_bits.push(ends_mid_group);
         if ends_mid_group {
             let ends_group = index + 1 == ordered.len() || ordered[index + 1].0 != group;
-            if ends_group {
-                if let Some(last) = mid_last_bits.last_mut() {
-                    *last = true;
-                }
+            if ends_group && let Some(last) = mid_last_bits.last_mut() {
+                *last = true;
             }
         }
     }

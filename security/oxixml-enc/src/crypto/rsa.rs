@@ -387,7 +387,7 @@ impl RsaPrivateKey {
     /// converge — which means the random source is not producing what it claims to. Returns
     /// [`EncError::Entropy`] when the random source fails outright.
     pub fn generate(modulus_bits: usize, rng: &mut dyn RandomSource) -> Result<Self> {
-        if modulus_bits % 2 != 0 {
+        if !modulus_bits.is_multiple_of(2) {
             return Err(EncError::InvalidRsaKey(
                 "the modulus width must be an even number of bits",
             ));
@@ -577,10 +577,10 @@ fn usable_prime(
         if !gcd(exponent, &minus_one)?.is_one() {
             continue;
         }
-        if let Some(other) = other {
-            if absolute_difference(&prime, other)?.bit_len() <= separation_bits {
-                continue;
-            }
+        if let Some(other) = other
+            && absolute_difference(&prime, other)?.bit_len() <= separation_bits
+        {
+            continue;
         }
         return Ok(prime);
     }

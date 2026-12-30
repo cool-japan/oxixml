@@ -32,6 +32,14 @@ RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 cargo fmt --all --check
 ```
 
+The `rust-version` of the root `Cargo.toml` is the lowest version that builds. Check it with that
+toolchain, without a warning, whenever the code may use something newer:
+
+```bash
+cargo +1.88 check --workspace --all-features --all-targets
+cargo +1.88 check --workspace
+```
+
 ### Purity invariant
 
 A **default-feature** build of every crate must resolve to zero third-party dependencies. Verify
@@ -53,49 +61,49 @@ pause is safer when the index is lagging).
 
 ```bash
 # Tier 1 — leaves (no intra-workspace dependencies)
+cargo publish -p oxixml-encoding
+cargo publish -p oxixml-langtag
 cargo publish -p oxixml-support
 cargo publish -p oxixml-unicode
 cargo publish -p oxixml-xsd
 
 # Tier 2
-cargo publish -p oxixml-encoding
 cargo publish -p oxixml-json
-cargo publish -p oxixml-langtag
 cargo publish -p oxixml-qname
 cargo publish -p oxixml-regex
 cargo publish -p oxixml-text
-
-# Tier 3
-cargo publish -p oxixml-iri
 cargo publish -p oxixml-xml
 
-# Tier 4
-cargo publish -p oxixml-catalog
+# Tier 3
 cargo publish -p oxixml-dom
 cargo publish -p oxixml-dtd
-cargo publish -p oxixml-infoset
-cargo publish -p oxixml-model
+cargo publish -p oxixml-iri
 cargo publish -p oxixml-quickxml-compat
 cargo publish -p oxixml-sax
 
-# Tier 5
+# Tier 4
 cargo publish -p oxixml-c14n
+cargo publish -p oxixml-catalog
 cargo publish -p oxixml-enc
-cargo publish -p oxixml-fn
 cargo publish -p oxixml-fo
-cargo publish -p oxixml-hdt
 cargo publish -p oxixml-html
+cargo publish -p oxixml-infoset
+cargo publish -p oxixml-model
 cargo publish -p oxixml-relaxng
+cargo publish -p oxixml-svg
+cargo publish -p oxixml-xinclude
+
+# Tier 5
+cargo publish -p oxixml-dsig
+cargo publish -p oxixml-fn
+cargo publish -p oxixml-hdt
 cargo publish -p oxixml-sparql-results
 cargo publish -p oxixml-sparql-syntax
-cargo publish -p oxixml-svg
 cargo publish -p oxixml-turtle
 cargo publish -p oxixml-vocab
-cargo publish -p oxixml-xinclude
 
 # Tier 6
 cargo publish -p oxixml-canon
-cargo publish -p oxixml-dsig
 cargo publish -p oxixml-jsonld
 cargo publish -p oxixml-rdfa
 cargo publish -p oxixml-rdfxml
@@ -132,18 +140,27 @@ Crates inside a single tier have no dependency on one another and may be publish
 ## Dry runs
 
 ```bash
+cargo publish --dry-run --workspace
+```
+
+Cargo 1.90 and later package and verify all 45 crates this way, each against the packages of its
+siblings, whether or not those are on crates.io. For 0.1.4 all 45 passed on 30 December 2026.
+
+One crate at a time:
+
+```bash
 cargo publish --dry-run -p <crate>
 ```
 
-Before the first real release, a dry run of any crate with at least one intra-workspace
-dependency **will fail** with `no matching package named 'oxixml-…' found` — the sibling is not on
+Before the siblings of the same version are published, a dry run of one crate with at least one
+intra-workspace dependency **will fail** — Cargo finds no matching version of the sibling on
 crates.io yet. That failure is expected and is not a defect; it disappears tier by tier as the
 real publish proceeds. Only the tier-1 leaf crates can be dry-run meaningfully ahead of time.
 
 Baseline for the 0.1.0 release (`cargo publish --dry-run -p <crate> --allow-dirty`, run over the
 44 crates publishable at that version — `oxixml-svg` was added in 0.1.1, making 45): the three
-tier-1 crates — `oxixml-support`, `oxixml-unicode`, `oxixml-xsd` — package and verify cleanly; the
-other 41 stop at
+crates listed as tier 1 then — `oxixml-support`, `oxixml-unicode`, `oxixml-xsd` — package and verify
+cleanly; the other 41 stop at
 `failed to prepare local package for uploading / no matching package named 'oxixml-…' found`.
 No crate failed for any other reason.
 
