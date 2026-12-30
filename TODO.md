@@ -513,6 +513,16 @@ valid, so a finding on it that is not about a deprecated name is most likely a m
   an element with the prefix `xmlns`. `oxixml-dom` (`fmt`, `canon`) accepts the first, and `query` the third.
   `xmlconf/wellformed` skips them, since it leaves out the cases of errata.
 
+### R10 — XSLT, found while the default of `indent` was repaired (#9)
+
+- [ ] **`oxixml transform` drops the documents that `xsl:result-document` writes to an `href`**, and ends with 0
+  without a word. `Transformation::secondary_results` has them. The command needs a directory to write them to,
+  must refuse an `href` that leads out of it, and has to say so when it writes none.
+- [ ] `build-tree="no"` with `html` or `xhtml` goes through the serializer of `fn:serialize`
+  (`oxixml-fn/src/xmlio/serialize/xml`), which with `indent="yes"` breaks lines next to inline elements. It should
+  take the rules of `oxixml-xslt/src/serialize/layout.rs`.
+- [ ] `fn:transform` takes only `indent` from `serialization-params`, and ignores the others.
+
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·
 XSD 1.1 full assertion coverage · XMLDSig XSLT transform + certificate-revocation checking

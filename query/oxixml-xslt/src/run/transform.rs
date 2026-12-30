@@ -72,7 +72,7 @@ fn invalid_options(description: &str) -> FnError {
     foxt("FOXT0002", description)
 }
 
-/// One of the `FOXT` codes F&O 3.1 §16.4 reserves for `fn:transform`, none of which the plain
+/// One of the `FOXT` codes F&O 3.1 §16.3.2 reserves for `fn:transform`, none of which the plain
 /// function library needs a variant for.
 fn foxt(code: &str, description: &str) -> FnError {
     FnError::with_name(
@@ -103,7 +103,7 @@ fn string_option(options: &XdmMap, name: &str) -> FnResult<Option<String>> {
 }
 
 /// The value of an option that names a QName — `initial-template`, `initial-mode` and
-/// `initial-function` are all declared `xs:QName` by F&O 3.1 §16.4.
+/// `initial-function` are all declared `xs:QName` by F&O 3.1 §16.3.2.
 fn name_option(options: &XdmMap, name: &str) -> FnResult<Option<ExpandedName>> {
     let Some(value) = options.get(&AtomicValue::string(name)) else {
         return Ok(None);
@@ -452,7 +452,7 @@ fn compile(
 }
 
 /// A stylesheet the options named but that could not be compiled is an invalid option, which is
-/// what F&O 3.1 §16.4 reserves `FOXT0002` for; the error it raised travels in the message.
+/// what F&O 3.1 §16.3.2 reserves `FOXT0002` for; the error it raised travels in the message.
 fn compilation_failed(error: XsltError) -> FnError {
     invalid_options(&format!(
         "the stylesheet fn:transform was given could not be compiled: {error}"
@@ -461,7 +461,7 @@ fn compilation_failed(error: XsltError) -> FnError {
 
 /// An error the *invoked* transformation raised keeps its own code.
 ///
-/// F&O 3.1 §16.4 makes `FOXT0003` the code for a transformation that fails, but the error a
+/// F&O 3.1 §16.3.2 makes `FOXT0003` the code for a transformation that fails, but the error a
 /// conforming stylesheet raises is a statement about that stylesheet — the suite's
 /// `transform-007` invokes a transformation whose entry point is not public and expects
 /// `XTDE0040`, not a generic wrapper — so a diagnosis the invoked processor made is passed
