@@ -189,6 +189,15 @@ impl EvalContext for Context<'_> {
         }
     }
 
+    fn allows_relative_lengths(&self) -> bool {
+        // §7.30.3 and §7.30.6: "Relative lengths (i.e., percentage values and
+        // lengths with units of "em") are not permitted".
+        !matches!(
+            self.property,
+            PropertyId::ChangeBarOffset | PropertyId::ChangeBarWidth
+        )
+    }
+
     fn from_parent(&self, property: Option<&str>) -> Result<Value> {
         Ok(self.value_on(self.scope.parent(), self.named(property)?))
     }
@@ -208,8 +217,12 @@ impl EvalContext for Context<'_> {
         let key = self.named(property)?;
         let value = self.scope.nearest_specified(key.id).cloned();
         let value = value.unwrap_or_else(|| self.initial(key.id));
-        // The scope does not tell the font size of that ancestor.
-        Ok(self.part(key, value, self.parent_font_size))
+        let font_size = self
+            .scope
+            .specifying_ancestor(key.id)
+            .and_then(|ancestor| ancestor.get(PropertyId::FontSize)?.as_length())
+            .map_or(self.parent_font_size, Length::points);
+        Ok(self.part(key, value, font_size))
     }
 
     fn from_page_master_region(&self, property: Option<&str>) -> Result<Value> {

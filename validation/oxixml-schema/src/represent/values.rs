@@ -1,6 +1,6 @@
 //! The *attribute value* grammars of the schema for schemas.
 //!
-//! [XML Schema Part 1 §3.2](https://www.w3.org/TR/xmlschema-1/#normative-schemaSchema)
+//! [XML Schema Part 1 Appendix A](https://www.w3.org/TR/xmlschema-1/#normative-schemaSchema)
 //! gives every attribute of the schema vocabulary a datatype: `id` is
 //! `xs:ID`, `name` is `xs:NCName`, `type` is `xs:QName`, `schemaLocation` is
 //! `xs:anyURI`, `minOccurs` is `xs:nonNegativeInteger`, and so on. A schema
@@ -154,7 +154,7 @@ fn is_unsigned(token: &str, positive: bool) -> Option<String> {
 }
 
 /// Checks the items of a `namespaceList`, which
-/// [XML Schema Part 1 §3.10.2](https://www.w3.org/TR/xmlschema11-1/#nsl)
+/// [XML Schema Part 1 §3.10.2](https://www.w3.org/TR/xmlschema11-1/#declare-openness)
 /// writes as `(##any | ##other) | List of (xs:anyURI | ##targetNamespace | ##local)`.
 ///
 /// An item is told from the two `##`-keywords by *being a URI reference*, so

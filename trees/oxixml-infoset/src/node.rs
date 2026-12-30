@@ -189,11 +189,11 @@ pub trait XdmStore: fmt::Debug + Send + Sync {
     /// The node's position in document order.
     fn document_order_key(&self, node: NodeId) -> DocumentOrderKey;
 
-    /// Whether this node is an ID, per [XDM 3.1 §5.6](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id).
+    /// Whether this node is an ID, per [XDM 3.1 §5.5](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id).
     fn is_id(&self, node: NodeId) -> bool;
 
     /// Whether this node is an IDREF or IDREFS, per
-    /// [XDM 3.1 §5.7](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-idrefs).
+    /// [XDM 3.1 §5.6](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-idrefs).
     fn is_idref(&self, node: NodeId) -> bool;
 
     /// Whether a text node's content must be serialized *without* escaping.
@@ -425,7 +425,7 @@ pub trait XdmNode {
     /// target (in no namespace); a namespace node's name is its prefix (in no namespace), or
     /// `None` for a default-namespace binding.
     ///
-    /// [XDM 3.1 §5.4](https://www.w3.org/TR/xpath-datamodel-31/#dm-node-name) makes a name a
+    /// [XDM 3.1 §3.3.3](https://www.w3.org/TR/xpath-datamodel-31/#qnames-and-notations) makes a name a
     /// *triple*, and the returned [`ExpandedName`] carries the third component — the prefix the
     /// name was written with — whenever the tree was built from one:
     /// [`Tree::parse_str`](crate::Tree::parse_str) records it, and

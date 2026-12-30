@@ -10,6 +10,7 @@
 use super::parser::{self, Duplicates, JsonValue, is_xml_character};
 use super::{JSON_XML_NAMESPACE, JsonFunction, JsonOptions};
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_infoset::{AtomicType, AtomicValue, NodeKind, NodeRef, ParseOptions, Tree, XdmNode};
 
 /// [`fn:json-to-xml`](https://www.w3.org/TR/xpath-functions-31/#func-json-to-xml): the document
@@ -60,19 +61,21 @@ pub fn json_to_xml_with_base(
         JsonFunction::ParseJson if options.duplicates == Duplicates::UseFirst => Duplicates::Retain,
         JsonFunction::ParseJson => options.duplicates,
     };
-    let value = parser::parse(
+    let (value, _held) = parser::parse_held(
         json,
         duplicates,
         &options.string_policy(),
         options.max_depth,
     )?;
     let mut xml = String::new();
-    write_element(&mut xml, &value, None, options.escape, true);
+    write_element(&mut xml, &value, None, options.escape, true)?;
     let mut parse_options = ParseOptions::default();
     if let Some(base_uri) = base_uri {
         parse_options = parse_options.document_uri(base_uri);
     }
-    let tree = Tree::parse_str_with(&xml, parse_options).map_err(|error| {
+    let parsed = Tree::parse_str_with(&xml, parse_options.counted(true));
+    memory::check()?;
+    let tree = parsed.map_err(|error| {
         FnError::new(
             FnErrorCode::Fojs0001,
             format!("the XML representation of the JSON text is not well-formed: {error}"),
@@ -82,7 +85,18 @@ pub fn json_to_xml_with_base(
 }
 
 /// Writes one value as an element of the JSON XML vocabulary.
-fn write_element(out: &mut String, value: &JsonValue, key: Option<&str>, escape: bool, root: bool) {
+///
+/// # Errors
+///
+/// [`FnErrorCode::Xpdy0130`] when it takes more memory than the host allows.
+fn write_element(
+    out: &mut String,
+    value: &JsonValue,
+    key: Option<&str>,
+    escape: bool,
+    root: bool,
+) -> FnResult<()> {
+    memory::reserve(out.len())?;
     let name = match value {
         JsonValue::Null => "null",
         JsonValue::Bool(_) => "boolean",
@@ -135,7 +149,7 @@ fn write_element(out: &mut String, value: &JsonValue, key: Option<&str>, escape:
             } else {
                 out.push('>');
                 for member in members {
-                    write_element(out, member, None, escape, false);
+                    write_element(out, member, None, escape, false)?;
                 }
                 close(out, name);
             }
@@ -146,12 +160,13 @@ fn write_element(out: &mut String, value: &JsonValue, key: Option<&str>, escape:
             } else {
                 out.push('>');
                 for (entry_key, member) in entries {
-                    write_element(out, member, Some(entry_key), escape, false);
+                    write_element(out, member, Some(entry_key), escape, false)?;
                 }
                 close(out, name);
             }
         }
     }
+    Ok(())
 }
 
 fn close(out: &mut String, name: &str) {
@@ -320,7 +335,7 @@ fn write_json(
             for member in &members {
                 keys.push(entry_key(member)?);
             }
-            // F&O 3.1 §17.6.2: two keys are the same key when they are equal *after* the
+            // F&O 3.1 §17.5.4: two keys are the same key when they are equal *after* the
             // `escaped-key` unescaping, so `\u0031` and `1` collide while `\"` and `\\\"`
             // do not. The check therefore runs on the unescaped values, not the lexical ones.
             let mut unescaped: Vec<String> = Vec::with_capacity(keys.len());
@@ -393,7 +408,7 @@ fn entry_key(member: &NodeRef) -> FnResult<String> {
 
 /// Reads an `escaped` or `escaped-key` attribute.
 ///
-/// F&O 3.1 §17.6.2 types both `xs:boolean`, so a value outside the four lexical forms XSD gives
+/// F&O 3.1 §17.5.4 types both `xs:boolean`, so a value outside the four lexical forms XSD gives
 /// that type is [`FnErrorCode::Fojs0006`] rather than a silent `false` — `xml-to-json-062`,
 /// `-063` and `xml-to-json-C-012`/`-014` all turn on exactly that.
 fn is_escaped(element: &NodeRef, attribute: &str) -> FnResult<bool> {
@@ -417,7 +432,7 @@ fn is_escaped(element: &NodeRef, attribute: &str) -> FnResult<bool> {
 
 /// Rejects an attribute the vocabulary does not define.
 ///
-/// F&O 3.1 §17.6.2 allows exactly `key`, `escaped` and `escaped-key` in no namespace, plus any
+/// F&O 3.1 §17.5.4 allows exactly `key`, `escaped` and `escaped-key` in no namespace, plus any
 /// attribute in a namespace *other* than the JSON one; an attribute in the JSON namespace itself
 /// is an error (`xml-to-json-069`).
 fn check_attributes(element: &NodeRef) -> FnResult<()> {
@@ -446,7 +461,7 @@ fn check_attributes(element: &NodeRef) -> FnResult<()> {
 
 /// The text content of a `string`, `number` or `boolean` element.
 ///
-/// F&O 3.1 §17.6.2 gives these three elements simple content, so an element child is
+/// F&O 3.1 §17.5.4 gives these three elements simple content, so an element child is
 /// [`FnErrorCode::Fojs0006`] — `xml-to-json-040`, `-083` and `xml-to-json-C-008`/`-009` all
 /// supply one, and taking the plain string value would silently accept them.
 fn simple_content(element: &NodeRef) -> FnResult<String> {
@@ -531,7 +546,7 @@ fn checked_escapes(text: &str) -> FnResult<String> {
             if character == '"' {
                 out.push_str("\\\"");
             } else if character == '/' {
-                // The `json` escaping of Serialization 3.1 and F&O 3.1 §17.6.2 spells a raw
+                // The `json` escaping of Serialization 3.1 and F&O 3.1 §17.5.4 spells a raw
                 // solidus `\/`, even inside a string that is already marked `escaped`.
                 out.push_str("\\/");
             } else if is_control(character) {
@@ -581,7 +596,7 @@ fn checked_escapes(text: &str) -> FnResult<String> {
 
 /// Whether `fn:xml-to-json` writes `character` as an escape sequence because it is a control.
 ///
-/// [F&O 3.1 §17.6.2](https://www.w3.org/TR/xpath-functions-31/#func-xml-to-json) escapes "any
+/// [F&O 3.1 §17.5.4](https://www.w3.org/TR/xpath-functions-31/#func-xml-to-json) escapes "any
 /// other character in the range 1-31, 127-159", the two-character escapes `\b` `\t` `\n` `\f`
 /// `\r` covering the five it names separately. The upper run is the C1 controls, which are
 /// legal XML 1.0 characters and so reach the writer as themselves rather than being rejected
@@ -627,7 +642,7 @@ pub(crate) fn json_string(text: &str) -> String {
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            // F&O 3.1 §17.6.2 escapes the solidus, and the C0 and C1 controls with it.
+            // F&O 3.1 §17.5.4 escapes the solidus, and the C0 and C1 controls with it.
             '/' => out.push_str("\\/"),
             c if is_control(c) || !is_xml_character(c) => {
                 out.push_str(&short_escape(c));
@@ -703,7 +718,7 @@ mod tests {
         Ok(())
     }
 
-    /// F&O 3.1 §17.6.2: "any other character in the range 1-31, 127-159 ... is replaced by
+    /// F&O 3.1 §17.5.4: "any other character in the range 1-31, 127-159 ... is replaced by
     /// `\\uHHHH`". The C1 controls (x7F-x9F) are legal XML 1.0 characters, so they reach the
     /// writer as themselves rather than being rejected earlier, and JSON still has no way to
     /// carry them literally. QT3 `fn/xml-to-json` `xml-to-json-073` enumerates the whole run and
@@ -776,7 +791,7 @@ mod tests {
         assert!(error.is(FnErrorCode::Fojs0006));
     }
 
-    /// F&O 3.1 §17.6.2 constrains the vocabulary far more tightly than "an element in the JSON
+    /// F&O 3.1 §17.5.4 constrains the vocabulary far more tightly than "an element in the JSON
     /// namespace": simple content, `xs:boolean`-valued flags, and no attribute of its own
     /// namespace.
     #[test]

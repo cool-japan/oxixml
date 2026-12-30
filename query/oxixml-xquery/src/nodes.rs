@@ -13,6 +13,9 @@
 //! decides which namespace bindings the copy keeps and which it gains.
 
 use crate::context::{ConstructionMode, CopyNamespaces};
+use crate::error::XQueryResult;
+use oxixml_fn::function::CallLimits;
+use oxixml_infoset::memory::{self, Held};
 use oxixml_infoset::{
     AtomicValue, DocumentOrderKey, ExpandedName, NodeId, NodeKind, NodeRef, Sequence, XdmNode,
     XdmStore, next_tree_id,
@@ -21,37 +24,87 @@ use oxixml_qname::XML_NAMESPACE;
 use std::sync::Arc;
 
 /// One node of a constructed tree, before it is laid out.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub(crate) struct Draft {
     pub(crate) kind: NodeKind,
     pub(crate) name: Option<ExpandedName>,
     pub(crate) value: String,
-    /// `(prefix, namespace)`; `None` is the default namespace.
-    pub(crate) namespaces: Vec<(Option<String>, String)>,
+    /// `(prefix, namespace)`; `None` is the default namespace. See [`Draft::bind`].
+    namespaces: Vec<(Option<String>, String)>,
     pub(crate) attributes: Vec<Draft>,
-    pub(crate) children: Vec<Draft>,
+    pub(crate) children: Children,
     pub(crate) base_uri: Option<String>,
     pub(crate) type_name: Option<ExpandedName>,
     pub(crate) typed_value: Option<Sequence>,
     pub(crate) is_id: bool,
     pub(crate) is_idref: bool,
+    /// What the draft counts for without those in it, and then in the store.
+    held: Held,
+}
+
+/// The drafts below a draft. What is copied into a constructor can be nested as deep as its
+/// document, so they are taken apart one after the other when they are dropped.
+#[derive(Debug, Default)]
+pub(crate) struct Children(Vec<Draft>);
+
+impl Children {
+    /// The drafts themselves.
+    fn take(&mut self) -> Vec<Draft> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+impl From<Vec<Draft>> for Children {
+    fn from(drafts: Vec<Draft>) -> Self {
+        Self(drafts)
+    }
+}
+
+impl Drop for Children {
+    fn drop(&mut self) {
+        let mut rest = self.take();
+        while let Some(mut draft) = rest.pop() {
+            rest.append(&mut draft.children.0);
+        }
+    }
 }
 
 impl Draft {
     pub(crate) fn new(kind: NodeKind) -> Self {
+        Self::with_value(kind, String::new())
+    }
+
+    fn with_value(kind: NodeKind, value: String) -> Self {
         Self {
+            held: Held::new(size_of::<RawNode>().saturating_add(value.capacity())),
             kind,
             name: None,
-            value: String::new(),
+            value,
             namespaces: Vec::new(),
             attributes: Vec::new(),
-            children: Vec::new(),
+            children: Children::default(),
             base_uri: None,
             type_name: None,
             typed_value: None,
             is_id: false,
             is_idref: false,
         }
+    }
+
+    /// Appends the text of another draft.
+    pub(crate) fn push_text(&mut self, text: &str) {
+        let before = self.value.capacity();
+        self.value.push_str(text);
+        self.held.add(self.value.capacity() - before);
+    }
+
+    /// Gives an element its namespaces, each of which will be a node.
+    pub(crate) fn bind(&mut self, namespaces: Vec<(Option<String>, String)>) {
+        let bytes = namespaces.iter().map(|(prefix, uri)| {
+            size_of::<RawNode>() + uri.len() + prefix.as_ref().map_or(0, String::len)
+        });
+        self.held.add(bytes.sum());
+        self.namespaces = namespaces;
     }
 
     pub(crate) fn element(name: ExpandedName) -> Self {
@@ -61,37 +114,29 @@ impl Draft {
     }
 
     pub(crate) fn attribute(name: ExpandedName, value: impl Into<String>) -> Self {
-        let mut draft = Self::new(NodeKind::Attribute);
-        let value = value.into();
+        let mut draft = Self::with_value(NodeKind::Attribute, value.into());
         draft.is_id = name.namespace() == Some(XML_NAMESPACE) && name.local_name() == "id";
         draft.name = Some(name);
-        draft.value = value;
         draft
     }
 
     pub(crate) fn text(value: impl Into<String>) -> Self {
-        let mut draft = Self::new(NodeKind::Text);
-        draft.value = value.into();
-        draft
+        Self::with_value(NodeKind::Text, value.into())
     }
 
     pub(crate) fn comment(value: impl Into<String>) -> Self {
-        let mut draft = Self::new(NodeKind::Comment);
-        draft.value = value.into();
-        draft
+        Self::with_value(NodeKind::Comment, value.into())
     }
 
     pub(crate) fn processing_instruction(target: &str, value: impl Into<String>) -> Self {
-        let mut draft = Self::new(NodeKind::ProcessingInstruction);
+        let mut draft = Self::with_value(NodeKind::ProcessingInstruction, value.into());
         draft.name = Some(ExpandedName::new(None::<&str>, target));
-        draft.value = value.into();
         draft
     }
 
     pub(crate) fn namespace(prefix: Option<&str>, uri: impl Into<String>) -> Self {
-        let mut draft = Self::new(NodeKind::Namespace);
+        let mut draft = Self::with_value(NodeKind::Namespace, uri.into());
         draft.name = prefix.map(|prefix| ExpandedName::new(None::<&str>, prefix));
-        draft.value = uri.into();
         draft
     }
 
@@ -101,24 +146,50 @@ impl Draft {
 
     /// Materializes this draft as a standalone tree and returns a handle on its root.
     pub(crate) fn build(self) -> NodeRef {
-        let mut nodes = Vec::new();
-        flatten(self, None, &mut nodes);
-        let store = ConstructedStore {
+        let mut store = ConstructedStore {
             tree_id: next_tree_id(),
-            nodes,
+            nodes: Vec::new(),
+            held: Held::default(),
         };
+        flatten(self, &mut store);
         NodeRef::new(Arc::new(store), NodeId(0))
     }
 }
 
-fn flatten(draft: Draft, parent: Option<usize>, out: &mut Vec<RawNode>) -> usize {
-    let index = out.len();
-    out.push(RawNode {
+/// Lays `draft` out in document order, without recursion.
+fn flatten(draft: Draft, out: &mut ConstructedStore) {
+    let root = lay_out(draft, None, out);
+    let mut open = vec![root];
+    while let Some((index, children)) = open.last_mut() {
+        let index = *index;
+        let Some(child) = children.next() else {
+            open.pop();
+            continue;
+        };
+        let child = lay_out(child, Some(index), out);
+        if let Some(parent) = out.nodes.get_mut(index) {
+            parent.children.push(child.0);
+        }
+        open.push(child);
+    }
+}
+
+/// Appends one node with its namespaces and attributes, and returns its place and the children
+/// that are still to follow.
+fn lay_out(
+    mut draft: Draft,
+    parent: Option<usize>,
+    out: &mut ConstructedStore,
+) -> (usize, std::vec::IntoIter<Draft>) {
+    let index = out.nodes.len();
+    let children = draft.children.take();
+    out.held.absorb(draft.held);
+    out.nodes.push(RawNode {
         kind: draft.kind,
         name: draft.name,
         value: draft.value,
         parent,
-        children: Vec::new(),
+        children: Vec::with_capacity(children.len()),
         attributes: Vec::new(),
         namespaces: Vec::new(),
         base_uri: draft.base_uri,
@@ -127,28 +198,37 @@ fn flatten(draft: Draft, parent: Option<usize>, out: &mut Vec<RawNode>) -> usize
         is_id: draft.is_id,
         is_idref: draft.is_idref,
     });
-    let mut namespaces = Vec::with_capacity(draft.namespaces.len());
-    for (prefix, uri) in draft.namespaces {
-        namespaces.push(flatten(
-            Draft::namespace(prefix.as_deref(), uri),
-            Some(index),
-            out,
-        ));
-    }
-    let mut attributes = Vec::with_capacity(draft.attributes.len());
-    for attribute in draft.attributes {
-        attributes.push(flatten(attribute, Some(index), out));
-    }
-    let mut children = Vec::with_capacity(draft.children.len());
-    for child in draft.children {
-        children.push(flatten(child, Some(index), out));
-    }
-    if let Some(node) = out.get_mut(index) {
+    let namespaces = draft
+        .namespaces
+        .into_iter()
+        .map(|(prefix, uri)| {
+            out.nodes.push(RawNode {
+                kind: NodeKind::Namespace,
+                name: prefix.map(|prefix| ExpandedName::new(None::<&str>, prefix)),
+                value: uri,
+                parent: Some(index),
+                children: Vec::new(),
+                attributes: Vec::new(),
+                namespaces: Vec::new(),
+                base_uri: None,
+                type_name: None,
+                typed_value: None,
+                is_id: false,
+                is_idref: false,
+            });
+            out.nodes.len() - 1
+        })
+        .collect();
+    let attributes = draft
+        .attributes
+        .into_iter()
+        .map(|attribute| lay_out(attribute, Some(index), out).0)
+        .collect();
+    if let Some(node) = out.nodes.get_mut(index) {
         node.namespaces = namespaces;
         node.attributes = attributes;
-        node.children = children;
     }
-    index
+    (index, children.into_iter())
 }
 
 /// One laid-out node. Its index in the arena *is* its document-order position.
@@ -173,6 +253,7 @@ struct RawNode {
 struct ConstructedStore {
     tree_id: u64,
     nodes: Vec<RawNode>,
+    held: Held,
 }
 
 impl ConstructedStore {
@@ -320,11 +401,56 @@ pub(crate) struct CopyOptions {
 }
 
 /// Copies `node` for placement in a constructor's content.
-pub(crate) fn copy_node(node: &NodeRef, options: &CopyOptions) -> Draft {
-    copy_inner(node, options)
+///
+/// # Errors
+///
+/// `XPDY0130` when the time of the evaluation is up.
+pub(crate) fn copy_node(node: &NodeRef, options: &CopyOptions) -> XQueryResult<Draft> {
+    // The base URI each open copy hands down is kept with it; see `copy_alone`.
+    struct Open {
+        draft: Draft,
+        base_uri: Option<String>,
+        children: std::vec::IntoIter<NodeRef>,
+    }
+    let open_copy = |node: &NodeRef, base_uri: Option<String>| {
+        let draft = copy_alone(node, options, base_uri.as_deref());
+        let element_base = (draft.kind == NodeKind::Element)
+            .then(|| draft.base_uri.clone())
+            .flatten();
+        Open {
+            draft,
+            base_uri: element_base.or(base_uri),
+            children: node.children().into_iter(),
+        }
+    };
+    let mut current = open_copy(node, options.base_uri.clone());
+    let mut around: Vec<Open> = Vec::new();
+    let mut passes = 0;
+    loop {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
+        memory::check()?;
+        if let Some(child) = current.children.next() {
+            let child = open_copy(&child, current.base_uri.clone());
+            around.push(std::mem::replace(&mut current, child));
+            continue;
+        }
+        let Some(mut parent) = around.pop() else {
+            return Ok(current.draft);
+        };
+        parent.draft.children.0.push(current.draft);
+        current = parent;
+    }
 }
 
-fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
+/// Copies `node` without its children.
+///
+/// §3.9.1.3 resolves a copied element's `xml:base` "against the base-uri property of its new
+/// parent node", and the new parent of a copied *descendant* is the copy just made — so the chain
+/// has to be rebased as it is walked, not resolved against the outermost constructor throughout:
+/// `base_uri` is that of the parent. `<e xml:base="…/ABC/"><a xml:base="../"><b
+/// xml:base="DEF/f"/></a></e>` gives `b` the base `…/DEF/f`, not `…/ABC/DEF/f`
+/// (`K2-BaseURIFunc-33`).
+fn copy_alone(node: &NodeRef, options: &CopyOptions, base_uri: Option<&str>) -> Draft {
     match node.node_kind() {
         NodeKind::Element => {
             let mut draft = Draft::element(node.node_name().unwrap_or_else(empty_name));
@@ -342,10 +468,7 @@ fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
                     })
                 })
                 .map(|attribute| {
-                    crate::eval::construct::resolve_uri(
-                        options.base_uri.as_deref(),
-                        &attribute.string_value(),
-                    )
+                    crate::eval::construct::resolve_uri(base_uri, &attribute.string_value())
                 });
             let mut bindings: Vec<(Option<String>, String)> = Vec::new();
             if options.copy_namespaces.preserve {
@@ -386,29 +509,14 @@ fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
                     push_binding(&mut bindings, prefix.clone(), uri.clone());
                 }
             }
-            draft.namespaces = bindings;
+            draft
+                .held
+                .add(draft.base_uri.as_ref().map_or(0, String::len));
+            draft.bind(bindings);
             for attribute in node.attributes() {
-                draft.attributes.push(copy_inner(&attribute, options));
-            }
-            // §3.9.1.3 resolves a copied element's `xml:base` "against the base-uri property of
-            // its new parent node", and the new parent of a copied *descendant* is the copy just
-            // made — so the chain has to be rebased as it is walked, not resolved against the
-            // outermost constructor throughout. `<e xml:base="…/ABC/"><a xml:base="../">
-            // <b xml:base="DEF/f"/></a></e>` gives `b` the base `…/DEF/f`, not `…/ABC/DEF/f`
-            // (`K2-BaseURIFunc-33`).
-            let rebased;
-            let child_options = match &draft.base_uri {
-                Some(base) => {
-                    rebased = CopyOptions {
-                        base_uri: Some(base.clone()),
-                        ..options.clone()
-                    };
-                    &rebased
-                }
-                None => options,
-            };
-            for child in node.children() {
-                draft.children.push(copy_inner(&child, child_options));
+                draft
+                    .attributes
+                    .push(copy_alone(&attribute, options, base_uri));
             }
             draft
         }
@@ -443,9 +551,6 @@ fn copy_inner(node: &NodeRef, options: &CopyOptions) -> Draft {
         NodeKind::Document => {
             let mut draft = Draft::document();
             draft.base_uri = node.base_uri();
-            for child in node.children() {
-                draft.children.push(copy_inner(&child, options));
-            }
             draft
         }
     }
@@ -622,7 +727,7 @@ mod tests {
         element
             .attributes
             .push(Draft::attribute(ExpandedName::new(None::<&str>, "x"), "1"));
-        element.children.push(Draft::text("body"));
+        element.children.0.push(Draft::text("body"));
         let node = element.build();
 
         assert_eq!(node.namespaces().len(), 1);
@@ -641,7 +746,7 @@ mod tests {
     }
 
     #[test]
-    fn copying_preserves_namespaces_by_default() -> Result<(), oxixml_infoset::XdmError> {
+    fn copying_preserves_namespaces_by_default() -> Result<(), Box<dyn std::error::Error>> {
         let tree = Tree::parse_str(r#"<r xmlns:p="urn:p"><p:c a="1">text</p:c></r>"#)?;
         let source = tree
             .document_element()
@@ -653,7 +758,7 @@ mod tests {
             inherited: vec![(Some("q".to_owned()), "urn:q".to_owned())],
             base_uri: None,
         };
-        let copy = copy_node(&source, &options).build();
+        let copy = copy_node(&source, &options)?.build();
         assert_eq!(copy.string_value(), "text");
         assert_eq!(copy.attributes().len(), 1);
         let prefixes: Vec<_> = copy
@@ -668,7 +773,7 @@ mod tests {
     }
 
     #[test]
-    fn no_preserve_keeps_only_what_the_names_need() -> Result<(), oxixml_infoset::XdmError> {
+    fn no_preserve_keeps_only_what_the_names_need() -> Result<(), Box<dyn std::error::Error>> {
         let tree = Tree::parse_str(r#"<r xmlns:p="urn:p" xmlns:unused="urn:u"><p:c/></r>"#)?;
         let source = tree
             .document_element()
@@ -683,7 +788,7 @@ mod tests {
             inherited: Vec::new(),
             base_uri: None,
         };
-        let copy = copy_node(&source, &options).build();
+        let copy = copy_node(&source, &options)?.build();
         assert_eq!(copy.namespaces().len(), 1);
         Ok(())
     }

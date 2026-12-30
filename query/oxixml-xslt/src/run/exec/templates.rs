@@ -142,7 +142,7 @@ impl Transformer {
         let scoped = match &context.item {
             Some(item) => {
                 let mut scoped = context.clone();
-                scoped.item = Some(self.stripped_selection_item(item));
+                scoped.item = Some(self.stripped_selection_item(item)?);
                 scoped
             }
             None => context.clone(),
@@ -869,7 +869,7 @@ impl Transformer {
                     let name = node
                         .node_name()
                         .unwrap_or_else(|| ExpandedName::new(None::<&str>, "element"));
-                    out.start_element(name, None);
+                    out.start_element(name, None)?;
                     // The built-in rule is `<xsl:copy>` over the node, so §11.9.1's rule that a
                     // copy keeps the original's base URI applies to it too.
                     out.note_copied_base_uri(node.base_uri());
@@ -914,7 +914,7 @@ impl Transformer {
                     self.recurse_children(context, node, supplied, out, false)
                 }
                 NodeKind::Text | NodeKind::Attribute => {
-                    out.text(&node.string_value(), false);
+                    out.text(&node.string_value(), false)?;
                     Ok(Flow::Normal)
                 }
                 _ => Ok(Flow::Normal),
@@ -993,6 +993,7 @@ impl Transformer {
         supplied: &Bindings,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
+        self.check_stack()?;
         let items: Vec<Item> = array
             .members()
             .flat_map(|member| member.iter().cloned())
@@ -1017,6 +1018,8 @@ impl Transformer {
         out: &mut Emitter,
         include_attributes: bool,
     ) -> XsltResult<Flow> {
+        // No template is instantiated on the way down, so nothing else looks at the stack.
+        self.check_stack()?;
         if include_attributes {
             let attributes = node.attributes();
             let size = attributes.len();

@@ -408,7 +408,7 @@ impl SignatureAlgorithm {
     ///
     /// [XML Signature §6.4.1](https://www.w3.org/TR/xmldsig-core1/#sec-DSA)
     /// fixes `r` and `s` at 20 octets each for `#dsa-sha1`, and
-    /// [§6.4.2](https://www.w3.org/TR/xmldsig-core1/#sec-DSAwithSHA256) at 32
+    /// [§6.4.1](https://www.w3.org/TR/xmldsig-core1/#dsa-sha256) at 32
     /// for `xmldsig11#dsa-sha256` — a property of the *identifier*, not of the
     /// key, so a key with a narrower `q` is left-padded into it.
     ///
@@ -476,7 +476,7 @@ pub const XSLT_TRANSFORM_URI: &str = "http://www.w3.org/TR/1999/REC-xslt-1999111
 #[non_exhaustive]
 pub enum TransformAlgorithm {
     /// One of the canonicalization algorithms of
-    /// [XML Signature §6.5](https://www.w3.org/TR/xmldsig-core1/#sec-CanonicalizationAlg),
+    /// [XML Signature §6.5](https://www.w3.org/TR/xmldsig-core1/#sec-c14nAlg),
     /// used in transform position.
     Canonicalization(CanonicalizationAlgorithm),
     /// The enveloped signature transform — [`ENVELOPED_SIGNATURE_URI`].

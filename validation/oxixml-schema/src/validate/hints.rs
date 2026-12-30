@@ -1,6 +1,6 @@
 //! Instance-driven schema loading: the `xsi:schemaLocation` and
 //! `xsi:noNamespaceSchemaLocation` hints of
-//! [§4.3.2](https://www.w3.org/TR/xmlschema-1/#xsi_schemaLocation).
+//! [§4.3.2](https://www.w3.org/TR/xmlschema-1/#schema-loc).
 //!
 //! An instance may name the schema documents it expects to be assessed
 //! against. The hint is exactly that — a hint: the components already in hand
@@ -10,9 +10,8 @@
 //! itself, which consults the assembled schema first and only falls back to
 //! what the hints produced.
 //!
-//! Retrieval is **file-system only**. A hint whose location carries a scheme —
-//! `http:`, `ftp:`, anything with a `//` authority — is ignored rather than
-//! fetched, so an instance can never make assessment reach the network.
+//! The locations are those of whoever wrote the instance, so the resolver that
+//! the caller passes decides about every one of them.
 
 use std::collections::HashSet;
 
@@ -20,13 +19,13 @@ use oxixml_dom::{Document, NodeKind};
 
 use crate::compile::SchemaSet;
 use crate::names::{XSI_NS, XsdVersion};
-use crate::resolver::join_location;
+use crate::resolver::SchemaResolver;
 use crate::schema::Schema;
 
 /// How many distinct schema documents one instance may name before the rest of
 /// its hints are ignored.
 ///
-/// Every hint costs a file-system lookup and, when it resolves, a parsed
+/// Every hint costs a lookup and, when it resolves, a parsed
 /// document held for the length of the assessment, so an instance naming an
 /// unbounded number of them would turn a single validation into an unbounded
 /// amount of work. Real instances name one or two — the whole W3C XML Schema
@@ -34,7 +33,8 @@ use crate::schema::Schema;
 /// of anything written to be assessed.
 const MAX_HINTED_DOCUMENTS: usize = 256;
 
-/// Assembles the schema documents `document` names, resolved against `base`.
+/// Assembles the schema documents `document` names, as `resolver` finds them
+/// against `base`.
 ///
 /// Returns [`None`] when the instance names nothing, when nothing it names can
 /// be retrieved, or when what was retrieved does not assemble: none of those is
@@ -42,17 +42,24 @@ const MAX_HINTED_DOCUMENTS: usize = 256;
 /// discretion. What *is* an error — a reference the resulting schema cannot
 /// satisfy, say — is reported later, against the instance, by the assessment
 /// that consults it.
-pub(crate) fn load(version: XsdVersion, document: &Document, base: &str) -> Option<Schema> {
+pub(crate) fn load(
+    version: XsdVersion,
+    document: &Document,
+    base: &str,
+    resolver: Box<dyn SchemaResolver>,
+) -> Option<Schema> {
     let locations = locations(document);
     if locations.is_empty() {
         return None;
     }
-    let mut set = SchemaSet::new().with_version(version);
+    let mut set = SchemaSet::new()
+        .with_version(version)
+        .with_resolver(resolver);
     for location in locations {
         // A hint that names a document which is missing, unreadable or not a
         // schema document contributes nothing and stops nothing: the remaining
         // hints are still followed.
-        let _ = set.add_file(join_location(&location, Some(base)));
+        let _ = set.add_location(&location, base);
     }
     if set.is_empty() {
         return None;
@@ -106,25 +113,14 @@ fn locations(document: &Document) -> Vec<String> {
     found
 }
 
-/// Records one location, unless it repeats an earlier one, names a scheme that
-/// is not the file system, or would take the list past its ceiling.
+/// Records one location, unless it repeats an earlier one or would take the list
+/// past its ceiling.
 fn push(found: &mut Vec<String>, seen: &mut HashSet<String>, location: &str) {
-    if found.len() >= MAX_HINTED_DOCUMENTS || !is_retrievable(location) {
+    if found.len() >= MAX_HINTED_DOCUMENTS {
         return;
     }
     if seen.insert(location.to_owned()) {
         found.push(location.to_owned());
-    }
-}
-
-/// Whether a location names something this crate is willing to retrieve.
-///
-/// A relative reference and a `file:` URI are read from the file system;
-/// anything else with an authority — `http://…`, `ftp://…` — is left alone.
-fn is_retrievable(location: &str) -> bool {
-    match location.split_once("://") {
-        Some((scheme, _)) => scheme.eq_ignore_ascii_case("file"),
-        None => true,
     }
 }
 
@@ -170,14 +166,5 @@ mod tests {
             locations(&document),
             vec!["a.xsd", "b.xsd", "d.xsd", "e.xsd", "f.xsd"]
         );
-    }
-
-    #[test]
-    fn a_remote_scheme_is_never_retrieved() {
-        assert!(is_retrievable("b.xsd"));
-        assert!(is_retrievable("../shared/b.xsd"));
-        assert!(is_retrievable("file:///tmp/b.xsd"));
-        assert!(!is_retrievable("http://www.w3.org/2001/xml.xsd"));
-        assert!(!is_retrievable("HTTPS://example.invalid/b.xsd"));
     }
 }

@@ -3,6 +3,7 @@
 use crate::fo::FoElement;
 use crate::property::resolve::{RefineOptions, refine_element};
 use crate::property::scope::StyleScope;
+use crate::property::shorthand::expansion_targets;
 use crate::property::value::Value;
 use crate::property::{PropertyId, PropertyKey};
 use crate::tree::{FoTree, NodeId, ResolvedProperties};
@@ -42,8 +43,8 @@ impl StyleScope for CellPosition<'_> {
         self.0.parent()
     }
 
-    fn nearest_specified(&self, property: PropertyId) -> Option<&Value> {
-        self.0.nearest_specified(property)
+    fn specifying_ancestor(&self, property: PropertyId) -> Option<&ResolvedProperties> {
+        self.0.specifying_ancestor(property)
     }
 
     fn implied_column_number(&self) -> i64 {
@@ -56,11 +57,19 @@ impl StyleScope for TreeScope<'_> {
         self.tree.parent(self.id).map(|id| self.tree.properties(id))
     }
 
-    fn nearest_specified(&self, property: PropertyId) -> Option<&Value> {
+    fn specifying_ancestor(&self, property: PropertyId) -> Option<&ResolvedProperties> {
+        // §5.10.4 speaks of an assignment of the property; a shorthand is
+        // interpreted as one of each property it expands into (§5.2).
+        let assigns =
+            |key: &PropertyKey| key.id == property || expansion_targets(key.id).contains(&property);
         self.tree
             .ancestors(self.id)
-            .filter(|ancestor| self.tree.node(*ancestor).specifies(property))
-            .find_map(|ancestor| self.tree.properties(ancestor).get(property))
+            .filter(|ancestor| {
+                let specified = &self.tree.node(*ancestor).specified;
+                specified.iter().any(|(key, _)| assigns(key))
+            })
+            .map(|ancestor| self.tree.properties(ancestor))
+            .find(|properties| properties.get(property).is_some())
     }
 
     fn list_block(&self) -> Option<&ResolvedProperties> {

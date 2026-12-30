@@ -404,7 +404,7 @@ impl Pattern {
     /// # Errors
     ///
     /// The errors §5.5.4 leaves standing: `XTDE0640` for a circularity, such as a circular
-    /// `xsl:key`, a static error, and a limit of this processor (`XPDY0130`, `OXIXML0001`).
+    /// `xsl:key`, a static error, and a limit of this processor (`XPDY0130`, `OXIXML0002`).
     pub(crate) fn matches(&self, node: &NodeRef, context: &DynamicContext) -> XsltResult<bool> {
         let _current = CurrentNode::push(node);
         let _output_uri = crate::run::ClearedOutputUri::enter();
@@ -570,8 +570,8 @@ impl Drop for CurrentNode {
 ///   `XQST…`, `XTSE…`), or one the compiler built as static;
 /// * a limit of this processor, which says nothing about the item being matched: `XPDY0130`,
 ///   under which the evaluator reports its ceiling on nested function calls, a deadline the host
-///   declared, and values nested deeper than `deep-equal` compares; `OXIXML0001`, the
-///   instruction budget a caller set; and an error with no code at all.
+///   declared, and values nested deeper than `deep-equal` compares; the `OXIXML` codes, for what
+///   a caller has limited or cancelled; and an error with no code at all.
 ///
 /// Everything else is a non-match: an `FO…` error a function raises, an `XPTY…` or `XTTE…` type
 /// error, an `XTDE…` dynamic error such as the `XTDE1260` of a key that is not declared or the
@@ -591,7 +591,7 @@ pub(crate) fn is_error_of_the_item(error: &XsltError) -> bool {
     let static_error = ["XPST", "XQST", "XTSE"]
         .iter()
         .any(|category| code.starts_with(category));
-    !static_error && !matches!(code, "XTDE0640" | "XPDY0130" | "OXIXML0001")
+    !static_error && !matches!(code, "XTDE0640" | "XPDY0130") && !error.is_limit()
 }
 
 /// Turns an error that [`is_error_of_the_item`] admits into a non-match, and passes any other

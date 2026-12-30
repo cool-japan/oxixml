@@ -1,7 +1,7 @@
 //! [`ResourceError`] — why a resource a query names could not be used.
 
 use crate::context::TextRetrievalError;
-use oxixml_infoset::{SourcePosition, XdmError};
+use oxixml_infoset::{ExternalEntityError, SourcePosition, XdmError};
 use std::error::Error;
 use std::fmt;
 
@@ -68,6 +68,16 @@ impl ResourceError {
         }
     }
 
+    /// This error as that of a resolver of external entities, for the one declared with
+    /// `system_id`.
+    #[must_use]
+    pub fn of_entity(self, system_id: &str) -> ExternalEntityError {
+        ExternalEntityError::Io {
+            system_id: system_id.to_owned(),
+            source: std::io::Error::other(self),
+        }
+    }
+
     /// The refusal of a URI for `reason`.
     #[must_use]
     pub fn refused(reason: impl Into<String>) -> Self {
@@ -111,10 +121,13 @@ impl Error for ResourceError {}
 impl From<&ResourceError> for TextRetrievalError {
     fn from(error: &ResourceError) -> Self {
         match error {
-            ResourceError::UnsupportedEncoding { .. } | ResourceError::UnknownEncoding => {
+            // F&O 3.1 §14.8.2: `FOUT1190` for octets "that cannot be decoded into Unicode
+            // characters using the specified encoding" as well as for the encoding itself, and
+            // `FOUT1200` if none is specified, it cannot be inferred, and it is not UTF-8.
+            ResourceError::UnsupportedEncoding { .. } | ResourceError::InvalidOctets => {
                 Self::UnsupportedEncoding
             }
-            ResourceError::InvalidOctets => Self::InvalidOctets,
+            ResourceError::UnknownEncoding => Self::InvalidOctets,
             ResourceError::Refused { .. } => Self::Refused,
             _ => Self::Unretrievable,
         }

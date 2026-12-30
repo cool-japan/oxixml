@@ -24,7 +24,7 @@ pub(crate) type ContextId = u32;
 /// An index into the list of definitions.
 pub(crate) type DefineId = u32;
 
-/// A name class of [§7](https://relaxng.org/spec-20011203.html#IDA3EAS), in the
+/// A name class of [§6.1](https://relaxng.org/spec-20011203.html#name-classes), in the
 /// simple syntax where `except` and `choice` are binary.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum NameClass {

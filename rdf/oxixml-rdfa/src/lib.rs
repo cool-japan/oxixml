@@ -84,7 +84,7 @@
 //! The `rdfa1.0`, `html4`, `svg` and `*-invalid` rows of the manifest are counted as skips: this
 //! crate implements RDFa 1.1 only, and neither the HTML 4 nor the SVG host language. Point
 //! `OXIXML_RDFA_SUITE_DIR` at a checkout of <https://github.com/rdfa/rdfa-website> to run the
-//! harness; without the variable it skips silently. `tests/inline.rs` covers the same ground with
+//! harness; without the variable it skips with a `SKIPPED` line. `tests/inline.rs` covers the same ground with
 //! self-contained cases that need no suite at all.
 
 #![deny(missing_docs)]

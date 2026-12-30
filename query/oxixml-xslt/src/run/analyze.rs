@@ -10,7 +10,9 @@
 use super::{Context, Emitter, Transformer};
 use crate::compile::{Avt, Instruction};
 use crate::error::{XsltError, XsltResult};
-use oxixml_regex::Regex;
+use oxixml_fn::function::CallLimits;
+use oxixml_infoset::memory::{self, Held};
+use oxixml_regex::{Regex, RegexError};
 
 /// One piece of the analysed string.
 #[derive(Debug, PartialEq, Eq)]
@@ -21,6 +23,22 @@ pub(crate) struct Piece {
     pub(crate) groups: Vec<String>,
     /// Whether the regular expression matched here.
     pub(crate) matched: bool,
+    _held: Held,
+}
+
+impl Piece {
+    fn new(text: String, groups: Vec<String>, matched: bool) -> Self {
+        let bytes = groups
+            .iter()
+            .map(|group| size_of::<String>() + group.len())
+            .fold(size_of::<Self>() + text.len(), usize::saturating_add);
+        Self {
+            text,
+            groups,
+            matched,
+            _held: Held::new(bytes),
+        }
+    }
 }
 
 /// The string the `select` attribute of `xsl:analyze-string` supplies.
@@ -103,6 +121,7 @@ fn castable_to_string(value: &oxixml_infoset::AtomicValue) -> bool {
 ///
 /// `FORX0002` for a malformed pattern.
 pub(crate) fn analyze(input: &str, pattern: &str, flags: &str) -> XsltResult<Vec<Piece>> {
+    let _memory = oxixml_fn::strings::regexes_within_memory();
     let regex = Regex::xpath(pattern, flags).map_err(|error| {
         XsltError::dynamic("FORX0002", format!("invalid regular expression: {error}"))
     })?;
@@ -115,15 +134,22 @@ pub(crate) fn analyze(input: &str, pattern: &str, flags: &str) -> XsltResult<Vec
         // A back-reference pattern can exhaust the back-tracking budget partway through the
         // input; stopping the scan there and treating the remainder as unmatched is the same
         // choice `fn:analyze-string` (`oxixml_fn::strings::analyze_string`) makes.
-        let Ok(found) = found else { break };
+        // One that the host stopped is an error, though.
+        let found = match found {
+            Ok(found) => found,
+            Err(RegexError::Interrupted) => {
+                CallLimits::check_deadline()?;
+                return Err(oxixml_fn::FnError::from(RegexError::Interrupted).into());
+            }
+            Err(_) => break,
+        };
         let range = found.range();
         if range.start > last {
-            pieces.push(Piece {
-                text: input[last..range.start].to_owned(),
-                groups: Vec::new(),
-                matched: false,
-            });
+            let text = input[last..range.start].to_owned();
+            pieces.push(Piece::new(text, Vec::new(), false));
         }
+        // Every group can hold all of the match once more.
+        memory::reserve((found.group_count() + 2) * range.len().max(size_of::<String>()))?;
         let mut groups = Vec::with_capacity(found.group_count() + 1);
         groups.push(found.as_str().to_owned());
         groups.extend(found.groups().map(|group| {
@@ -131,19 +157,11 @@ pub(crate) fn analyze(input: &str, pattern: &str, flags: &str) -> XsltResult<Vec
                 .map(|range| input[range].to_owned())
                 .unwrap_or_default()
         }));
-        pieces.push(Piece {
-            text: found.as_str().to_owned(),
-            groups,
-            matched: true,
-        });
+        pieces.push(Piece::new(found.as_str().to_owned(), groups, true));
         last = range.end;
     }
     if last < input.len() {
-        pieces.push(Piece {
-            text: input[last..].to_owned(),
-            groups: Vec::new(),
-            matched: false,
-        });
+        pieces.push(Piece::new(input[last..].to_owned(), Vec::new(), false));
     }
     Ok(pieces)
 }

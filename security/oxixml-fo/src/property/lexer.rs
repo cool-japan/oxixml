@@ -1,7 +1,7 @@
 //! Tokenizer for the XSL property value expression language.
 //!
 //! The token set and the disambiguation rules follow
-//! [XSL 1.1 §5.9.11](https://www.w3.org/TR/xsl11/#d0e6017) exactly:
+//! [XSL 1.1 §5.9.11](https://www.w3.org/TR/xsl11/#d0e5490) exactly:
 //!
 //! * an NCName immediately (or after whitespace) followed by `(` is a function
 //!   name;

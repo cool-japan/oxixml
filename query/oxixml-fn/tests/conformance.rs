@@ -4,7 +4,7 @@
 //! The suite is discovered through the environment variable `OXIXML_XML_SUITES_DIR`, which names
 //! the directory the W3C suites were unpacked into; the QT3 directory beneath it is located by
 //! searching rather than by a hard-coded name. When the variable is unset, or the suite is not
-//! present, every test in this file **skips silently** so that the crate still builds and tests
+//! present, every test in this file **skips with a `SKIPPED` line** so that the crate still builds and tests
 //! green on a machine without the suites.
 //!
 //! Running the suite itself needs an XQuery processor, which this crate deliberately is not.
@@ -18,6 +18,7 @@
 
 use oxixml_fn::{FnContext, nodes, registry, sequences, xmlio};
 use oxixml_infoset::{Axis, NodeKind, Sequence, XdmNode, axis_nodes};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The root of the unpacked W3C suites, or `None` when the environment does not name one.
@@ -54,7 +55,7 @@ fn has_test_set(qt3: &Path, area: &str, local_name: &str) -> bool {
 ///
 /// QT3/FOTS is the *XPath and XQuery* Functions and Operators suite: it is the spelling
 /// authority for the F&O function library proper, but `fn:copy-of` and `fn:snapshot` are not
-/// F&O functions at all — [XSLT 3.0 §18.9](https://www.w3.org/TR/xslt-30/#func-copy-of) adds
+/// F&O functions at all — [XSLT 3.0 §18.3](https://www.w3.org/TR/xslt-30/#func-copy-of) adds
 /// them to the `fn:` namespace *for XSLT stylesheets specifically*, so no QT3 test set names
 /// them. They are registered here anyway (rather than in `oxixml-xslt`) because the copying
 /// itself is a pure function of the node it is given, needing nothing a transformation
@@ -66,7 +67,10 @@ const XSLT_ONLY_FN_NAMES: &[&str] = &["copy-of", "snapshot"];
 #[test]
 fn registered_function_names_match_the_test_suite() {
     let Some(qt3) = qt3_directory() else {
-        eprintln!("skipping: OXIXML_XML_SUITES_DIR does not name a QT3 test suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR does not name a QT3 test suite"
+        );
         return;
     };
 
@@ -101,7 +105,10 @@ fn registered_function_names_match_the_test_suite() {
 #[test]
 fn the_test_suite_catalogue_parses_and_navigates() -> Result<(), Box<dyn std::error::Error>> {
     let Some(qt3) = qt3_directory() else {
-        eprintln!("skipping: OXIXML_XML_SUITES_DIR does not name a QT3 test suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR does not name a QT3 test suite"
+        );
         return Ok(());
     };
 
@@ -158,7 +165,12 @@ fn the_oxigraph_testsuite_directory_is_optional() {
     // The RDF test suite is not used by this crate; the check exists so that a misconfigured
     // environment variable is visible rather than silently ignored.
     match std::env::var_os("OXIXML_TESTSUITE_DIR") {
-        None => eprintln!("skipping: OXIXML_TESTSUITE_DIR is not set"),
+        None => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: OXIXML_TESTSUITE_DIR is not set"
+            );
+        }
         Some(path) => {
             let path = PathBuf::from(path);
             assert!(

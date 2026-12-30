@@ -5,44 +5,7 @@
 
 mod support;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use support::{run, run_no_stdin};
-
-/// A fresh directory under [`std::env::temp_dir`], removed when dropped.
-struct Directory {
-    path: PathBuf,
-}
-
-impl Directory {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "oxixml-cli-it-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("creates the directory");
-        Self { path }
-    }
-
-    /// Writes `contents` to `name` in this directory, and returns its path.
-    fn file(&self, name: &str, contents: &str) -> String {
-        let path = self.path.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("creates the directory");
-        }
-        std::fs::write(&path, contents).expect("writes the file");
-        path.to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use support::{Directory, run, run_no_stdin};
 
 #[test]
 fn a_standalone_instance_keeps_the_entities_its_internal_subset_declares() {
@@ -111,7 +74,7 @@ fn the_files_of_the_instance_and_of_the_dtd_are_found_from_each() {
         &format!(
             "<!DOCTYPE doc [<!ENTITY e SYSTEM \"../{}\">]>\n<doc>&e;</doc>\n",
             {
-                let name = PathBuf::from(&elsewhere);
+                let name = std::path::PathBuf::from(&elsewhere);
                 let directory = name
                     .parent()
                     .and_then(|parent| parent.file_name())
@@ -138,7 +101,7 @@ fn an_instance_read_from_standard_input_has_no_files_read_for_it() {
     ] {
         let mut child = std::process::Command::new(env!("CARGO_BIN_EXE_oxixml"))
             .args(["validate", "--dtd", &dtd, "-"])
-            .current_dir(&directory.path)
+            .current_dir(directory.name(""))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())

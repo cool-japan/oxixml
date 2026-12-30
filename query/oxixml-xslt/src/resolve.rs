@@ -8,7 +8,11 @@
 //! Two are supplied: [`MemoryResolver`], which serves documents an application registered by
 //! URI, and [`FileResolver`], which an application can opt into to read from one directory.
 
-use oxixml_infoset::{NodeRef, ParseOptions, Tree, XdmNode};
+use crate::error::XsltResult;
+use oxixml_infoset::{
+    ExternalEntity, ExternalEntityError, ExternalEntityResolver, NodeRef, ParseOptions, Tree,
+    XdmNode,
+};
 use oxixml_xpath::{ResourceError, TextRetrievalError};
 use std::collections::HashMap;
 use std::fmt;
@@ -95,10 +99,48 @@ pub trait Resolver: fmt::Debug + Send + Sync {
         None
     }
 
+    /// The text of an external entity that a text refers to which the library parses itself, or
+    /// of the external subset of its document type declaration. Such a text is the argument of
+    /// `parse-xml()`, a stylesheet that `transform()` is given as `stylesheet-text`, and one
+    /// given to [`Stylesheet::compile_str_with`](crate::Stylesheet::compile_str_with).
+    ///
+    /// Whoever wrote the text chooses the address, which may be data from anywhere. The default
+    /// implementation declines everything. [`ExternalEntity::location`] is the address, resolved
+    /// against the base URI of the text.
+    ///
+    /// `Ok(None)` declines. The external subset and a parameter entity are then left out, and a
+    /// reference to a general entity is an error. A document or module that this resolver
+    /// retrieves is parsed by the resolver, so its entities are not asked for here.
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no text.
+    fn external_entity(
+        &self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ResourceError> {
+        let _ = entity;
+        Ok(None)
+    }
+
     /// Resolves `href` against `base`, which the default implementation does with
     /// [`oxixml_iri`].
     fn resolve_uri(&self, href: &str, base: Option<&str>) -> String {
         resolve_uri(href, base)
+    }
+}
+
+/// The external entities of a text, as the resolver of the host gives them.
+pub(crate) struct EntitiesOfHost<'a>(pub(crate) &'a dyn Resolver);
+
+impl ExternalEntityResolver for EntitiesOfHost<'_> {
+    fn resolve(
+        &mut self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ExternalEntityError> {
+        self.0
+            .external_entity(entity)
+            .map_err(|error| error.of_entity(entity.system_id))
     }
 }
 
@@ -152,7 +194,7 @@ impl MemoryResolver {
         self
     }
 
-    /// Registers `text` under `uri`, for `fn:unparsed-text`.
+    /// Registers `text` under `uri`, for `fn:unparsed-text` and as the text of an external entity.
     #[must_use]
     pub fn with_text(self, uri: impl Into<String>, text: impl Into<String>) -> Self {
         if let Ok(mut texts) = self.texts.lock() {
@@ -191,6 +233,13 @@ impl Resolver for MemoryResolver {
         let texts = self.texts.lock().ok()?;
         texts.get(uri).cloned()
     }
+
+    fn external_entity(
+        &self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ResourceError> {
+        Ok(self.unparsed_text(&entity.location(), None))
+    }
 }
 
 /// Applies the stylesheet's whitespace-stripping rules to every source document a
@@ -221,23 +270,24 @@ impl DocumentStripper {
 
     /// The stripped counterpart of `node`, or `node` itself when the stylesheet strips
     /// nothing.
-    pub(crate) fn apply(&self, uri: &str, node: NodeRef) -> NodeRef {
+    ///
+    /// # Errors
+    ///
+    /// Those of building the stripped tree.
+    pub(crate) fn apply(&self, uri: &str, node: NodeRef) -> XsltResult<NodeRef> {
         if !self.ir.strips_any_space {
-            return node;
+            return Ok(node);
         }
         if let Ok(cache) = self.cache.lock()
             && let Some(found) = cache.get(uri)
         {
-            return found.clone();
+            return Ok(found.clone());
         }
-        let Ok(tree) = crate::run::strip_whitespace(&self.ir, &node.root()) else {
-            return node;
-        };
-        let stripped = tree.root();
+        let stripped = crate::run::strip_whitespace(&self.ir, &node.root())?.root();
         if let Ok(mut cache) = self.cache.lock() {
             cache.insert(uri.to_owned(), stripped.clone());
         }
-        stripped
+        Ok(stripped)
     }
 }
 
@@ -289,7 +339,9 @@ impl oxixml_xpath::DocumentResolver for XPathResolver {
     fn document_result(&self, uri: &str) -> Result<NodeRef, ResourceError> {
         let (resolved, found) =
             self.retrieve(uri, |resolver, uri| resolver.document_result(uri))?;
-        Ok(self.stripper.apply(&resolved, found))
+        self.stripper
+            .apply(&resolved, found)
+            .map_err(|error| ResourceError::refused(error.message()))
     }
 
     fn collection(&self, uri: Option<&str>) -> Option<Vec<NodeRef>> {
@@ -310,6 +362,13 @@ impl oxixml_xpath::DocumentResolver for XPathResolver {
         })
         .map(|(_, text)| text)
         .map_err(|error| TextRetrievalError::from(&error))
+    }
+
+    fn external_entity(
+        &self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ResourceError> {
+        self.inner.external_entity(entity)
     }
 }
 

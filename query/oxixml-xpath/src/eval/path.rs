@@ -83,7 +83,7 @@ fn step_over(
     last: bool,
 ) -> XPathResult<XpathValue> {
     let size = input.len();
-    let mut collected: Vec<XpathItem> = Vec::new();
+    let mut collected = XpathValue::empty();
     let mut saw_node = false;
     let mut saw_other = false;
     for (index, item) in input.iter().enumerate() {
@@ -99,14 +99,14 @@ fn step_over(
         };
         let focus = Focus::new(node.clone(), index + 1, size);
         let stepped = super::evaluate(right, &context.clone().with_focus(focus))?;
-        for produced in stepped {
+        for produced in stepped.iter() {
             if produced.is_node() {
                 saw_node = true;
             } else {
                 saw_other = true;
             }
-            collected.push(produced);
         }
+        collected.try_append(stepped)?;
     }
     if saw_node && saw_other {
         if !last {
@@ -122,7 +122,7 @@ fn step_over(
         ));
     }
     if !saw_node {
-        return Ok(XpathValue::from_items(collected));
+        return Ok(collected);
     }
     let mut nodes: Vec<NodeRef> = collected
         .into_iter()
@@ -148,7 +148,7 @@ pub(super) fn simple_map(
     for (index, item) in input.iter().enumerate() {
         super::EvaluationLimits::check_deadline()?;
         let focus = Focus::new(item.clone(), index + 1, size);
-        out.append(super::evaluate(right, &context.clone().with_focus(focus))?);
+        out.try_append(super::evaluate(right, &context.clone().with_focus(focus))?)?;
     }
     Ok(out)
 }

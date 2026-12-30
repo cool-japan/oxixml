@@ -18,7 +18,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-enc = "0.1.4"
+oxixml-enc = "0.2.0"
 ```
 
 ## Example

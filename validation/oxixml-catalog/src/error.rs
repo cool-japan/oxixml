@@ -11,7 +11,8 @@ use oxixml_xml::errors::Error as XmlError;
 /// catalog (via a [`crate::CatalogLoader`]) are **not** reported through this
 /// type: per the OASIS XML Catalogs recommendation, a catalog that cannot be
 /// loaded or parsed is simply treated as contributing no matches, so that
-/// resolution can fall back to whatever catalog entries remain.
+/// resolution can fall back to whatever catalog entries remain. The loader is
+/// told with [`crate::CatalogLoader::unusable`].
 #[derive(Debug)]
 pub enum CatalogError {
     /// The document could not be tokenized as well-formed XML.

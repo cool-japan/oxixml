@@ -9,6 +9,7 @@
 use crate::context::FnContext;
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::function::FunctionItem;
+use oxixml_infoset::memory::{self, List};
 use oxixml_infoset::{AtomicValue, DuplicateKeys, Item, Sequence, XdmArray, XdmMap, same_key};
 
 /// The namespace name of the `map:` functions.
@@ -148,7 +149,7 @@ pub fn for_each(context: &FnContext, map: &XdmMap, action: &FunctionItem) -> FnR
     }
     let mut out = Sequence::empty();
     for (key, value) in map.entries() {
-        out.append(action.call(context, &[Sequence::from(key.clone()), value.clone()])?);
+        out.try_append(action.call(context, &[Sequence::from(key.clone()), value.clone()])?)?;
     }
     Ok(out)
 }
@@ -175,8 +176,9 @@ pub fn for_each(context: &FnContext, map: &XdmMap, action: &FunctionItem) -> FnR
 /// ```
 #[must_use]
 pub fn find(input: &Sequence, key: &AtomicValue) -> XdmArray {
-    let mut found = Vec::new();
-    collect_matches(input, key, &mut found);
+    let mut found = List::new();
+    // A limit on memory that this meets is met again by the next check of the evaluation.
+    let _ = collect_matches(input, key, &mut found);
     XdmArray::from_members(found)
 }
 
@@ -194,9 +196,14 @@ enum Search {
 /// — `fold-left(1 to 100000, [], function($a, $b) { [$a] })` builds a hundred thousand levels
 /// without any recursion of its own — so a native recursion here would exhaust the thread's
 /// stack, which is a process abort rather than an error a host can catch.
-fn collect_matches(input: &Sequence, key: &AtomicValue, found: &mut Vec<Sequence>) {
+fn collect_matches(
+    input: &Sequence,
+    key: &AtomicValue,
+    found: &mut List<Sequence>,
+) -> FnResult<()> {
     let mut pending = vec![Search::Look(input.clone())];
     while let Some(step) = pending.pop() {
+        memory::check()?;
         let sequence = match step {
             Search::Report(value) => {
                 found.push(value);
@@ -230,6 +237,7 @@ fn collect_matches(input: &Sequence, key: &AtomicValue, found: &mut Vec<Sequence
         owed.reverse();
         pending.append(&mut owed);
     }
+    Ok(())
 }
 
 /// Extracts the map an argument declared as `map(*)` must be.

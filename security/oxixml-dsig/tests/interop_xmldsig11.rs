@@ -28,6 +28,7 @@
 
 mod common;
 
+use std::io::Write as _;
 use std::path::Path;
 
 use oxixml_dsig::{
@@ -92,7 +93,10 @@ fn verify(path: &Path) -> Result<VerificationResult, DsigError> {
 #[test]
 fn every_interop_document_behaves_as_expected() {
     let Some(directory) = interop_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop"
+        );
         return;
     };
 
@@ -166,7 +170,10 @@ fn every_interop_document_behaves_as_expected() {
 #[test]
 fn tampering_with_the_signed_object_breaks_every_valid_document() {
     let Some(directory) = interop_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop"
+        );
         return;
     };
 
@@ -229,7 +236,10 @@ fn tampering_with_the_signed_object_breaks_every_valid_document() {
 #[test]
 fn tampering_with_the_signature_value_breaks_every_valid_document() {
     let Some(directory) = interop_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop"
+        );
         return;
     };
 
@@ -292,7 +302,10 @@ fn tampering_with_the_signature_value_breaks_every_valid_document() {
 #[test]
 fn the_wrong_hmac_secret_never_verifies() {
     let Some(directory) = interop_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop"
+        );
         return;
     };
 

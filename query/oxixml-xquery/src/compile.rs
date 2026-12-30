@@ -225,6 +225,7 @@ impl<'a> Compiler<'a> {
 
     /// Compiles one expression.
     pub(crate) fn compile(&mut self, node: &Syntax) -> XQueryResult<Program> {
+        oxixml_xpath::EvaluationLimits::check_stack()?;
         if matches!(node.kind, SyntaxKind::ContextItem) {
             return Ok(Program::ContextItem);
         }

@@ -462,6 +462,7 @@ impl<'a> Parser<'a> {
                 at,
             ));
         }
+        oxixml_xpath::EvaluationLimits::check_stack()?;
         self.constructor_depth += 1;
         let parsed = self.scan_constructor(at);
         self.constructor_depth -= 1;

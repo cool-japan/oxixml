@@ -12,6 +12,8 @@ use crate::context::{DynamicContext, MAP_NAMESPACE};
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::eval::compare_atomic_values;
 use crate::value::{XpathItem, XpathValue};
+use oxixml_fn::function::CallLimits;
+use oxixml_fn::sorting::try_sort_by;
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName, Item, XdmArray, XdmMap};
 use std::cmp::Ordering;
 
@@ -31,7 +33,7 @@ pub(crate) fn call_fn(
             let action = require_function(&arguments[1], "the $action of fn:for-each")?;
             let mut out = XpathValue::empty();
             for item in arguments[0].iter() {
-                out.append(action.call(context, &[XpathValue::singleton(item.clone())])?);
+                out.try_append(action.call(context, &[XpathValue::singleton(item.clone())])?)?;
             }
             Ok(out)
         }
@@ -68,13 +70,13 @@ pub(crate) fn call_fn(
             let action = require_function(&arguments[2], "the $action of fn:for-each-pair")?;
             let mut out = XpathValue::empty();
             for (left, right) in arguments[0].iter().zip(arguments[1].iter()) {
-                out.append(action.call(
+                out.try_append(action.call(
                     context,
                     &[
                         XpathValue::singleton(left.clone()),
                         XpathValue::singleton(right.clone()),
                     ],
-                )?);
+                )?)?;
             }
             Ok(out)
         }
@@ -153,13 +155,13 @@ pub(crate) fn call_collection(
         let action = require_function(&arguments[1], "the $action of map:for-each")?;
         let mut out = XpathValue::empty();
         for (key, value) in map.entries() {
-            out.append(action.call(
+            out.try_append(action.call(
                 context,
                 &[
                     XpathValue::from(key.clone()),
                     XpathValue::from(value.clone()),
                 ],
-            )?);
+            )?)?;
         }
         return Ok(out);
     }
@@ -279,22 +281,11 @@ fn sort_items(
         keyed.push((sort_key(&source)?, item.clone()));
     }
 
-    let mut failure: Option<XPathError> = None;
-    keyed.sort_by(|left, right| {
-        if failure.is_some() {
-            return Ordering::Equal;
-        }
-        match compare_keys(context, &left.0, &right.0, collation.as_deref()) {
-            Ok(ordering) => ordering,
-            Err(error) => {
-                failure = Some(error);
-                Ordering::Equal
-            }
-        }
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
+    let mut passes = 0;
+    let keyed = try_sort_by(keyed, |left, right| {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
+        compare_keys(context, &left.0, &right.0, collation.as_deref())
+    })?;
     Ok(keyed.into_iter().map(|(_, item)| item).collect())
 }
 
@@ -571,7 +562,7 @@ mod tests {
         // to each key is two integers, so nine items come back for three entries.
         let both = XpathValue::singleton(XpathFunction::native(None, 2, |_context, arguments| {
             let mut out = arguments[0].clone();
-            out.append(arguments[1].clone());
+            out.try_append(arguments[1].clone())?;
             Ok(out)
         }));
         assert_eq!(

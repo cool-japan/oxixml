@@ -38,7 +38,7 @@
 //!   produces.
 //!
 //! [tc]: https://www.w3.org/TR/xml-c14n2-testcases/
-//! [data]: https://www.w3.org/TR/xml-c14n2/#sec-DataModel
+//! [data]: https://www.w3.org/TR/xml-c14n2/#sec-Data-Model
 //! [params]: https://www.w3.org/TR/xml-c14n2/#sec-Parameters
 //! [model]: https://www.w3.org/TR/xml-c14n2/#sec-Processing-Model
 //! [ns]: https://www.w3.org/TR/xml-c14n2/#sec-Namespace-Processing-Algorithm
@@ -58,7 +58,7 @@ pub use params::{C14N2_NAMESPACE, C14n2Parameters, PrefixRewrite, QNameAware};
 
 /// The document subset Canonical XML 2.0 operates on.
 ///
-/// [§2.1](https://www.w3.org/TR/xml-c14n2/#sec-DataModel) deliberately drops the
+/// [§2.1](https://www.w3.org/TR/xml-c14n2/#sec-Data-Model) deliberately drops the
 /// full XPath node-set of the earlier versions in favour of "one intersect
 /// followed by one optional subtract": an *inclusion list* of element nodes (or
 /// the document node), minus an *exclusion list* of whole element subtrees and
@@ -151,7 +151,7 @@ impl C14n2Subset {
     /// model of Canonical XML 2.0.
     ///
     /// The mapping is the obvious one, and is lossy in exactly the ways
-    /// [§2.1](https://www.w3.org/TR/xml-c14n2/#sec-DataModel) says the model is
+    /// [§2.1](https://www.w3.org/TR/xml-c14n2/#sec-Data-Model) says the model is
     /// narrower than a node-set:
     ///
     /// * if the document node is in the node-set the whole document is included,

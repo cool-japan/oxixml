@@ -108,7 +108,7 @@
 //! sets that cover the XQuery-only grammar — the constructors, the FLWOR clauses and the prolog —
 //! and **99.4%** of the 29 407 cases it attempts across the whole suite. Set
 //! `OXIXML_XML_SUITES_DIR` to a directory holding the suite to run it; the conformance tests
-//! skip silently when it is unset.
+//! skip with a `SKIPPED` line when it is unset.
 //!
 //! The residue is dominated by things this crate cannot fix from within its own directory:
 //!

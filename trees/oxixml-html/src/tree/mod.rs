@@ -10,6 +10,7 @@
 //! foreign-content name adjustments.
 
 mod afe;
+mod attributes;
 mod dom;
 mod foreign;
 mod insert;
@@ -27,6 +28,7 @@ use crate::ns::Namespace;
 use crate::quirks::QuirksMode;
 use crate::token::{Tag, Token};
 use crate::tokenizer::Tokenizer;
+use attributes::RenamedAttributes;
 
 pub(crate) use afe::FormatEntry;
 pub(crate) use select::{SelectAttributes, SelectState, SelectedcontentIndex};
@@ -115,6 +117,9 @@ pub(crate) struct TreeBuilder<'a> {
     /// that has many and that later start tags of the same name have added
     /// attributes to; see `add_missing_attributes`.
     pub(crate) attribute_names: HashMap<NodeId, HashSet<String>>,
+    /// The attributes of each `html` or `body` element that are named otherwise
+    /// than in HTML; see `add_missing_attributes`.
+    pub(crate) renamed_attributes: HashMap<NodeId, RenamedAttributes>,
     /// The MathML `annotation-xml` elements that are HTML integration points;
     /// see [`Self::note_annotation_xml`].
     pub(crate) html_integration_points: HashSet<NodeId>,
@@ -186,6 +191,7 @@ impl<'a> TreeBuilder<'a> {
             template_index: HashMap::new(),
             originals: Vec::new(),
             attribute_names: HashMap::new(),
+            renamed_attributes: HashMap::new(),
             html_integration_points: HashSet::new(),
             noah_ark_key: RandomState::new(),
             fragment_root: None,

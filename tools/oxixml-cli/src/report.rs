@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::io::Write;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::exit;
 
@@ -27,6 +28,32 @@ pub fn processing_error(
 ) -> u8 {
     let _ = writeln!(stderr, "oxixml {subcommand}: error: {message}");
     exit::PROCESSING_ERROR
+}
+
+/// What a run has to say besides its result. It is collected because the code that finds it, a
+/// resolver for instance, has no access to `stderr`.
+#[derive(Debug, Clone, Default)]
+pub struct Warnings(Arc<Mutex<Vec<String>>>);
+
+impl Warnings {
+    /// Adds `message`, once.
+    pub fn add(&self, message: String) {
+        let mut messages = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if !messages.contains(&message) {
+            messages.push(message);
+        }
+    }
+
+    /// Reports what has been collected to `stderr`, unless `quiet`.
+    pub fn report(&self, stderr: &mut dyn Write, subcommand: &str, quiet: bool) {
+        let messages = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        if quiet {
+            return;
+        }
+        for message in messages {
+            let _ = writeln!(stderr, "oxixml {subcommand}: warning: {message}");
+        }
+    }
 }
 
 /// Prints an informational line to `stderr` when `verbose` requests it.

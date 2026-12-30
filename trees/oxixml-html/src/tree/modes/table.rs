@@ -135,12 +135,15 @@ impl TreeBuilder<'_> {
             }
             Token::StartTag(ref tag) if tag.name == "form" => {
                 self.error(codes::UNEXPECTED_START_TAG);
-                if self.has_open_template() || self.form.is_some() {
+                let in_template = self.is_parsing_template_contents();
+                if self.form.is_some() && !in_template {
                     return Action::Done;
                 }
                 let tag = TreeBuilder::take_tag(token);
                 let form = self.insert_html_element(&tag);
-                self.form = Some(form);
+                if !in_template {
+                    self.form = Some(form);
+                }
                 self.open.pop();
                 Action::Done
             }

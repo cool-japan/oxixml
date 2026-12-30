@@ -174,6 +174,40 @@ pub struct OutputProperties {
     pub build_tree: Option<bool>,
 }
 
+/// What the strings of a character map take, and its entries.
+pub(crate) fn map_size(map: &BTreeMap<char, String>) -> usize {
+    // A node of the tree is about two thirds full.
+    let entry = 2 * size_of::<(char, String)>();
+    map.values().map(|string| entry + string.len()).sum()
+}
+
+impl OutputProperties {
+    /// What a copy takes. The stylesheet decides on it, and can ask for many copies.
+    pub(crate) fn size(&self) -> usize {
+        let names = |names: &[ExpandedName]| -> usize {
+            let length = |name: &ExpandedName| {
+                name.local_name().len() + name.namespace().map_or(0, str::len)
+            };
+            size_of_val(names) + names.iter().map(length).sum::<usize>()
+        };
+        let texts = [
+            &self.version,
+            &self.doctype_public,
+            &self.doctype_system,
+            &self.media_type,
+            &self.item_separator,
+            &self.normalization_form,
+            &self.html_version,
+        ];
+        size_of::<Self>()
+            + self.encoding.len()
+            + texts.into_iter().flatten().map(String::len).sum::<usize>()
+            + names(&self.cdata_section_elements)
+            + names(&self.suppress_indentation)
+            + map_size(&self.character_map)
+    }
+}
+
 impl Default for OutputProperties {
     fn default() -> Self {
         Self {

@@ -133,10 +133,10 @@ error_codes! {
     /// `FOUT1170` — the resource named by `fn:unparsed-text` cannot be retrieved, or its URI is
     /// not valid.
     Fout1170 => "FOUT1170", dynamic;
-    /// `FOUT1190` — the encoding named for a text resource is not supported, or is not the one
-    /// the resource is in.
+    /// `FOUT1190` — the encoding named for a text resource is not supported, or the octets
+    /// cannot be decoded in it.
     Fout1190 => "FOUT1190", dynamic;
-    /// `FOUT1200` — the octets of a text resource cannot be decoded in the stated encoding.
+    /// `FOUT1200` — nothing says what encoding a text resource has, and it is not UTF-8.
     Fout1200 => "FOUT1200", dynamic;
     /// `FORG0001` — invalid value for a cast or constructor.
     Forg0001 => "FORG0001", dynamic;

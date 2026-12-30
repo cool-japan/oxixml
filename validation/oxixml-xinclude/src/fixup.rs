@@ -1,6 +1,6 @@
 //! Base URI and language fixup for grafted content.
 //!
-//! [XInclude 1.0 §4.5.5–4.5.6](https://www.w3.org/TR/xinclude/#base_uri_fixup) requires that,
+//! [XInclude 1.0 §4.5.5–4.5.6](https://www.w3.org/TR/xinclude/#base) requires that,
 //! once a `xi:include` element is replaced by its
 //! [top-level included items](https://www.w3.org/TR/xinclude/#dt-top-level-included-items),
 //! each of those top-level items carries an explicit `xml:base` (and, separately, `xml:lang`)
@@ -84,7 +84,7 @@ pub(crate) fn effective_lang(doc: &Document, node: NodeId) -> Option<String> {
 
 /// Returns `true` when two effective languages differ under
 /// [RFC 3066](https://www.rfc-editor.org/rfc/rfc3066) case-insensitive tag comparison — the
-/// comparison [XInclude 1.0 §4.5.6](https://www.w3.org/TR/xinclude/#language_fixup) specifies.
+/// comparison [XInclude 1.0 §4.5.6](https://www.w3.org/TR/xinclude/#language) specifies.
 pub(crate) fn lang_differs(acquired: Option<&str>, target: Option<&str>) -> bool {
     match (acquired, target) {
         (None, None) => false,

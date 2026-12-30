@@ -385,8 +385,11 @@ fn run_group(
                 // §4.3.2): several groups declare the document element — or the type an `xsi:type`
                 // names — only in a document the `schemaTest` does not list. Supplying the
                 // instance's own path is what those locations resolve against.
-                let assessment =
-                    schema.validate_document_at(&document, &instance.to_string_lossy());
+                let assessment = schema.validate_document_at(
+                    &document,
+                    &instance.to_string_lossy(),
+                    Box::new(oxixml_schema::FileSystemResolver::new()),
+                );
                 (
                     assessment.valid,
                     assessment

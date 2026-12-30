@@ -127,6 +127,50 @@ fn an_xml_literal_of_a_well_formed_document_is_well_formed() -> Result<(), RdfXm
     Ok(())
 }
 
+/// RDF/XML 1.1 §7.2.17 and the 1.2 draft §6.2.17 give the content of the element to `fn:serialize`, which
+/// writes comments and processing instructions, as the canonical form with comments does.
+#[test]
+fn an_xml_literal_keeps_comments_and_processing_instructions() -> Result<(), RdfXmlSyntaxError> {
+    for (content, expected) in [
+        ("<!-- a -->", "<!-- a -->"),
+        ("x<!--a & b-->y", "x<!--a & b-->y"),
+        ("<?p?><?p ?><?p  q \n?>", "<?p?><?p?><?p q \n?>"),
+        ("<!--a\r\nb-->\r\n<?p a\rb?>", "<!--a\nb-->\n<?p a\nb?>"),
+        ("&e;", "<!--in <?no?> entity--><?e f?>"),
+    ] {
+        let text = document(
+            r#"<!ENTITY e "<!--in <?no?> entity--><?e f?>">"#,
+            &format!(
+                r#"<ex:p rdf:parseType="Literal">{content}</ex:p><!-- not in it --><?nor this?>"#
+            ),
+        );
+        for triples in [
+            parse(&text)?,
+            RdfXmlParser::new()
+                .for_reader(text.as_bytes())
+                .collect::<Result<Vec<_>, _>>()
+                .expect("the reader gives what the slice does"),
+        ] {
+            let values: Vec<&str> = triples
+                .iter()
+                .filter_map(|triple| match &triple.object {
+                    oxixml_model::Term::Literal(literal) => Some(literal.value()),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(values, [expected], "{content:?}");
+        }
+    }
+    // Inside an element of the literal, too.
+    let triples = parse(&literal("<a>b<!--c--><d/><?e f?></a>"))?;
+    let value = triples[0].object.to_string();
+    assert!(value.contains(">b<!--c--><d></d><?e f?></a>"), "{value}");
+    // In a property element that is no XML literal they are nothing.
+    let triples = parse(&document("", "<ex:p>a<!-- b --><?c d?>e</ex:p>"))?;
+    assert_eq!(triples[0].object.to_string(), "\"ae\"");
+    Ok(())
+}
+
 /// Namespaces in XML 1.0 §2.3: a namespace name is the normalized value of its declaration.
 #[test]
 fn references_in_a_namespace_name_are_replaced_once() -> Result<(), RdfXmlSyntaxError> {
@@ -187,14 +231,208 @@ fn a_namespace_name_the_encoding_cannot_spell_is_read_as_written() {
     }
 }
 
-/// XML 1.0 §4.4.2 includes the replacement text as part of the document. Its markup is not read,
-/// and must not be taken for text.
+/// The triples of `document`, without the labels of the blank nodes, from both parsers of a document
+/// in memory, which agree.
+fn read(document: &str, lenient: bool) -> Result<Vec<String>, String> {
+    let parser = || {
+        if lenient {
+            RdfXmlParser::new().lenient()
+        } else {
+            RdfXmlParser::new()
+        }
+    };
+    let sorted = |triples: Result<Vec<Triple>, String>| {
+        let lines: Vec<String> = triples?.iter().map(ToString::to_string).collect();
+        Ok(anonymous(&lines))
+    };
+    let slice = parser().for_slice(document).collect::<Result<_, _>>();
+    let slice = sorted(slice.map_err(|error| error.to_string()));
+    let reader = parser()
+        .for_reader(document.as_bytes())
+        .collect::<Result<_, _>>();
+    let reader = sorted(reader.map_err(|error| error.to_string()));
+    assert_eq!(slice, reader);
+    slice
+}
+
+/// XML 1.0 §4.4.2: the replacement text of an internal entity is "processed, in place of the
+/// reference itself, as though it were part of the document at the location the reference was
+/// recognized". So each document gives the triples of the one with the text written out.
 #[test]
-fn an_entity_that_holds_markup_is_refused() {
-    let document = document(r#"<!ENTITY m "a<b/>">"#, "<ex:p>&m;</ex:p>");
+fn the_markup_of_an_entity_is_read_in_place() {
+    let literal = r#"<ex:p rdf:parseType="Literal">"#;
+    for (declarations, property, written_out) in [
+        // A property element, a node element, and both, one in an entity inside the other.
+        (
+            r#"<!ENTITY m "<ex:p>v</ex:p>">"#,
+            "&m;<ex:q/>&m;".to_owned(),
+            "<ex:p>v</ex:p><ex:q/><ex:p>v</ex:p>".to_owned(),
+        ),
+        (
+            r#"<!ENTITY o "<ex:C rdf:about='http://example.com/o'>&p;</ex:C>"><!ENTITY p "&q;"><!ENTITY q "<ex:q>v&t;</ex:q>"><!ENTITY t "w">"#,
+            "<ex:p>&o;</ex:p>".to_owned(),
+            "<ex:p><ex:C rdf:about='http://example.com/o'><ex:q>vw</ex:q></ex:C></ex:p>".to_owned(),
+        ),
+        // `&#60;` in the declaration is a `<` of the replacement text (§4.5).
+        (
+            r#"<!ENTITY m "&#60;ex:p>v&#60;/ex:p>">"#,
+            "&m;".to_owned(),
+            "<ex:p>v</ex:p>".to_owned(),
+        ),
+        // Text next to the reference and in the entity is one text.
+        (
+            r#"<!ENTITY m "b<![CDATA[c<]]><!-- d --><?e f?>g">"#,
+            "<ex:p>a&m;h</ex:p>".to_owned(),
+            "<ex:p>abc&lt;gh</ex:p>".to_owned(),
+        ),
+        // What the element around the reference declares holds in the entity, and what the entity
+        // declares does not hold after it.
+        (
+            r#"<!ENTITY m "<z:p rdf:resource='d'/><ex:p xmlns:ex='urn:'>v</ex:p>">"#,
+            r#"<ex:p><rdf:Description xml:lang="en" xml:base="http://example.com/a/b" xmlns:z="http://example.org/z#">&m;<ex:q/></rdf:Description></ex:p>"#.to_owned(),
+            r#"<ex:p><rdf:Description xml:lang="en"><z:p xmlns:z="http://example.org/z#" rdf:resource="http://example.com/a/d"/><ex:p xmlns:ex='urn:'>v</ex:p><ex:q/></rdf:Description></ex:p>"#.to_owned(),
+        ),
+        // In an XML literal, at its top and below.
+        (
+            r#"<!ENTITY m "b<c d='&#34;'/>e">"#,
+            format!("{literal}a&m;f<g>&m;</g></ex:p>"),
+            format!("{literal}ab<c d='\"'/>ef<g>b<c d='\"'/>e</g></ex:p>"),
+        ),
+        // §3.3.2: a default value of an attribute is there in the entity as well.
+        (
+            r#"<!ATTLIST z:p xmlns:z CDATA "http://example.org/z#"><!ENTITY m "<z:p>v</z:p>">"#,
+            "&m;".to_owned(),
+            r#"<z:p xmlns:z="http://example.org/z#">v</z:p>"#.to_owned(),
+        ),
+    ] {
+        let expected = read(&document("", &written_out), false);
+        assert!(expected.is_ok(), "{written_out}: {expected:?}");
+        let document = document(declarations, &property);
+        let found = read(&document, false);
+        assert_eq!(found, expected, "{document}");
+        // A lenient parser does not read attribute-list declarations.
+        if !declarations.contains("ATTLIST") {
+            let found = read(&document, true);
+            assert_eq!(found, expected, "{document}");
+        }
+    }
+}
+
+/// `lines` without the labels of the blank nodes, which are new for each parse.
+fn anonymous(lines: &[String]) -> Vec<String> {
+    let mut lines: Vec<String> = lines
+        .iter()
+        .map(|line| {
+            let words = line
+                .split(' ')
+                .map(|word| if word.starts_with("_:") { "_:b" } else { word });
+            words.collect::<Vec<_>>().join(" ")
+        })
+        .collect();
+    lines.sort();
+    lines
+}
+
+/// Reading goes on after an entity with an error, with what was open before it.
+#[test]
+fn an_error_in_an_entity_is_reported_and_reading_goes_on() {
+    let text = document(
+        r#"<!ENTITY m "<ex:p rdf:ID='1'/>">"#,
+        "&m;</rdf:Description><rdf:Description rdf:about='http://example.com/t'><ex:q>v</ex:q>",
+    );
+    let results: Vec<_> = RdfXmlParser::new().for_slice(&text).collect();
+    assert!(matches!(results.first(), Some(Err(_))), "{results:?}");
+    let last = results.last().and_then(|result| result.as_ref().ok());
+    assert!(
+        last.is_some_and(|triple| triple.subject.to_string() == "<http://example.com/t>"),
+        "{results:?}"
+    );
+}
+
+/// XML 1.0 §4.3.2: "All internal parsed entities are well-formed by definition" when their text
+/// matches `content`, and §4.1, WFC No Recursion. A lenient parser does not check either, and must
+/// come to an end all the same.
+#[test]
+fn an_entity_that_is_not_content_is_refused() {
+    for (declarations, message) in [
+        (r#"<!ENTITY m "<ex:p>">"#, "opens an element that it does"),
+        (r#"<!ENTITY m "<ex:p>&m;</ex:p>">"#, "refers to itself"),
+        (
+            r#"<!ENTITY m "<ex:p>&n;</ex:p>"><!ENTITY n "&m;">"#,
+            "refers to itself",
+        ),
+        (r#"<!ENTITY m "</rdf:Description>">"#, ""),
+    ] {
+        let document = document(declarations, "&m;");
+        assert!(read(&document, false).is_err(), "{document}");
+        let error = read(&document, true).expect_err(&document);
+        assert!(error.contains(message), "{document}: {error}");
+    }
+}
+
+/// The nesting of entities takes no stack, and what they hold is limited, in a lenient parser too.
+#[test]
+fn entities_that_hold_markup_are_limited() {
+    // Each refers to the next.
+    let chain = |length: usize| {
+        let mut declarations = String::from(r#"<!ENTITY e0 "<ex:p/>">"#);
+        for level in 1..=length {
+            declarations.push_str(&format!(r#"<!ENTITY e{level} "&e{};">"#, level - 1));
+        }
+        document(&declarations, &format!("&e{length};"))
+    };
+    assert_eq!(read(&chain(1_000), true).map(|lines| lines.len()), Ok(1));
+    let error = read(&chain(20_000), true).expect_err("deeper than 1024");
+    assert!(error.contains("nested deeper than 1024"), "{error}");
+    assert!(read(&chain(20_000), false).is_err());
+
+    // Each stands for ten times the one before.
+    let mut declarations = String::from(r#"<!ENTITY e0 "<ex:p>0123456789</ex:p>">"#);
+    for level in 1..=9 {
+        let references = format!("&e{};", level - 1).repeat(10);
+        declarations.push_str(&format!(r#"<!ENTITY e{level} "{references}">"#));
+    }
+    let laughs = document(&declarations, "&e9;");
+    assert!(read(&laughs, false).is_err());
+    let error = read(&laughs, true).expect_err("more than 10 MiB");
+    assert!(error.contains("stand for more than"), "{error}");
+}
+
+/// The namespace name of a declaration is the normalized value of the attribute (Namespaces in XML
+/// 1.0 §3), in which `&amp;b;` has become the text `&b;`, not a reference to an entity `b`.
+#[test]
+fn a_reference_that_is_text_in_a_namespace_name_is_kept() {
+    let entity = r#"<!ENTITY b "Z">"#;
+    for (declared, name) in [
+        ("urn:?a&amp;b;c", "urn:?a&b;c"),
+        ("urn:?a&#38;b;c", "urn:?a&b;c"),
+        ("urn:?a&b;c", "urn:?aZc"),
+        ("urn:?a&amp;b;c&b;", "urn:?a&b;cZ"),
+    ] {
+        let property = format!(r#"<n:p xmlns:n="{declared}">v</n:p>"#);
+        assert_eq!(
+            read(&document(entity, &property), false),
+            Ok(vec![format!("<http://example.com/s> <{name}p> \"v\"")]),
+            "{declared}"
+        );
+        // In the namespace declaration of an XML literal, and in the prefixes of the parser.
+        let property =
+            format!(r#"<ex:p xmlns:n="{declared}" rdf:parseType="Literal"><n:e/></ex:p>"#);
+        let text = document(entity, &property);
+        let lines = read(&text, false).expect("the document is well-formed");
+        let written = format!(r#"xmlns:n=\"{}\""#, name.replace('&', "&amp;"));
+        assert!(
+            lines.iter().any(|line| line.contains(&written)),
+            "{lines:?}"
+        );
+    }
+    let text = document(entity, r#"<n:p xmlns:n="urn:?a&amp;b;c">v</n:p>"#)
+        .replace(r#"xmlns:ex="#, r#"xmlns:k="urn:?a&amp;b;c" xmlns:ex="#);
+    let mut parser = RdfXmlParser::new().for_slice(&text);
+    assert!(matches!(parser.next(), Some(Ok(_))));
     assert_eq!(
-        parse(&document).map_err(|error| error.to_string()),
-        Err("The entity `m` holds markup, which is not supported".to_owned())
+        parser.prefixes().find(|(prefix, _)| *prefix == "k"),
+        Some(("k", "urn:?a&b;c"))
     );
 }
 

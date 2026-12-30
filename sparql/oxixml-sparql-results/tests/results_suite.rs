@@ -8,13 +8,14 @@
 //! and re-parsed, produce the exact same set of solutions (or boolean).
 //!
 //! The corpus root is discovered from the `OXIXML_TESTSUITE_DIR` environment variable and the
-//! whole harness silently succeeds (skips) when it is unset, so the crate builds and tests
+//! whole harness succeeds with a `SKIPPED` line when it is unset, so the crate builds and tests
 //! cleanly without the data checked out.
 
 use oxixml_sparql_results::{
     QueryResultsFormat, QueryResultsParser, QueryResultsSerializer, QuerySolution,
     ReaderQueryResultsParserOutput,
 };
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 fn testsuite_root() -> Option<PathBuf> {
@@ -155,7 +156,10 @@ fn run_corpus(root: &Path, format: QueryResultsFormat, extension: &str) -> (usiz
 #[test]
 fn srx_round_trip_corpus() {
     let Some(root) = testsuite_root() else {
-        eprintln!("OXIXML_TESTSUITE_DIR is unset: skipping the rdf-tests/sparql SRX corpus");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is unset (rdf-tests/sparql SRX corpus)"
+        );
         return;
     };
     let (attempted, round_tripped) = run_corpus(&root, QueryResultsFormat::Xml, "srx");
@@ -173,7 +177,10 @@ fn srx_round_trip_corpus() {
 #[test]
 fn srj_round_trip_corpus() {
     let Some(root) = testsuite_root() else {
-        eprintln!("OXIXML_TESTSUITE_DIR is unset: skipping the rdf-tests/sparql SRJ corpus");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is unset (rdf-tests/sparql SRJ corpus)"
+        );
         return;
     };
     let (attempted, round_tripped) = run_corpus(&root, QueryResultsFormat::Json, "srj");

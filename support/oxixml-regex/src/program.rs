@@ -97,7 +97,7 @@ fn emit(node: &Ast, insts: &mut Vec<Inst>) -> Result<(), RegexError> {
     match node {
         Ast::Empty => {}
         Ast::Literal(c) => insts.push(Inst::Char(Matcher::Literal(*c))),
-        Ast::Class(cl) => insts.push(Inst::Char(Matcher::Class(Rc::new(cl.clone())))),
+        Ast::Class(cl) => insts.push(Inst::Char(Matcher::Class(Rc::clone(cl)))),
         Ast::AnchorStart => insts.push(Inst::AssertStart),
         Ast::AnchorEnd => insts.push(Inst::AssertEnd),
         Ast::Concat(items) => {

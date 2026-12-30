@@ -40,7 +40,7 @@ impl SerializeOptions {
 /// Serializes a parse result as HTML.
 ///
 /// This is the "HTML fragment serialization algorithm" of
-/// [HTML § 13.3](https://html.spec.whatwg.org/multipage/syntax.html#serialising-html-fragments):
+/// [HTML § 13.3](https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments):
 /// void elements get no end tag, the raw-text elements get no escaping, and
 /// `&`, `<`, `>` and U+00A0 are escaped in text.
 ///

@@ -7,9 +7,12 @@
 //! [`XdmStore`](oxixml_infoset::XdmStore), so a variable bound to a temporary tree is navigable
 //! by XPath exactly like a source document.
 
+mod budget;
 mod builder;
+mod intern;
 mod store;
 
+pub(crate) use budget::{BudgetScope, TreeBudget, limit_exceeded};
 pub(crate) use builder::ResultBuilder;
 pub use store::ResultTree;
 pub(crate) use store::{ResultNode, ResultStore};

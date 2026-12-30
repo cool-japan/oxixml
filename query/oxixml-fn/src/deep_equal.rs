@@ -9,6 +9,7 @@
 
 use crate::collation::Collation;
 use crate::error::{FnError, FnErrorCode, FnResult};
+use crate::function::CallLimits;
 use oxixml_infoset::{
     AtomicData, AtomicValue, Item, NodeKind, NodeRef, Sequence, XdmMap, XdmNode as _,
     compare_atomic_in_context,
@@ -18,14 +19,16 @@ use std::cell::Cell;
 use std::cmp::Ordering;
 use std::sync::Arc;
 
-/// How deeply the comparison may descend into a tree, a map or an array.
+/// How deeply the comparison may descend into a map or an array. A tree may be as deep as it is.
 ///
 /// The relation is defined recursively and the two values are the caller's, so without a
-/// ceiling a pair of deeply nested arrays — or two trees built a hundred thousand elements deep
-/// — exhausts the thread's stack, which is a process abort rather than a catchable error. Past
+/// ceiling a pair of deeply nested arrays exhausts the thread's stack, which is a process abort rather than a catchable error. Past
 /// the ceiling the comparison raises [`FnErrorCode::Xpdy0130`], the code reserved for an
 /// implementation-defined limit.
 pub const MAX_DEPTH: usize = 256;
+
+/// Nodes that are compared with each other.
+type Pairs = std::iter::Zip<std::vec::IntoIter<NodeRef>, std::vec::IntoIter<NodeRef>>;
 
 thread_local! {
     /// How many levels of the comparison are open on this thread.
@@ -65,7 +68,7 @@ impl Drop for DepthGuard {
 /// `fn:deep-equal` on two sequences under `collation`.
 ///
 /// The rules are those of
-/// [F&O 3.1 §15.3.1](https://www.w3.org/TR/xpath-functions-31/#func-deep-equal); `collation`
+/// [F&O 3.1 §14.2.3](https://www.w3.org/TR/xpath-functions-31/#func-deep-equal); `collation`
 /// decides every string comparison — atomic `xs:string`/`xs:anyURI`/`xs:untypedAtomic` values,
 /// text and comment contents, processing-instruction contents and namespace URIs. Map *keys*
 /// are deliberately excluded: the specification compares them with the collation-independent
@@ -89,7 +92,9 @@ pub fn deep_equal_with(
     if left.len() != right.len() {
         return Ok(false);
     }
+    let mut passes = 0;
     for (a, b) in left.iter().zip(right.iter()) {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
         if !items_equal(a, b, collation, implicit_timezone)? {
             return Ok(false);
         }
@@ -187,7 +192,41 @@ fn is_significant_child(node: &NodeRef) -> bool {
     )
 }
 
+/// Compares two nodes and what is below them. A tree is as deep as its document, so the elements
+/// that are being compared are kept here and not on the stack.
 fn nodes_equal(
+    left: &NodeRef,
+    right: &NodeRef,
+    collation: &Arc<dyn Collation>,
+    implicit_timezone: TimezoneOffset,
+) -> FnResult<bool> {
+    if !same_apart_from_content(left, right, collation, implicit_timezone)? {
+        return Ok(false);
+    }
+    let Some(content) = content_of_both(left, right) else {
+        return Ok(false);
+    };
+    let mut open = vec![content];
+    let mut passes = 0;
+    while let Some(content) = open.last_mut() {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
+        let Some((left, right)) = content.next() else {
+            open.pop();
+            continue;
+        };
+        if !same_apart_from_content(&left, &right, collation, implicit_timezone)? {
+            return Ok(false);
+        }
+        match content_of_both(&left, &right) {
+            Some(content) => open.push(content),
+            None => return Ok(false),
+        }
+    }
+    Ok(true)
+}
+
+/// Whether two nodes are equal as far as their children do not come into it.
+fn same_apart_from_content(
     left: &NodeRef,
     right: &NodeRef,
     collation: &Arc<dyn Collation>,
@@ -198,15 +237,12 @@ fn nodes_equal(
         return Ok(false);
     }
     match kind {
-        NodeKind::Document => content_equal(left, right, collation, implicit_timezone),
+        NodeKind::Document => Ok(true),
         NodeKind::Element => {
             if left.node_name() != right.node_name() || left.nilled() != right.nilled() {
                 return Ok(false);
             }
-            if !attributes_equal(left, right, collation, implicit_timezone)? {
-                return Ok(false);
-            }
-            content_equal(left, right, collation, implicit_timezone)
+            attributes_equal(left, right, collation, implicit_timezone)
         }
         NodeKind::Attribute => {
             if left.node_name() != right.node_name() {
@@ -262,31 +298,19 @@ fn attributes_equal(
     Ok(true)
 }
 
-fn content_equal(
-    left: &NodeRef,
-    right: &NodeRef,
-    collation: &Arc<dyn Collation>,
-    implicit_timezone: TimezoneOffset,
-) -> FnResult<bool> {
-    let left_children: Vec<NodeRef> = left
-        .children()
-        .into_iter()
-        .filter(is_significant_child)
-        .collect();
-    let right_children: Vec<NodeRef> = right
-        .children()
-        .into_iter()
-        .filter(is_significant_child)
-        .collect();
-    if left_children.len() != right_children.len() {
-        return Ok(false);
-    }
-    for (a, b) in left_children.iter().zip(right_children.iter()) {
-        if !nodes_equal(a, b, collation, implicit_timezone)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+/// The children of two nodes that are compared with each other, or `None` when they are not the
+/// same in number.
+fn content_of_both(left: &NodeRef, right: &NodeRef) -> Option<Pairs> {
+    let left = content(left);
+    let right = content(right);
+    (left.len() == right.len()).then(|| left.into_iter().zip(right))
+}
+
+/// The children that take part in the comparison.
+fn content(node: &NodeRef) -> Vec<NodeRef> {
+    let mut children = node.children();
+    children.retain(is_significant_child);
+    children
 }
 
 #[cfg(test)]
@@ -299,7 +323,7 @@ mod tests {
         Collations::new().codepoint()
     }
 
-    /// F&O 3.1 §15.3.1: two atomic values whose types cannot even be compared (`eq` would
+    /// F&O 3.1 §14.2.3: two atomic values whose types cannot even be compared (`eq` would
     /// raise `XPTY0004`) are simply not deep-equal — `fn:deep-equal` never raises for this,
     /// unlike `eq` itself.
     #[test]
@@ -349,7 +373,24 @@ mod tests {
         Ok(())
     }
 
-    /// The relation is recursive over both trees and arrays, and both come from the caller, so
+    /// Trees are compared without recursion.
+    #[test]
+    fn a_tree_is_compared_however_deep_it_is() -> Result<(), Box<dyn std::error::Error>> {
+        const DEPTH: usize = 50_000;
+        let tree = |text: &str| {
+            let document = format!("{}{text}{}", "<a>".repeat(DEPTH), "</a>".repeat(DEPTH));
+            let options = oxixml_infoset::ParseOptions::default().max_depth(DEPTH + 1);
+            oxixml_infoset::Tree::parse_str_with(&document, options)
+                .map(|tree| Sequence::from(tree.root()))
+        };
+        let (one, two, other) = (tree("x")?, tree("x")?, tree("y")?);
+        let equal = |left, right| deep_equal_with(left, right, &codepoint(), TimezoneOffset::UTC);
+        assert!(equal(&one, &two)?);
+        assert!(!equal(&one, &other)?);
+        Ok(())
+    }
+
+    /// The relation is recursive over arrays, which come from the caller, so
     /// a value nested past the ceiling has to come back as an error rather than as a stack
     /// overflow, which would abort the process.
     #[test]

@@ -1,5 +1,5 @@
 //! The regular-expression functions of
-//! [F&O 3.1 §5.6](https://www.w3.org/TR/xpath-functions-31/#string-functions-regex):
+//! [F&O 3.1 §5.6](https://www.w3.org/TR/xpath-functions-31/#string.match):
 //! `fn:matches`, `fn:replace` and `fn:tokenize`.
 //!
 //! The engine is [`oxixml_regex`], compiled in its XPath dialect: unanchored, with the `s`,
@@ -7,7 +7,8 @@
 //! Its four `FORX` error codes map straight onto [`FnErrorCode`].
 
 use crate::error::{FnError, FnErrorCode, FnResult};
-use oxixml_regex::Regex;
+use oxixml_infoset::memory;
+use oxixml_regex::{MemoryGuard, Regex, limit_memory};
 
 /// [`fn:matches`](https://www.w3.org/TR/xpath-functions-31/#func-matches).
 ///
@@ -31,6 +32,7 @@ use oxixml_regex::Regex;
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn matches(input: &str, pattern: &str, flags: &str) -> FnResult<bool> {
+    let _memory = regexes_within_memory();
     let regex = Regex::xpath(pattern, flags)?;
     Ok(regex.try_is_match(input)?)
 }
@@ -59,8 +61,11 @@ pub fn matches(input: &str, pattern: &str, flags: &str) -> FnResult<bool> {
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn replace(input: &str, pattern: &str, replacement: &str, flags: &str) -> FnResult<String> {
+    let _memory = regexes_within_memory();
     let regex = Regex::xpath(pattern, flags)?;
-    Ok(regex.replace(input, replacement)?)
+    regex
+        .replace_within(input, replacement, memory::available())?
+        .ok_or_else(|| memory::exceed().into())
 }
 
 /// [`fn:tokenize`](https://www.w3.org/TR/xpath-functions-31/#func-tokenize), the three-argument
@@ -85,8 +90,11 @@ pub fn replace(input: &str, pattern: &str, replacement: &str, flags: &str) -> Fn
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn tokenize(input: &str, pattern: &str, flags: &str) -> FnResult<Vec<String>> {
+    let _memory = regexes_within_memory();
     let regex = Regex::xpath(pattern, flags)?;
-    Ok(regex.tokenize(input)?)
+    regex
+        .tokenize_within(input, memory::available() / memory::TOKEN_BYTES)?
+        .ok_or_else(|| memory::exceed().into())
 }
 
 /// The one-argument form of [`tokenize`], which splits on runs of whitespace after
@@ -103,6 +111,16 @@ pub fn tokenize_whitespace(input: &str) -> FnResult<Vec<String>> {
     tokenize(&normalized, " ", "")
 }
 
+/// Holds the regular expressions that are compiled and evaluated on this thread to what the
+/// values of the evaluation [may hold](memory::MemoryLimit), until the guard is dropped.
+///
+/// The functions of this crate do so themselves. An evaluator that uses the engine directly
+/// calls this first.
+#[must_use = "the limit ends when the guard is dropped"]
+pub fn regexes_within_memory() -> MemoryGuard {
+    limit_memory(Some(|bytes| memory::reserve(bytes).is_ok()))
+}
+
 /// Compiles an XPath-dialect regular expression, so that a caller evaluating many inputs against
 /// one pattern can pay the compilation cost once.
 ///
@@ -111,6 +129,7 @@ pub fn tokenize_whitespace(input: &str) -> FnResult<Vec<String>> {
 /// [`FnErrorCode::Forx0001`] or
 /// [`FnErrorCode::Forx0002`].
 pub fn compile(pattern: &str, flags: &str) -> FnResult<Regex> {
+    let _memory = regexes_within_memory();
     Regex::xpath(pattern, flags).map_err(FnError::from)
 }
 

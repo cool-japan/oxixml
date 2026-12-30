@@ -13,7 +13,7 @@
 //!
 //! The same predicate decides `xsl:on-empty` and `xsl:on-non-empty`.
 
-use oxixml_infoset::{Item, NodeKind, XdmNode};
+use oxixml_infoset::{Item, NodeKind, Sequence, XdmNode};
 
 /// Whether at least one item of `items` is not *deemed empty* — the condition under which
 /// `xsl:where-populated` passes its operand through.
@@ -23,6 +23,29 @@ pub(crate) fn is_populated(items: &[Item]) -> bool {
 
 /// The `deemed-empty($item)` predicate of XSLT 3.0 §8.4.1.
 pub(crate) fn deemed_empty(item: &Item) -> bool {
+    let Item::Array(array) = item else {
+        return deemed_empty_itself(item);
+    };
+    // Arrays may hold arrays, however deeply, so those that are open are kept here.
+    let mut levels = vec![array.members().flat_map(Sequence::iter)];
+    while let Some(level) = levels.last_mut() {
+        match level.next() {
+            Some(Item::Array(inner)) => levels.push(inner.members().flat_map(Sequence::iter)),
+            Some(item) => {
+                if !deemed_empty_itself(item) {
+                    return false;
+                }
+            }
+            None => {
+                levels.pop();
+            }
+        }
+    }
+    true
+}
+
+/// [`deemed_empty`] for an item that is no array.
+fn deemed_empty_itself(item: &Item) -> bool {
     match item {
         Item::Node(node) => match node.node_kind() {
             NodeKind::Document | NodeKind::Element => node.children().is_empty(),
@@ -33,19 +56,16 @@ pub(crate) fn deemed_empty(item: &Item) -> bool {
         // no such table.
         Item::Atomic(value) => value.string_value().is_empty(),
         Item::Map(map) => map.is_empty(),
-        Item::Array(array) => (0..array.len())
-            .filter_map(|index| array.get_at(index))
-            .all(|member| member.iter().all(deemed_empty)),
         // A function item is neither a node, an atomic value, a map nor an array, so no clause
         // of the definition deems it empty.
-        Item::Function(_) => false,
+        Item::Function(_) | Item::Array(_) => false,
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxixml_infoset::{AtomicValue, Sequence, Tree, XdmArray, XdmMap};
+    use oxixml_infoset::{AtomicValue, Tree, XdmArray, XdmMap};
 
     fn element(xml: &str) -> Item {
         let tree = Tree::parse_str(xml).expect("the fixture parses");

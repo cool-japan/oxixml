@@ -83,6 +83,20 @@
 //! own code `OXIXML0001`, so that "not implemented" is distinguishable from "not valid"; an
 //! unimplemented instruction with an `xsl:fallback` child runs that instead.
 //!
+//! # Errors of this implementation
+//!
+//! | Code | Meaning |
+//! |---|---|
+//! | `OXIXML0001` | the stylesheet uses something that is not implemented |
+//! | `OXIXML0002` | the instructions went beyond [`Parameters::with_step_limit`] |
+//! | `OXIXML0003` | the trees went beyond [`Parameters::with_node_limit`] or [`Parameters::with_text_limit`], or the strings and sequences beyond [`Parameters::with_value_limit`] or [`StaticOptions::with_value_limit`] |
+//! | `OXIXML0004` | the caller [cancelled](Parameters::with_cancellation) the transformation |
+//! | `OXIXML0005` | the stylesheet nests more deeply than fits the stack it is [compiled](StaticOptions::with_stack_size) on |
+//!
+//! They are in the namespace of the codes that the specifications define, and `xsl:try` catches
+//! none of them. A [deadline](Parameters::with_deadline) that has passed is reported as `XPDY0130`
+//! and a transformation that nests too deeply as `XTDE0640`, as the specifications allow.
+//!
 //! # Reaching outside the stylesheet
 //!
 //! `xsl:include`, `xsl:import`, `document()`, `fn:doc()` and `fn:unparsed-text()` all need
@@ -133,7 +147,7 @@
 //! is over.
 //!
 //! Set `OXIXML_XML_SUITES_DIR` to a directory holding the suite to run it; the conformance
-//! tests skip silently when the variable is unset.
+//! tests skip with a `SKIPPED` line when the variable is unset.
 
 #![deny(missing_docs)]
 #![forbid(unsafe_code)]
@@ -146,8 +160,10 @@ mod error;
 mod location;
 mod message;
 pub mod names;
+mod nesting;
 mod origin;
 mod output;
+mod parameters;
 mod pattern;
 mod pattern30;
 mod resolve;
@@ -157,7 +173,7 @@ mod tree;
 mod typing;
 mod validate;
 
-pub use api::{CompiledStylesheet, Parameters, StaticOptions, Stylesheet, Transformation};
+pub use api::{CompiledStylesheet, StaticOptions, Stylesheet, StylesheetParameter, Transformation};
 pub use compile::{StaticEnv, XsltVersion};
 pub use error::{ERROR_NAMESPACE, ErrorPhase, XsltError, XsltResult};
 pub use location::Location;
@@ -165,8 +181,13 @@ pub use message::Message;
 pub use names::XSLT_NAMESPACE;
 pub use origin::NodeOrigin;
 pub use output::{OutputMethod, OutputProperties, Standalone};
+/// Re-export of [`oxixml_fn::Cancellation`], which [`Parameters::with_cancellation`] takes.
+pub use oxixml_fn::Cancellation;
+/// What [`Resolver::external_entity`] is asked for.
+pub use oxixml_infoset::ExternalEntity;
 /// Why a [`Resolver`] has no document or text to give.
 pub use oxixml_xpath::ResourceError;
+pub use parameters::Parameters;
 pub use pattern::Pattern;
 pub use resolve::{FileResolver, MemoryResolver, Resolver, resolve_uri};
 pub use run::DEFAULT_STACK_SIZE;

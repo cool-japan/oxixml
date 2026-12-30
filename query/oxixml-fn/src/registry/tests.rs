@@ -32,7 +32,7 @@ fn the_catalogue_is_populated() {
     assert!(registry.names().count() == registry.len());
 }
 
-/// The functions [XSLT 3.0 §18](https://www.w3.org/TR/xslt-30/#add-func) requires that belong to
+/// The functions [XSLT 3.0 §20](https://www.w3.org/TR/xslt-30/#add-func) requires that belong to
 /// *this* library rather than to a transformation.
 ///
 /// The rest of the list — `fn:current`, `fn:key`, `fn:document`, the grouping and merging

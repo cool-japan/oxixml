@@ -62,6 +62,28 @@ impl Limits {
         }
         Ok(())
     }
+
+    /// Checks that `expansions` expansions, the last of them that of `entity`, are not too many.
+    fn check_expansions(&self, entity: &str, expansions: usize) -> Result<(), WellFormedError> {
+        if expansions > self.expansions {
+            return Err(WellFormedError::EntityExpansionLimit {
+                entity: entity.to_owned(),
+                limit: "limit on the number of entity expansions",
+            });
+        }
+        Ok(())
+    }
+
+    /// Checks that `bytes` bytes of replacement text, the last that of `entity`, are not too many.
+    fn check_bytes(&self, entity: &str, bytes: usize) -> Result<(), WellFormedError> {
+        if bytes > self.bytes {
+            return Err(WellFormedError::EntityExpansionLimit {
+                entity: entity.to_owned(),
+                limit: "limit on the total size of expanded entities",
+            });
+        }
+        Ok(())
+    }
 }
 
 impl Default for Limits {
@@ -70,6 +92,54 @@ impl Default for Limits {
             depth: DEFAULT_MAX_ENTITY_DEPTH,
             expansions: DEFAULT_MAX_ENTITY_EXPANSIONS,
             bytes: DEFAULT_MAX_EXPANDED_ENTITY_BYTES,
+        }
+    }
+}
+
+/// Expansions and the size of their replacement text, counted by one check.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Tally {
+    /// Number of expansions.
+    pub(crate) expansions: usize,
+    /// Total size of the replacement text, in bytes.
+    pub(crate) bytes: usize,
+}
+
+impl Tally {
+    /// Charges one expansion, as [`Budget::charge`] does.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`WellFormedError::EntityExpansionLimit`] once either limit is exhausted.
+    pub(crate) fn charge(
+        &mut self,
+        entity: &str,
+        len: usize,
+        limits: &Limits,
+    ) -> Result<(), WellFormedError> {
+        self.expansions = self.expansions.saturating_add(1);
+        limits.check_expansions(entity, self.expansions)?;
+        self.bytes = self.bytes.saturating_add(len);
+        limits.check_bytes(entity, self.bytes)
+    }
+
+    /// Charges `expansions` expansions of `bytes` bytes in all, at once, as
+    /// [`Budget::charge_all`] does.
+    pub(crate) fn charge_all(&mut self, expansions: usize, bytes: usize, limits: &Limits) -> bool {
+        let expansions = self.expansions.saturating_add(expansions);
+        let bytes = self.bytes.saturating_add(bytes);
+        let within = expansions <= limits.expansions && bytes <= limits.bytes;
+        if within {
+            *self = Self { expansions, bytes };
+        }
+        within
+    }
+
+    /// What was charged since the tally was `before`.
+    pub(crate) const fn since(self, before: Self) -> Self {
+        Self {
+            expansions: self.expansions.saturating_sub(before.expansions),
+            bytes: self.bytes.saturating_sub(before.bytes),
         }
     }
 }
@@ -111,20 +181,22 @@ impl Budget {
         limits: &Limits,
     ) -> Result<(), WellFormedError> {
         let expansions = self.expansions.fetch_add(1, Ordering::Relaxed) + 1;
-        if expansions > limits.expansions {
-            return Err(WellFormedError::EntityExpansionLimit {
-                entity: entity.to_owned(),
-                limit: "limit on the number of entity expansions",
-            });
-        }
+        limits.check_expansions(entity, expansions)?;
         let bytes = self.bytes.fetch_add(len, Ordering::Relaxed) + len;
-        if bytes > limits.bytes {
-            return Err(WellFormedError::EntityExpansionLimit {
-                entity: entity.to_owned(),
-                limit: "limit on the total size of expanded entities",
-            });
-        }
-        Ok(())
+        limits.check_bytes(entity, bytes)
+    }
+
+    /// What has been charged so far.
+    pub(crate) fn tally(&self) -> Tally {
+        let (expansions, bytes) = self.totals();
+        Tally { expansions, bytes }
+    }
+
+    /// Adds what a check has charged against the limits itself, starting from [`Self::tally`].
+    pub(crate) fn add(&self, spent: Tally) {
+        self.expansions
+            .fetch_add(spent.expansions, Ordering::Relaxed);
+        self.bytes.fetch_add(spent.bytes, Ordering::Relaxed);
     }
 
     /// The expansions and the bytes charged so far.

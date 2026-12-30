@@ -23,9 +23,10 @@ use super::{atomize_for_arithmetic, evaluate, require_nodes};
 use crate::ast::{BinaryOp, Expr};
 use crate::context::DynamicContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
-use crate::value::XpathValue;
+use crate::value::{XpathItem, XpathValue};
 use oxixml_fn::FN_NAMESPACE;
 use oxixml_fn::numeric::{ArithOp, arithmetic, unary_minus};
+use oxixml_infoset::memory::{List, TextBuffer};
 use oxixml_infoset::{AtomicValue, BigInteger, NodeRef};
 use std::collections::BTreeSet;
 
@@ -93,9 +94,10 @@ fn apply(
         BinaryOp::Concat => {
             let left = concat_operand(&left)?;
             let right = concat_operand(&evaluate(right, context)?)?;
-            Ok(XpathValue::from(AtomicValue::string(format!(
-                "{left}{right}"
-            ))))
+            let mut joined = TextBuffer::new();
+            joined.push_str(&left)?;
+            joined.push_str(&right)?;
+            Ok(XpathValue::from(AtomicValue::string(joined.into_string())))
         }
         _ => arithmetic_operation(op, left, right, context),
     }
@@ -205,6 +207,13 @@ fn range(left: XpathValue, right: &Expr, context: &DynamicContext) -> XPathResul
     }
 }
 
+/// An empty value with room for the `count` items of a range.
+fn room_for(count: i64) -> XPathResult<List<XpathItem>> {
+    let mut items = List::new();
+    items.make_room(usize::try_from(count).unwrap_or(usize::MAX))?;
+    Ok(items)
+}
+
 /// Materializes an ascending run of fixed-width `xs:integer`s.
 fn range_i64(from: i64, to: i64) -> XPathResult<XpathValue> {
     if from > to {
@@ -222,16 +231,16 @@ fn range_i64(from: i64, to: i64) -> XPathResult<XpathValue> {
             ),
         ));
     }
-    let mut out = Vec::with_capacity(usize::try_from(count.min(4096)).unwrap_or(0));
+    let mut out = room_for(count)?;
     let mut current = from;
     loop {
-        out.push(AtomicValue::integer(current));
+        out.push(XpathItem::from(AtomicValue::integer(current)));
         if current == to {
             break;
         }
         current += 1;
     }
-    Ok(XpathValue::from_iter(out))
+    Ok(XpathValue::from(out))
 }
 
 /// Materializes an ascending run of `xs:integer`s at arbitrary precision, demoting each value back
@@ -254,10 +263,12 @@ fn range_big(from: BigInteger, to: BigInteger) -> XPathResult<XpathValue> {
             ),
         ));
     };
-    let mut out = Vec::with_capacity(usize::try_from(count.min(4096)).unwrap_or(0));
+    let mut out = room_for(count)?;
     let mut current = from;
     loop {
-        out.push(AtomicValue::from_big_integer(current.clone()));
+        out.push(XpathItem::from(AtomicValue::from_big_integer(
+            current.clone(),
+        )));
         if current == to {
             break;
         }
@@ -265,7 +276,7 @@ fn range_big(from: BigInteger, to: BigInteger) -> XPathResult<XpathValue> {
             .checked_add(&one)
             .ok_or_else(|| XPathError::type_error("the range operator overflows"))?;
     }
-    Ok(XpathValue::from_iter(out))
+    Ok(XpathValue::from(out))
 }
 
 /// A range expression recognized *without* building every integer it contains.

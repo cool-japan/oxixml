@@ -5,6 +5,7 @@
 
 use oxixml_infoset::Tree;
 use oxixml_xslt::{Stylesheet, XsltError};
+use std::io::Write as _;
 
 fn stylesheet_v20(body: &str) -> String {
     format!(
@@ -238,7 +239,7 @@ fn copy_of_and_snapshot_are_registered_at_zero_and_one_arity() {
 #[test]
 fn unparsed_entity_uri_07_and_08_against_the_real_suite_files() {
     // Honesty check, not a pass/fail assertion: runs the *actual* W3C `unparsed-entity-07` and
-    // `-08` stylesheets and source document (env-guarded — skips silently without the suite)
+    // `-08` stylesheets and source document (env-guarded — skips with a `SKIPPED` line without the suite)
     // to record what this fix does and does not change about their outcome.
     //
     // Both cases carry `<dependencies><feature value="dtd"/></dependencies>`: this processor's
@@ -249,11 +250,20 @@ fn unparsed_entity_uri_07_and_08_against_the_real_suite_files() {
     // to abort the transformation outright; the DTD gap is separate, pre-existing and out of
     // this mission's scope.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let base = std::path::Path::new(&suites_dir).join("xslt30-test/tests/fn/unparsed-entity-uri");
     let source_path = base.join("unparsed-entity-A.xml");
     let Ok(source_xml) = std::fs::read_to_string(&source_path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            source_path.display()
+        );
         return;
     };
     let source = Tree::parse_str(&source_xml).expect("unparsed-entity-A.xml parses");
@@ -264,6 +274,11 @@ fn unparsed_entity_uri_07_and_08_against_the_real_suite_files() {
     ] {
         let xsl_path = base.join(format!("{case}.xsl"));
         let Ok(xsl) = std::fs::read_to_string(&xsl_path) else {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: {} is not there",
+                xsl_path.display()
+            );
             return;
         };
         let compiled = Stylesheet::compile_str(&xsl)
@@ -621,11 +636,20 @@ fn error_0690a_against_the_real_suite_file() {
     // (a `<xsl:call-template>` that does not supply a required, non-tunnel parameter) —
     // verified against the actual W3C fixture rather than only a paraphrase.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let path =
         std::path::Path::new(&suites_dir).join("xslt30-test/tests/misc/error/error-0690a.xsl");
     let Ok(xsl) = std::fs::read_to_string(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            path.display()
+        );
         return;
     };
     let error = compile_only(&xsl).expect_err("error-0690a must be a static error");
@@ -768,11 +792,20 @@ fn analyze_string_accepts_a_csv_style_alternation_with_an_empty_branch() {
 fn analyze_string_092_against_the_real_suite_file() {
     // The actual suite stylesheet and its more elaborate CSV-with-quoting regex, env-guarded.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let path = std::path::Path::new(&suites_dir)
         .join("xslt30-test/tests/insn/analyze-string/analyze-string-092.xsl");
     let Ok(xsl) = std::fs::read_to_string(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            path.display()
+        );
         return;
     };
     let compiled = Stylesheet::compile_str(&xsl).unwrap_or_else(|error| panic!("compile: {error}"));
@@ -801,11 +834,20 @@ fn output_0710_against_the_real_suite_file() {
     // (`Emitter::final_result`), so the case now reaches the code the catalogue names, and the
     // check has become a real assertion.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let path =
         std::path::Path::new(&suites_dir).join("xslt30-test/tests/decl/output/output-0710.xsl");
     let Ok(xsl) = std::fs::read_to_string(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            path.display()
+        );
         return;
     };
     let compiled = Stylesheet::compile_str(&xsl).unwrap_or_else(|error| panic!("compile: {error}"));
@@ -825,11 +867,20 @@ fn result_document_1006_against_the_real_suite_file() {
     // already written `<out>` there directly, so the two final result trees share the principal
     // URI: XSLT 3.0 §23.1's `XTDE1490`, which is one of the two codes the catalogue accepts.
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let path = std::path::Path::new(&suites_dir)
         .join("xslt30-test/tests/insn/result-document/result-document-1006.xsl");
     let Ok(xsl) = std::fs::read_to_string(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            path.display()
+        );
         return;
     };
     let compiled = Stylesheet::compile_str(&xsl).unwrap_or_else(|error| panic!("compile: {error}"));

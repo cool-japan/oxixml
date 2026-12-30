@@ -13,7 +13,10 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use oxixml_schema::{Schema, SchemaSet, ValidationOutcome};
+use oxixml_schema::{
+    FileSystemResolver, NullResolver, ResolvedSchema, Schema, SchemaError, SchemaResolver,
+    SchemaSet, ValidationOutcome,
+};
 
 /// A scratch directory holding one group's schema documents and instances.
 struct Fixture {
@@ -432,4 +435,94 @@ fn an_unreadable_instance_is_reported_not_panicked() {
             .map(oxixml_schema::ValidationError::code),
         Some("cvc-document")
     );
+}
+
+const PART: &str = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+         <xsd:element name="root" type="xsd:int"/></xsd:schema>"#;
+
+/// A schema given as text names files beside the URI it is given with. The
+/// URI is no permission to read them; a resolver is, and so is asking for a
+/// file to be read.
+#[test]
+fn a_schema_given_as_text_reads_no_file_without_a_resolver() {
+    let fixture = Fixture::new("text");
+    fixture.write("part.xsd", PART);
+    let whole = r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema">
+             <xsd:include schemaLocation="part.xsd"/></xsd:schema>"#;
+    let path = fixture.write("whole.xsd", whole);
+    let uri = path.to_string_lossy();
+    let accepts = |set: SchemaSet| {
+        let schema = set.compile().expect("a compiled schema");
+        schema.validate_str("<root>7</root>").valid
+    };
+
+    let mut alone = SchemaSet::new();
+    alone.add_document(Some(&uri), whole).expect("a document");
+    assert_eq!(alone.document_uris().count(), 1);
+    assert!(!accepts(alone));
+
+    let mut allowed = SchemaSet::new().with_resolver(Box::new(FileSystemResolver::new()));
+    allowed.add_document(Some(&uri), whole).expect("a document");
+    assert!(accepts(allowed));
+
+    let mut file = SchemaSet::new();
+    file.add_file(&path).expect("a document");
+    assert!(accepts(file));
+
+    let mut refused = SchemaSet::new().with_resolver(Box::new(NullResolver));
+    refused.add_file(&path).expect("a document");
+    assert!(!accepts(refused));
+}
+
+/// A resolver that serves one location, under a scheme of its own.
+#[derive(Debug)]
+struct Bundle;
+
+impl SchemaResolver for Bundle {
+    fn resolve(
+        &mut self,
+        location: &str,
+        base: Option<&str>,
+    ) -> Result<Option<ResolvedSchema>, SchemaError> {
+        assert_eq!(base, Some("app://instances/a.xml"));
+        Ok(
+            (location == "app://schemas/part.xsd").then(|| ResolvedSchema {
+                uri: location.to_owned(),
+                text: PART.to_owned(),
+            }),
+        )
+    }
+}
+
+/// The resolver that the caller passes is the only one that the locations of
+/// an instance are given to.
+#[test]
+fn the_hints_of_an_instance_are_the_callers_to_follow() {
+    let fixture = Fixture::new("caller");
+    let part = fixture.write("part.xsd", PART);
+    let mut set = SchemaSet::new();
+    set.add_document(
+        None,
+        r#"<xsd:schema xmlns:xsd="http://www.w3.org/2001/XMLSchema"/>"#,
+    )
+    .expect("a document");
+    let schema = set.compile().expect("a compiled schema");
+    let assess = |location: &str, resolver: Box<dyn SchemaResolver>| {
+        let text = format!(
+            r#"<root xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+                 xsi:noNamespaceSchemaLocation="{location}">7</root>"#
+        );
+        let document = oxixml_dom::build::parse_str(&text).expect("well-formed");
+        schema
+            .validate_document_at(&document, "app://instances/a.xml", resolver)
+            .valid
+    };
+    assert!(assess("app://schemas/part.xsd", Box::new(Bundle)));
+    let file = part.to_string_lossy();
+    assert!(!assess(&file, Box::new(Bundle)));
+    assert!(!assess(&file, Box::new(NullResolver)));
+    assert!(assess(
+        &format!("file://{file}"),
+        Box::new(FileSystemResolver::new())
+    ));
 }

@@ -13,6 +13,7 @@ use crate::location::Location;
 use crate::names::XSLT_NAMESPACE;
 use crate::names::XmlText as _;
 use crate::output::OutputProperties;
+use oxixml_infoset::memory;
 use oxixml_infoset::{ExpandedName, Item, NodeKind, Sequence, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, XMLNS_NAMESPACE, is_ncname};
 use std::sync::Arc;
@@ -99,7 +100,7 @@ impl Transformer {
                 text,
                 disable_escaping,
             } => {
-                out.text_node(text, *disable_escaping && self.escaping_may_be_disabled());
+                out.text_node(text, *disable_escaping && self.escaping_may_be_disabled())?;
                 Ok(Flow::Normal)
             }
             Instruction::TextTemplate {
@@ -258,7 +259,7 @@ impl Transformer {
             Instruction::Document { content } => self.document_instruction(content, context, out),
             Instruction::Number(spec) => {
                 let text = self.format_number_instruction(spec, context)?;
-                out.text(&text, false);
+                out.text(&text, false)?;
                 Ok(Flow::Normal)
             }
             Instruction::Message {
@@ -419,11 +420,14 @@ impl Transformer {
         select: Option<&oxixml_xpath::CompiledXPath>,
         content: &[Instruction],
         context: &Context,
-    ) -> (String, Sequence) {
+    ) -> XsltResult<(String, Sequence)> {
         self.message_content(select, content, context)
-            .unwrap_or_else(|_| {
+            .or_else(|error| {
+                if error.is_limit() {
+                    return Err(error);
+                }
                 self.runtime.global_failure.take();
-                Default::default()
+                Ok(Default::default())
             })
     }
 
@@ -454,13 +458,19 @@ impl Transformer {
         context: &Context,
     ) -> XsltResult<Arc<OutputProperties>> {
         let mut output = match &deferred.format {
-            None => compiled.clone(),
+            None => {
+                memory::reserve(compiled.size())?;
+                compiled.clone()
+            }
             Some(template) => {
                 let format = self.evaluate_avt(template, context)?;
                 let names = crate::compile::decl::OutputNames::Snapshot(&deferred.namespaces);
                 let name = names.resolve_output_definition(&format)?;
                 match self.ir().named_outputs.get(&name) {
-                    Some(named) => (**named).clone(),
+                    Some(named) => {
+                        memory::reserve(named.size())?;
+                        (**named).clone()
+                    }
                     None => {
                         return Err(XsltError::dynamic(
                             "XTDE1460",
@@ -481,6 +491,7 @@ impl Transformer {
                 deferred.version,
             )?;
         }
+        memory::reserve(crate::output::map_size(&deferred.character_map))?;
         output.character_map.extend(
             deferred
                 .character_map
@@ -546,6 +557,13 @@ impl Transformer {
                 .run_to_sequence_in_place(content, context)
                 .map(|(flow, _, sequence)| (flow, sequence.iter().cloned().collect::<Vec<_>>())),
         };
+        // Something in the body may have done without what a limit kept it from getting.
+        if let Some(exceeded) = crate::tree::limit_exceeded() {
+            return Err(match attempt {
+                Err(error) => error.because_of(exceeded),
+                Ok(_) => exceeded,
+            });
+        }
         let error = match attempt {
             // XSLT 3.0 §8.8: `xsl:try` is not a barrier to `xsl:break`. The body succeeded, so
             // what it produced is written and the outcome it ended on — an `xsl:break` that
@@ -559,8 +577,8 @@ impl Transformer {
             }
             Err(error) => error,
         };
-        // A budget or scope failure is the harness's business, not the stylesheet's.
-        if error.is("OXIXML0001") {
+        // A failure that is this implementation's is the caller's business, not the stylesheet's.
+        if error.is_limit() {
             return Err(error);
         }
         // What is caught "does not include errors that occur while evaluating references to
@@ -734,7 +752,7 @@ impl Transformer {
         let prefix = (name.namespace() == literal.name.namespace())
             .then(|| literal.prefix.clone())
             .flatten();
-        out.start_element_with(name, prefix, literal.inherit_namespaces);
+        out.start_element_with(name, prefix, literal.inherit_namespaces)?;
         for (prefix, uri) in &literal.namespaces {
             let uri = self.aliased_namespace(uri);
             out.namespace(prefix.clone(), &uri)?;
@@ -828,7 +846,7 @@ impl Transformer {
                         .then(|| binding.node_name().map(|n| n.local_name().to_owned()))
                         .flatten()
                 });
-                out.start_element_with(name, prefix, inherit_namespaces);
+                out.start_element_with(name, prefix, inherit_namespaces)?;
                 // XSLT 3.0 §11.9.1: "when a node is copied, its base URI is copied".
                 out.note_copied_base_uri(node.base_uri());
                 if copy_namespaces {
@@ -883,6 +901,8 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<()> {
+        // Sets that use each other may form a long chain, though never a circle.
+        self.check_stack()?;
         // XSLT 3.0 §10.2: an attribute set is a *declaration*, so only global variables and
         // parameters are in scope inside it — the local variables in force where the set is
         // used are not (the suite's attribute-set-1802). The focus, by contrast, is the one the

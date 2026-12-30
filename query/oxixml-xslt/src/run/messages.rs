@@ -1,6 +1,7 @@
 //! What a transformation has said so far, and when the host hears it.
 
 use crate::message::{Message, MessageSink};
+use oxixml_infoset::memory::Held;
 use std::cell::{Cell, RefCell};
 
 /// The messages of one transformation.
@@ -11,7 +12,8 @@ use std::cell::{Cell, RefCell};
 /// whether the same instructions will say it again.
 #[derive(Debug, Default)]
 pub(crate) struct Messages {
-    said: RefCell<Vec<Message>>,
+    /// Each with the memory it takes.
+    said: RefCell<Vec<(Message, Held)>>,
     rehearsals: Cell<usize>,
     sink: RefCell<Option<MessageSink>>,
 }
@@ -26,7 +28,8 @@ impl Messages {
     }
 
     pub(crate) fn say(&self, message: Message) {
-        self.said.borrow_mut().push(message);
+        let held = Held::new(message.text().len() + size_of::<(Message, Held)>());
+        self.said.borrow_mut().push((message, held));
         self.publish(self.said.borrow().len() - 1);
     }
 
@@ -48,6 +51,9 @@ impl Messages {
         let mut said = self.said.borrow_mut();
         let start = rehearsal.0.min(said.len());
         said.split_off(start)
+            .into_iter()
+            .map(|(message, _)| message)
+            .collect()
     }
 
     /// Hands the messages from `start` on to the sink, unless a rehearsal is in progress.
@@ -59,13 +65,21 @@ impl Messages {
             return;
         };
         // The sink is the host's code, so nothing stays borrowed while it runs.
-        let fresh = self.said.borrow().get(start..).unwrap_or_default().to_vec();
-        for message in &fresh {
-            sink.send(message);
+        let next = |at: usize| {
+            self.said
+                .borrow()
+                .get(at)
+                .map(|(message, _)| message.clone())
+        };
+        let mut at = start;
+        while let Some(message) = next(at) {
+            sink.send(&message);
+            at += 1;
         }
     }
 
     pub(crate) fn all(&self) -> Vec<Message> {
-        self.said.borrow().clone()
+        let said = self.said.borrow();
+        said.iter().map(|(message, _)| message.clone()).collect()
     }
 }

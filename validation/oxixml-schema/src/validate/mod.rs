@@ -29,6 +29,7 @@ use crate::components::{ContentType, ElementId, ProcessContents, TypeId, TypeKin
 use crate::error::ValidationError;
 use crate::names::XSI_NS;
 use crate::parse::{NodePath, node_path, parse_located};
+use crate::resolver::SchemaResolver;
 use crate::schema::Schema;
 use crate::simple;
 use crate::value::{NamespaceContext, Value};
@@ -302,13 +303,13 @@ impl Schema {
 
     /// Assesses `document`, following the schema documents it names.
     ///
-    /// [§4.3.2](https://www.w3.org/TR/xmlschema-1/#xsi_schemaLocation) lets an
+    /// [§4.3.2](https://www.w3.org/TR/xmlschema-1/#schema-loc) lets an
     /// instance point at the schema documents it expects to be assessed
     /// against, through `xsi:schemaLocation` (pairs of a namespace name and a
     /// location) and `xsi:noNamespaceSchemaLocation`. Every location is
     /// resolved against `base_uri` — the URI the instance itself came from —
-    /// and read from the **file system**; a location carrying a remote scheme
-    /// is ignored rather than fetched, so assessment never reaches the network.
+    /// and retrieved through `resolver`, and so is everything the documents
+    /// found there refer to in turn.
     ///
     /// The hints are subordinate to this schema, as §4.3.2 requires: a
     /// declaration, an attribute or a type that is already here wins, and what
@@ -317,13 +318,18 @@ impl Schema {
     /// error — the assessment simply proceeds without it and reports whatever
     /// the instance then breaks.
     ///
-    /// Because the schema documents are chosen by the *instance*, this reads
-    /// files the caller did not name. Point it at instances whose origin you
-    /// trust, or confine the process, exactly as you would for any other
-    /// document-driven retrieval.
+    /// The schema documents are chosen by the *instance*, so the resolver
+    /// decides what an instance may have read. A
+    /// [`FileSystemResolver`](crate::FileSystemResolver) reads any local file,
+    /// which is for instances whose origin you trust.
     #[must_use]
-    pub fn validate_document_at(&self, document: &Document, base_uri: &str) -> ValidationOutcome {
-        let hints = hints::load(self.version(), document, base_uri);
+    pub fn validate_document_at(
+        &self,
+        document: &Document,
+        base_uri: &str,
+        resolver: Box<dyn SchemaResolver>,
+    ) -> ValidationOutcome {
+        let hints = hints::load(self.version(), document, base_uri, resolver);
         self.assess(document, hints.as_ref())
     }
 
@@ -331,7 +337,9 @@ impl Schema {
     /// schema documents it names against its own location.
     ///
     /// This is [`validate_document_at`](Self::validate_document_at) over a file:
-    /// the same hint handling, with the file's path as the base URI. A file
+    /// the same hint handling, with the file's path as the base URI and a
+    /// [`FileSystemResolver`](crate::FileSystemResolver), so it reads files the
+    /// caller did not name. A file
     /// that cannot be read or is not well-formed is reported as a single
     /// `cvc-document` error rather than as a panic or an `Err`, so that the
     /// result of assessing an instance always has the same shape.
@@ -348,7 +356,11 @@ impl Schema {
             }
         };
         match parse_located(&text) {
-            Ok(document) => self.validate_document_at(&document, &path.to_string_lossy()),
+            Ok(document) => self.validate_document_at(
+                &document,
+                &path.to_string_lossy(),
+                Box::new(crate::resolver::FileSystemResolver::new()),
+            ),
             Err(error) => Self::not_well_formed(&error),
         }
     }

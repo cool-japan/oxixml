@@ -106,6 +106,7 @@ const POSITIONAL: &[&str] = &[
     "[last()]",
     "[last() - 1]",
     "[position() = 2]",
+    "[last() eq position()]",
     "[position() > 1]",
     "[position() < last()]",
     "[last() = 1]",
@@ -924,10 +925,12 @@ const OPERANDS: usize = 17;
 /// path whose first step is widened can select the parentless node itself, and these are the
 /// patterns where it matters what the others select there.
 fn parenthesized_operands() -> Vec<Generated> {
-    let predicate_lists: [&[&'static str]; 4] = [
+    let predicate_lists: [&[&'static str]; 6] = [
         &["[1]"],
         &["[2]"],
         &["[last()]"],
+        &["[2 = position()]"],
+        &["[position() = last()]"],
         &["[position() > 1]", "[last() = 1]"],
     ];
     let one = |first: PathExpr| IntersectExcept {
@@ -1019,31 +1022,31 @@ fn name(local: &str) -> ExpandedName {
 /// namespace node, text node, comment and processing instruction.
 fn parentless() -> crate::error::XsltResult<Vec<NodeRef>> {
     let mut builder = ResultBuilder::for_sequence();
-    builder.start_element(name("a"), None);
+    builder.start_element(name("a"), None)?;
     builder.attribute(name("k"), None, "1")?;
-    builder.start_element(name("b"), None);
-    builder.text("t", false);
+    builder.start_element(name("b"), None)?;
+    builder.text("t", false)?;
     builder.end_element()?;
-    builder.start_element(name("a"), None);
-    builder.start_element(name("b"), None);
+    builder.start_element(name("a"), None)?;
+    builder.start_element(name("b"), None)?;
     builder.end_element()?;
-    builder.start_element(name("b"), None);
+    builder.start_element(name("b"), None)?;
     builder.attribute(name("k"), None, "2")?;
     builder.end_element()?;
     builder.end_element()?;
-    builder.comment("c");
+    builder.comment("c")?;
     builder.end_element()?;
-    builder.start_element(name("b"), None);
+    builder.start_element(name("b"), None)?;
     builder.end_element()?;
-    builder.detached_attribute(name("b"), None, "v");
+    builder.detached_attribute(name("b"), None, "v")?;
     builder.detached_attribute(
         ExpandedName::new(Some("urn:p"), "b"),
         Some("p".to_owned()),
         "w",
-    );
-    builder.detached_namespace(Some("p".to_owned()), "urn:p");
-    builder.text("t", false);
-    builder.comment("c");
+    )?;
+    builder.detached_namespace(Some("p".to_owned()), "urn:p")?;
+    builder.text("t", false)?;
+    builder.comment("c")?;
     builder.processing_instruction("t", "x")?;
     let (tree, roots) = builder.build()?;
     Ok(roots

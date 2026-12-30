@@ -2,7 +2,7 @@
 //!
 //! The suite is discovered through the `OXIXML_TESTSUITE_DIR` environment variable, which must
 //! point at a checkout of the oxigraph testsuite root (the directory containing `rdf-canon`).
-//! When the variable is unset the test silently succeeds, so the crate stays testable without the
+//! When the variable is unset the test succeeds with a `SKIPPED` line, so the crate stays testable without the
 //! external data.
 //!
 //! ```sh
@@ -25,6 +25,7 @@ use std::env;
 use std::error::Error;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The environment variable pointing at the oxigraph testsuite root.
@@ -69,12 +70,19 @@ struct TestCase {
 #[test]
 fn rdfc10_test_suite() -> Result<(), Box<dyn Error>> {
     let Some(root) = testsuite_root() else {
-        eprintln!("SKIP: {TESTSUITE_DIR_VAR} is not set; the W3C rdf-canon suite is unavailable");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {TESTSUITE_DIR_VAR} is not set; the W3C rdf-canon suite is unavailable"
+        );
         return Ok(());
     };
     let manifest_path = root.join(MANIFEST_PATH);
     if !manifest_path.is_file() {
-        eprintln!("SKIP: {} does not exist", manifest_path.display());
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} does not exist",
+            manifest_path.display()
+        );
         return Ok(());
     }
 

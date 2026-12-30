@@ -9,7 +9,7 @@
 //! pattern step than `ancestor::` is. Handing a pattern straight to the XPath parser therefore
 //! accepts a language larger than XSLT defines, so this module walks the pattern against the
 //! grammar itself before anything else looks at it — in a stylesheet of any version, since the
-//! patterns of [XSLT 1.0 §5.2](https://www.w3.org/TR/xslt-19991116#patterns) and of XSLT 2.0
+//! patterns of [XSLT 1.0 §5.2](https://www.w3.org/TR/1999/REC-xslt-19991116#patterns) and of XSLT 2.0
 //! have no reverse step either.
 //!
 //! The grammar of the specification, verbatim; a name with the suffix `XP30` is a production of

@@ -18,8 +18,8 @@ pub struct ResolvedSchema {
 /// Turns a `schemaLocation` into a schema document.
 ///
 /// Implement this to serve schema documents from anywhere — a catalogue, a
-/// bundle compiled into the binary, the network. The default,
-/// [`FileSystemResolver`], reads them from the file system.
+/// bundle compiled into the binary, the network. [`FileSystemResolver`] reads
+/// them from the file system.
 pub trait SchemaResolver: std::fmt::Debug {
     /// Resolves `location`, which is relative to `base` when `base` is given.
     ///
@@ -37,9 +37,11 @@ pub trait SchemaResolver: std::fmt::Debug {
     ) -> Result<Option<ResolvedSchema>, SchemaError>;
 }
 
-/// The default resolver: reads schema documents from the file system,
-/// interpreting `schemaLocation` as a relative path against the including
-/// document.
+/// Reads schema documents from the file system, interpreting `schemaLocation`
+/// as a relative path against the including document.
+///
+/// Any file is read that a location names. A location with a scheme other than
+/// `file:` and an authority, `http://…` for instance, is one it does not find.
 #[derive(Debug, Default, Clone)]
 pub struct FileSystemResolver {
     _private: (),
@@ -59,6 +61,9 @@ impl SchemaResolver for FileSystemResolver {
         location: &str,
         base: Option<&str>,
     ) -> Result<Option<ResolvedSchema>, SchemaError> {
+        if is_remote(location) || base.is_some_and(is_remote) && !location.starts_with("file://") {
+            return Ok(None);
+        }
         let path = join_location(location, base);
         match std::fs::read(&path) {
             Ok(bytes) => {
@@ -76,6 +81,13 @@ impl SchemaResolver for FileSystemResolver {
             Err(_) => Ok(None),
         }
     }
+}
+
+/// Whether a location has a scheme and an authority and is not a `file:` URI.
+fn is_remote(location: &str) -> bool {
+    location
+        .split_once("://")
+        .is_some_and(|(scheme, _)| !scheme.eq_ignore_ascii_case("file"))
 }
 
 /// A resolver that never finds anything: every `schemaLocation` is ignored.
@@ -134,6 +146,15 @@ fn normalize(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_remote_scheme_is_never_retrieved() {
+        assert!(!is_remote("b.xsd"));
+        assert!(!is_remote("../shared/b.xsd"));
+        assert!(!is_remote("file:///tmp/b.xsd"));
+        assert!(is_remote("http://www.w3.org/2001/xml.xsd"));
+        assert!(is_remote("HTTPS://example.invalid/b.xsd"));
+    }
 
     #[test]
     fn relative_locations_join_onto_the_base() {

@@ -13,7 +13,8 @@
 //! **Assembly.** [`SchemaSet`] collects schema documents — added by hand with
 //! [`SchemaSet::add_document`], read from disk with [`SchemaSet::add_file`], or
 //! pulled in transitively through `xs:include`, `xs:import`, `xs:redefine` and
-//! (in 1.1) `xs:override` by a [`SchemaResolver`]. [`SchemaSet::compile`] then
+//! (in 1.1) `xs:override` by a [`SchemaResolver`]. A schema document given as
+//! text reads nothing unless the set has one. [`SchemaSet::compile`] then
 //! resolves every `QName` reference, merges the constraining facets along each
 //! restriction chain, computes the *effective content model* of every complex
 //! type as a finite automaton, and checks the schema component constraints —
@@ -31,12 +32,12 @@
 //!
 //! An instance may also point at the schema documents it expects to be assessed
 //! against, through the `xsi:schemaLocation` and `xsi:noNamespaceSchemaLocation`
-//! of [§4.3.2](https://www.w3.org/TR/xmlschema-1/#xsi_schemaLocation). Those
+//! of [§4.3.2](https://www.w3.org/TR/xmlschema-1/#schema-loc). Those
 //! hints are followed only by [`Schema::validate_document_at`] and
 //! [`Schema::validate_file`], which know where the instance came from and can
 //! therefore resolve them; the components already assembled take precedence
-//! over anything a hint brings in, and nothing is ever retrieved over the
-//! network. [`Schema::validate_document`] and [`Schema::validate_str`] ignore
+//! over anything a hint brings in. The former asks the [`SchemaResolver`] it is
+//! given, the latter reads files. [`Schema::validate_document`] and [`Schema::validate_str`] ignore
 //! the hints altogether and touch no files.
 //!
 //! # Datatypes
@@ -79,7 +80,7 @@
 //!
 //! `tests/xsts.rs` runs the [W3C XML Schema Test Suite][xsts] whenever the
 //! environment variable `OXIXML_XML_SUITES_DIR` points at a checkout of it, and
-//! skips silently otherwise. It makes **two** passes over the suite: one under
+//! skips with a `SKIPPED` line otherwise. It makes **two** passes over the suite: one under
 //! [`XsdVersion::V1_0`] over every `testGroup` that applies to 1.0, and one
 //! under [`XsdVersion::V1_1`] over every group that applies to 1.1.
 //!

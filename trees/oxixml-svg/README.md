@@ -19,7 +19,7 @@ a downstream renderer's job, not this crate's.
 
 ```toml
 [dependencies]
-oxixml-svg = "0.1.4"
+oxixml-svg = "0.2.0"
 ```
 
 ## Usage
@@ -104,7 +104,7 @@ fn main() {
 
 Measured against the W3C SVG 1.1 (Second Edition) test suite (525 `.svg` files under `svg/`),
 discovered through `OXIXML_SVG_SUITE_DIR` or `OXIXML_XML_SUITES_DIR` (the suite is not vendored, and
-the harness skips silently without it):
+the harness skips with a `SKIPPED` line without it):
 
 | check | result |
 |---|---|

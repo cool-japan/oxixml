@@ -105,13 +105,13 @@ pub(crate) fn compile_declaration(
         "use-package" => {
             check_use_package(element, env)?;
             Err(XsltError::stat1c(
-                "OXIXML0001",
+                crate::error::NOT_IMPLEMENTED,
                 "`xsl:use-package` is not implemented",
             ))
         }
         "accumulator" | "expose" | "override" | "accept" | "merge" | "fork" | "source-document" => {
             Err(XsltError::stat1c(
-                "OXIXML0001",
+                crate::error::NOT_IMPLEMENTED,
                 format!("`xsl:{local}` is not implemented"),
             ))
         }
@@ -464,6 +464,9 @@ fn template(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> Xslt
             let priorities = pattern.alternative_priorities();
             let pattern = Arc::new(pattern);
             let references = Arc::new(env.variables().references());
+            // Every alternative is a rule of every mode.
+            let rule = size_of::<Template>() + 2 * modes.len() * size_of::<usize>();
+            env.count(priorities.len().saturating_mul(rule))?;
             for (alternative, default) in priorities.into_iter().enumerate() {
                 let index = compiler.ir.templates.len();
                 compiler.ir.templates.push(Template {
@@ -949,7 +952,7 @@ pub(crate) fn apply_output_attribute(
         // implemented" from "your stylesheet is wrong".
         "parameter-document" => {
             return Err(XsltError::stat1c(
-                "OXIXML0001",
+                crate::error::NOT_IMPLEMENTED,
                 format!("the `{local}` serialization parameter is not implemented"),
             ));
         }
@@ -1097,9 +1100,9 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
     };
     match name.clone() {
         None => {
-            let mut properties = compiler.ir.output.clone();
-            apply_output_attributes(&mut properties, element, env)?;
-            compiler.ir.output = properties;
+            let before = compiler.ir.output.size();
+            apply_output_attributes(&mut compiler.ir.output, element, env)?;
+            env.count(compiler.ir.output.size().saturating_sub(before))?;
         }
         Some(name) => {
             let mut properties = compiler
@@ -1109,6 +1112,7 @@ fn output(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) -> XsltRe
                 .map(|existing| (**existing).clone())
                 .unwrap_or_default();
             apply_output_attributes(&mut properties, element, env)?;
+            env.count(properties.size())?;
             compiler.ir.named_outputs.insert(name, Arc::new(properties));
         }
     }
@@ -1561,6 +1565,7 @@ fn character_map(compiler: &mut Compiler, element: &NodeRef, env: &StaticEnv) ->
             }
         }
     }
+    env.count(crate::output::map_size(&map))?;
     let used = match env.shadowed_attribute(element, "use-character-maps")? {
         Some(value) => resolve_names(&value, env, "XTSE1590")?,
         None => Vec::new(),

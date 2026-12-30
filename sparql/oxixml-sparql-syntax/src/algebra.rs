@@ -1144,6 +1144,25 @@ pub(crate) struct SparqlGraphRootPattern<'a> {
     order: &'a [OrderExpression],
     start: usize,
     length: Option<usize>,
+    /// The `VALUES` clause after the solution modifiers.
+    values: Option<&'a GraphPattern>,
+}
+
+/// Splits what a query with a `VALUES` clause after its solution modifiers is translated to: the
+/// solutions of the group joined with the data of the clause (SPARQL 1.1 §18.2.4.3).
+fn split_trailing_values(pattern: &GraphPattern) -> (&GraphPattern, Option<&GraphPattern>) {
+    match pattern {
+        GraphPattern::Join { left, right }
+            if matches!(
+                left.as_ref(),
+                GraphPattern::Group { variables, aggregates, .. }
+                    if !variables.is_empty() || !aggregates.is_empty()
+            ) && matches!(right.as_ref(), GraphPattern::Values { .. }) =>
+        {
+            (left, Some(right))
+        }
+        _ => (pattern, None),
+    }
 }
 
 impl<'a> SparqlGraphRootPattern<'a> {
@@ -1155,6 +1174,7 @@ impl<'a> SparqlGraphRootPattern<'a> {
         let mut start = 0;
         let mut length = None;
         let mut group_by = [].as_slice();
+        let mut values = None;
 
         loop {
             match pattern {
@@ -1221,11 +1241,12 @@ impl<'a> SparqlGraphRootPattern<'a> {
                 [].as_slice()
             };
 
+            let (grouped, trailing_values) = split_trailing_values(pattern);
             if let GraphPattern::Group {
                 inner,
                 variables,
                 aggregates,
-            } = pattern
+            } = grouped
             {
                 // Collapsing the `Group` into the `SELECT` header turns each aggregate into a
                 // projected `(agg AS ?var)`, so it is only sound when every aggregate is actually
@@ -1272,7 +1293,20 @@ impl<'a> SparqlGraphRootPattern<'a> {
                             })
                     })
                 });
-                if all_aggregates_projected && !aggregate_ordered && aggregates_only_projected_alone
+                // `SELECT` must not assign to a variable that a trailing `VALUES` binds.
+                let mut assigned_by_values = false;
+                if let Some(trailing_values) = trailing_values {
+                    trailing_values.on_in_scope_variable(|v| {
+                        assigned_by_values |= aggregates.iter().any(|(agg_var, _)| agg_var == v)
+                            || project
+                                .iter()
+                                .any(|(project_var, expr)| *project_var == v && expr.is_some());
+                    });
+                }
+                if all_aggregates_projected
+                    && !aggregate_ordered
+                    && aggregates_only_projected_alone
+                    && !assigned_by_values
                 {
                     for (project_var, project_expr) in &mut project {
                         if let Some((_, agg_expr)) = aggregates.iter().find(|(agg_var, _)| {
@@ -1295,6 +1329,7 @@ impl<'a> SparqlGraphRootPattern<'a> {
                     }
                     group_by = variables.as_slice();
                     pattern = inner;
+                    values = trailing_values;
                 }
             }
             (Some(project), order)
@@ -1313,6 +1348,7 @@ impl<'a> SparqlGraphRootPattern<'a> {
             order,
             start,
             length,
+            values,
         })
     }
 }
@@ -1373,6 +1409,9 @@ impl fmt::Display for SparqlGraphRootPattern<'_> {
         }
         if let Some(length) = self.length {
             write!(f, " LIMIT {length}")?;
+        }
+        if let Some(values) = self.values {
+            write!(f, " {values}")?;
         }
         Ok(())
     }

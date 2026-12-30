@@ -226,7 +226,7 @@ fn map_lexical(atomic_type: AtomicType, lexical: &str) -> Result<AtomicData, Xdm
             ));
         }
         AtomicType::String | AtomicType::UntypedAtomic | AtomicType::AnyUri => {
-            AtomicData::Text(lexical.to_owned())
+            AtomicData::Text(lexical.into())
         }
         AtomicType::Boolean => AtomicData::Boolean(parse_with::<Boolean>(atomic_type, lexical)?),
         AtomicType::Decimal => {
@@ -295,8 +295,8 @@ fn map_lexical(atomic_type: AtomicType, lexical: &str) -> Result<AtomicData, Xdm
             AtomicData::GMonth(parse_date_time_with::<GMonth>(atomic_type, lexical)?)
         }
         AtomicType::GDay => AtomicData::GDay(parse_date_time_with::<GDay>(atomic_type, lexical)?),
-        AtomicType::HexBinary => AtomicData::Binary(decode_hex(lexical)?),
-        AtomicType::Base64Binary => AtomicData::Binary(decode_base64(lexical)?),
+        AtomicType::HexBinary => AtomicData::Binary(decode_hex(lexical)?.into()),
+        AtomicType::Base64Binary => AtomicData::Binary(decode_base64(lexical)?.into()),
         AtomicType::QName | AtomicType::Notation => {
             if !is_ncname(lexical) {
                 return Err(forg0001(

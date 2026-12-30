@@ -3,10 +3,12 @@
 //! ([HTML § 13.2.6.1](https://html.spec.whatwg.org/multipage/parsing.html#creating-and-inserting-nodes)).
 
 use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::HashSet;
 
 use oxixml_dom::{NodeId, NodeKind, is_xml_char};
 
+use super::attributes::{RenamedAttributes, TakenNames};
 use super::dom;
 use super::{OpenElement, TreeBuilder};
 use crate::error::codes;
@@ -173,81 +175,89 @@ impl TreeBuilder<'_> {
         // it down.
         let mut names = (attributes.len() > SMALL_ATTRIBUTE_COUNT)
             .then(|| HashSet::with_capacity(attributes.len()));
-        for attribute in attributes {
-            self.set_adjusted_attribute(element, &attribute, names.as_mut());
+        let mut renamed = RenamedAttributes::default();
+        let written = OnceCell::new();
+        for attribute in &attributes {
+            let name = match attribute.namespace {
+                Some(_) => Cow::Borrowed(attribute.qualified_name.as_str()),
+                None => {
+                    let taken = match &names {
+                        Some(names) => TakenNames::Set(names),
+                        None => TakenNames::Of(&self.document, element),
+                    };
+                    let written = || {
+                        written.get_or_init(|| {
+                            let names = attributes.iter().map(|other| &other.qualified_name);
+                            names.map(String::as_str).collect()
+                        })
+                    };
+                    match renamed.name_for(&attribute.qualified_name, &taken, written) {
+                        Some(name) => name,
+                        // Duplicates keep the first value, as the tokenizer does.
+                        None => continue,
+                    }
+                }
+            };
+            self.set_adjusted_attribute(element, attribute, &name, names.as_mut());
+        }
+        // Later `<html>` and `<body>` tags add to the attributes of the first.
+        if !renamed.is_empty()
+            && namespace == Namespace::Html
+            && matches!(tag.name.as_str(), "html" | "body")
+        {
+            self.renamed_attributes.insert(element, renamed);
         }
         element
     }
 
-    /// Gives `element` one attribute of its token. `names`, when the token
-    /// has many attributes, holds the qualified names of the attributes
-    /// `element` has been given so far; without it they are looked for among the
-    /// element's attributes.
+    /// Gives `element` one attribute of its token, under the name `name`, which is
+    /// not taken. `names`, when the token has many attributes, holds the qualified
+    /// names of the attributes `element` has been given so far.
     fn set_adjusted_attribute(
         &mut self,
         element: NodeId,
         attribute: &AdjustedAttribute,
+        name: &str,
         names: Option<&mut HashSet<String>>,
     ) {
         let value = dom::character_data(&attribute.value);
         if matches!(value, Cow::Owned(_)) {
             self.error(codes::UNREPRESENTABLE_CHARACTER_DATA);
         }
-        let result = match attribute.namespace {
-            Some(namespace) => self
-                .document
-                .set_attribute_ns(
-                    element,
-                    Some(namespace),
-                    &attribute.qualified_name,
-                    value.into_owned(),
-                )
-                .map(|_| {
-                    if let Some(names) = names {
-                        names.insert(attribute.qualified_name.clone());
-                    }
-                }),
-            None => {
-                let name = dom::attribute_name(&attribute.qualified_name);
-                let rewritten = matches!(name, Cow::Owned(_));
-                if rewritten {
-                    self.error(codes::UNREPRESENTABLE_NAME);
-                }
-                let taken = match &names {
-                    Some(names) => names.contains(name.as_ref()),
-                    None => self.document.has_attribute(element, name.as_ref()),
-                };
-                if taken {
-                    // Duplicates keep the first value, as the tokenizer does.
-                    return;
-                }
-                let added = match &names {
-                    // The set says the name is not taken, which is what
-                    // `append_attribute` needs to be told.
-                    Some(_) => {
-                        self.document
-                            .append_attribute(element, name.as_ref(), value.into_owned())
-                    }
-                    None => self
-                        .document
-                        .set_attribute(element, name.as_ref(), value.into_owned()),
-                };
-                match added {
-                    Ok(node) => {
-                        if rewritten {
-                            self.record_original(node, &attribute.qualified_name);
-                        }
-                        if let Some(names) = names {
-                            names.insert(name.into_owned());
-                        }
-                        Ok(())
-                    }
-                    Err(error) => Err(error),
-                }
-            }
-        };
-        if result.is_err() {
+        let renamed = name != attribute.qualified_name;
+        if renamed {
             self.error(codes::UNREPRESENTABLE_NAME);
+        }
+        let value = value.into_owned();
+        let added = match (attribute.namespace, &names) {
+            (Some(namespace), _) => self
+                .document
+                .set_attribute_ns(element, Some(namespace), name, value)
+                .map(drop),
+            // The set says the name is not taken, which is what `append_attribute`
+            // needs to be told.
+            (None, Some(_)) => self
+                .document
+                .append_attribute(element, name, value)
+                .map(|node| self.record_renamed(node, renamed, attribute)),
+            (None, None) => self
+                .document
+                .set_attribute(element, name, value)
+                .map(|node| self.record_renamed(node, renamed, attribute)),
+        };
+        match (added, names) {
+            (Ok(()), Some(names)) => {
+                names.insert(name.to_owned());
+            }
+            (Ok(()), None) => {}
+            (Err(_), _) => self.error(codes::UNREPRESENTABLE_NAME),
+        }
+    }
+
+    /// Remembers the HTML name of an attribute that is named otherwise in the DOM.
+    fn record_renamed(&mut self, node: NodeId, renamed: bool, attribute: &AdjustedAttribute) {
+        if renamed {
+            self.record_original(node, &attribute.qualified_name);
         }
     }
 

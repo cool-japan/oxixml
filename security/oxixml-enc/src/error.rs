@@ -6,7 +6,7 @@
 //!
 //! # Deliberately vague decryption failures
 //!
-//! [XML Encryption 1.1 §6.7](https://www.w3.org/TR/xmlenc-core1/#sec-Error-Messages) warns that
+//! [XML Encryption 1.1 §6.7](https://www.w3.org/TR/xmlenc-core1/#sec-Errors) warns that
 //! a decryptor which distinguishes *padding is wrong* from *the key was wrong* hands an attacker
 //! a padding oracle (Vaudenay). Accordingly, every CBC unpadding failure and every AEAD tag
 //! mismatch surfaces as the single opaque [`EncError::DecryptionFailed`] variant, whose

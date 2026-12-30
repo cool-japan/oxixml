@@ -1,6 +1,6 @@
 //! Property refinement: turning specified values into computed ones.
 //!
-//! This module implements [XSL 1.1 §5](https://www.w3.org/TR/xsl11/#prrefine)
+//! This module implements [XSL 1.1 §5](https://www.w3.org/TR/xsl11/#refinement)
 //! end to end for one formatting object tree:
 //!
 //! 1. shorthands are expanded in the precedence order of §5.2;
@@ -227,6 +227,17 @@ impl<'a> SpecifiedSet<'a> {
     /// The specified components of a property.
     pub(crate) fn components(&self, id: PropertyId) -> impl Iterator<Item = &'static str> {
         self.of(id).iter().filter_map(|value| value.key.component)
+    }
+
+    /// The attributes that specify one of `properties`, each of them once.
+    pub(crate) fn written_for(&self, properties: &PropertySet) -> Vec<PropertyKey> {
+        let mut written = Vec::new();
+        for value in &self.values {
+            if properties.contains(value.key.id) && !written.contains(&value.written) {
+                written.push(value.written);
+            }
+        }
+        written
     }
 
     /// Whether one of `properties` is specified.

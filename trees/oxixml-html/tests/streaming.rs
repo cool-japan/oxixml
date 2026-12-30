@@ -309,13 +309,11 @@ fn a_cr_lf_pair_split_across_chunks_is_one_line_break() {
 
 #[test]
 fn splits_inside_a_processing_instruction_parse_identically() {
-    // The `<?…?>` extension's states are this crate's own, so the html5lib
-    // corpus never reaches them and the differential over it says nothing
-    // about them: every one of their resumption points needs a boundary of its
-    // own here. The cases cover a well-formed instruction, an end of stream in
+    // Every one of the resumption points of the processing instruction states
+    // needs a boundary of its own here. The cases cover a well-formed instruction, an end of stream in
     // each of the five states, a disallowed target and an invalid first
     // character of one — the last two falling back to a bogus comment.
-    let options = ParseOptions::new().with_processing_instructions(true);
+    let options = ParseOptions::new();
     let cases = [
         "<?php echo 1 ?><p>after",
         "<?php    echo 1 ?>",
@@ -418,12 +416,15 @@ fn write_str_and_write_agree() {
 
 #[test]
 fn options_are_honoured_by_the_streaming_parser() {
-    let options = ParseOptions::new().with_processing_instructions(true);
+    let options = ParseOptions::new().with_processing_instructions(false);
     let mut parser = StreamingParser::with_options(&options);
     parser.write(b"<?ph");
     parser.write(b"p echo 1 ?><p>x");
     let streamed = dump_tree(&parser.finish());
-    assert!(streamed.starts_with("| <?php echo 1 ?>"), "{streamed}");
+    assert!(
+        streamed.starts_with("| <!-- ?php echo 1 ? -->"),
+        "{streamed}"
+    );
 
     // And the depth ceiling a deep document trips.
     let deep = "<div>".repeat(600);

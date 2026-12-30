@@ -12,6 +12,7 @@
 //! [`Reader`]: oxixml_xml::reader::Reader
 //! [`Writer`]: oxixml_xml::writer::Writer
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_xml::errors::Error;
@@ -392,11 +393,16 @@ fn collect_xml_files(root: &Path, limit: usize) -> Vec<PathBuf> {
 #[test]
 fn corpus_of_w3c_suites() {
     let Ok(root) = std::env::var("OXIXML_XML_SUITES_DIR") else {
-        // Suite not configured — nothing to do.
+        let _ = writeln!(std::io::stderr(), "SKIPPED: OXIXML_XML_SUITES_DIR is unset");
         return;
     };
     let root = PathBuf::from(root);
     if !root.is_dir() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not a directory",
+            root.display()
+        );
         return;
     }
 

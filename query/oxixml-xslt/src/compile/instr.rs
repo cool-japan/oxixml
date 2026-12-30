@@ -199,6 +199,7 @@ fn text_instruction(
     env: &StaticEnv,
     disable_escaping: bool,
 ) -> XsltResult<Instruction> {
+    env.count(text.len() + size_of::<Instruction>())?;
     if !env.expands_text() || !text.contains(['{', '}']) {
         return Ok(Instruction::Text {
             text: text.to_owned(),
@@ -301,6 +302,10 @@ fn preserves_space(element: &NodeRef) -> bool {
     false
 }
 
+/// What an element of a sequence constructor makes for: the instruction in a list that doubles as
+/// it grows, and as much again for what the instruction refers to.
+const INSTRUCTION_SIZE: usize = 3 * size_of::<Instruction>();
+
 /// Compiles one element of a sequence constructor. Returns `None` for an element that
 /// contributes nothing (a stray `xsl:sort`, say, which its parent has already collected).
 ///
@@ -311,12 +316,18 @@ pub(crate) fn compile_element(
     element: &NodeRef,
     parent_env: &StaticEnv,
 ) -> XsltResult<Option<Instruction>> {
-    match compile_unlocated(compiler, element, parent_env) {
+    let compiled = crate::nesting::check_compilation()
+        .and_then(|()| parent_env.count(INSTRUCTION_SIZE))
+        .and_then(|()| compile_unlocated(compiler, element, parent_env));
+    match compiled {
         Ok(Some(instruction)) => Ok(Some(located(element, parent_env, instruction))),
         Ok(None) => Ok(None),
         Err(error) => Err(error.at_node(element)),
     }
 }
+
+/// What compiles one kind of instruction.
+type Compile = fn(&mut Compiler, &NodeRef, &StaticEnv) -> XsltResult<Instruction>;
 
 /// [`compile_element`] before the instruction, or the error, is told where it is written.
 fn compile_unlocated(
@@ -353,43 +364,48 @@ fn compile_unlocated(
     if UNIMPLEMENTED_INSTRUCTIONS.contains(&local) && !fallback_children(compiler, element, &env)?.0
     {
         return Err(XsltError::stat1c(
-            "OXIXML0001",
+            crate::error::NOT_IMPLEMENTED,
             format!("`xsl:{local}` is not implemented"),
         ));
     }
-    let instruction = match local {
-        "value-of" => containers::value_of(compiler, element, &env)?,
-        "sequence" => containers::sequence(compiler, element, &env)?,
-        "copy" => containers::copy(compiler, element, &env)?,
-        "apply-templates" => containers::apply_templates(compiler, element, &env)?,
-        "call-template" => containers::call_template(compiler, element, &env)?,
-        "for-each" => containers::for_each(compiler, element, &env)?,
-        "for-each-group" => containers::for_each_group(compiler, element, &env)?,
-        "if" => containers::if_instruction(compiler, element, &env)?,
-        "choose" => choose(compiler, element, &env)?,
-        "variable" | "param" => containers::variable(compiler, element, &env)?,
-        "element" => containers::element_instruction(compiler, element, &env)?,
-        "attribute" => containers::attribute(compiler, element, &env)?,
-        "namespace" => containers::namespace(compiler, element, &env)?,
-        "comment" => containers::comment(compiler, element, &env)?,
-        "processing-instruction" => containers::processing_instruction(compiler, element, &env)?,
-        "document" => containers::document(compiler, element, &env)?,
-        "message" => containers::message(compiler, element, &env)?,
-        "analyze-string" => analyze_string(compiler, element, &env)?,
-        "perform-sort" => containers::perform_sort(compiler, element, &env)?,
-        "result-document" => result_document(compiler, element, &env)?,
-        "try" => try_catch(compiler, element, &env)?,
-        "assert" => containers::assert_instruction(compiler, element, &env)?,
-        "iterate" => iterate(compiler, element, &env)?,
-        "break" => containers::break_instruction(compiler, element, &env)?,
-        "on-empty" => containers::on_empty(compiler, element, &env, true)?,
-        "on-non-empty" => containers::on_empty(compiler, element, &env, false)?,
-        "where-populated" => containers::where_populated(compiler, element, &env)?,
-        "map" => containers::map(compiler, element, &env)?,
-        "map-entry" => containers::map_entry(compiler, element, &env)?,
+    // The compiler calls itself through here for every level of the stylesheet, so there is one
+    // call for all of them: without optimization, the frame of this function has room for the
+    // result of every call that is written in it.
+    let compile: Compile = match local {
+        "value-of" => containers::value_of,
+        "sequence" => containers::sequence,
+        "copy" => containers::copy,
+        "apply-templates" => containers::apply_templates,
+        "call-template" => containers::call_template,
+        "for-each" => containers::for_each,
+        "for-each-group" => containers::for_each_group,
+        "if" => containers::if_instruction,
+        "choose" => choose,
+        "variable" | "param" => containers::variable,
+        "element" => containers::element_instruction,
+        "attribute" => containers::attribute,
+        "namespace" => containers::namespace,
+        "comment" => containers::comment,
+        "processing-instruction" => containers::processing_instruction,
+        "document" => containers::document,
+        "message" => containers::message,
+        "analyze-string" => analyze_string,
+        "perform-sort" => containers::perform_sort,
+        "result-document" => result_document,
+        "try" => try_catch,
+        "assert" => containers::assert_instruction,
+        "iterate" => iterate,
+        "break" => containers::break_instruction,
+        "on-empty" => |compiler, element, env| containers::on_empty(compiler, element, env, true),
+        "on-non-empty" => {
+            |compiler, element, env| containers::on_empty(compiler, element, env, false)
+        }
+        "where-populated" => containers::where_populated,
+        "map" => containers::map,
+        "map-entry" => containers::map_entry,
         _ => return simple_instruction(compiler, element, &env, local),
     };
-    Ok(Some(instruction))
+    compile(compiler, element, &env).map(Some)
 }
 
 /// An element that is no literal result element and that XSLT does not define: one in the XSLT
@@ -593,6 +609,7 @@ fn empty_literal_element(
         if excluded.contains(&uri) {
             continue;
         }
+        env.count(uri.len() + size_of::<(Option<String>, String)>())?;
         namespaces.push((prefix, uri));
     }
 
@@ -779,6 +796,7 @@ fn result_document(
     element: &NodeRef,
     env: &StaticEnv,
 ) -> XsltResult<Instruction> {
+    env.count(compiler.ir.output.size())?;
     let mut output = compiler.ir.output.clone();
     let mut deferred_format = None;
     if let Some(format) = env.shadowed_attribute(element, "format")? {
@@ -799,7 +817,10 @@ fn result_document(
                     )
                 })?;
                 match compiler.ir.named_outputs.get(&name) {
-                    Some(named) => output = (**named).clone(),
+                    Some(named) => {
+                        env.count(named.size())?;
+                        output = (**named).clone();
+                    }
                     None => compiler.result_document_formats.push((
                         name,
                         constant.to_owned(),
@@ -852,6 +873,8 @@ fn result_document(
                     format!("no `xsl:character-map` is named `{name}`"),
                 ));
             };
+            // Once here and once in the properties.
+            env.count(2 * crate::output::map_size(map))?;
             character_map.extend(map.iter().map(|(key, value)| (*key, value.clone())));
         }
     }
@@ -1218,7 +1241,6 @@ pub(crate) fn sort_keys(
             },
             collation: optional_avt(&child, "collation", &child_env)?,
             default_collation: child_env.default_collation().map(str::to_owned),
-            stable: !no(&env.shadowed_attribute(&child, "stable")?),
             xslt10_behavior: child_env.xslt10_behavior(),
         });
         // XSLT 3.0 §3.5: a `stable` written without curly brackets must lie inside its fixed

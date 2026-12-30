@@ -40,7 +40,10 @@ async-tokio = ["dep:tokio", "oxixml-xml/async-tokio"]
 
 ## RDF 1.2: triple terms, annotations and base directions, in the syntax of the RDF/XML 1.2 Working
 ## Draft of 10 December 2026. Without it RDF/XML 1.1 is read and written.
-rdf-12 = ["oxixml-model/rdf-12"]
+##
+## `oxixml-turtle` is a dependency of the tests alone, which read the N-Triples 1.2 results of the W3C
+## suite with it.
+rdf-12 = ["oxixml-model/rdf-12", "oxixml-turtle/rdf-12"]
 
 # Opt-in regression guard for the Cargo feature-unification hazard: any other crate of a build may
 # switch `oxixml-model/rdf-12` on without this crate's own `rdf-12`, which adds triple terms and

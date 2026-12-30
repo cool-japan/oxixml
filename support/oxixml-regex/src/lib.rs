@@ -90,6 +90,7 @@ mod ast;
 mod backtrack;
 mod charclass;
 mod error;
+mod interrupt;
 mod matches;
 mod parser;
 mod pikevm;
@@ -97,6 +98,7 @@ mod program;
 mod replace;
 
 pub use error::{ForxCode, RegexError};
+pub use interrupt::{InterruptGuard, MemoryGuard, interrupt_when, limit_memory};
 pub use matches::{Match, Matches};
 
 use backtrack::BtProgram;
@@ -392,8 +394,8 @@ impl Regex {
     ///
     /// For an XSD regex the **whole** string must match; for an XPath regex any
     /// substring may match. If a back-reference pattern exhausts its evaluation
-    /// budget this returns `false`; use [`try_is_match`](Regex::try_is_match) to
-    /// observe [`RegexError::BudgetExceeded`] instead.
+    /// budget, or the evaluation is [interrupted](interrupt_when), this returns `false`; use
+    /// [`try_is_match`](Regex::try_is_match) to observe the error instead.
     ///
     /// # Examples
     ///
@@ -416,7 +418,9 @@ impl Regex {
     /// # Errors
     ///
     /// Returns [`RegexError::BudgetExceeded`] if a back-reference pattern
-    /// consumes its whole step budget without deciding.
+    /// consumes its whole step budget without deciding, and
+    /// [`RegexError::Interrupted`] if the evaluation was stopped with
+    /// [`interrupt_when`].
     ///
     /// # Examples
     ///
@@ -439,7 +443,7 @@ impl Regex {
                     MatchMode::Full => (true, true),
                     MatchMode::Search => (false, false),
                 };
-                Ok(pikevm::run(program, &chars, 0, anchored, full, ci, ml).is_some())
+                Ok(pikevm::run(program, &chars, 0, anchored, full, ci, ml)?.is_some())
             }
             Engine::Backtrack(program) => {
                 let mut budget = backtrack::DEFAULT_BUDGET;
@@ -546,6 +550,34 @@ impl Regex {
     /// # Ok::<(), oxixml_regex::RegexError>(())
     /// ```
     pub fn replace(&self, input: &str, replacement: &str) -> Result<String, RegexError> {
+        self.replace_within(input, replacement, usize::MAX)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// [`replace`](Self::replace) for a host that limits memory: `None` when the result would
+    /// have more than `longest` bytes. A replacement can be as long as the input, and take the
+    /// place of each of its characters.
+    ///
+    /// # Errors
+    ///
+    /// As [`replace`](Self::replace).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_regex::Regex;
+    ///
+    /// let re = Regex::xpath("a", "")?;
+    /// assert_eq!(re.replace_within("banana", "aa", 9)?.as_deref(), Some("baanaanaa"));
+    /// assert_eq!(re.replace_within("banana", "aa", 8)?, None);
+    /// # Ok::<(), oxixml_regex::RegexError>(())
+    /// ```
+    pub fn replace_within(
+        &self,
+        input: &str,
+        replacement: &str,
+        longest: usize,
+    ) -> Result<Option<String>, RegexError> {
         if !self.flags.literal {
             replace::validate_replacement(replacement)?;
         }
@@ -574,7 +606,11 @@ impl Regex {
                             &chars,
                             &m.caps,
                             self.group_count,
+                            longest,
                         );
+                    }
+                    if out.len() > longest {
+                        return Ok(None);
                     }
                     if m.end == m.start {
                         // Guarded above, but never advance by zero.
@@ -588,7 +624,7 @@ impl Regex {
             }
         }
         out.extend(chars[last..].iter());
-        Ok(out)
+        Ok((out.len() <= longest).then_some(out))
     }
 
     /// Splits `input` at every non-overlapping match, following the
@@ -616,9 +652,35 @@ impl Regex {
     /// # Ok::<(), oxixml_regex::RegexError>(())
     /// ```
     pub fn tokenize(&self, input: &str) -> Result<Vec<String>, RegexError> {
+        self.tokenize_within(input, usize::MAX)
+            .map(Option::unwrap_or_default)
+    }
+
+    /// [`tokenize`](Self::tokenize) for a host that limits memory: `None` when there are more
+    /// than `most` tokens, each of which takes far more than the characters it has.
+    ///
+    /// # Errors
+    ///
+    /// As [`tokenize`](Self::tokenize).
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_regex::Regex;
+    ///
+    /// let re = Regex::xpath(",", "")?;
+    /// assert_eq!(re.tokenize_within("1,2,3", 3)?.map(|tokens| tokens.len()), Some(3));
+    /// assert_eq!(re.tokenize_within("1,2,3", 2)?, None);
+    /// # Ok::<(), oxixml_regex::RegexError>(())
+    /// ```
+    pub fn tokenize_within(
+        &self,
+        input: &str,
+        most: usize,
+    ) -> Result<Option<Vec<String>>, RegexError> {
         let chars: Vec<char> = input.chars().collect();
         if chars.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         if self.matches_empty()? {
             return Err(RegexError::MatchesEmptyString);
@@ -634,6 +696,9 @@ impl Regex {
                 Some(m) => {
                     result.push(chars[last..m.start].iter().collect());
                     last = m.end;
+                    if result.len() >= most {
+                        return Ok(None);
+                    }
                     if m.end == m.start {
                         break;
                     }
@@ -644,7 +709,7 @@ impl Regex {
             }
         }
         result.push(chars[last..].iter().collect());
-        Ok(result)
+        Ok(Some(result))
     }
 
     /// Finds the left-most match starting at or after `pos`, in `char`-index
@@ -677,7 +742,7 @@ impl Regex {
         let ci = self.flags.case_insensitive;
         let ml = self.flags.multiline;
         let caps = match &self.engine {
-            Engine::Pike(program) => pikevm::run(program, chars, pos, false, false, ci, ml),
+            Engine::Pike(program) => pikevm::run(program, chars, pos, false, false, ci, ml)?,
             Engine::Backtrack(program) => {
                 backtrack::find_from(program, chars, pos, ci, ml, budget)?
             }
@@ -709,7 +774,7 @@ impl Regex {
         let ml = self.flags.multiline;
         match &self.engine {
             Engine::Pike(program) => {
-                Ok(pikevm::run(program, &empty, 0, false, false, ci, ml).is_some())
+                Ok(pikevm::run(program, &empty, 0, false, false, ci, ml)?.is_some())
             }
             Engine::Backtrack(program) => {
                 let mut budget = backtrack::DEFAULT_BUDGET;

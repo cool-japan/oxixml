@@ -2,15 +2,16 @@
 //! schema (XML or compact syntax) or a Schematron schema.
 
 use std::io::{Read, Write};
+use std::sync::Arc;
 
-use oxixml_catalog::Catalog;
 use oxixml_dom::{BuilderOptions, Document};
+use oxixml_infoset::{ParseOptions, Tree};
 use oxixml_relaxng::{RelaxNg, RelaxNgBuilder};
 use oxixml_schema::SchemaSet;
-use oxixml_schematron::Schematron;
+use oxixml_schematron::{CheckOutcome, Schematron};
 
 use crate::args::{self, FlagSpec};
-use crate::catalog_support;
+use crate::catalog_support::{self, Catalogs};
 use crate::diagnostics::Diagnostic;
 use crate::global;
 use crate::io_util;
@@ -49,7 +50,11 @@ OPTIONS:
                             that is not below it keeps its own directory.
     --rng <SCHEMA>         Validate against a RELAX NG schema in the XML syntax.
     --rnc <SCHEMA>         Validate against a RELAX NG schema in the compact syntax.
-    --schematron <SCHEMA>  Validate against a Schematron schema.
+    --schematron <SCHEMA>  Validate against a Schematron schema. The documents that a pattern's
+                            `documents` attribute names are read too, relative to the instance;
+                            those of doc() are relative to the schema, and so are the former
+                            where the instance is read from stdin without --base. A rule context
+                            that can match nothing is told on stderr.
     --phase <NAME>         The Schematron phase to activate (only with --schematron).
     --catalog <FILE>       Resolve external references through this OASIS XML Catalog.
     --xinclude              Resolve <xi:include> elements in <INPUT> before validating.
@@ -157,7 +162,11 @@ pub fn run(
         ),
     );
 
-    match execute(&parsed, input, &globals, stdin) {
+    let outcome = execute(&parsed, input, &globals, stdin);
+    globals
+        .warnings
+        .report(stderr, SUBCOMMAND, globals.verbosity.is_quiet());
+    match outcome {
         Ok(diagnostics) => {
             for diagnostic in &diagnostics {
                 let _ = writeln!(stdout, "{diagnostic}");
@@ -254,7 +263,18 @@ fn execute(
         // and without saying where a problem is, so it is checked here first, as for --dtd.
         doc::check_well_formed(input, &text)?;
         let text = with_inclusions(text, input, globals, catalog.as_ref())?;
-        return validate_schematron(schema_path, parsed.value("phase"), &text, &label, stdin);
+        let schema = compile_schematron(
+            schema_path,
+            parsed.value("phase"),
+            catalog,
+            &globals.warnings,
+            stdin,
+        )?;
+        let base = globals
+            .base
+            .clone()
+            .or_else(|| io_util::file_base_uri(input));
+        return validate_schematron(&schema, &text, base, &label);
     }
 
     unreachable!("run() already checked that exactly one schema kind flag was given")
@@ -266,7 +286,7 @@ fn with_inclusions(
     text: String,
     input: &str,
     globals: &global::Options,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
 ) -> Result<String, String> {
     if !globals.xinclude {
         return Ok(text);
@@ -281,7 +301,7 @@ fn validate_xsd(
     schema_paths: &[&str],
     instance: &Document,
     label: &str,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     stdin: &mut dyn Read,
 ) -> Result<Vec<Diagnostic>, String> {
     let mut set = SchemaSet::new().with_resolver(Box::new(
@@ -329,7 +349,7 @@ fn validate_relaxng(
     compact: bool,
     instance: &Document,
     label: &str,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     stdin: &mut dyn Read,
 ) -> Result<Vec<Diagnostic>, String> {
     let text = if compact {
@@ -376,33 +396,65 @@ fn validate_relaxng(
 
 // --- Schematron --------------------------------------------------------------------------------
 
-fn validate_schematron(
+/// Compiles the schema at `schema_path` with the resolver of the documents it names. What compiles
+/// but cannot be meant is a warning: it does not make the instance invalid.
+fn compile_schematron(
     schema_path: &str,
     phase: Option<&str>,
-    instance_text: &str,
-    label: &str,
+    catalog: Option<Catalogs>,
+    warnings: &report::Warnings,
     stdin: &mut dyn Read,
-) -> Result<Vec<Diagnostic>, String> {
-    let schema_text = io_util::read_xml_text(schema_path, stdin).map_err(|error| {
-        format!(
-            "cannot read schema `{}`: {error}",
-            io_util::display_path(schema_path)
-        )
-    })?;
+) -> Result<oxixml_schematron::Compiled, String> {
+    let path = io_util::display_path(schema_path);
+    let schema_text = io_util::read_xml_text(schema_path, stdin)
+        .map_err(|error| format!("cannot read schema `{path}`: {error}"))?;
     let compiled = Schematron::compile(&schema_text, phase)
         .map_err(|error| format!("schema error: {error}"))?;
-    let report = compiled
-        .validate(instance_text)
+    for warning in compiled.warnings() {
+        warnings.add(format!("schema `{path}`: {warning}"));
+    }
+    let directory = io_util::parent_dir(schema_path);
+    Ok(
+        compiled.with_document_resolver(Arc::new(catalog_support::SchematronDocuments::new(
+            catalog, directory,
+        ))),
+    )
+}
+
+/// Validates `instance_text`, whose URI is `base`: the documents that a pattern's `documents`
+/// attribute names are relative to it, or to the schema where there is none.
+fn validate_schematron(
+    schema: &oxixml_schematron::Compiled,
+    instance_text: &str,
+    base: Option<String>,
+    label: &str,
+) -> Result<Vec<Diagnostic>, String> {
+    let mut options = ParseOptions::default();
+    if let Some(base) = &base {
+        options = options.document_uri(base);
+    }
+    let instance = Tree::parse_str_with(instance_text, options)
         .map_err(|error| format!("validation error: {error}"))?;
-    Ok(report
-        .failed_asserts()
-        .map(|check| {
+    let report = schema
+        .validate_tree(&instance)
+        .map_err(|error| format!("validation error: {error}"))?;
+    let mut diagnostics = Vec::new();
+    for pattern in &report.active_patterns {
+        // A pattern with a `documents` attribute checks another document than the instance.
+        let checked = pattern.document.as_deref().unwrap_or(label);
+        let failed = pattern
+            .fired_rules
+            .iter()
+            .flat_map(|rule| &rule.checks)
+            .filter(|check| check.outcome == CheckOutcome::FailedAssert);
+        for check in failed {
             let mut diagnostic =
-                Diagnostic::error(label, format!("{}: {}", check.location, check.message));
+                Diagnostic::error(checked, format!("{}: {}", check.location, check.message));
             if let Some(id) = &check.id {
                 diagnostic = diagnostic.with_code(id.clone());
             }
-            diagnostic
-        })
-        .collect())
+            diagnostics.push(diagnostic);
+        }
+    }
+    Ok(diagnostics)
 }

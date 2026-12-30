@@ -5,12 +5,12 @@
 //! of [`crate::xpath`] are:
 //!
 //! * `xs:assert` on a complex type
-//!   ([Part 1 §3.4.4.2](https://www.w3.org/TR/xmlschema11-1/#cvc-assertion));
+//!   ([Part 1 §3.13.4.1](https://www.w3.org/TR/xmlschema11-1/#cvc-assertion));
 //! * the `assertion` facet on a simple type
-//!   ([Part 2 §4.3.12](https://www.w3.org/TR/xmlschema11-2/#rf-assertion)),
+//!   ([Part 2 §4.3.13](https://www.w3.org/TR/xmlschema11-2/#rf-assertions)),
 //!   with `$value` bound to the value being checked; and
 //! * `xs:alternative` — conditional type assignment
-//!   ([Part 1 §3.3.2](https://www.w3.org/TR/xmlschema11-1/#dcl.elt.altType)).
+//!   ([Part 1 §3.12.4](https://www.w3.org/TR/xmlschema11-1/#sec-cvc-ta)).
 //!
 //! All three go through [`evaluate`], which compiles the expression as
 //! **XPath 2.0** — the level the Recommendation names — against a static

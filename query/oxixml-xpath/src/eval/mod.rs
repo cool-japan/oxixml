@@ -25,6 +25,9 @@ use crate::ast::Expr;
 use crate::context::DynamicContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::value::XpathValue;
+use oxixml_fn::Cancellation;
+use oxixml_fn::function::CallLimits;
+use oxixml_infoset::memory::{self, MemoryLimit};
 use oxixml_infoset::{AtomicType, AtomicValue, Item};
 use std::cell::Cell;
 use std::time::Instant;
@@ -59,7 +62,9 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 512;
 /// thread pool or an async executor's worker hands a library, so it is the figure to stay inside
 /// by default. A caller on a process's main thread, or on one it spawned with room for deep
 /// recursion on purpose, says so with [`EvaluationLimits::declare`].
-pub const DEFAULT_STACK_SIZE: usize = 2 * 1024 * 1024;
+///
+/// On `wasm32` it is 1 MiB, which is what the linker sets aside unless it is told otherwise.
+pub const DEFAULT_STACK_SIZE: usize = oxixml_fn::function::DEFAULT_STACK_SIZE;
 
 /// The share of the declared stack an evaluation may consume: two thirds of it, the remaining
 /// third being left for the caller's own frames and for the work done between two checks.
@@ -106,6 +111,21 @@ impl Budget {
         max_calls: call_ceiling(DEFAULT_STACK_SIZE),
         deadline: None,
     };
+}
+
+impl Budget {
+    fn check_time(&self) -> XPathResult<()> {
+        memory::check()?;
+        // The deadline is reported here, for the name of the declaration in the message.
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(deadline_exceeded()),
+            _ if CallLimits::is_cancelled() => Err(XPathError::new(
+                XPathErrorCode::Xpdy0130,
+                "the evaluation was cancelled by the host".to_owned(),
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 thread_local! {
@@ -173,7 +193,7 @@ pub struct EvaluationLimits {
     /// The field exists to be *dropped* with the rest of the declaration, which is what restores
     /// the library's previous figures, so nothing ever reads it.
     #[allow(dead_code)]
-    functions: oxixml_fn::function::CallLimits,
+    functions: CallLimits,
     /// Kept to be dropped as well.
     #[allow(dead_code)]
     origin: StackOrigin,
@@ -209,10 +229,10 @@ impl EvaluationLimits {
     /// the depth budget already uses — every user-visible call ([`CallGuard::enter`]) — plus the
     /// evaluator's own per-item loops: `for`, the quantified expressions, each step of a path,
     /// each item a predicate filters, and `!`. That bounds an evaluation that is *making calls
-    /// or iterating*, which is what a runaway query does. It does **not** interrupt one builtin
-    /// that is itself slow: a single `fn:matches` over a megabyte of input runs to completion
-    /// whatever the deadline says, so a host that must reclaim the thread regardless still needs
-    /// its own wall-clock kill. A long-running implementation can opt in by polling
+    /// or iterating*, which is what a runaway query does. The functions whose work grows faster
+    /// than their input or that are asked for a lot of it — regular expressions, sorting,
+    /// `deep-equal`, `distinct-values`, copying a document — look at it as well.
+    /// Others run to completion, and so does a function of the host unless it polls
     /// [`oxixml_fn::function::CallLimits::check_deadline`] from its own loop.
     ///
     /// A declaration nests like any other: an evaluation started inside another one leaves the
@@ -237,6 +257,63 @@ impl EvaluationLimits {
         Self::install(stack_size, max_calls, Some(deadline))
     }
 
+    /// Lets `cancellation` stop the evaluation on this thread, leaving the other figures as they
+    /// are.
+    ///
+    /// It is asked at every checkpoint of a [deadline](Self::declare_deadline), and by the
+    /// functions that can take long, regular expressions and sorting among them. The evaluation
+    /// then fails with `XPDY0130`, whose message says that it was cancelled. A declaration within
+    /// another one adds to it: either can stop the inner evaluation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{Cancellation, EvaluationLimits, XPath};
+    ///
+    /// let compiled = XPath::compile_31("count((1 to 10)[. > 5])")?;
+    /// let context = compiled.context();
+    /// let _limits = EvaluationLimits::declare_cancellation(Cancellation::new(|| true));
+    /// assert!(compiled.evaluate_to_string_in(&context).is_err());
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    #[must_use]
+    pub fn declare_cancellation(cancellation: Cancellation) -> Self {
+        let budget = BUDGET.get();
+        let functions = CallLimits::declare_cancellation(cancellation);
+        Self::replace(
+            budget.stack_size,
+            budget.max_calls,
+            budget.deadline,
+            functions,
+        )
+    }
+
+    /// Limits what the values of the evaluation on this thread may hold, to `bytes` on top of
+    /// what is held when this is called. Nothing limits it by default.
+    ///
+    /// Strings, binary values, sequences, arrays and maps count, and so do the trees that
+    /// functions such as `fn:parse-xml` make; the documents of the host do not. See
+    /// [`oxixml_infoset::memory`] for how it is counted. An operation that would take more fails
+    /// with `XPDY0130`, before it takes the memory.
+    ///
+    /// A declaration within another one can only lower the limit.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_xpath::{EvaluationLimits, XPath, XPathErrorCode};
+    ///
+    /// let doubled = "fold-left(1 to 60, 'x', function($text, $_) { $text || $text })";
+    /// let compiled = XPath::compile_31(&format!("string-length({doubled})"))?;
+    /// let _limit = EvaluationLimits::declare_memory(10_000_000);
+    /// let error = compiled.evaluate_in(&compiled.context()).expect_err("an exabyte");
+    /// assert_eq!(error.code(), Some(XPathErrorCode::Xpdy0130));
+    /// # Ok::<(), oxixml_xpath::XPathError>(())
+    /// ```
+    pub fn declare_memory(bytes: u64) -> MemoryLimit {
+        MemoryLimit::declare(bytes)
+    }
+
     /// The call ceiling in force on this thread.
     #[must_use]
     pub fn max_call_depth() -> usize {
@@ -255,7 +332,9 @@ impl EvaluationLimits {
         BUDGET.with(|budget| budget.get().deadline)
     }
 
-    /// Fails once the declared deadline has passed, and does nothing when none is declared.
+    /// Fails once the declared deadline has passed, the evaluation is cancelled or its values
+    /// hold more than they [may](Self::declare_memory), and does nothing when none of these is
+    /// declared.
     ///
     /// This is the checkpoint the evaluator's own loops take, exposed so that a host language
     /// built on this engine — an XSLT instruction that repeats, an XQuery FLWOR the host
@@ -264,11 +343,32 @@ impl EvaluationLimits {
     ///
     /// # Errors
     ///
-    /// [`XPathErrorCode::Xpdy0130`] once the deadline has passed.
+    /// [`XPathErrorCode::Xpdy0130`] once the deadline has passed or the evaluation is cancelled.
     pub fn check_deadline() -> XPathResult<()> {
-        match Self::deadline() {
-            Some(deadline) if Instant::now() >= deadline => Err(deadline_exceeded()),
-            _ => Ok(()),
+        BUDGET.get().check_time()
+    }
+
+    /// Fails when little of the declared stack is left, counted from where the outermost
+    /// declaration was made or, without one, from where the evaluation began.
+    ///
+    /// The evaluator asks before it goes down a level of an expression. A host language that
+    /// recurses for reasons of its own, over a stylesheet for instance, can ask as well, and
+    /// share the declaration.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathErrorCode::Xpdy0130`] when more than five sixths of the stack are in use.
+    pub fn check_stack() -> XPathResult<()> {
+        check_stack()
+    }
+
+    /// How much of the stack is in use, counted as [`check_stack`](Self::check_stack) does, and
+    /// nothing when no evaluation runs and none is declared.
+    #[must_use]
+    pub fn stack_used() -> usize {
+        match ORIGIN.get() {
+            0 => 0,
+            origin => origin.abs_diff(stack_mark()),
         }
     }
 
@@ -276,8 +376,16 @@ impl EvaluationLimits {
         // The library's own budget is a separate accounting on the same thread, so it has to be
         // told the same figures — the deadline included — or half the calls an evaluation makes
         // would go unbounded. All three go in as one nesting level.
-        let functions =
-            oxixml_fn::function::CallLimits::declare_with(stack_size, max_calls, deadline);
+        let functions = CallLimits::declare_with(stack_size, max_calls, deadline);
+        Self::replace(stack_size, max_calls, deadline, functions)
+    }
+
+    fn replace(
+        stack_size: usize,
+        max_calls: usize,
+        deadline: Option<Instant>,
+        functions: CallLimits,
+    ) -> Self {
         BUDGET.with(|cell| {
             let mut budget = cell.get();
             let previous = Self {
@@ -381,11 +489,7 @@ impl CallGuard {
         }
         // The budget is already in hand, so a thread with no declared deadline pays one branch
         // for this and never reads the clock.
-        if let Some(deadline) = budget.deadline
-            && Instant::now() >= deadline
-        {
-            return Err(deadline_exceeded());
-        }
+        budget.check_time()?;
         Ok(guard)
     }
 }
@@ -477,7 +581,10 @@ pub(crate) fn evaluate(expression: &Expr, context: &DynamicContext) -> XPathResu
         Expr::Literal(_) | Expr::Deferred { .. } | Expr::VarRef(_) | Expr::ContextItem => {
             return leaf(expression, context);
         }
-        _ => check_stack()?,
+        _ => {
+            check_stack()?;
+            memory::check()?;
+        }
     }
     match expression {
         Expr::Root | Expr::Path(_, _) | Expr::Step(_) => path::evaluate(expression, context),
@@ -546,7 +653,7 @@ fn leaf(expression: &Expr, context: &DynamicContext) -> XPathResult<XpathValue> 
 fn sequence(items: &[Expr], context: &DynamicContext) -> XPathResult<XpathValue> {
     let mut out = XpathValue::empty();
     for item in items {
-        out.append(evaluate(item, context)?);
+        out.try_append(evaluate(item, context)?)?;
     }
     Ok(out)
 }
@@ -710,7 +817,7 @@ fn for_expression(
 ) -> XPathResult<XpathValue> {
     let mut out = XpathValue::empty();
     for_each_tuple(bindings, context, |scoped| {
-        out.append(evaluate(body, scoped)?);
+        out.try_append(evaluate(body, scoped)?)?;
         Ok(true)
     })?;
     Ok(out)

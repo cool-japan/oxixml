@@ -13,6 +13,7 @@ pub(crate) mod program;
 use crate::ast::{BindingKind, CatchTest};
 use crate::context::{BoundarySpace, ConstructionMode, CopyNamespaces, EmptyOrder};
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
+use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{
     AtomicValue, ExpandedName, NodeKind, NodeRef, XdmNode, axis_nodes, sort_document_order,
 };
@@ -191,6 +192,8 @@ fn in_scope(compiled: &oxixml_xpath::CompiledXPath, frame: &Frame) -> DynamicCon
 }
 
 pub(crate) fn evaluate(program: &Program, frame: &Frame) -> XQueryResult<XpathValue> {
+    oxixml_xpath::EvaluationLimits::check_stack()?;
+    memory::check()?;
     match program {
         Program::Xpath(compiled) => Ok(compiled.evaluate_value_in(&in_scope(compiled, frame))?),
         Program::Spliced { template, holes } => {
@@ -249,11 +252,11 @@ pub(crate) fn evaluate(program: &Program, frame: &Frame) -> XQueryResult<XpathVa
             frame,
         ))),
         Program::StringTemplate(parts) => {
-            let mut out = String::new();
+            let mut out = TextBuffer::new();
             for part in parts {
                 match part {
                     program::CompiledContent::Text(text)
-                    | program::CompiledContent::BoundaryWhitespace(text) => out.push_str(text),
+                    | program::CompiledContent::BoundaryWhitespace(text) => out.push_str(text)?,
                     // A string constructor has no nested constructors, so `Nested` cannot occur
                     // here; it is treated as an interpolation for exhaustiveness.
                     program::CompiledContent::Enclosed(expr)
@@ -264,16 +267,11 @@ pub(crate) fn evaluate(program: &Program, frame: &Frame) -> XQueryResult<XpathVa
                         // `FOTY0014`, and what makes a map `FOTY0013` — the error the
                         // specification names for a value that has no typed value at all.
                         let atomized = evaluate(expr, frame)?.atomize()?;
-                        let joined = atomized
-                            .iter()
-                            .map(AtomicValue::string_value)
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        out.push_str(&joined);
+                        push_joined(&mut out, &atomized)?;
                     }
                 }
             }
-            Ok(XpathValue::from(AtomicValue::string(out)))
+            Ok(XpathValue::from(AtomicValue::string(out.into_string())))
         }
         Program::TypeSwitch(expr) => {
             let operand = evaluate(&expr.operand, frame)?;
@@ -327,6 +325,20 @@ pub(crate) fn evaluate(program: &Program, frame: &Frame) -> XQueryResult<XpathVa
         Program::Flwor(flwor) => flwor::evaluate_flwor(flwor, frame),
         Program::Construct(constructor) => construct::evaluate_constructor(constructor, frame),
     }
+}
+
+/// Appends the strings of `values` with a space between each two of them.
+pub(crate) fn push_joined(out: &mut TextBuffer, values: &[AtomicValue]) -> XQueryResult<()> {
+    for (index, value) in values.iter().enumerate() {
+        if index > 0 {
+            out.push_str(" ")?;
+        }
+        match value.as_str() {
+            Some(text) => out.push_str(text)?,
+            None => out.push_str(&value.string_value())?,
+        }
+    }
+    Ok(())
 }
 
 /// The variable a type check and a `typeswitch` case bind their operand to.
@@ -396,12 +408,12 @@ fn evaluate_binding(
             evaluate(body, &inner)
         }
         BindingKind::For => {
-            let mut out = Vec::new();
+            let mut out = XpathValue::empty();
             iterate_bindings(bindings, 0, frame, &mut |inner| {
-                out.extend(evaluate(body, inner)?.into_items());
+                out.try_append(evaluate(body, inner)?)?;
                 Ok(())
             })?;
-            Ok(XpathValue::from_items(out))
+            Ok(out)
         }
         BindingKind::Some | BindingKind::Every => {
             let every = kind == BindingKind::Every;
@@ -430,7 +442,7 @@ fn iterate_bindings(
         return visit(frame);
     };
     let value = evaluate(&binding.value, frame)?;
-    for item in value.into_items() {
+    for item in value {
         let mut bound = XpathValue::singleton(item);
         if let Some(check) = &binding.check {
             bound = apply_type_check(check, bound, frame)?;
@@ -450,7 +462,7 @@ fn evaluate_path(
     // A relative path evaluates its first step in the *enclosing* focus, which may well be
     // absent — `<a/>/..` needs no context item at all.
     let mut remaining = steps;
-    let mut current: Vec<XpathItem> = if rooted {
+    let current: Vec<XpathItem> = if rooted {
         let node = frame.context.context_node()?;
         let root = node.root();
         if root.node_kind() != NodeKind::Document {
@@ -481,14 +493,15 @@ fn evaluate_path(
         }
     };
 
+    let mut current = XpathValue::from_items(current);
     let last = remaining.len().saturating_sub(1);
     for (ordinal, step) in remaining.iter().enumerate() {
         let requires_nodes = !step.simple_map;
         if step.descendant {
-            current = expand_descendant_or_self(&current)?;
+            current = XpathValue::from_items(expand_descendant_or_self(current.as_slice())?);
         }
         let size = current.len();
-        let mut collected: Vec<XpathItem> = Vec::new();
+        let mut collected = XpathValue::empty();
         for (position, item) in current.iter().enumerate() {
             if requires_nodes && !item.is_node() {
                 return Err(XQueryError::new(
@@ -499,14 +512,14 @@ fn evaluate_path(
             let focus = Focus::new(item.clone(), position + 1, size);
             let inner = frame.with_focus(focus);
             let value = apply_predicates(evaluate(&step.base, &inner)?, step, &inner)?;
-            collected.extend(value.into_items());
+            collected.try_append(value)?;
         }
         if !step.simple_map {
-            collected = normalize(collected, ordinal == last)?;
+            collected = XpathValue::from_items(normalize(collected.into_items(), ordinal == last)?);
         }
         current = collected;
     }
-    Ok(XpathValue::from_items(current))
+    Ok(current)
 }
 
 /// Applies a step's predicates in the order the step's axis runs.
@@ -594,10 +607,9 @@ pub(crate) fn filter(
     predicate: &Program,
     frame: &Frame,
 ) -> XQueryResult<XpathValue> {
-    let items = value.into_items();
-    let size = items.len();
-    let mut out = Vec::new();
-    for (index, item) in items.into_iter().enumerate() {
+    let size = value.len();
+    let mut out = XpathValue::empty();
+    for (index, item) in value.into_iter().enumerate() {
         let focus = Focus::new(item.clone(), index + 1, size);
         let result = evaluate(predicate, &frame.with_focus(focus))?;
         let keep = match numeric_singleton(&result) {
@@ -612,7 +624,7 @@ pub(crate) fn filter(
             out.push(item);
         }
     }
-    Ok(XpathValue::from_items(out))
+    Ok(out)
 }
 
 fn numeric_singleton(value: &XpathValue) -> Option<f64> {
@@ -681,19 +693,19 @@ fn lookup(value: XpathValue, key: &LookupSpec, frame: &Frame) -> XQueryResult<Xp
             Some(computed.atomize()?)
         }
     };
-    let mut out = Vec::new();
+    let mut out = XpathValue::empty();
     for item in value.iter() {
         if let Some(map) = item.as_map() {
             match &mut keys {
                 None => {
                     for (_, entry) in map.entries() {
-                        out.extend(entry.clone().into_items().into_iter().map(XpathItem::from));
+                        out.try_append(XpathValue::from(entry.clone()))?;
                     }
                 }
                 Some(keys) => {
                     for key in keys.iter() {
                         if let Some(entry) = map.get(key) {
-                            out.extend(entry.clone().into_items().into_iter().map(XpathItem::from));
+                            out.try_append(XpathValue::from(entry.clone()))?;
                         }
                     }
                 }
@@ -704,7 +716,7 @@ fn lookup(value: XpathValue, key: &LookupSpec, frame: &Frame) -> XQueryResult<Xp
             match &mut keys {
                 None => {
                     for member in array.members() {
-                        out.extend(member.clone().into_items().into_iter().map(XpathItem::from));
+                        out.try_append(XpathValue::from(member.clone()))?;
                     }
                 }
                 Some(keys) => {
@@ -744,7 +756,7 @@ fn lookup(value: XpathValue, key: &LookupSpec, frame: &Frame) -> XQueryResult<Xp
                             )
                         })?;
                         let member = array.get(position)?;
-                        out.extend(member.clone().into_items().into_iter().map(XpathItem::from));
+                        out.try_append(XpathValue::from(member.clone()))?;
                     }
                 }
             }
@@ -755,7 +767,7 @@ fn lookup(value: XpathValue, key: &LookupSpec, frame: &Frame) -> XQueryResult<Xp
             format!("`?` needs a map or an array, not {}", item.describe()),
         ));
     }
-    Ok(XpathValue::from_items(out))
+    Ok(out)
 }
 
 /// Wraps a user-defined or inline function as a callable item, closing over `frame`.

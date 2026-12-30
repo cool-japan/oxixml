@@ -44,7 +44,6 @@ impl RequiredType {
     }
 
     /// The type as it was written.
-    #[cfg(test)]
     pub(crate) fn text(&self) -> &str {
         &self.text
     }

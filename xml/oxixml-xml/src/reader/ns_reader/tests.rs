@@ -342,7 +342,7 @@ fn a_binding_uses_the_normalized_attribute_value() -> TestResult {
 /// the well-formedness check, which does hold the internal subset, resolves the reference when
 /// it compares expanded attribute names. That is what keeps two spellings of one namespace name
 /// from admitting two attributes of the same expanded name, which
-/// [Namespaces in XML §5.3](https://www.w3.org/TR/xml-names11/#uniqAttrs) forbids.
+/// [Namespaces in XML §6.3](https://www.w3.org/TR/xml-names/#uniqAttrs) forbids.
 #[test]
 fn a_declaration_using_a_document_entity_is_left_to_the_reader() -> TestResult {
     let mut reader = NsReader::from_str(
@@ -414,5 +414,88 @@ fn raising_the_limit_allows_deep_nesting_without_corruption() -> TestResult {
     );
     // Every scope must have popped back out by EOF.
     assert_eq!(reader.resolver().level(), 0);
+    Ok(())
+}
+
+/// The namespace name of a declaration is its normalized value ([Namespaces in XML
+/// §3](https://www.w3.org/TR/xml-names/#ns-decl)), in which `&amp;b;` has become the text `&b;`
+/// ([XML §4.6](https://www.w3.org/TR/xml/#sec-predefined-ent)): that text is not a reference to
+/// an entity `b`, and `?a&b;c` is another name than `?aZc`.
+#[test]
+fn a_reference_that_is_text_in_a_namespace_name_is_not_replaced() -> TestResult {
+    let attributes_of = |first: &str| {
+        let document = format!(
+            r#"<!DOCTYPE r [<!ENTITY b "Z">]><r xmlns:p="{first}" xmlns:q="urn:?aZc" p:x="" q:x=""/>"#
+        );
+        let mut reader = NsReader::from_str(&document);
+        reader.config_mut().check_well_formedness = true;
+        loop {
+            if let Event::Eof = reader.read_event()? {
+                return Ok::<_, Error>(());
+            }
+        }
+    };
+    attributes_of("urn:?a&amp;b;c")?;
+    attributes_of("urn:?a&#38;b;c")?;
+    assert!(attributes_of("urn:?a&b;c").is_err());
+    Ok(())
+}
+
+/// A name that is bound as written is told from the normalized ones at every level, for the
+/// declarations of an attribute-list declaration too, and in the reader of an entity.
+#[test]
+fn a_name_bound_as_written_is_told_apart() -> TestResult {
+    let mut reader = NsReader::from_str(
+        r#"<r xmlns:p="urn:p&amp;b;" xmlns:q="urn:q&b;"><s xmlns:p="urn:p&b;" xmlns:q="urn:q"/>&e;</r>"#,
+    );
+    reader.config_mut().check_well_formedness = false;
+    let of = |reader: &NsReader<&[u8]>, name: &str| match reader
+        .resolver()
+        .resolve_element(QName(name.as_bytes()))
+        .0
+    {
+        ResolveResult::Bound(namespace) => {
+            let text = String::from_utf8_lossy(namespace.into_inner()).into_owned();
+            (text, reader.resolver().is_as_written(namespace))
+        }
+        _ => panic!("the prefix of {name} is declared"),
+    };
+    let is = |text: &str, as_written: bool| (text.to_owned(), as_written);
+    loop {
+        match reader.read_event()? {
+            Event::Start(_) => {
+                assert_eq!(of(&reader, "p:a"), is("urn:p&b;", false));
+                assert_eq!(of(&reader, "q:a"), is("urn:q&b;", true));
+                // Room is made for these below what is bound already.
+                let resolver = reader.resolver_mut();
+                resolver.add_default_as_written(
+                    QName(b"d"),
+                    PrefixDeclaration::Named(b"k"),
+                    Namespace(b"urn:k&b;"),
+                )?;
+                resolver.add_default(
+                    QName(b"d"),
+                    PrefixDeclaration::Named(b"l"),
+                    Namespace(b"urn:l&b;"),
+                )?;
+                assert_eq!(of(&reader, "p:a"), is("urn:p&b;", false));
+                assert_eq!(of(&reader, "q:a"), is("urn:q&b;", true));
+            }
+            Event::Empty(_) => {
+                assert_eq!(of(&reader, "p:a"), is("urn:p&b;", true));
+                assert_eq!(of(&reader, "q:a"), is("urn:q", false));
+            }
+            Event::GeneralRef(_) => break,
+            _ => {}
+        }
+    }
+    let mut entity = reader.entity_reader("<d/>")?;
+    assert!(matches!(entity.read_event()?, Event::Empty(_)));
+    for reader in [&reader, &entity] {
+        assert_eq!(of(reader, "p:a"), is("urn:p&b;", false));
+        assert_eq!(of(reader, "q:a"), is("urn:q&b;", true));
+    }
+    assert_eq!(of(&entity, "k:a"), is("urn:k&b;", true));
+    assert_eq!(of(&entity, "l:a"), is("urn:l&b;", false));
     Ok(())
 }

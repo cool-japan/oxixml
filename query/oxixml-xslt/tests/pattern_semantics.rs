@@ -505,7 +505,7 @@ fn a_circularity_a_static_error_and_a_limit_are_still_reported() -> Result<(), X
     let limited = compiled
         .transform_with(&tree.root(), &Parameters::new().with_step_limit(1000))
         .map(|transformation| transformation.as_str().to_owned());
-    assert_eq!(error_code(limited), "OXIXML0001");
+    assert_eq!(error_code(limited), "OXIXML0002");
     Ok(())
 }
 

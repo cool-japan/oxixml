@@ -29,8 +29,9 @@
 //! can express.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use crate::function::CallLimits;
 use oxixml_infoset::{ExpandedName, NodeRef, TreeBuilder, XdmError};
-use oxixml_regex::Regex;
+use oxixml_regex::{Regex, RegexError};
 use std::ops::Range;
 
 /// The namespace of the result vocabulary — the standard function namespace.
@@ -189,6 +190,7 @@ fn strip_extended_whitespace(pattern: &str) -> Vec<char> {
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn analyze_string(input: &str, pattern: &str, flags: &str) -> FnResult<NodeRef> {
+    let _memory = super::regexes_within_memory();
     let regex = Regex::xpath(pattern, flags)?;
     // §5.6.5: "It is a dynamic error if the regular expression matches a zero-length string."
     // The engine keeps that predicate private, but it is exactly "does the pattern match the
@@ -200,13 +202,12 @@ pub fn analyze_string(input: &str, pattern: &str, flags: &str) -> FnResult<NodeR
         ));
     }
     let forest = group_forest(pattern, flags);
-    build_result(input, &regex, &forest).map_err(FnError::from)
+    build_result(input, &regex, &forest)
 }
 
-/// Builds the result tree. Split out so that the tree-building errors — which cannot happen for
-/// a well-formed traversal — convert in one place.
-fn build_result(input: &str, regex: &Regex, forest: &[GroupNode]) -> Result<NodeRef, XdmError> {
-    let mut builder = TreeBuilder::new();
+/// Builds the result tree.
+fn build_result(input: &str, regex: &Regex, forest: &[GroupNode]) -> FnResult<NodeRef> {
+    let mut builder = TreeBuilder::new().counted();
     builder.start_element(ExpandedName::new(
         Some(FN_NAMESPACE),
         "analyze-string-result",
@@ -216,7 +217,15 @@ fn build_result(input: &str, regex: &Regex, forest: &[GroupNode]) -> Result<Node
     for found in regex.find_iter(input) {
         // A back-reference pattern can exhaust the back-tracking budget; stopping the scan is
         // the only honest thing to do, and leaves the rest of the input as a non-match.
-        let Ok(found) = found else { break };
+        // One that the host stopped is an error, though.
+        let found = match found {
+            Ok(found) => found,
+            Err(RegexError::Interrupted) => {
+                CallLimits::check_deadline()?;
+                return Err(RegexError::Interrupted.into());
+            }
+            Err(_) => break,
+        };
         let range = found.range();
         if range.start > position {
             emit_non_match(&mut builder, &input[position..range.start])?;
@@ -237,6 +246,7 @@ fn build_result(input: &str, regex: &Regex, forest: &[GroupNode]) -> Result<Node
             oxixml_infoset::ErrorCode::Fodc0006,
             "the analyze-string result has no document element",
         )
+        .into()
     })
 }
 
@@ -306,6 +316,18 @@ mod tests {
         let node = analyze_string(input, pattern, flags).expect("analyze-string succeeds");
         serialize(&Sequence::from(node), &SerializationParameters::default())
             .expect("the result serializes")
+    }
+
+    /// F&O 3.1 §5.6.5: the string value of the result is the input, so what has been matched when
+    /// a host stops the evaluation is no result.
+    #[test]
+    fn an_interrupted_analysis_is_an_error() {
+        let input = "ab".repeat(20_000);
+        let guard = oxixml_regex::interrupt_when(Some(|| true));
+        assert!(analyze_string(&input, "a", "").is_err());
+        drop(guard);
+        let whole = analyze_string(&input, "a", "").expect("nothing stops it");
+        assert_eq!(oxixml_infoset::XdmNode::string_value(&whole), input);
     }
 
     #[test]

@@ -1,8 +1,10 @@
 //! [`QNameValue`] — the value space of `xs:QName` and `xs:NOTATION`.
 
+use crate::memory::Held;
 use oxixml_qname::{ExpandedName, ExpandedNameRef};
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 /// The value of an `xs:QName` (or `xs:NOTATION`) atomic value.
 ///
@@ -26,11 +28,19 @@ use std::hash::{Hash, Hasher};
 /// assert_eq!(with_prefix.lexical_form(), "bk:title");
 /// assert_eq!(without_prefix.lexical_form(), "title");
 /// ```
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone)]
 pub struct QNameValue {
+    /// Shared between copies, and small, as most values are of another type.
+    names: Arc<Names>,
+}
+
+#[derive(Debug)]
+struct Names {
     prefix: Option<String>,
     namespace: Option<String>,
     local: String,
+    /// The strings count as the memory of a value.
+    _held: Held,
 }
 
 impl QNameValue {
@@ -44,41 +54,51 @@ impl QNameValue {
         namespace: Option<impl Into<String>>,
         local: impl Into<String>,
     ) -> Self {
+        let (prefix, namespace, local) = (
+            prefix.map(Into::into),
+            namespace.map(Into::into),
+            local.into(),
+        );
+        let length = |text: &Option<String>| text.as_ref().map_or(0, String::capacity);
+        let held = Held::new(length(&prefix) + length(&namespace) + local.capacity());
         Self {
-            prefix: prefix.map(Into::into),
-            namespace: namespace.map(Into::into),
-            local: local.into(),
+            names: Arc::new(Names {
+                prefix,
+                namespace,
+                local,
+                _held: held,
+            }),
         }
     }
 
     /// The prefix used to spell this name, if any. Not part of the value.
     #[must_use]
     pub fn prefix(&self) -> Option<&str> {
-        self.prefix.as_deref()
+        self.names.prefix.as_deref()
     }
 
     /// The namespace name, or `None` if the name is in no namespace.
     #[must_use]
     pub fn namespace(&self) -> Option<&str> {
-        self.namespace.as_deref()
+        self.names.namespace.as_deref()
     }
 
     /// The local name.
     #[must_use]
     pub fn local_name(&self) -> &str {
-        &self.local
+        &self.names.local
     }
 
     /// The `(namespace, local)` pair that *is* the value, as an [`ExpandedName`].
     #[must_use]
     pub fn expanded_name(&self) -> ExpandedName {
-        ExpandedName::new(self.namespace.clone(), self.local.clone())
+        ExpandedName::new(self.names.namespace.clone(), self.names.local.clone())
     }
 
     /// A borrowed view of the `(namespace, local)` pair.
     #[must_use]
     pub fn expanded_name_ref(&self) -> ExpandedNameRef<'_> {
-        ExpandedNameRef::new(self.namespace.as_deref(), &self.local)
+        ExpandedNameRef::new(self.names.namespace.as_deref(), &self.names.local)
     }
 
     /// The lexical form: `prefix:local` when a prefix is present, `local` otherwise.
@@ -86,9 +106,9 @@ impl QNameValue {
     /// This is the string value of an `xs:QName` atomic value.
     #[must_use]
     pub fn lexical_form(&self) -> String {
-        match &self.prefix {
-            Some(prefix) => format!("{prefix}:{}", self.local),
-            None => self.local.clone(),
+        match &self.names.prefix {
+            Some(prefix) => format!("{prefix}:{}", self.names.local),
+            None => self.names.local.clone(),
         }
     }
 }
@@ -96,24 +116,26 @@ impl QNameValue {
 impl PartialEq for QNameValue {
     /// Compares the `(namespace, local)` pair only; the prefix is ignored.
     fn eq(&self, other: &Self) -> bool {
-        self.namespace == other.namespace && self.local == other.local
+        self.names.namespace == other.names.namespace && self.names.local == other.names.local
     }
 }
+
+impl Eq for QNameValue {}
 
 impl Hash for QNameValue {
     /// Hashes the `(namespace, local)` pair only, to stay consistent with [`PartialEq`].
     fn hash<H: Hasher>(&self, state: &mut H) {
-        self.namespace.hash(state);
-        self.local.hash(state);
+        self.names.namespace.hash(state);
+        self.names.local.hash(state);
     }
 }
 
 impl fmt::Display for QNameValue {
     /// Formats the lexical form (see [`QNameValue::lexical_form`]).
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.prefix {
-            Some(prefix) => write!(f, "{prefix}:{}", self.local),
-            None => f.write_str(&self.local),
+        match &self.names.prefix {
+            Some(prefix) => write!(f, "{prefix}:{}", self.names.local),
+            None => f.write_str(&self.names.local),
         }
     }
 }
@@ -123,17 +145,16 @@ impl From<ExpandedName> for QNameValue {
     /// that prefix the third component of an `xs:QName`, so it is carried across rather than
     /// dropped: `fn:node-name` on an element written `pre:e` answers `pre:e`.
     fn from(name: ExpandedName) -> Self {
-        Self {
-            prefix: name.prefix().map(str::to_owned),
-            namespace: name.namespace().map(str::to_owned),
-            local: name.local_name().to_owned(),
-        }
+        Self::new(name.prefix(), name.namespace(), name.local_name())
     }
 }
 
 impl From<QNameValue> for ExpandedName {
     fn from(value: QNameValue) -> Self {
-        Self::new(value.namespace, value.local)
+        match Arc::try_unwrap(value.names) {
+            Ok(names) => Self::new(names.namespace, names.local),
+            Err(names) => Self::new(names.namespace.as_deref(), names.local.as_str()),
+        }
     }
 }
 

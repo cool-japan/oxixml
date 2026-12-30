@@ -1,5 +1,5 @@
 //! The **full syntax** check of
-//! [§3](https://relaxng.org/spec-20011203.html#syntax).
+//! [§3](https://relaxng.org/spec-20011203.html#full-syntax).
 //!
 //! Simplification assumes the schema already matches the grammar of §3, so the
 //! whole grammar is verified up front: which elements may appear where, which

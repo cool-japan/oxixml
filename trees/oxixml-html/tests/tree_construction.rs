@@ -13,9 +13,7 @@
 //! foreign content, `<template>` contents, `<select>`, script data escaping,
 //! quirks-mode DOCTYPEs, processing instructions and fragment parsing.
 
-use oxixml_html::{
-    Namespace, ParseOptions, dump_tree, parse_document, parse_document_with, parse_fragment_with,
-};
+use oxixml_html::{Namespace, ParseOptions, dump_tree, parse_document, parse_fragment_with};
 
 /// One fixture: an input, the expected dump, and the fragment context if any.
 struct Case {
@@ -552,49 +550,157 @@ fn foreign_fragment() {
     );
 }
 
-/// Processing instructions (from `processing-instructions.dat`).
+/// Processing instructions, in each insertion mode (from
+/// `processing-instructions.dat` of web-platform-tests).
 #[test]
 fn processing_instructions() {
-    // By default `<?` is the HTML standard's bogus comment: HTML § 13.2.5.6
-    // tag open state, U+003F, reconsumed in the bogus comment state.
     check(
-        "processing instructions are bogus comments by default",
+        "processing instructions",
         &[
             Case {
                 input: "<body><?something>",
                 context: None,
-                expected: "| <html>\n|   <head>\n|   <body>\n|     <!-- ?something -->\n",
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <?something ?>\n",
             },
             Case {
-                input: "<body><?something><span>",
+                input: "<body><?something good>",
                 context: None,
-                expected: "| <html>\n|   <head>\n|   <body>\n|     <!-- ?something -->\n|     <span>\n",
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <?something good?>\n",
+            },
+            Case {
+                input: "<body><?a$><?b$><?good?>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <!-- ?a$ -->\n|     <!-- ?b$ -->\n|     <?good ?>\n",
+            },
+            Case {
+                input: "<body><?t d > ?>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <?t d ?>\n|     \" ?>\"\n",
+            },
+            Case {
+                input: "<body><?xml-stylesheet>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <!-- ?xml-stylesheet -->\n",
+            },
+            Case {
+                input: "<body><?start data",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n",
+            },
+            Case {
+                input: "<table><?something></table>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <table>\n|       <?something ?>\n",
+            },
+            Case {
+                input: "<table><tr><?something></tr></table>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <table>\n|       <tbody>\n|         <tr>\n|           <?something ?>\n",
+            },
+            Case {
+                input: "<script><?something></script>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <script>\n|       \"<?something>\"\n|   <body>\n",
+            },
+            Case {
+                input: "<?something>",
+                context: None,
+                expected: "| <?something ?>\n| <html>\n|   <head>\n|   <body>\n",
+            },
+            Case {
+                input: "<head><?something>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <?something ?>\n|   <body>\n",
+            },
+            Case {
+                input: "<html><?something><head>",
+                context: None,
+                expected: "| <html>\n|   <?something ?>\n|   <head>\n|   <body>\n",
+            },
+            Case {
+                input: "<html><head></head><?something><body>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <?something ?>\n|   <body>\n",
+            },
+            Case {
+                input: "<html><body></body><?something>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|   <?something ?>\n",
+            },
+            Case {
+                input: "<html><body></body></html><?something>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n| <?something ?>\n",
+            },
+            Case {
+                input: "<body><template><?something></template>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <template>\n|       content\n|         <?something ?>\n",
+            },
+            Case {
+                input: "<noscript><?pi>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <noscript>\n|       <?pi ?>\n|   <body>\n",
             },
         ],
     );
+}
 
-    // This crate's opt-in extension keeps them as processing instructions.
-    let options = ParseOptions::new().with_processing_instructions(true);
-    for (input, expected) in [
-        (
-            "<body><?something>",
-            "| <html>\n|   <head>\n|   <body>\n|     <?something ?>\n",
-        ),
-        (
-            "<body><?something><span>",
-            "| <html>\n|   <head>\n|   <body>\n|     <?something ?>\n|     <span>\n",
-        ),
-        (
-            "<body><?something good>",
-            "| <html>\n|   <head>\n|   <body>\n|     <?something good?>\n",
-        ),
-    ] {
-        assert_eq!(
-            dump_tree(&parse_document_with(input, &options)),
-            expected,
-            "input {input:?}"
-        );
-    }
+/// `form` and `frameset` around `template` (from `template.dat` of
+/// web-platform-tests, after the HTML standard was changed in 2026).
+#[test]
+fn forms_and_framesets_around_templates() {
+    let in_template = Some((Namespace::Html, "template"));
+    check(
+        "HTML § 13.2.6.4.6, anything else: the frameset-ok flag is set to \"ok\"",
+        &[
+            Case {
+                input: "<head><template></template></head><p><frameset>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <template>\n|       content\n|   <frameset>\n",
+            },
+            Case {
+                input: "<template>x</template><p><frameset>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <template>\n|       content\n|         \"x\"\n|   <frameset>\n",
+            },
+            Case {
+                input: "<head></head><template></template><p><frameset>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <template>\n|       content\n|   <frameset>\n",
+            },
+        ],
+    );
+    check(
+        "HTML § 13.2.4.4: the form element pointer while parsing template contents",
+        &[
+            Case {
+                input: "<template><table><form></table></template>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|     <template>\n|       content\n|         <table>\n|           <form>\n|   <body>\n",
+            },
+            Case {
+                input: "<table><form></table>",
+                context: in_template,
+                expected: "| <table>\n|   <form>\n",
+            },
+            Case {
+                input: "<form><form>",
+                context: in_template,
+                expected: "| <form>\n|   <form>\n",
+            },
+            Case {
+                input: "<br>BC<form>D<div>E</form>F</div>G",
+                context: in_template,
+                expected: "| <br>\n| \"BC\"\n| <form>\n|   \"D\"\n|   <div>\n|     \"E\"\n| \"FG\"\n",
+            },
+            Case {
+                input: "<form><template><form></template><form>",
+                context: None,
+                expected: "| <html>\n|   <head>\n|   <body>\n|     <form>\n|       <template>\n|         content\n|           <form>\n",
+            },
+        ],
+    );
 }
 
 /// Deeply misnested markup (from `tricky01.dat`).

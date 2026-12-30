@@ -8,7 +8,7 @@ use crate::model::properties::EncryptionProperties;
 
 /// What the `Type` attribute of an `EncryptedData` says the plaintext is.
 ///
-/// [XMLEnc §3.1](https://www.w3.org/TR/xmlenc-core1/#sec-EncryptedData) makes the attribute
+/// [XMLEnc §3.1](https://www.w3.org/TR/xmlenc-core1/#sec-EncryptedType) makes the attribute
 /// optional, and its absence means "arbitrary octets": the decryptor returns the plaintext
 /// without trying to parse it. The two values that matter to a document tree are
 /// [`Element`](Self::Element) and [`Content`](Self::Content), and confusing them is a
@@ -132,7 +132,7 @@ impl EncryptedType {
 }
 
 /// The `xenc:EncryptedData` element of
-/// [XMLEnc §3.1](https://www.w3.org/TR/xmlenc-core1/#sec-EncryptedData).
+/// [XMLEnc §3.4](https://www.w3.org/TR/xmlenc-core1/#sec-EncryptedData).
 ///
 /// This is the element that replaces the plaintext in the document tree.
 ///

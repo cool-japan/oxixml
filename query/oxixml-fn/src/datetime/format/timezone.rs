@@ -1,7 +1,7 @@
 //! The `$place` argument of [`fn:format-dateTime`](super::format_date_time),
 //! `fn:format-date` and `fn:format-time`.
 //!
-//! [F&O 3.1 §9.8.4.3](https://www.w3.org/TR/xpath-functions-31/#date-time-examples) gives
+//! [F&O 3.1 §9.8.4.8](https://www.w3.org/TR/xpath-functions-31/#lang-cal-place) gives
 //! `$place` two jobs. An Olson timezone name — `America/New_York` — *adjusts* the value to the
 //! offset in force in that place, daylight saving included, so a value written `12:00:00Z` is
 //! formatted as if it had been written `07:00:00-05:00`. A country code narrows the choice of
@@ -253,7 +253,7 @@ pub(super) enum Place<'a> {
     /// No `$place` was given, or one this database does not hold: the value is not moved and
     /// its timezone is not named.
     Unknown,
-    /// An Olson timezone name the database knows. §9.8.4.3: the value *is adjusted* to the
+    /// An Olson timezone name the database knows. §9.8.4.8: the value *is adjusted* to the
     /// offset in force there.
     Zone(&'static CivilZone),
     /// An ISO 3166 country code. The value stays where it is; the country only narrows the
@@ -267,7 +267,7 @@ impl<'a> Place<'a> {
         if trimmed.is_empty() {
             return Self::Unknown;
         }
-        // §9.8.4.3 spells the second recognised form of `$place` as "a country code as defined
+        // §9.8.4.8 spells the second recognised form of `$place` as "a country code as defined
         // in ISO 3166" — two letters. It is tested *first*, because only the timezone-name form
         // may move the value and a two-letter place must never do that, whatever the IANA
         // database happens to accept as an alias for a zone.
@@ -282,7 +282,7 @@ impl<'a> Place<'a> {
     }
 }
 
-/// Applies `$place` to the value: §9.8.4.3 adjusts it to an Olson timezone's offset, and
+/// Applies `$place` to the value: §9.8.4.8 adjusts it to an Olson timezone's offset, and
 /// §9.8.4.6 uses the place to choose the name `[ZN]` writes.
 pub(super) fn apply_place(mut components: Components, place: Place<'_>) -> Components {
     let Some(offset) = components.timezone else {
@@ -457,7 +457,7 @@ mod tests {
         .expect("a valid picture")
     }
 
-    /// §9.8.4.3: an Olson timezone name in `$place` adjusts the value to the offset in force
+    /// §9.8.4.8: an Olson timezone name in `$place` adjusts the value to the offset in force
     /// there, daylight saving included (`format-dateTime-019a`/`-019b`, `-025c`, `-025e`).
     #[test]
     fn an_olson_place_adjusts_the_value() {
@@ -609,7 +609,7 @@ mod tests {
         );
     }
 
-    /// A country code only chooses a name; §9.8.4.3 reserves the adjustment for the timezone
+    /// A country code only chooses a name; §9.8.4.8 reserves the adjustment for the timezone
     /// *name* form. A two-letter place that the IANA database happens to accept as an alias for
     /// a zone — `GB` for `Europe/London` — must therefore still leave the value where it is.
     #[test]

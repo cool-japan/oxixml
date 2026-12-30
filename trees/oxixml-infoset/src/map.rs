@@ -2,6 +2,7 @@
 
 use crate::atomic::{AtomicValue, same_key, same_key_hash};
 use crate::error::{ErrorCode, XdmError};
+use crate::memory::{Fixed, List};
 use crate::sequence::Sequence;
 use std::fmt;
 use std::sync::Arc;
@@ -87,6 +88,10 @@ struct Entry {
     order: u64,
 }
 
+/// What an entry takes in the trie, together with the buffer of a value of one item and its share
+/// of the branches above it.
+const NODE_BYTES: usize = size_of::<Entry>() + size_of::<crate::Item>() + 80;
+
 /// One node of the hash array-mapped trie.
 ///
 /// The trie is *persistent*: an update copies only the nodes on one root-to-leaf path — and
@@ -101,7 +106,7 @@ enum Node {
         /// One bit per occupied slot.
         bitmap: u32,
         /// The occupied children, in increasing slot order.
-        children: Vec<Arc<Node>>,
+        children: List<Arc<Node>>,
     },
     /// Exactly one entry, sitting at the shallowest depth at which its hash is unambiguous.
     Leaf {
@@ -109,6 +114,8 @@ enum Node {
         hash: u64,
         /// The binding.
         entry: Entry,
+        /// The node itself.
+        _held: Fixed<NODE_BYTES>,
     },
     /// Two or more entries whose full 64-bit hashes are equal but whose keys are not
     /// [`same_key`] — a genuine hash collision.
@@ -125,7 +132,15 @@ impl Node {
     const fn empty_branch() -> Self {
         Self::Branch {
             bitmap: 0,
-            children: Vec::new(),
+            children: List::new(),
+        }
+    }
+
+    fn leaf(hash: u64, entry: Entry) -> Self {
+        Self::Leaf {
+            hash,
+            entry,
+            _held: Fixed::new(),
         }
     }
 
@@ -138,6 +153,7 @@ impl Node {
                 Self::Leaf {
                     hash: leaf_hash,
                     entry,
+                    ..
                 } => {
                     return (*leaf_hash == hash && same_key(&entry.key, key)).then_some(entry);
                 }
@@ -194,10 +210,10 @@ fn split(
         let child = split(shift + BITS, existing, existing_hash, hash, entry);
         return Arc::new(Node::Branch {
             bitmap: bit,
-            children: vec![child],
+            children: List::from(vec![child]),
         });
     }
-    let leaf = Arc::new(Node::Leaf { hash, entry });
+    let leaf = Arc::new(Node::leaf(hash, entry));
     let children = if existing_bit < bit {
         vec![existing, leaf]
     } else {
@@ -205,7 +221,7 @@ fn split(
     };
     Arc::new(Node::Branch {
         bitmap: existing_bit | bit,
-        children,
+        children: List::from(children),
     })
 }
 
@@ -241,7 +257,8 @@ fn insert_into(node: &mut Arc<Node>, shift: u32, hash: u64, entry: Entry) -> Opt
             let index = child_index(*bitmap, bit);
             if *bitmap & bit == 0 {
                 if index <= children.len() {
-                    children.insert(index, Arc::new(Node::Leaf { hash, entry }));
+                    let leaf = Arc::new(Node::leaf(hash, entry));
+                    children.changing(|children| children.insert(index, leaf));
                     *bitmap |= bit;
                 }
                 return None;
@@ -254,6 +271,7 @@ fn insert_into(node: &mut Arc<Node>, shift: u32, hash: u64, entry: Entry) -> Opt
         Node::Leaf {
             hash: leaf_hash,
             entry: existing,
+            ..
         } => {
             if same_key(&existing.key, &entry.key) {
                 // F&O 3.1 §17.1: two keys that are `op:same-key` need not be the same *value* —
@@ -306,6 +324,7 @@ fn value_mut<'a>(
         Node::Leaf {
             hash: leaf_hash,
             entry,
+            ..
         } => (*leaf_hash == hash && same_key(&entry.key, key)).then_some(&mut entry.value),
         Node::Collision {
             hash: node_hash,
@@ -363,7 +382,7 @@ fn lone_child(node: &Arc<Node>) -> Option<Arc<Node>> {
     let Node::Branch { children, .. } = node.as_ref() else {
         return None;
     };
-    let [only] = children.as_slice() else {
+    let [only] = &**children else {
         return None;
     };
     matches!(only.as_ref(), Node::Leaf { .. } | Node::Collision { .. }).then(|| Arc::clone(only))
@@ -375,6 +394,7 @@ fn remove_from(node: &mut Arc<Node>, shift: u32, hash: u64, key: &AtomicValue) -
         Node::Leaf {
             hash: leaf_hash,
             entry,
+            ..
         } => {
             if *leaf_hash == hash && same_key(&entry.key, key) {
                 Step::TakeLeaf
@@ -420,7 +440,7 @@ fn remove_from(node: &mut Arc<Node>, shift: u32, hash: u64, key: &AtomicValue) -
             let collapsed = (entries.len() == 1)
                 .then(|| entries.pop())
                 .flatten()
-                .map(|entry| Node::Leaf { hash: *hash, entry });
+                .map(|entry| Node::leaf(*hash, entry));
             match collapsed {
                 Some(leaf) => *Arc::make_mut(node) = leaf,
                 None if entries.is_empty() => return Removal::Emptied(removed),
@@ -440,7 +460,7 @@ fn remove_from(node: &mut Arc<Node>, shift: u32, hash: u64, key: &AtomicValue) -
                     Removal::Missing => return Removal::Missing,
                     Removal::Removed(entry) => Removal::Removed(entry),
                     Removal::Emptied(entry) => {
-                        children.remove(index);
+                        children.changing(|children| children.remove(index));
                         *bitmap &= !slot_bit(hash, shift);
                         if children.is_empty() {
                             return Removal::Emptied(entry);
@@ -610,7 +630,7 @@ impl XdmMap {
         let replaced = match &mut self.root {
             Some(root) => insert_into(root, 0, hash, entry),
             None => {
-                self.root = Some(Arc::new(Node::Leaf { hash, entry }));
+                self.root = Some(Arc::new(Node::leaf(hash, entry)));
                 None
             }
         };
@@ -720,6 +740,8 @@ impl XdmMap {
         let mut merged = Self::new();
         for map in maps {
             for (key, value) in map.into_entries() {
+                // The maps may be one map many times over.
+                crate::memory::check()?;
                 if !merged.contains_key(&key) {
                     merged.insert(key, value);
                     continue;
@@ -1150,14 +1172,14 @@ mod tests {
     /// A leaf that meets a different key with the same 64-bit hash becomes a collision node.
     #[test]
     fn a_leaf_becomes_a_collision_node() {
-        let mut node = Arc::new(Node::Leaf {
-            hash: 3,
-            entry: Entry {
+        let mut node = Arc::new(Node::leaf(
+            3,
+            Entry {
                 key: AtomicValue::string("a"),
                 value: Sequence::empty(),
                 order: 0,
             },
-        });
+        ));
         assert!(
             insert_into(
                 &mut node,

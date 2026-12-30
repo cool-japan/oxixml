@@ -4,7 +4,7 @@
 //! may carry (each with the datatype [`values`](super::values) checks), the
 //! attributes it must carry, and its **content model** — the ordered,
 //! bounded sequence of children [XML Schema Part 1
-//! §3.2](https://www.w3.org/TR/xmlschema-1/#normative-schemaSchema) declares
+//! Appendix A](https://www.w3.org/TR/xmlschema-1/#normative-schemaSchema) declares
 //! for it.
 //!
 //! Modelling the content as an ordered sequence rather than a set is what

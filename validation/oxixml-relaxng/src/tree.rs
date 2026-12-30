@@ -80,7 +80,7 @@ impl NamespaceMap {
 
     /// Returns a copy of this map whose default namespace is `namespace`
     /// (or absent when `namespace` is empty) — the `context(u, cx)` operation of
-    /// [§6.2.8](https://relaxng.org/spec-20011203.html#IDA0YZR).
+    /// [§6.2.8](https://relaxng.org/spec-20011203.html#data-pattern).
     pub(crate) fn with_default(&self, namespace: &str) -> Self {
         let mut copy = self.clone();
         copy.set_default(namespace);
@@ -348,7 +348,7 @@ pub(crate) fn trim_whitespace(s: &str) -> &str {
 }
 
 /// The `normalizeWhiteSpace` function of
-/// [§6.2.9](https://relaxng.org/spec-20011203.html#IDAK1ZR): trims, then
+/// [§6.2.9](https://relaxng.org/spec-20011203.html#built-in-datatype): trims, then
 /// collapses each internal run of whitespace to a single space.
 #[must_use]
 pub(crate) fn normalize_whitespace(s: &str) -> String {
@@ -369,7 +369,7 @@ pub(crate) fn normalize_whitespace(s: &str) -> String {
 }
 
 /// The `split` function of
-/// [§6.2.10](https://relaxng.org/spec-20011203.html#IDA43ZR): the whitespace
+/// [§6.2.10](https://relaxng.org/spec-20011203.html#IDACKAS): the whitespace
 /// delimited, non-empty tokens of `s`.
 pub(crate) fn split_tokens(s: &str) -> Vec<&str> {
     s.split([' ', '\t', '\r', '\n'])

@@ -19,33 +19,27 @@ use crate::error::RegexError;
 /// Validates a replacement string independently of any match, raising
 /// [`RegexError::InvalidReplacement`] on a stray `$` or `\`.
 pub(crate) fn validate_replacement(replacement: &str) -> Result<(), RegexError> {
-    let chars: Vec<char> = replacement.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => match chars.get(i + 1) {
-                Some('\\') | Some('$') => i += 2,
-                _ => {
-                    return Err(RegexError::InvalidReplacement(
-                        "a backslash must be part of a \\\\ or \\$ pair".to_owned(),
-                    ));
-                }
-            },
-            '$' => match chars.get(i + 1) {
-                Some(c) if c.is_ascii_digit() => i += 1,
-                _ => {
-                    return Err(RegexError::InvalidReplacement(
-                        "a dollar sign must be followed by a digit".to_owned(),
-                    ));
-                }
-            },
-            _ => i += 1,
+    let mut chars = replacement.chars().peekable();
+    while let Some(character) = chars.next() {
+        match character {
+            '\\' if !matches!(chars.next(), Some('\\' | '$')) => {
+                return Err(RegexError::InvalidReplacement(
+                    "a backslash must be part of a \\\\ or \\$ pair".to_owned(),
+                ));
+            }
+            '$' if !chars.peek().is_some_and(char::is_ascii_digit) => {
+                return Err(RegexError::InvalidReplacement(
+                    "a dollar sign must be followed by a digit".to_owned(),
+                ));
+            }
+            _ => {}
         }
     }
     Ok(())
 }
 
-/// Expands `replacement` for one match, appending the result to `out`.
+/// Expands `replacement` for one match, appending the result to `out`. It stops once that is
+/// longer than `longest`, since the replacement can refer to a group any number of times.
 ///
 /// `caps` holds the capture slots of the match (slot 0/1 is the whole match);
 /// `group_count` is `S`, the number of capturing groups.
@@ -55,47 +49,38 @@ pub(crate) fn expand_into(
     input: &[char],
     caps: &[Option<usize>],
     group_count: usize,
+    longest: usize,
 ) {
-    let chars: Vec<char> = replacement.chars().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => {
-                // validate_replacement has already guaranteed a valid pair.
-                if let Some(next) = chars.get(i + 1) {
-                    out.push(*next);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-            }
-            '$' => {
-                let digits_start = i + 1;
-                let mut digits_end = digits_start;
-                while chars.get(digits_end).is_some_and(|c| c.is_ascii_digit()) {
-                    digits_end += 1;
-                }
-                // validate_replacement guarantees at least one digit here.
-                let (group, consumed) =
-                    resolve_group(&chars[digits_start..digits_end], group_count);
-                push_group(out, input, caps, group, group_count);
-                // Any digits not used by the group number are literal text.
-                for c in &chars[digits_start + consumed..digits_end] {
-                    out.push(*c);
-                }
-                i = digits_end;
-            }
-            other => {
-                out.push(other);
-                i += 1;
-            }
+    let mut rest = replacement;
+    // What goes up to the next `$` or `\` is literal.
+    while let Some(special) = rest.find(['$', '\\']) {
+        if out.len() > longest {
+            return;
         }
+        out.push_str(&rest[..special]);
+        let after = &rest[special + 1..];
+        if rest[special..].starts_with('\\') {
+            // validate_replacement has already guaranteed a valid pair.
+            let end = after.chars().next().map_or(0, char::len_utf8);
+            out.push_str(&after[..end]);
+            rest = &after[end..];
+            continue;
+        }
+        // validate_replacement guarantees at least one digit here.
+        let end = after
+            .find(|character: char| !character.is_ascii_digit())
+            .unwrap_or(after.len());
+        let (group, consumed) = resolve_group(&after[..end], group_count);
+        push_group(out, input, caps, group, group_count);
+        // Any digits not used by the group number are literal text.
+        rest = &after[consumed..];
     }
+    out.push_str(rest);
 }
 
 /// Determines the group number referenced by a run of digits and how many of
 /// those digits were consumed to form it (the remainder is literal).
-fn resolve_group(digits: &[char], group_count: usize) -> (usize, usize) {
+fn resolve_group(digits: &str, group_count: usize) -> (usize, usize) {
     let mut end = digits.len();
     loop {
         let n = parse_saturating(&digits[..end]);
@@ -108,9 +93,9 @@ fn resolve_group(digits: &[char], group_count: usize) -> (usize, usize) {
 
 /// Parses a run of digits into a `usize`, saturating so an enormous run cannot
 /// overflow.
-fn parse_saturating(digits: &[char]) -> usize {
+fn parse_saturating(digits: &str) -> usize {
     let mut value: usize = 0;
-    for c in digits {
+    for c in digits.chars() {
         let d = c.to_digit(10).unwrap_or(0) as usize;
         value = value.saturating_mul(10).saturating_add(d);
     }
@@ -142,28 +127,24 @@ fn push_group(
 mod tests {
     use super::*;
 
-    fn digits(s: &str) -> Vec<char> {
-        s.chars().collect()
-    }
-
     #[test]
     fn greedy_digit_two_digit_group() {
         // 20 groups: "$15" is group 15, both digits used.
-        assert_eq!(resolve_group(&digits("15"), 20), (15, 2));
+        assert_eq!(resolve_group("15", 20), (15, 2));
     }
 
     #[test]
     fn greedy_digit_peels_last_when_out_of_range() {
         // 5 groups: "$23" -> group 2 plus a literal '3'.
-        assert_eq!(resolve_group(&digits("23"), 5), (2, 1));
+        assert_eq!(resolve_group("23", 5), (2, 1));
         // 2 groups: "$15" -> group 1 plus literal '5'.
-        assert_eq!(resolve_group(&digits("15"), 2), (1, 1));
+        assert_eq!(resolve_group("15", 2), (1, 1));
     }
 
     #[test]
     fn greedy_digit_single_digit_over_range() {
         // 0 groups: "$1" -> N = 1 (<= 9) resolves directly to group 1.
-        assert_eq!(resolve_group(&digits("1"), 0), (1, 1));
+        assert_eq!(resolve_group("1", 0), (1, 1));
     }
 
     #[test]

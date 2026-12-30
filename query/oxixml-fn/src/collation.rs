@@ -4,7 +4,7 @@
 //! Every function in the library that compares strings — `fn:compare`, `fn:contains`,
 //! `fn:distinct-values`, `fn:max`, `fn:deep-equal`, the `map:` grouping functions — is defined
 //! in terms of a *collation*, an abstract, URI-named string comparison
-//! ([F&O 3.1 §5.3](https://www.w3.org/TR/xpath-functions-31/#collations)).
+//! ([F&O 3.1 §5.3.1](https://www.w3.org/TR/xpath-functions-31/#collations)).
 //!
 //! # Collation units
 //!
@@ -17,6 +17,7 @@
 //! that unit offsets and character offsets coincide.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use crate::function::CallLimits;
 use oxixml_unicode::case::simple_fold;
 use std::cmp::Ordering;
 use std::collections::HashMap;
@@ -30,14 +31,14 @@ pub const CODEPOINT_COLLATION: &str = "http://www.w3.org/2005/xpath-functions/co
 
 /// The HTML ASCII case-insensitive collation,
 /// `http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive`, defined by
-/// [F&O 3.1 §5.3.3](https://www.w3.org/TR/xpath-functions-31/#coll-html-ascii-case-insensitive).
+/// [F&O 3.1 §5.3.4](https://www.w3.org/TR/xpath-functions-31/#html-ascii-case-insensitive-collation).
 pub const HTML_ASCII_CASE_INSENSITIVE_COLLATION: &str =
     "http://www.w3.org/2005/xpath-functions/collation/html-ascii-case-insensitive";
 
 /// The Unicode Collation Algorithm URI with the parameters this library implements as a
 /// case-blind comparison: `http://www.w3.org/2013/collation/UCA?fallback=yes;strength=secondary`.
 ///
-/// [XSLT 3.0 §5.3.4](https://www.w3.org/TR/xslt-30/#uca-collation-uri) allows a processor that
+/// [XSLT 3.0 §13.4](https://www.w3.org/TR/xslt-30/#uca-collations) allows a processor that
 /// cannot honour a UCA request to fall back on an implementation-defined collation when
 /// `fallback=yes`. This crate's fallback is Unicode *simple case folding* — which is exactly
 /// the case-blind behaviour `strength=secondary` asks for, without the locale-sensitive
@@ -48,7 +49,7 @@ pub const CASELESS_COLLATION: &str =
 /// The case-blind collation named by the W3C conformance catalogue for XQuery and XPath,
 /// `http://www.w3.org/2010/09/qt-fots-catalog/collation/caseblind`.
 ///
-/// [F&O 3.1 §5.3](https://www.w3.org/TR/xpath-functions-31/#collations) lets a processor offer
+/// [F&O 3.1 §5.3.1](https://www.w3.org/TR/xpath-functions-31/#collations) lets a processor offer
 /// implementation-defined collations alongside the mandatory code point one. This URI is the
 /// established spelling for "compare without regard to case", and a query that names it expects
 /// exactly the case folding [`CaselessCollation`] performs, so the library supplies it as a
@@ -340,13 +341,18 @@ pub fn collation_ends_with(
     needle: &str,
 ) -> FnResult<bool> {
     let (haystack, needle) = units_pair(collation, haystack, needle)?;
-    Ok((0..=haystack.len()).any(|start| {
-        match_at(collation, &haystack, &needle, start).is_some_and(|end| {
+    for start in 0..=haystack.len() {
+        CallLimits::check_deadline()?;
+        let matched = match_at(collation, &haystack, &needle, start).is_some_and(|end| {
             haystack[end..]
                 .iter()
                 .all(|unit| collation.is_ignorable_unit(*unit))
-        })
-    }))
+        });
+        if matched {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `fn:substring-before` under `collation`.
@@ -405,17 +411,21 @@ pub fn collation_match(
     needle: &str,
 ) -> FnResult<Option<(usize, usize)>> {
     let (haystack, needle) = units_pair(collation, haystack, needle)?;
-    Ok((0..=haystack.len()).find_map(|start| {
+    for start in 0..=haystack.len() {
+        CallLimits::check_deadline()?;
         // A match never *starts* on a unit the collation ignores: `fn:substring-before` has to
         // report the ignored characters that precede the match as part of its result.
         if haystack
             .get(start)
             .is_some_and(|unit| collation.is_ignorable_unit(*unit))
         {
-            return None;
+            continue;
         }
-        match_at(collation, &haystack, &needle, start).map(|end| (start, end))
-    }))
+        if let Some(end) = match_at(collation, &haystack, &needle, start) {
+            return Ok(Some((start, end)));
+        }
+    }
+    Ok(None)
 }
 
 /// Matches `needle` against `haystack` starting at `start`, skipping over the units either side
@@ -580,5 +590,18 @@ mod tests {
             Ordering::Equal
         );
         Ok(())
+    }
+
+    /// A search tries every position, and at each it can compare nearly all of the needle.
+    #[test]
+    fn a_search_ends_at_the_deadline() {
+        let haystack = "a".repeat(400_000);
+        let needle = "a".repeat(200_000) + "b";
+        let collation = HtmlAsciiCaseInsensitiveCollation;
+        let started = std::time::Instant::now();
+        let _limits = CallLimits::declare_deadline(started + std::time::Duration::from_millis(100));
+        assert!(collation_contains(&collation, &haystack, &needle).is_err());
+        assert!(collation_ends_with(&collation, &haystack, &needle).is_err());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 }

@@ -1,5 +1,5 @@
 //! The script data escaping states
-//! ([HTML § 13.2.5.21](https://html.spec.whatwg.org/multipage/parsing.html#script-data-escape-start-state)
+//! ([HTML § 13.2.5.18](https://html.spec.whatwg.org/multipage/parsing.html#script-data-escape-start-state)
 //! through
 //! [§ 13.2.5.31](https://html.spec.whatwg.org/multipage/parsing.html#script-data-double-escape-end-state)).
 //!

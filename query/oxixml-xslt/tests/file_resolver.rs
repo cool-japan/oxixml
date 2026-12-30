@@ -427,9 +427,9 @@ fn a_missing_a_refused_and_a_malformed_resource_are_told_apart() {
     }
 }
 
-/// F&O 3.1 §14.6.5: `FOUT1170` for a resource that cannot be retrieved, `FOUT1190` for an
-/// encoding that is not supported or cannot be determined, `FOUT1200` for octets that are no
-/// characters in it.
+/// F&O 3.1 §14.8.2: `FOUT1170` for a resource that cannot be retrieved; `FOUT1190` for an
+/// encoding that is not supported, or one that is named and cannot decode the octets; `FOUT1200`
+/// if none is named and it is not UTF-8.
 #[test]
 fn a_text_is_decoded_in_the_encoding_the_caller_names() {
     let scratch = Scratch::new();
@@ -446,8 +446,8 @@ fn a_text_is_decoded_in_the_encoding_the_caller_names() {
     assert_eq!(read("'latin.txt', 'iso-8859-1'").expect("decoded"), "café");
     assert_eq!(read("'marked.txt'").expect("decoded"), "hi");
     for (arguments, code) in [
-        ("'latin.txt'", "FOUT1190"),
-        ("'latin.txt', 'utf-8'", "FOUT1200"),
+        ("'latin.txt'", "FOUT1200"),
+        ("'latin.txt', 'utf-8'", "FOUT1190"),
         ("'data.txt', 'x-nonesuch'", "FOUT1190"),
         ("'missing.txt'", "FOUT1170"),
     ] {

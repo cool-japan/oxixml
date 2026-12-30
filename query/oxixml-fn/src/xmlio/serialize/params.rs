@@ -447,7 +447,7 @@ fn names_contain(names: &[ExpandedName], element: &NodeRef, case_blind: bool) ->
 pub const SERIALIZATION_NAMESPACE: &str = "http://www.w3.org/2010/xslt-xquery-serialization";
 
 /// The parameters `fn:serialize` accepts as an *element*, which
-/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm)
+/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm-instance)
 /// defines as an alternative to the option map.
 ///
 /// The element is `output:serialization-parameters`, and each of its children names one
@@ -702,7 +702,7 @@ fn apply_parameter(
 /// Reads a parameter whose value is a whitespace-separated list of element names —
 /// `cdata-section-elements` and `suppress-indentation`.
 ///
-/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm)
+/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm-instance)
 /// resolves each lexical `QName` against the in-scope namespaces of the element that carries it,
 /// so `<output:cdata-section-elements value="p:a c"/>` names `{…}a` when `p` is bound on any
 /// ancestor. A name may also be written in XQuery 3.0's `EQName` form, `Q{namespace}local`, which
@@ -835,8 +835,8 @@ fn character_maps(
 /// Reads a serialization parameter whose value is a set of element names from `fn:serialize`'s
 /// *option map* form — `cdata-section-elements` and `suppress-indentation`.
 ///
-/// [Serialization 3.1 §3.2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-map)
-/// types the entry as `xs:QName*`; the option parameter conventions of F&O 3.1 §2.1.1 also let
+/// [F&O 3.1 §14.7.3](https://www.w3.org/TR/xpath-functions-31/#func-serialize)
+/// types the entry as `xs:QName*`; the option parameter conventions of F&O 3.1 §1.5 also let
 /// an array stand in for the sequence, so `[QName('','a')]` and `QName('','a')` mean the same
 /// thing (QT3 `serialize-xml-106`, `-106a`, `-110`).
 ///
@@ -922,7 +922,7 @@ fn reject_foreign_attributes(element: &NodeRef) -> FnResult<()> {
 /// belong, a parameter no serializer defines, a missing `value` — or a `value` outside the
 /// domain the parameter defines.
 ///
-/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm)
+/// [Serialization 3.1 §3.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparams-in-xdm-instance)
 /// grades the *parameter document* as a whole: everything that makes it not a valid one is
 /// `SEPM0017`, including a bad value, which is why `indent="maybe"` is `SEPM0017` here and
 /// `SEPM0016` when the same parameter arrives in an option map (`serialize-xml-009`/`-009b`

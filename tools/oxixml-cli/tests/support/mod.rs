@@ -64,7 +64,7 @@ impl TempFile {
     /// leaked file (should cleanup ever be skipped, e.g. by a hard process kill) traceable back
     /// to its test.
     #[must_use]
-    pub fn new(label: &str, extension: &str, contents: &str) -> Self {
+    pub fn new(label: &str, extension: &str, contents: &(impl AsRef<[u8]> + ?Sized)) -> Self {
         let path = std::env::temp_dir().join(format!(
             "oxixml-cli-it-{label}-{}-{}.{extension}",
             std::process::id(),
@@ -93,4 +93,45 @@ impl Drop for TempFile {
 fn next_unique_id() -> u64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     COUNTER.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A fresh directory under [`std::env::temp_dir`], removed when dropped.
+pub struct Directory {
+    path: PathBuf,
+}
+
+impl Directory {
+    /// An empty directory whose name holds `label`.
+    #[must_use]
+    pub fn new(label: &str) -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "oxixml-cli-it-{label}-{}-{}",
+            std::process::id(),
+            next_unique_id()
+        ));
+        std::fs::create_dir_all(&path).expect("creates the directory");
+        Self { path }
+    }
+
+    /// Writes `contents` to `name` in this directory, and returns its path.
+    pub fn file(&self, name: &str, contents: &str) -> String {
+        let path = self.path.join(name);
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent).expect("creates the directory");
+        }
+        std::fs::write(&path, contents).expect("writes the file");
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The path of `name` in this directory.
+    #[must_use]
+    pub fn name(&self, name: &str) -> String {
+        self.path.join(name).to_string_lossy().into_owned()
+    }
+}
+
+impl Drop for Directory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
 }

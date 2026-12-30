@@ -1,7 +1,7 @@
 //! Datatype libraries.
 //!
 //! A RELAX NG datatype library is identified by a URI and offers exactly two
-//! services ([§6.2.8](https://relaxng.org/spec-20011203.html#IDA0YZR)):
+//! services ([§6.2.8](https://relaxng.org/spec-20011203.html#data-pattern)):
 //!
 //! * `datatypeAllows(u, ln, params, s, cx)` — is `s`, read in context `cx`, a
 //!   legal value of the datatype `ln` with the parameters `params`?
@@ -9,7 +9,7 @@
 //!   value?
 //!
 //! Two libraries are implemented: the built-in one identified by the empty URI
-//! ([§6.2.9](https://relaxng.org/spec-20011203.html#IDAK1ZR)), which provides
+//! ([§6.2.9](https://relaxng.org/spec-20011203.html#built-in-datatype)), which provides
 //! `string` and `token`, and the W3C XML Schema library, which provides the whole
 //! XSD 1.0 built-in datatype hierarchy with its constraining facets exposed as
 //! `param` elements.

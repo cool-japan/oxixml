@@ -27,10 +27,10 @@ pub use self::main_types::{Date, DateTime, Time};
 /// The largest year this implementation admits in a date, `dateTime`, `gYear` or
 /// `gYearMonth` value: `4294967295`, the magnitude an unsigned 32-bit integer can hold.
 ///
-/// XML Schema itself sets no upper bound. [Production `yearFrag`](https://www.w3.org/TR/xmlschema11-2/#dt-yearFrag)
+/// XML Schema itself sets no upper bound. [Production `yearFrag`](https://www.w3.org/TR/xmlschema11-2/#rf-lexicalMappings-datetime)
 /// is "four digits *at least*", and [XSD 1.1 Part 2 §3.3.7](https://www.w3.org/TR/xmlschema11-2/#dateTime)
 /// says of the `dateTime` value space that "the year is an unbounded integer", while
-/// [F&O 3.1 §18.3](https://www.w3.org/TR/xpath-functions-31/#casting-to-datetimes) requires
+/// [F&O 3.1 §9.1.1](https://www.w3.org/TR/xpath-functions-31/#date-time-duration-conformance) requires
 /// only that an implementation support years `1` through `9999` and leaves everything past
 /// that *implementation-defined*. This is that definition: every year whose magnitude fits
 /// [`u32`] is supported, and reaching past it is an **overflow** —
@@ -870,7 +870,7 @@ fn normalize_second(
 /// The [daysInMonth](https://www.w3.org/TR/xmlschema11-2/#f-daysInMonth) function.
 ///
 /// `y = None` means "no year is known", which is how [`super::GMonthDay`]
-/// validates its day-of-month: per [XSD 1.1 §3.3.15's constraint on the
+/// validates its day-of-month: per [XSD 1.1 §3.3.12's constraint on the
 /// gMonthDay value
 /// space](https://www.w3.org/TR/xmlschema11-2/#gMonthDay), a `--MM-DD` value
 /// is legal as long as `DD` occurs in `MM` in *some* year, so February is

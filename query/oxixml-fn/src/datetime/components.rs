@@ -1,5 +1,5 @@
 //! The component-extraction, timezone-adjustment and "current instant" functions of
-//! [F&O 3.1 §9.2–§9.8](https://www.w3.org/TR/xpath-functions-31/#component-extraction).
+//! [F&O 3.1 §9.5–§9.6](https://www.w3.org/TR/xpath-functions-31/#component-extraction-dateTime).
 //!
 //! Every extractor is total on the type its signature names and raises `XPTY0004` on anything
 //! else; the duration extractors accept all three duration types, because

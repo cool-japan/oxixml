@@ -7,7 +7,7 @@
 //! Inside it, the first directory whose name starts with `xmlts` is used — the
 //! upstream distribution embeds a release date (`xmlts20130923`) which is
 //! deliberately not hardcoded. When the variable is unset, or the expected
-//! layout is missing, the test succeeds silently: the suite is an optional,
+//! layout is missing, the test succeeds with a `SKIPPED` line: the suite is an optional,
 //! externally provisioned asset.
 //!
 //! # Which documents are used
@@ -38,6 +38,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_dom::build;
@@ -93,7 +94,10 @@ fn collect_valid_documents(root: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn xmlts_valid_documents_round_trip_through_the_dom() {
     let Some(conf) = suite_root() else {
-        eprintln!("{SUITES_DIR_ENV} is not set or has no xmlts*/xmlconf directory; skipping");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {SUITES_DIR_ENV} is not set or has no xmlts*/xmlconf directory"
+        );
         return;
     };
 

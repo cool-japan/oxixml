@@ -10,12 +10,13 @@
 //! consistent one-to-one mapping between the two graphs.
 //!
 //! The testsuite root is discovered from the `OXIXML_TESTSUITE_DIR` environment variable and
-//! the whole harness silently succeeds (skips) when it is unset, so the crate builds and
+//! the whole harness succeeds with a `SKIPPED` line when it is unset, so the crate builds and
 //! tests cleanly without the data checked out.
 
 use oxixml_model::{GraphName, NamedOrBlankNode, Quad, Term, Triple};
 use oxixml_turtle::{NQuadsParser, NTriplesParser, TriGParser, TurtleParser};
 use std::collections::{HashMap, HashSet};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 const RDF_TYPE: &str = "http://www.w3.org/1999/02/22-rdf-syntax-ns#type";
@@ -662,11 +663,14 @@ fn run_suite(root: &Path, suite: &str, format: Format) -> Result<SuiteReport, St
 /// Runs an rdf11 suite and asserts a perfect score.
 fn assert_rdf11(suite: &str, format: Format) {
     let Some(root) = testsuite_root() else {
-        eprintln!("OXIXML_TESTSUITE_DIR unset — skipping {suite}");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is unset ({suite})"
+        );
         return;
     };
     if !root.join(suite).join("manifest.ttl").exists() {
-        eprintln!("manifest missing — skipping {suite}");
+        let _ = writeln!(std::io::stderr(), "SKIPPED: no manifest of {suite}");
         return;
     }
     let report = run_suite(&root, suite, format).expect("suite run failed");
@@ -707,7 +711,10 @@ fn rdf11_trig() {
 #[test]
 fn rdf12_report() {
     let Some(root) = testsuite_root() else {
-        eprintln!("OXIXML_TESTSUITE_DIR unset — skipping rdf12 report");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is unset (rdf12 report)"
+        );
         return;
     };
     let suites = [
@@ -718,7 +725,10 @@ fn rdf12_report() {
     ];
     for (suite, format) in suites {
         if !root.join(suite).join("manifest.ttl").exists() {
-            eprintln!("rdf12 report: {suite} manifest missing — skipped");
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: no manifest of {suite} (rdf12 report)"
+            );
             continue;
         }
         match run_suite(&root, suite, format) {

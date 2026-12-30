@@ -7,6 +7,7 @@
 //! into the same kind of usage error as an unrecognized flag would be.
 
 use crate::args::{FlagSpec, Parsed};
+use crate::report::Warnings;
 
 /// The flag specifications for every global flag, ready to be appended to a subcommand's own
 /// list before calling [`crate::args::parse`].
@@ -99,6 +100,8 @@ pub struct Options {
     pub base: Option<String>,
     /// The combined effect of `--quiet`/`--verbose`.
     pub verbosity: Verbosity,
+    /// What is reported when the subcommand has run.
+    pub warnings: Warnings,
 }
 
 /// Pulls the global flags out of `parsed`, rejecting any that `capabilities` does not accept for
@@ -133,6 +136,7 @@ pub fn extract(parsed: &Parsed, capabilities: Capabilities) -> Result<Options, S
         xinclude: parsed.has("xinclude"),
         base: parsed.value("base").map(str::to_owned),
         verbosity,
+        warnings: Warnings::default(),
     })
 }
 

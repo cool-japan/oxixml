@@ -19,7 +19,7 @@ The off-by-default `rdf-12` feature adds RDF 1.2 in the syntax of the
 
 ```toml
 [dependencies]
-oxixml-rdfxml = "0.1.4"
+oxixml-rdfxml = "0.2.0"
 ```
 
 ## Example
@@ -61,9 +61,12 @@ than `oxrdf`.
 
 ## Conformance
 
-166/166 passing on the W3C [RDF 1.1 RDF/XML syntax test
+164/166 passing on the W3C [RDF 1.1 RDF/XML syntax test
 suite](https://w3c.github.io/rdf-tests/rdf/rdf11/rdf-xml/) (run via `tests/rdf_tests.rs`, gated on
-the `OXIXML_TESTSUITE_DIR` environment variable).
+the `OXIXML_TESTSUITE_DIR` environment variable), as of December 2026. The two others, `xml-canon-test001`
+and `-test002`, expect an XML literal in exclusive canonical form since July 2026; this crate writes the
+namespace declarations in scope, as `fn:serialize` does that RDF/XML 1.1 §7.2.17 names. With `rdf-12`,
+29/31 of the RDF 1.2 suite pass, and `rdf12-xml-an-13` and `-an-14` do not for the same reason.
 
 ## License
 

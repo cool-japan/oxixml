@@ -3,48 +3,7 @@
 
 mod support;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-use support::{run, run_no_stdin};
-
-/// A fresh directory under [`std::env::temp_dir`], removed when dropped.
-struct Directory {
-    path: PathBuf,
-}
-
-impl Directory {
-    fn new(label: &str) -> Self {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let path = std::env::temp_dir().join(format!(
-            "oxixml-cli-it-{label}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&path).expect("creates the directory");
-        Self { path }
-    }
-
-    /// Writes `contents` to `name` in this directory, and returns its path.
-    fn file(&self, name: &str, contents: &str) -> String {
-        let path = self.path.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).expect("creates the directory");
-        }
-        std::fs::write(&path, contents).expect("writes the file");
-        path.to_string_lossy().into_owned()
-    }
-
-    fn name(&self, name: &str) -> String {
-        self.path.join(name).to_string_lossy().into_owned()
-    }
-}
-
-impl Drop for Directory {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.path);
-    }
-}
+use support::{Directory, run, run_no_stdin};
 
 /// XML 1.0 §2.8, "Validity constraint: Root Element Type: The Name in the document type declaration
 /// must match the element type of the root element."
@@ -317,5 +276,25 @@ fn a_rewritten_identifier_does_not_leave_the_directory_of_the_catalog_entry() {
             stderr.contains("for it, which has a `..` in its path"),
             "{system_id}: {stderr}"
         );
+    }
+}
+
+/// XML 1.0 §4.3.3: "each external parsed entity in an XML document may use a different encoding for
+/// its characters", which its text declaration names.
+#[test]
+fn an_external_entity_is_read_in_the_encoding_it_declares() {
+    let files = Directory::new("dtd-encoding");
+    let dtd = files.file("a.dtd", "<!ELEMENT a (#PCDATA)>");
+    let instance = files.file(
+        "a.xml",
+        "<!DOCTYPE a [<!ENTITY e SYSTEM 'e.ent'>]><a>&e;</a>",
+    );
+    let arguments = ["validate", "--dtd", &dtd, &instance];
+    for (label, status) in [("ISO-8859-1", 0), ("UTF-8", 2), ("x-unheard-of", 2)] {
+        let mut bytes = format!("<?xml encoding=\"{label}\"?>caf").into_bytes();
+        bytes.push(0xE9);
+        std::fs::write(files.name("e.ent"), bytes).expect("writes the entity");
+        let (found, stdout, stderr) = run_no_stdin(&arguments);
+        assert_eq!(found, status, "{label}: {stdout} {stderr}");
     }
 }

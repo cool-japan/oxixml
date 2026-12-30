@@ -10,6 +10,7 @@ mod declared;
 mod dtd;
 mod entity;
 pub mod external;
+mod options;
 mod parse;
 mod position;
 mod store;
@@ -22,7 +23,7 @@ pub use external::{
     DEFAULT_MAX_ENTITY_BYTES, EXTERNAL_SUBSET_NAME, ExternalEntity, ExternalEntityError,
     ExternalEntityResolver, FileEntityResolver,
 };
-pub use parse::ParseOptions;
+pub use options::{DEFAULT_MAX_DEPTH, ParseOptions};
 pub use position::SourcePosition;
 pub use store::next_tree_id;
 pub use tree_impl::Tree;

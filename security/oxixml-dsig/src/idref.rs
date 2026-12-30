@@ -2,7 +2,7 @@
 //!
 //! # Why this is not simply `getElementById`
 //!
-//! [XML Signature §4.4.3.3](https://www.w3.org/TR/xmldsig-core1/#sec-ReferenceProcessingModel)
+//! [XML Signature §4.4.3.2](https://www.w3.org/TR/xmldsig-core1/#sec-ReferenceProcessingModel)
 //! says a bare fragment is a shortname XPointer, which
 //! [XPointer Framework](https://www.w3.org/TR/xptr-framework/) resolves against
 //! nodes of type `ID`. A validating parser learns which attributes are of type

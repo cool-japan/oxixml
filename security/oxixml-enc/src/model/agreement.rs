@@ -104,7 +104,7 @@ impl AgreementMethod {
 }
 
 /// The `xenc11:KeyDerivationMethod` element of
-/// [XMLEnc §5.4](https://www.w3.org/TR/xmlenc-core1/#sec-KeyDerivation).
+/// [XMLEnc §5.4](https://www.w3.org/TR/xmlenc-core1/#sec-Alg-KeyDerivation).
 ///
 /// The schema gives it one required `Algorithm` attribute and arbitrary children. This crate
 /// understands one derivation, the ConcatKDF ([`KeyDerivation::ConcatKdf`]), whose parameters

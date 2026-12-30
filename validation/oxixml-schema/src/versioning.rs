@@ -1,5 +1,5 @@
 //! Conditional inclusion — the `vc:` attributes of
-//! [XSD 1.1 Part 1 §4.2.6](https://www.w3.org/TR/xmlschema11-1/#cip).
+//! [XSD 1.1 Part 1 §4.2.2](https://www.w3.org/TR/xmlschema11-1/#cip).
 //!
 //! A schema document may guard any of its elements with attributes in the
 //! *version control* namespace, so that one document can be written for several

@@ -12,7 +12,9 @@ packaging are documented gaps, and a stylesheet that reaches one is rejected wit
 `OXIXML0001` rather than silently mishandled. Embedding is configurable: `StaticOptions` can
 switch on strict `XTDE0160` rejection of `version="1.0"` behaviour instead of the permissive
 default, `Parameters` can raise the template-instantiation recursion ceiling for a caller running
-on a larger stack, and `CompiledStylesheet::transform_optional` runs with no source document at
+on a larger stack, limit the instructions, the nodes, the text and the other values of a transformation, set a deadline
+or cancel it, and leave the result as a tree without writing it, and
+`CompiledStylesheet::transform_optional` runs with no source document at
 all, for a named-template entry point that needs none.
 
 Part of the [OxiXML](https://github.com/cool-japan/oxixml) workspace, the Pure-Rust foundation
@@ -22,7 +24,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xslt = "0.1.4"
+oxixml-xslt = "0.2.0"
 ```
 
 ## Example
@@ -65,13 +67,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 ## Conformance
 
-Gated against the W3C *XSLT 3.0* test suite (`xslt30-test`) whenever `OXIXML_XML_SUITES_DIR` is
-set. The workspace driver, `testsuite/oxixml-testsuite`, runs the whole catalogue: **99.0%** of the
-adjudicated cases pass (7,377 of 7,448, measured for 0.1.4), and each failure is named in a ledger
-that the run is checked against. This crate's own `tests/conformance.rs` is a simpler driver over an
-allowlist of test sets: 4,738 of the 5,002 cases it attempts pass (94.7%). It evaluates `assert`
-without a context item and does not load every environment, so its rate understates the processor's.
-The crate's rustdoc lists what is implemented and what is a documented gap.
+Gated against the W3C *XSLT 3.0* test suite (`xslt30-test`), filtered by an allowlist to the
+test sets whose features this processor implements, via `tests/conformance.rs` whenever
+`OXIXML_XML_SUITES_DIR` is set. A bare percentage means little without stating the allowlist it
+was measured over, so the exact pass rate is tracked in the workspace `CHANGELOG.md` rather than
+frozen here; as of this release it is **99.9%** (756 of 757 cases attempted) over the 72-set
+core-language allowlist, which now includes `xsl:context-item` (the one residual failure is
+`xsl:function cache="yes"` memoization, an honest timeout). The crate's rustdoc lists what is
+implemented and what is a documented gap.
 
 ## License
 

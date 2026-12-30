@@ -453,6 +453,8 @@ impl TreeBuilder<'_> {
             ..Tag::default()
         };
         self.insert_html_element(&tag);
+        // A `template` in or after the head has set it to "not ok".
+        self.frameset_ok = true;
         self.mode = Mode::InBody;
         Action::Reprocess(token)
     }

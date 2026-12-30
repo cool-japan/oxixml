@@ -11,6 +11,7 @@
 use crate::collation::Collation;
 use crate::context::FnContext;
 use crate::error::{FnError, FnErrorCode, FnResult};
+use crate::function::CallLimits;
 use crate::numeric::{ArithOp, arithmetic};
 use oxixml_infoset::{
     AtomicData, AtomicType, AtomicValue, Item, Sequence, compare_atomic_in_context,
@@ -330,6 +331,7 @@ pub fn distinct_values(
     let values = atomize_as_strings(sequence)?;
     let mut kept: Vec<AtomicValue> = Vec::new();
     for value in values {
+        CallLimits::check_deadline()?;
         if !kept
             .iter()
             .any(|seen| equal_for_lookup(seen, &value, collation.as_ref(), implicit_timezone))

@@ -65,6 +65,13 @@ pub(crate) fn border_width_keyword(keyword: &str) -> Option<Length> {
     }))
 }
 
+/// The length that a keyword of a `<border-width>` stands for, §7.8.9.
+fn border_width(spec: &PropertySpec, value: &Value) -> Option<Length> {
+    // Not `font-size`, `volume` and others with a `medium` of their own.
+    spec.accepts_keyword("thin")
+        .then(|| border_width_keyword(value.as_keyword()?))?
+}
+
 /// The `<absolute-size>` scale of CSS2, with the recommended scaling factor of
 /// 1.2 between neighbours, starting from the length `medium` stands for.
 #[must_use]
@@ -278,8 +285,8 @@ fn parse_component(
             component: component.to_owned(),
         }),
         _ => {
-            if let Some(length) = border_width_keyword(trimmed)
-                && spec.name.ends_with("-width")
+            if spec.accepts_keyword(trimmed)
+                && let Some(length) = border_width_keyword(trimmed)
             {
                 return Ok(Value::Length(length));
             }
@@ -983,7 +990,10 @@ fn parse_whole(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Res
 
     match spec.compound {
         // `raw`, because `character=" "` is a value.
-        Compound::None => parse_atom(spec, raw, context),
+        Compound::None => {
+            let value = parse_atom(spec, raw, context)?;
+            Ok(border_width(spec, &value).map_or(value, Value::Length))
+        }
         Compound::Keep => {
             let keep = KeepValue::parse(trimmed).map_or_else(
                 || {
@@ -1020,7 +1030,9 @@ fn parse_whole(spec: &PropertySpec, raw: &str, context: &dyn EvalContext) -> Res
             Ok(Value::LengthRange(LengthRange::uniform(measure)))
         }
         Compound::LengthConditional => {
-            if let Some(length) = border_width_keyword(trimmed) {
+            if spec.accepts_keyword(trimmed)
+                && let Some(length) = border_width_keyword(trimmed)
+            {
                 return Ok(Value::LengthConditional(LengthConditional::new(
                     Measure::Length(length),
                 )));

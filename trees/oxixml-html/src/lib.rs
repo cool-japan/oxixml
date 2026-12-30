@@ -13,8 +13,7 @@
 //! * **[`Tokenizer`]** — all eighty-odd tokenizer states of
 //!   [HTML § 13.2.5](https://html.spec.whatwg.org/multipage/parsing.html#tokenization),
 //!   including the script-data escaping states, CDATA sections in foreign
-//!   content, an opt-in `<?…?>` processing instruction extension, and the
-//!   complete named
+//!   content, processing instructions, and the complete named
 //!   character reference table (all [`entities::NAMED_REFERENCE_COUNT`] of
 //!   them) generated from the standard's own `entities.json`.
 //! * **Tree construction** — all twenty-one insertion modes of
@@ -35,7 +34,7 @@
 //!   reference, a comment or a multi-byte character — produces the identical
 //!   tree; see the [`stream`] module.
 //! * **[`serialize()`]** — the HTML fragment serialization algorithm of
-//!   [HTML § 13.3](https://html.spec.whatwg.org/multipage/syntax.html#serialising-html-fragments),
+//!   [HTML § 13.3](https://html.spec.whatwg.org/multipage/parsing.html#serialising-html-fragments),
 //!   so a parsed tree can be written back out as HTML rather than as XML.
 //! * **[`dump_tree`]** — the html5lib tree dump format, which is what the
 //!   standard's own test suite compares against and is by far the most useful
@@ -83,7 +82,9 @@
 //!
 //! * an element name, attribute name or DOCTYPE name that is not an XML `Name`
 //!   has every offending character replaced by `_` (and gains a leading `_`
-//!   when it would otherwise start with a non-name character), reported as
+//!   when it would otherwise start with a non-name character); an attribute
+//!   whose name another one of the element has then gets `_2`, `_3` and so on
+//!   after it. Reported as
 //!   [`codes::UNREPRESENTABLE_NAME`](error::codes::UNREPRESENTABLE_NAME);
 //! * text and attribute values drop characters outside the XML `Char`
 //!   production, and comment data has `--` rewritten to `- -` and a trailing
@@ -110,27 +111,27 @@
 //! which is what a non-browser consumer wants — with it, `<noscript>` content
 //! is ordinary markup rather than raw text.
 //!
-//! # The `<?…?>` extension
+//! # Processing instructions
 //!
-//! [HTML § 13.2.5.6](https://html.spec.whatwg.org/multipage/parsing.html#tag-open-state)
-//! makes `<?` an `unexpected-question-mark-instead-of-tag-name` parse error
-//! reconsumed in the bogus comment state, so `<?php echo 1 ?>` is a comment.
-//! That is what this crate does by default. [`ParseOptions::with_processing_instructions`]
-//! turns on a non-standard extension that instead tokenizes a restricted
-//! XML-style processing instruction, for pipelines that must round-trip such
-//! markup; anything the restrictions reject falls back to the standard's bogus
-//! comment.
+//! `<?name data>` and `<?name data?>` are processing instructions, as in
+//! [HTML § 13.2.5.72](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-open-state)
+//! since June 2026: `<?php echo 1 ?>` is one whose target is `php`. A target
+//! that is `xml` or `xml-stylesheet` or has a character outside
+//! `[A-Za-z0-9_-]` makes it a comment. Before that date the standard made a
+//! comment of all of them; [`ParseOptions::with_processing_instructions`] with
+//! `false` still does.
 //!
 //! # Conformance
 //!
-//! Measured against the html5lib-tests corpus, discovered through
+//! Measured against the html5lib-tests corpus and, for tree construction,
+//! web-platform-tests, where those tests are since June 2026; discovered through
 //! `OXIXML_HTML5LIB_TESTS_DIR` or `OXIXML_XML_SUITES_DIR` (the suites are not
-//! vendored, and the harnesses skip silently without them):
+//! vendored, and the harnesses skip with a `SKIPPED` line without them):
 //!
 //! | suite | result |
 //! |---|---|
-//! | `tokenizer/` (13 files, all six initial states) | **7032 / 7032** |
-//! | `tree-construction/` (57 files) | **1792 / 1792** |
+//! | `tokenizer/` (13 files, all six initial states) | **7046 / 7046** |
+//! | tree construction (60 files of web-platform-tests) | **1967 / 1967** |
 //! | `encoding/` (3 files, runnable blocks) | **82 / 82** |
 //!
 //! The harnesses assert a threshold at or just under each rate (tree
@@ -139,7 +140,7 @@
 //! not run is an explicit, documented gap, counted as a skip and never as a
 //! pass:
 //!
-//! * **Script execution.** `tree-construction/scripted/` (4 blocks) and
+//! * **Script execution.** `scripted_*.dat` (4 blocks) and
 //!   `encoding/scripted/` expect trees that only `document.write` or a
 //!   script-driven DOM mutation can produce. This crate has no JavaScript
 //!   engine, by design.

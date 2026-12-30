@@ -416,7 +416,10 @@ pub(crate) fn shadowed_attribute(
     {
         // "If a shadow attribute and its corresponding target attribute are both present in the
         // stylesheet, the non-shadow attribute is ignored."
-        return expand_shadow(&text, env).map(Some);
+        let expanded = expand_shadow(&text, env)?;
+        // Most of what an attribute says is kept in some form.
+        env.count(expanded.len())?;
+        return Ok(Some(expanded));
     }
     Ok(attribute(element, name))
 }

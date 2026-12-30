@@ -15,6 +15,7 @@ pub mod regex_fns;
 pub mod uri;
 
 pub use analyze::analyze_string;
+pub(crate) use basic::normalize_within_memory;
 pub use basic::{
     NormalizationForm, codepoints_to_string, codepoints_to_string_in, concat, lower_case,
     normalize_space, normalize_unicode, optional_string, string_join, string_length,
@@ -24,7 +25,9 @@ pub use compare::{
     codepoint_equal, collation_key, compare, contains, contains_token, default_collation,
     ends_with, starts_with, static_base_uri, substring_after, substring_before,
 };
-pub use regex_fns::{compile, matches, replace, tokenize, tokenize_whitespace};
+pub use regex_fns::{
+    compile, matches, regexes_within_memory, replace, tokenize, tokenize_whitespace,
+};
 pub use uri::{
     encode_for_uri, escape_html_uri, iri_to_uri, is_absolute_uri, resolve_uri, resolve_uri_against,
 };

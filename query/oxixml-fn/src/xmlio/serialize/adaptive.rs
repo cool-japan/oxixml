@@ -1,5 +1,5 @@
 //! The `adaptive` output method of
-//! [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output).
+//! [Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output).
 //!
 //! The method exists so that *any* XDM value can be written down and read back: it renders a
 //! value in the constructor syntax of an XPath 3.1 expression that would build the same value
@@ -12,6 +12,7 @@ use super::params::SerializationParameters;
 use super::xml::{escape_plain_attribute, write_top_level_node};
 use super::{DepthGuard, separator};
 use crate::error::FnResult;
+use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{AtomicType, AtomicValue, Item, NodeKind, Sequence, XdmFunction, XdmNode};
 
 pub(super) fn serialize_adaptive(
@@ -24,6 +25,7 @@ pub(super) fn serialize_adaptive(
         if index > 0 {
             out.push_str(&separator);
         }
+        memory::reserve(out.len())?;
         out.push_str(&adaptive_item(item, parameters)?);
     }
     Ok(out)
@@ -32,7 +34,7 @@ pub(super) fn serialize_adaptive(
 fn adaptive_item(item: &Item, parameters: &SerializationParameters) -> FnResult<String> {
     let _guard = DepthGuard::enter(parameters.max_depth())?;
     match item {
-        // Serialization 3.1 §11 writes an atomic value in the *constructor* syntax wherever it
+        // Serialization 3.1 §10 writes an atomic value in the *constructor* syntax wherever it
         // appears — at the top level exactly as inside a `map{…}` or `[…]`, so that what the
         // method prints could be read back as an expression. A string, an `xs:untypedAtomic` or
         // an `xs:anyURI` therefore comes out in quotation marks, with any quotation mark of its
@@ -40,7 +42,7 @@ fn adaptive_item(item: &Item, parameters: &SerializationParameters) -> FnResult<
         // `-84`).
         Item::Atomic(value) => Ok(adaptive_atomic(value, parameters)),
         Item::Node(node) => {
-            // Serialization 3.1 §11: the adaptive method is defined for *every* node kind, and
+            // Serialization 3.1 §10: the adaptive method is defined for *every* node kind, and
             // writes an attribute or namespace node the way it appears in a start tag — where
             // the `xml` output method has no serialization for it at all.
             if matches!(node.node_kind(), NodeKind::Attribute | NodeKind::Namespace) {
@@ -61,29 +63,37 @@ fn adaptive_item(item: &Item, parameters: &SerializationParameters) -> FnResult<
                 out.push('"');
                 return Ok(out);
             }
-            // Serialization 3.1 §11 writes a node with the `xml` output method, which is what
+            // Serialization 3.1 §10 writes a node with the `xml` output method, which is what
             // the writers below do for any method that is not `html`.
             let mut out = String::new();
             write_top_level_node(&mut out, node, parameters)?;
             Ok(out)
         }
         Item::Array(array) => {
-            let mut parts = Vec::with_capacity(array.len());
-            for member in array.members() {
-                parts.push(adaptive_sequence(member, parameters)?);
+            let mut out = TextBuffer::new();
+            out.push('[')?;
+            for (index, member) in array.members().enumerate() {
+                if index > 0 {
+                    out.push(',')?;
+                }
+                out.push_str(&adaptive_sequence(member, parameters)?)?;
             }
-            Ok(format!("[{}]", parts.join(",")))
+            out.push(']')?;
+            Ok(out.into_string())
         }
         Item::Map(map) => {
-            let mut parts = Vec::with_capacity(map.len());
-            for (key, value) in map.entries() {
-                parts.push(format!(
-                    "{}:{}",
-                    adaptive_atomic(key, parameters),
-                    adaptive_sequence(value, parameters)?
-                ));
+            let mut out = TextBuffer::new();
+            out.push_str("map{")?;
+            for (index, (key, value)) in map.entries().enumerate() {
+                if index > 0 {
+                    out.push(',')?;
+                }
+                out.push_str(&adaptive_atomic(key, parameters))?;
+                out.push(':')?;
+                out.push_str(&adaptive_sequence(value, parameters)?)?;
             }
-            Ok(format!("map{{{}}}", parts.join(",")))
+            out.push('}')?;
+            Ok(out.into_string())
         }
         Item::Function(function) => Ok(adaptive_function(function)),
     }
@@ -93,24 +103,30 @@ fn adaptive_sequence(
     sequence: &Sequence,
     parameters: &SerializationParameters,
 ) -> FnResult<String> {
-    let mut parts = Vec::with_capacity(sequence.len());
-    for item in sequence.iter() {
-        // An atomic value nested in a `map{…}` or `[…]` constructor does not spend a level of the
-        // descent budget the way a node, map or array does, so it is written directly rather than
-        // through `adaptive_item`.
-        match item {
-            Item::Atomic(value) => parts.push(adaptive_atomic(value, parameters)),
-            other => parts.push(adaptive_item(other, parameters)?),
+    // An atomic value nested in a `map{…}` or `[…]` constructor does not spend a level of the
+    // descent budget the way a node, map or array does, so it is written directly rather than
+    // through `adaptive_item`.
+    let nested = |item: &Item| match item {
+        Item::Atomic(value) => Ok(adaptive_atomic(value, parameters)),
+        other => adaptive_item(other, parameters),
+    };
+    if let [item] = sequence.as_slice() {
+        return nested(item);
+    }
+    let mut out = TextBuffer::new();
+    out.push('(')?;
+    for (index, item) in sequence.iter().enumerate() {
+        if index > 0 {
+            out.push(',')?;
         }
+        out.push_str(&nested(item)?)?;
     }
-    match parts.len() {
-        1 => Ok(parts.into_iter().next().unwrap_or_default()),
-        _ => Ok(format!("({})", parts.join(","))),
-    }
+    out.push(')')?;
+    Ok(out.into_string())
 }
 
 /// One atomic value in the adaptive method's constructor syntax
-/// ([Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output)).
+/// ([Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output)).
 ///
 /// The five cases are decided by the value's *primitive* type, not by its own: a
 /// `xs:dateTimeStamp` is written as `xs:dateTime(…)` and a `xs:dayTimeDuration` as
@@ -210,7 +226,7 @@ fn double_literal(value: f64) -> String {
 }
 
 /// A function item as its name and arity
-/// ([Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output)).
+/// ([Serialization 3.1 §10](https://www.w3.org/TR/xslt-xquery-serialization-31/#adaptive-output)).
 ///
 /// A named function is written with the conventional prefix of its namespace — `fn:exists#1`,
 /// not `Q{http://www.w3.org/2005/xpath-functions}exists#1` — and an inline function, which has
@@ -235,7 +251,7 @@ fn adaptive_function(function: &XdmFunction) -> String {
 
 /// The prefix specification prose conventionally binds to `namespace`, if it has one.
 ///
-/// [XPath 3.1 §1.2](https://www.w3.org/TR/xpath-31/#dt-namespace-prefix) fixes these six
+/// [XPath 3.1 §2](https://www.w3.org/TR/xpath-31/#id-basics) fixes these six
 /// bindings for the namespaces the language itself defines; every other namespace has no
 /// conventional prefix and is written as a `Q{…}` EQName instead.
 fn conventional_prefix(namespace: &str) -> Option<&'static str> {
@@ -371,7 +387,7 @@ mod tests {
         Ok(())
     }
 
-    /// Serialization 3.1 §11 writes an atomic value that is neither text, nor boolean, nor a
+    /// Serialization 3.1 §10 writes an atomic value that is neither text, nor boolean, nor a
     /// decimal or double number, nor a name in the constructor form `xs:TYPE("lexical")` — under
     /// the name of its *primitive* type (QT3 `method-adaptive/Serialization-adaptive-36`, `-37`,
     /// `-38`, `-39`, `-40`, `-41`, `-42`, `-43`, `-59`, `-60`, `-61`, `-62`, `-63`, `-75`,

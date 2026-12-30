@@ -7,13 +7,14 @@
 //! pass/fail conformance suite), so this is a compile-coverage smoke test: it discovers real,
 //! independently authored schemas and confirms a healthy fraction of the ones that do not
 //! require an executable `xslt` query binding (embedded `xsl:` sequence constructors, Saxon or
-//! EXSLT extension functions) compile under [`Schematron::compile`]. Skips silently when
+//! EXSLT extension functions) compile under [`Schematron::compile`]. Skips with a `SKIPPED` line when
 //! `OXIXML_XML_SUITES_DIR` is unset or has no `schematron/` suite.
 //!
 //! [Schematron reference implementation]: https://github.com/Schematron/schematron
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_schematron::Schematron;
@@ -39,20 +40,28 @@ fn discover_sch_files(root: &Path, out: &mut Vec<PathBuf>) {
 #[test]
 fn schematron_reference_suite_schemas_compile() {
     let Some(suites_root) = std::env::var_os("OXIXML_XML_SUITES_DIR") else {
-        eprintln!("skipping: OXIXML_XML_SUITES_DIR is not set");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set"
+        );
         return;
     };
     let suite_dir = Path::new(&suites_root).join("schematron");
     if !suite_dir.is_dir() {
-        eprintln!("skipping: {} does not exist", suite_dir.display());
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} does not exist",
+            suite_dir.display()
+        );
         return;
     }
 
     let mut files = Vec::new();
     discover_sch_files(&suite_dir, &mut files);
     if files.is_empty() {
-        eprintln!(
-            "skipping: no `.sch` files found under {}",
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: no `.sch` files found under {}",
             suite_dir.display()
         );
         return;

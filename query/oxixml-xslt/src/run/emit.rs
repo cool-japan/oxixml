@@ -13,7 +13,8 @@
 
 use crate::error::{XsltError, XsltResult};
 use crate::tree::{ResultBuilder, ResultTree};
-use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, XdmNode};
+use oxixml_infoset::memory::{self, List};
+use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, Sequence, XdmArray, XdmNode};
 
 /// One item produced at the top level of a sequence constructor.
 #[derive(Debug)]
@@ -33,7 +34,7 @@ enum Entry {
 #[derive(Debug)]
 pub(crate) struct Emitter {
     builder: ResultBuilder,
-    entries: Vec<Entry>,
+    entries: List<Entry>,
     sequence_mode: bool,
     /// Whether this emitter collects a *final result tree* — the principal result, or the body
     /// of an `xsl:result-document` with an `href` — which is on its way to the serializer.
@@ -59,7 +60,7 @@ impl Emitter {
     pub(crate) fn tree() -> Self {
         Self {
             builder: ResultBuilder::new(),
-            entries: Vec::new(),
+            entries: List::new(),
             sequence_mode: false,
             final_result: false,
             previous_was_atomic: vec![false],
@@ -82,7 +83,7 @@ impl Emitter {
     pub(crate) fn sequence() -> Self {
         Self {
             builder: ResultBuilder::for_sequence(),
-            entries: Vec::new(),
+            entries: List::new(),
             sequence_mode: true,
             final_result: false,
             previous_was_atomic: vec![false],
@@ -111,17 +112,18 @@ impl Emitter {
     /// A no-op unless the destination declared one, which is what keeps the ordinary path — and
     /// the single space [XSLT 3.0 §5.7.1](https://www.w3.org/TR/xslt-30/#constructing-complex-content)
     /// puts between adjacent atomic values — exactly as it was.
-    fn separate_item(&mut self) {
+    fn separate_item(&mut self) -> XsltResult<()> {
         if self.nested() {
-            return;
+            return Ok(());
         }
         let Some((separator, written)) = &mut self.item_separator else {
-            return;
+            return Ok(());
         };
         let separator = (*written > 0).then(|| separator.clone());
         *written += 1;
-        if let Some(separator) = separator {
-            self.builder.text(&separator, false);
+        match separator {
+            Some(separator) => self.builder.text(&separator, false),
+            None => Ok(()),
         }
     }
 
@@ -172,8 +174,12 @@ impl Emitter {
     }
 
     /// Opens a constructed element whose content inherits its namespaces.
-    pub(crate) fn start_element(&mut self, name: ExpandedName, prefix: Option<String>) {
-        self.start_element_with(name, prefix, true);
+    pub(crate) fn start_element(
+        &mut self,
+        name: ExpandedName,
+        prefix: Option<String>,
+    ) -> XsltResult<()> {
+        self.start_element_with(name, prefix, true)
     }
 
     /// Records, on the element that is open, the base URI of the node it is a *shallow copy* of.
@@ -194,15 +200,16 @@ impl Emitter {
         name: ExpandedName,
         prefix: Option<String>,
         inherit: bool,
-    ) {
-        self.separate_item();
+    ) -> XsltResult<()> {
+        self.separate_item()?;
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
         self.note_non_atomic();
-        self.builder.start_element_with(name, prefix, inherit);
+        self.builder.start_element_with(name, prefix, inherit)?;
         self.previous_was_atomic.push(false);
+        Ok(())
     }
 
     /// Closes the innermost constructed element.
@@ -231,8 +238,7 @@ impl Emitter {
             // variable declared `as="attribute()"` holds.
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
-            self.builder.detached_attribute(name, prefix, value);
-            return Ok(());
+            return self.builder.detached_attribute(name, prefix, value);
         }
         self.builder.attribute(name, prefix, value)
     }
@@ -249,8 +255,7 @@ impl Emitter {
             // *content of a document node*, not constructing one.
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
-            self.builder.detached_namespace(prefix, uri);
-            return Ok(());
+            return self.builder.detached_namespace(prefix, uri);
         }
         self.builder.namespace(prefix, uri)
     }
@@ -271,39 +276,39 @@ impl Emitter {
     /// zero-length text nodes discarded and the surviving text nodes merged. So the two values
     /// in `<xsl:sequence select="'a'"/><xsl:text/><xsl:sequence select="'b'"/>` are not
     /// adjacent, and the content they build is `ab`, not `a b`.
-    pub(crate) fn text(&mut self, content: &str, unescaped: bool) {
+    pub(crate) fn text(&mut self, content: &str, unescaped: bool) -> XsltResult<()> {
         self.note_non_atomic();
         if content.is_empty() {
             if self.sequence_mode && !self.nested() {
                 self.entries
                     .push(Entry::Constructed(self.builder.root_child_count()));
-                self.builder.empty_text();
+                self.builder.empty_text()?;
             }
-            return;
+            return Ok(());
         }
-        self.separate_item();
+        self.separate_item()?;
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
-        self.builder.text(content, unescaped);
+        self.builder.text(content, unescaped)
     }
 
     /// [`Emitter::text`] under the name an instruction that thinks in nodes rather than in
     /// characters calls it by.
-    pub(crate) fn text_node(&mut self, content: &str, unescaped: bool) {
-        self.text(content, unescaped);
+    pub(crate) fn text_node(&mut self, content: &str, unescaped: bool) -> XsltResult<()> {
+        self.text(content, unescaped)
     }
 
     /// Writes a comment.
-    pub(crate) fn comment(&mut self, content: &str) {
-        self.separate_item();
+    pub(crate) fn comment(&mut self, content: &str) -> XsltResult<()> {
+        self.separate_item()?;
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
         self.note_non_atomic();
-        self.builder.comment(content);
+        self.builder.comment(content)
     }
 
     /// Writes a processing instruction.
@@ -312,7 +317,7 @@ impl Emitter {
     ///
     /// `XTDE0890` when the target is not an `NCName`.
     pub(crate) fn processing_instruction(&mut self, target: &str, content: &str) -> XsltResult<()> {
-        self.separate_item();
+        self.separate_item()?;
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
@@ -352,14 +357,14 @@ impl Emitter {
         let separated = (self.nested() || !self.separates_items())
             && self.previous_was_atomic.last().copied().unwrap_or(false);
         if separated {
-            self.builder.text(" ", false);
+            self.builder.text(" ", false)?;
         }
-        self.separate_item();
+        self.separate_item()?;
         if !self.nested() {
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
-        self.builder.text(text, false);
+        self.builder.text(text, false)?;
         if let Some(last) = self.previous_was_atomic.last_mut() {
             *last = true;
         }
@@ -445,7 +450,7 @@ impl Emitter {
         }
         if !self.nested() && !matches!(node.node_kind(), NodeKind::Attribute | NodeKind::Namespace)
         {
-            self.separate_item();
+            self.separate_item()?;
             self.entries
                 .push(Entry::Constructed(self.builder.root_child_count()));
         }
@@ -494,12 +499,7 @@ impl Emitter {
                 // an array of arrays). A map is not — `maps-006` and `lre-025` both make one
                 // `XTDE0450` — and neither is any other function item (`lre-026`).
                 if let Item::Array(array) = item {
-                    for member in array.members() {
-                        for member_item in member.iter() {
-                            self.item(member_item)?;
-                        }
-                    }
-                    return Ok(());
+                    return self.members(array);
                 }
                 if self.final_result && !self.nested() {
                     return Err(XsltError::dynamic(
@@ -513,6 +513,26 @@ impl Emitter {
                 ))
             }
         }
+    }
+
+    /// Appends what an array holds, and what the arrays in it hold, however deeply they nest.
+    fn members(&mut self, array: &XdmArray) -> XsltResult<()> {
+        let mut levels = vec![array.members().flat_map(Sequence::iter)];
+        while let Some(level) = levels.last_mut() {
+            match level.next() {
+                Some(Item::Array(inner)) => {
+                    levels.push(inner.members().flat_map(Sequence::iter));
+                }
+                Some(item) => {
+                    memory::check()?;
+                    self.item(item)?;
+                }
+                None => {
+                    levels.pop();
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Whether nothing at all has been written.
@@ -532,6 +552,7 @@ impl Emitter {
         if !sequence_mode {
             return Ok((tree, Vec::new()));
         }
+        memory::reserve(entries.len() * size_of::<Item>())?;
         let mut items = Vec::with_capacity(entries.len());
         for entry in entries {
             match entry {
@@ -552,12 +573,12 @@ impl Emitter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxixml_infoset::{Sequence, Tree};
+    use oxixml_infoset::Tree;
 
     #[test]
     fn a_tree_emitter_turns_atomics_into_separated_text() -> XsltResult<()> {
         let mut emitter = Emitter::tree();
-        emitter.start_element(ExpandedName::new(None::<&str>, "e"), None);
+        emitter.start_element(ExpandedName::new(None::<&str>, "e"), None)?;
         emitter.atomic(AtomicValue::integer(1_i64))?;
         emitter.atomic(AtomicValue::integer(2_i64))?;
         emitter.end_element()?;
@@ -574,7 +595,7 @@ mod tests {
         let mut emitter = Emitter::sequence();
         emitter.atomic(AtomicValue::integer(7_i64))?;
         emitter.append_node(&source.document_element().expect("an element"))?;
-        emitter.start_element(ExpandedName::new(None::<&str>, "built"), None);
+        emitter.start_element(ExpandedName::new(None::<&str>, "built"), None)?;
         emitter.end_element()?;
         let (_, items) = emitter.finish()?;
         assert_eq!(items.len(), 3);
@@ -588,7 +609,7 @@ mod tests {
     fn emptiness_is_observable() -> XsltResult<()> {
         let mut emitter = Emitter::tree();
         assert!(emitter.is_empty());
-        emitter.text("x", false);
+        emitter.text("x", false)?;
         assert!(!emitter.is_empty());
         Ok(())
     }
@@ -599,7 +620,7 @@ mod tests {
     fn a_zero_length_text_node_parts_adjacent_atomics() -> XsltResult<()> {
         let mut emitter = Emitter::tree();
         emitter.atomic(AtomicValue::string("-"))?;
-        emitter.text_node("", false);
+        emitter.text_node("", false)?;
         emitter.atomic(AtomicValue::string("-"))?;
         let (tree, _) = emitter.finish()?;
         assert_eq!(tree.root().string_value(), "--");
@@ -623,9 +644,9 @@ mod tests {
     #[test]
     fn a_zero_length_text_node_parts_atomics_inside_an_element() -> XsltResult<()> {
         let mut emitter = Emitter::tree();
-        emitter.start_element(ExpandedName::new(None::<&str>, "e"), None);
+        emitter.start_element(ExpandedName::new(None::<&str>, "e"), None)?;
         emitter.atomic(AtomicValue::integer(1_i64))?;
-        emitter.text_node("", false);
+        emitter.text_node("", false)?;
         emitter.atomic(AtomicValue::integer(2_i64))?;
         emitter.end_element()?;
         let (tree, _) = emitter.finish()?;
@@ -639,9 +660,9 @@ mod tests {
     #[test]
     fn three_zero_length_text_nodes_are_three_sequence_items() -> XsltResult<()> {
         let mut emitter = Emitter::sequence();
-        emitter.text_node("", false);
-        emitter.text_node("", false);
-        emitter.text_node("", false);
+        emitter.text_node("", false)?;
+        emitter.text_node("", false)?;
+        emitter.text_node("", false)?;
         let (_, items) = emitter.finish()?;
         assert_eq!(items.len(), 3);
         Ok(())

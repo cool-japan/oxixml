@@ -34,6 +34,7 @@
 //! [No Recursion]: https://www.w3.org/TR/xml/#norecursion
 //! [No `<` in Attribute Values]: https://www.w3.org/TR/xml/#CleanAttrVals
 
+mod attribute_value;
 pub(crate) mod chars;
 pub(crate) mod decl;
 pub(crate) mod dtd;
@@ -48,6 +49,7 @@ use crate::encoding::Decoder;
 use crate::errors::{Error, Result, WellFormedError};
 use crate::events::Event;
 use crate::utils::SeenNames;
+use crate::wellformed::attribute_value::ReplacementText;
 use crate::wellformed::chars::{
     is_literal_char, is_name, is_name_char, is_name_start_char, is_ncname, is_qname, is_space,
 };
@@ -99,6 +101,9 @@ pub(crate) struct WellFormed {
     /// The internal entities whose replacement text has been checked as content,
     /// and what each took, kept by the checker of the document entity.
     checked: Option<Box<CheckedEntities>>,
+    /// The internal entities that refer to others and whose replacement text has been checked as
+    /// part of an attribute value, and what each took.
+    checked_in_values: CheckedEntities,
     /// How many bytes of the event's content precede the part that is wrong, when the last error
     /// was found inside a declaration.
     error_offset: Option<usize>,
@@ -142,6 +147,7 @@ impl Default for WellFormed {
             fragment: false,
             namespace_aware: false,
             checked: None,
+            checked_in_values: HashMap::new(),
             error_offset: None,
         }
     }
@@ -181,6 +187,7 @@ impl WellFormed {
             fragment: true,
             namespace_aware: self.namespace_aware,
             checked: None,
+            checked_in_values: HashMap::new(),
             error_offset: None,
         }
     }
@@ -190,7 +197,7 @@ impl WellFormed {
     #[inline]
     pub(crate) fn declared_entity(&self, name: &str) -> Option<&str> {
         match self.dtd.entities.get(name) {
-            Some(Entity::Internal(replacement)) => Some(replacement),
+            Some(Entity::Internal(replacement)) => Some(&replacement.text),
             _ => None,
         }
     }
@@ -262,6 +269,7 @@ impl WellFormed {
                 }
                 self.seen_doctype = true;
                 self.checked = None;
+                self.checked_in_values.clear();
                 let text = decoder.decode(doctype)?;
                 self.dtd = Arc::new(
                     dtd::validate_doctype(
@@ -453,16 +461,14 @@ impl WellFormed {
     /// Validates every `&...;` reference inside an attribute value.
     fn check_value_references(&mut self, value: &str) -> Result<()> {
         let dtd = Arc::clone(&self.dtd);
-        let budget = Arc::clone(&self.budget);
-        dtd::check_attribute_value(
-            value,
-            &dtd,
-            self.version,
-            self.namespace_aware,
-            &mut self.stack,
-            &budget,
-            &self.limits,
-        )?;
+        attribute_value::ValueChecker {
+            dtd: &dtd,
+            version: self.version,
+            namespace_aware: self.namespace_aware,
+            budget: &self.budget,
+            limits: &self.limits,
+        }
+        .check(value, &mut self.stack, &mut self.checked_in_values)?;
         Ok(())
     }
 
@@ -514,7 +520,9 @@ impl WellFormed {
             // The replacement text of an external entity is never read, so no
             // further constraint can be checked.
             Some(Entity::External) => Ok(None),
-            Some(Entity::Internal(replacement)) => {
+            Some(Entity::Internal(ReplacementText {
+                text: replacement, ..
+            })) => {
                 if self.stack.iter().any(|open| open == name) {
                     return Err(WellFormedError::RecursiveEntity(name.to_owned()).into());
                 }

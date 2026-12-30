@@ -6,7 +6,7 @@
 //! The suite root comes from the `OXIXML_XML_SUITES_DIR` environment variable;
 //! inside it, the first directory whose name starts with `xmlts` is used. When
 //! the variable is unset, or the expected layout is missing, the test succeeds
-//! silently: the suite is an optional, externally provisioned asset.
+//! with a `SKIPPED` line: the suite is an optional, externally provisioned asset.
 //!
 //! # What is asserted
 //!
@@ -35,6 +35,7 @@
 //!
 //! Non-UTF-8 documents are skipped: this test reads the suite as UTF-8.
 
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Environment variable pointing at the directory that holds the W3C XML suites.
@@ -155,7 +156,10 @@ fn has_external_subset(source: &str) -> bool {
 #[test]
 fn xml11_conformance_documents_get_the_expected_verdict() {
     let Some(root) = suite_root() else {
-        eprintln!("skipping: set {SUITES_DIR_ENV} to the directory holding the W3C `xmlts` suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: set {SUITES_DIR_ENV} to the directory holding the W3C `xmlts` suite"
+        );
         return;
     };
 

@@ -68,6 +68,7 @@ pub(crate) fn call(local: &str, arguments: &[XpathValue]) -> XPathResult<XpathVa
         }
         "insert-before" => {
             let position = number(&arguments[1], "the $position of fn:insert-before")?;
+            oxixml_infoset::memory::reserve(source.buffer_bytes() + arguments[2].buffer_bytes())?;
             Ok(insert_before(source, position, &arguments[2]))
         }
         "remove" => {

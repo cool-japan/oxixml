@@ -3,7 +3,7 @@
 //! functions, and length unit arithmetic.
 //!
 //! Every expectation is taken from the text of
-//! [XSL 1.1 §5](https://www.w3.org/TR/xsl11/#prrefine).
+//! [XSL 1.1 §5](https://www.w3.org/TR/xsl11/#refinement).
 
 use oxixml_fo::area::Dimensions;
 use oxixml_fo::fo::FoElement;
@@ -496,6 +496,36 @@ fn from_nearest_specified_value_skips_ancestors_that_do_not_specify() {
     );
     let inner = nth(&tree, FoElement::Block, 2);
     assert!(close(points(&tree, inner, PropertyId::TextIndent), 21.0));
+}
+
+/// §7.16.4: a `<number>` as `line-height` is multiplied by the font size of the
+/// object that has it. That is the ancestor and not the parent, whose font size
+/// differs here.
+#[test]
+fn a_component_of_the_nearest_specified_line_height_uses_the_font_size_there() {
+    for line_height in [
+        r#"font-size="20pt" line-height="1.5""#,
+        // §5.2: a shorthand assigns the properties it expands into.
+        r#"font="20pt/1.5 serif""#,
+    ] {
+        let content = format!(
+            r#"<fo:block {line_height}>
+                 <fo:block font-size="10pt">
+                   <fo:block text-indent="from-nearest-specified-value(line-height.optimum)"
+                             space-before="from-nearest-specified-value(line-height.maximum) + 1pt"
+                             >t</fo:block>
+                 </fo:block>
+               </fo:block>"#
+        );
+        let tree = parse("", &content);
+        let inner = nth(&tree, FoElement::Block, 2);
+        assert!(close(points(&tree, inner, PropertyId::TextIndent), 30.0));
+        let space = value(&tree, inner, PropertyId::SpaceBefore);
+        let Value::Space(space) = space else {
+            panic!("{space:?} is no space");
+        };
+        assert_eq!(space.optimum.length(), Some(Length::from_points(31.0)));
+    }
 }
 
 #[test]

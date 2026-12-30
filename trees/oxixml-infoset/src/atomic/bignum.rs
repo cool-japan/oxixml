@@ -22,10 +22,12 @@
 //! hash alike, and so that a decimal whose value is integral hashes like the equal integer.
 
 use super::numeric_key::Digits;
+use crate::memory;
 use core::cmp::Ordering;
 use oxixml_support::bigint::BigUint;
 use oxixml_xsd::{Decimal, Integer};
 use std::fmt;
+use std::ops::Deref;
 
 /// An arbitrary-precision signed integer: the value space of `xs:integer`, without the `i64`
 /// ceiling of [`oxixml_xsd::Integer`].
@@ -39,31 +41,52 @@ pub struct BigInteger {
     /// `true` only for a strictly negative value; a zero magnitude is always non-negative.
     negative: bool,
     /// The absolute value.
-    magnitude: BigUint,
+    magnitude: Magnitude,
+}
+
+/// The digits of a [`BigInteger`], which count as the [memory](crate::memory) of a value.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Magnitude(BigUint);
+
+impl Magnitude {
+    fn new(digits: BigUint) -> Self {
+        memory::take(digits.bit_len() / 8);
+        Self(digits)
+    }
+}
+
+impl Clone for Magnitude {
+    fn clone(&self) -> Self {
+        Self::new(self.0.clone())
+    }
+}
+
+impl Drop for Magnitude {
+    fn drop(&mut self) {
+        memory::give_back(self.0.bit_len() / 8);
+    }
+}
+
+impl Deref for Magnitude {
+    type Target = BigUint;
+
+    fn deref(&self) -> &BigUint {
+        &self.0
+    }
 }
 
 impl BigInteger {
     /// The value zero.
     #[must_use]
     pub fn zero() -> Self {
-        Self {
-            negative: false,
-            magnitude: BigUint::zero(),
-        }
+        Self::from_parts(false, BigUint::zero())
     }
 
     /// Builds from a sign flag and a magnitude, restoring the "zero is not negative" invariant.
     fn from_parts(negative: bool, magnitude: BigUint) -> Self {
-        if magnitude.is_zero() {
-            Self {
-                negative: false,
-                magnitude,
-            }
-        } else {
-            Self {
-                negative,
-                magnitude,
-            }
+        Self {
+            negative: negative && !magnitude.is_zero(),
+            magnitude: Magnitude::new(magnitude),
         }
     }
 
@@ -153,13 +176,13 @@ impl BigInteger {
     /// Negates the value.
     #[must_use]
     pub fn neg(&self) -> Self {
-        Self::from_parts(!self.negative, self.magnitude.clone())
+        Self::from_parts(!self.negative, self.magnitude.0.clone())
     }
 
     /// The absolute value.
     #[must_use]
     pub fn abs(&self) -> Self {
-        Self::from_parts(false, self.magnitude.clone())
+        Self::from_parts(false, self.magnitude.0.clone())
     }
 
     /// Whether the value is even.

@@ -11,8 +11,8 @@
 //! 3. `border-top`, `border-bottom`, `border-left`, `border-right`;
 //! 4. the individual properties, which always win.
 //!
-//! [XSL 1.1 §5.2]: https://www.w3.org/TR/xsl11/#d0e4778
-//! [§7.31]: https://www.w3.org/TR/xsl11/#section-N18327-Shorthand-Properties
+//! [XSL 1.1 §5.2]: https://www.w3.org/TR/xsl11/#shortexpan
+//! [§7.31]: https://www.w3.org/TR/xsl11/#d0e33965
 
 use std::borrow::Cow;
 
@@ -27,6 +27,7 @@ use crate::property::parse::{
 };
 use crate::property::resolve::RefineOptions;
 use crate::property::scope::StyleScope;
+use crate::property::spec::forms;
 use crate::property::value::Value;
 
 /// The precedence class of a shorthand: lower expands first, so later, more
@@ -213,6 +214,70 @@ fn is_length_like(token: &str) -> bool {
         })
 }
 
+/// What a part of a shorthand is that takes its value from a property by a
+/// function of §5.10.4, `from-parent(border-top-color)`: that property, or a
+/// numeric if something is calculated with it.
+///
+/// Without an argument the function names the property that is evaluated, and
+/// the part of a shorthand does not say which one that is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Taken {
+    From(PropertyId),
+    Numeric,
+}
+
+impl Taken {
+    fn parse(token: &str) -> Option<Self> {
+        let unsigned = token.trim_start_matches(|c: char| c.is_whitespace() || "+-".contains(c));
+        let (name, _) = unsigned.split_once('(')?;
+        let name = name.trim_end();
+        if matches!(name, "label-end" | "body-start") {
+            return Some(Self::Numeric);
+        }
+        if !is_property_value_function(name) {
+            return None;
+        }
+        let Some((_, argument)) = whole_call(token) else {
+            return Some(Self::Numeric);
+        };
+        let argument = argument.trim().trim_matches(['"', '\'']);
+        PropertyKey::parse(argument)
+            .filter(|key| !key.id.is_shorthand())
+            .map(|key| Self::From(key.id))
+    }
+
+    /// Whether a value of the form `form` is what this is good for.
+    fn has(self, form: u32) -> bool {
+        match self {
+            Self::From(id) => id.spec().accepts(form),
+            Self::Numeric => form == forms::LENGTH,
+        }
+    }
+
+    /// The part of `background` that this is, unless it is a position.
+    fn background(self) -> Option<PropertyId> {
+        if self.has(forms::COLOR) {
+            Some(PropertyId::BackgroundColor)
+        } else if self.has(forms::URI) {
+            Some(PropertyId::BackgroundImage)
+        } else if self.has_keywords(&["repeat", "repeat-x"]) {
+            Some(PropertyId::BackgroundRepeat)
+        } else if self.has_keywords(&["scroll", "fixed"]) {
+            Some(PropertyId::BackgroundAttachment)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the property has all of `keywords`.
+    fn has_keywords(self, keywords: &[&str]) -> bool {
+        match self {
+            Self::From(id) => keywords.iter().all(|word| id.spec().accepts_keyword(word)),
+            Self::Numeric => false,
+        }
+    }
+}
+
 impl Notation<'_> {
     fn is_color(&self, token: &str) -> bool {
         let extended = self.options.extensions.color_notations;
@@ -286,9 +351,17 @@ impl<'a> Edge<'a> {
         let mut color = None;
         for token in words(raw) {
             let foreign = || notation.foreign(token, PropertyId::BorderTopColor);
-            let slot = if is_border_style(token) {
+            let taken = Taken::parse(token);
+            let slot = if is_border_style(token)
+                || taken.is_some_and(|taken| taken.has_keywords(&["none", "solid"]))
+            {
                 &mut style
-            } else if border_width_keyword(token).is_some() || is_length_like(token) {
+            } else if taken.is_some_and(|taken| taken.has(forms::COLOR)) {
+                &mut color
+            } else if border_width_keyword(token).is_some()
+                || is_length_like(token)
+                || taken.is_some_and(|taken| taken.has(forms::LENGTH))
+            {
                 &mut width
             } else if notation.is_color(token) {
                 &mut color
@@ -476,13 +549,16 @@ fn expand_background<'a>(raw: &'a str, notation: &Notation<'_>) -> Result<Expans
             "scroll" | "fixed" => P::BackgroundAttachment,
             _ if parse_uri_specification(token).is_some() => P::BackgroundImage,
             _ if notation.is_color(token) => P::BackgroundColor,
-            _ => match notation.foreign(token, P::BackgroundImage) {
-                Some(Foreign::Color) => P::BackgroundColor,
-                Some(Foreign::Other | Foreign::Invalid) => P::BackgroundImage,
-                Some(Foreign::Length) | None => {
-                    position.push(token);
-                    continue;
-                }
+            _ => match Taken::parse(token).and_then(Taken::background) {
+                Some(taken) => taken,
+                None => match notation.foreign(token, P::BackgroundImage) {
+                    Some(Foreign::Color) => P::BackgroundColor,
+                    Some(Foreign::Other | Foreign::Invalid) => P::BackgroundImage,
+                    Some(Foreign::Length) | None => {
+                        position.push(token);
+                        continue;
+                    }
+                },
             },
         };
         out.push(assign(target, token));

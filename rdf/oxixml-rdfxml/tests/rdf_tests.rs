@@ -3,7 +3,7 @@
 //!
 //! The suite is not vendored: point `OXIXML_TESTSUITE_DIR` at a checkout of the oxigraph
 //! testsuite (the directory that contains `rdf-tests/`) to enable these tests. When the variable
-//! is unset the tests silently pass, so a bare `cargo test` stays green.
+//! is unset the tests pass with a `SKIPPED` line, so a bare `cargo test` stays green.
 //!
 //! ```sh
 //! OXIXML_TESTSUITE_DIR=$HOME/work/refs/oxigraph/testsuite cargo test -p oxixml-rdfxml
@@ -20,6 +20,7 @@ use oxixml_turtle::{NTriplesParser, TurtleParser};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// A manifest of the test suite.
@@ -86,12 +87,19 @@ fn rdf12_rdf_xml_suite() -> Result<(), Box<dyn Error>> {
 /// Runs every case of `suite`, when the test suite is there.
 fn run_suite(suite: Suite) -> Result<(), Box<dyn Error>> {
     let Some(suite_dir) = testsuite_dir() else {
-        println!("OXIXML_TESTSUITE_DIR is not set, skipping the W3C RDF/XML test suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is not set (W3C RDF/XML test suite)"
+        );
         return Ok(());
     };
     let manifest_path = suite_dir.join(suite.manifest);
     if !manifest_path.is_file() {
-        println!("{} not found, skipping", manifest_path.display());
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} not found",
+            manifest_path.display()
+        );
         return Ok(());
     }
     let base_dir = manifest_path
@@ -366,6 +374,20 @@ fn unify_blank_node(
 fn blank_node_count(triple: &Triple) -> usize {
     usize::from(matches!(triple.subject, NamedOrBlankNode::BlankNode(_)))
         + usize::from(matches!(triple.object, Term::BlankNode(_)))
+}
+
+/// The results of the RDF 1.2 cases have triple terms and base directions, which the N-Triples parser
+/// of these tests reads only if the `rdf-12` feature of this crate turns on that of `oxixml-turtle`.
+#[cfg(feature = "rdf-12")]
+#[test]
+fn the_expected_results_are_read_as_rdf_12() -> Result<(), Box<dyn Error>> {
+    let expected = NTriplesParser::new()
+        .for_slice(
+            r#"<http://e/r> <http://e/reifies> <<( <http://e/s> <http://e/p> "a"@en--ltr )>> ."#,
+        )
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(matches!(&expected[..], [triple] if matches!(triple.object, Term::Triple(_))));
+    Ok(())
 }
 
 #[test]

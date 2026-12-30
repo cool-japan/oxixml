@@ -227,10 +227,8 @@ fn elements<T: AsRef<str>>(name: &str, texts: impl IntoIterator<Item = T>) -> Fn
 
 /// The nodes `fill` builds. They are the children of one element, so that the sibling axes work
 /// between them, as they do between the nodes of the fragment other processors return.
-fn siblings(
-    fill: impl FnOnce(&mut TreeBuilder) -> Result<(), oxixml_infoset::XdmError>,
-) -> FnResult<Vec<NodeRef>> {
-    let mut builder = TreeBuilder::new();
+fn siblings(fill: impl FnOnce(&mut TreeBuilder) -> FnResult<()>) -> FnResult<Vec<NodeRef>> {
+    let mut builder = TreeBuilder::new().counted();
     builder.start_element(ExpandedName::new(None::<&str>, "result"))?;
     fill(&mut builder)?;
     builder.end_element()?;
@@ -245,7 +243,26 @@ fn siblings(
 
 /// Copies `node` into `builder`; an attribute or a document contributes its text, as it does to
 /// the content of an element it is not an attribute of.
-fn copy_into(builder: &mut TreeBuilder, node: &NodeRef) -> Result<(), oxixml_infoset::XdmError> {
+fn copy_into(builder: &mut TreeBuilder, node: &NodeRef) -> FnResult<()> {
+    if node.node_kind() == NodeKind::Document {
+        builder.text(node.string_value())?;
+        return Ok(());
+    }
+    let builder = std::cell::RefCell::new(builder);
+    crate::nodes::traverse(
+        node,
+        |node| copy_start(&mut builder.borrow_mut(), node),
+        |node| {
+            if node.node_kind() == NodeKind::Element {
+                builder.borrow_mut().end_element()?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// Copies `node` without its children, leaving an element open.
+fn copy_start(builder: &mut TreeBuilder, node: &NodeRef) -> FnResult<()> {
     match node.node_kind() {
         NodeKind::Element => {
             let name = node
@@ -263,10 +280,6 @@ fn copy_into(builder: &mut TreeBuilder, node: &NodeRef) -> Result<(), oxixml_inf
                     builder.attribute(name, attribute.string_value())?;
                 }
             }
-            for child in node.children() {
-                copy_into(builder, &child)?;
-            }
-            builder.end_element()?;
         }
         NodeKind::Comment => {
             builder.comment(node.string_value())?;

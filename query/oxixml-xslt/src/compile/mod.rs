@@ -24,6 +24,7 @@ use crate::location::Location;
 use crate::names::XmlText as _;
 use crate::names::{XSLT_NAMESPACE, is_xslt};
 use crate::resolve::Resolver;
+use oxixml_infoset::memory;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
 use oxixml_xpath::{ResourceError, SequenceType};
@@ -478,7 +479,7 @@ impl Compiler {
         // simplified stylesheet.
         if xslt_local_name(&element) == Some("package") {
             return Err(XsltError::stat1c(
-                "OXIXML0001",
+                crate::error::NOT_IMPLEMENTED,
                 "`xsl:package` is not implemented",
             ));
         }
@@ -494,6 +495,7 @@ impl Compiler {
         // module, static expressions included, and the transformation calls them too.
         env.set_host_functions(self.host_functions.clone());
         self.ir.host_functions = self.host_functions.clone();
+        self.ir.backwards_compatibility = self.backwards_compatibility;
         // A static expression may call `fn:transform`, which needs the resolver and the base URI
         // this compilation is using and has no runtime to read them from — and
         // `fn:function-available`, which needs the host's functions.
@@ -502,6 +504,7 @@ impl Compiler {
                 base_uri: env.base_uri().map(str::to_owned),
                 resolver: self.resolver.clone(),
                 host_functions: self.host_functions.clone(),
+                backwards_compatibility: self.backwards_compatibility,
             },
         );
         let mut env = element_env(&element, &env)?;
@@ -562,6 +565,7 @@ impl Compiler {
                 decl::compile_declaration(self, node, env).map_err(|error| error.at_node(node))?;
             }
         }
+        self.ir.held.absorb(env.take_held());
         self.finish()
     }
 
@@ -698,6 +702,7 @@ impl Compiler {
             let before = child_env.statics().borrow().len();
             child_env.set_visible_statics(before);
             statics::collect_declaration(&child, &child_env, frame.group)?;
+            child_env.count(2 * size_of::<(NodeRef, StaticEnv)>())?;
             frame.declarations.push((child, child_env));
             return Ok(());
         }
@@ -817,6 +822,8 @@ impl Compiler {
             let mut merged = CharacterMap::new();
             for name in used {
                 if let Some(map) = self.character_maps.get(&name) {
+                    self.ir.held.add(crate::output::map_size(map));
+                    memory::check()?;
                     merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
                 }
             }
@@ -833,7 +840,7 @@ impl Compiler {
         // two unnamed `xsl:output` elements naming two maps that disagree about `c`.
         for (format, names) in std::mem::take(&mut self.pending_character_maps) {
             let mut merged = match &format {
-                None => self.ir.output.character_map.clone(),
+                None => std::mem::take(&mut self.ir.output.character_map),
                 Some(name) => self
                     .ir
                     .named_outputs
@@ -843,6 +850,8 @@ impl Compiler {
             };
             for name in names {
                 if let Some(map) = self.character_maps.get(&name) {
+                    self.ir.held.add(crate::output::map_size(map));
+                    memory::check()?;
                     merged.extend(map.iter().map(|(key, value)| (*key, value.clone())));
                 }
             }
@@ -850,6 +859,8 @@ impl Compiler {
                 None => self.ir.output.character_map = merged,
                 Some(name) => {
                     if let Some(properties) = self.ir.named_outputs.get(&name) {
+                        self.ir.held.add(crate::output::map_size(&merged));
+                        memory::check()?;
                         let mut updated = (**properties).clone();
                         updated.character_map = merged;
                         self.ir.named_outputs.insert(name, Arc::new(updated));
@@ -1089,13 +1100,12 @@ impl Compiler {
     /// set of names, which is what `SpaceTest` equality decides — an `ExpandedName` compares by
     /// namespace and local name, so `b` and `Q{}b` are one test, as `strip-space-028` requires.
     fn check_space_controls(&self) -> XsltResult<()> {
-        for (index, control) in self.ir.space_controls.iter().enumerate() {
-            let clash = self.ir.space_controls[..index].iter().find(|earlier| {
-                earlier.strip != control.strip
-                    && earlier.import_precedence == control.import_precedence
-                    && earlier.test == control.test
-            });
-            if clash.is_some() {
+        let mut seen = HashMap::new();
+        for control in &self.ir.space_controls {
+            let earlier = seen
+                .entry((control.import_precedence, &control.test))
+                .or_insert(control.strip);
+            if *earlier != control.strip {
                 return Err(XsltError::stat1c(
                     "XTSE0270",
                     "one name test appears in both xsl:strip-space and xsl:preserve-space at \

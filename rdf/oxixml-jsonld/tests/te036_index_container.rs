@@ -29,6 +29,7 @@ use common::{build_options, file_loader, load_json, load_manifest, testsuite_dir
 use oxixml_jsonld::to_rdf;
 use oxixml_turtle::NQuadsParser;
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::Path;
 
 /// Loads `#te036` from a `toRdf`-shaped manifest directory (shared by `json-ld-api/tests` and
@@ -109,12 +110,18 @@ fn run_te036(tests_dir: &Path, manifest_name: &str, suite_label: &str) -> Result
 #[test]
 fn te036_index_container_produces_all_25_quads_batch() -> Result<(), String> {
     let Some(dir) = testsuite_dir() else {
-        println!("te036 (batch toRdf): skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: te036 (batch toRdf): OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let tests_dir = dir.join("json-ld-api").join("tests");
     if !tests_dir.is_dir() {
-        println!("te036 (batch toRdf): skipped (json-ld-api checkout missing)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: te036 (batch toRdf): json-ld-api checkout missing"
+        );
         return Ok(());
     }
     run_te036(&tests_dir, "toRdf-manifest.jsonld", "json-ld-api toRdf")
@@ -123,12 +130,18 @@ fn te036_index_container_produces_all_25_quads_batch() -> Result<(), String> {
 #[test]
 fn te036_index_container_produces_all_25_quads_streaming() -> Result<(), String> {
     let Some(dir) = testsuite_dir() else {
-        println!("te036 (streaming toRdf): skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: te036 (streaming toRdf): OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let tests_dir = dir.join("json-ld-streaming").join("tests");
     if !tests_dir.is_dir() {
-        println!("te036 (streaming toRdf): skipped (json-ld-streaming checkout missing)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: te036 (streaming toRdf): json-ld-streaming checkout missing"
+        );
         return Ok(());
     }
     run_te036(

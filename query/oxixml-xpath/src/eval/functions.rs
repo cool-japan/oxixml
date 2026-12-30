@@ -22,6 +22,7 @@ use crate::eval::typing::convert;
 use crate::function::XpathFunction;
 use crate::types::{ItemType, Occurrence, SequenceType};
 use crate::value::{XpathItem, XpathValue};
+use oxixml_infoset::memory::{self, List};
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName, Item, Sequence, XdmArray, XdmMap};
 use std::sync::Arc;
 
@@ -194,11 +195,12 @@ fn array_constructor(
     members: &[Expr],
     context: &DynamicContext,
 ) -> XPathResult<XpathValue> {
-    let mut collected: Vec<Sequence> = Vec::new();
+    let mut collected: List<Sequence> = List::new();
     if curly {
         // `array { E }` makes one member per *item* of E.
         for member in members {
             for item in super::evaluate(member, context)? {
+                memory::check()?;
                 collected.push(XpathValue::singleton(item).into_sequence()?);
             }
         }
@@ -209,7 +211,7 @@ fn array_constructor(
         }
     }
     Ok(XpathValue::from(Item::Array(XdmArray::from_members(
-        collected,
+        collected.into_vec(),
     ))))
 }
 
@@ -238,13 +240,13 @@ pub(super) fn lookup(
             Some(Item::Map(map)) => match &keys {
                 None => {
                     for (_, value) in map.entries() {
-                        out.append(XpathValue::from(value.clone()));
+                        out.try_append(XpathValue::from(value.clone()))?;
                     }
                 }
                 Some(keys) => {
                     for key in keys {
                         if let Some(value) = map.get(key) {
-                            out.append(XpathValue::from(value.clone()));
+                            out.try_append(XpathValue::from(value.clone()))?;
                         }
                     }
                 }
@@ -252,13 +254,13 @@ pub(super) fn lookup(
             Some(Item::Array(array)) => match &keys {
                 None => {
                     for member in array.members() {
-                        out.append(XpathValue::from(member.clone()));
+                        out.try_append(XpathValue::from(member.clone()))?;
                     }
                 }
                 Some(keys) => {
                     for key in keys {
                         let position = array_position(key)?;
-                        out.append(XpathValue::from(array.get(position)?.clone()));
+                        out.try_append(XpathValue::from(array.get(position)?.clone()))?;
                     }
                 }
             },

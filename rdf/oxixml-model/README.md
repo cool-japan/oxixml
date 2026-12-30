@@ -13,9 +13,9 @@ standard RDFC-1.0 dataset-canonicalization algorithm (SHA-256/384).
 ## Install
 
 ```sh
-cargo add oxixml-model@0.1.4
+cargo add oxixml-model@0.2.0
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-model@0.1.4 --features rdf-12
+cargo add oxixml-model@0.2.0 --features rdf-12
 ```
 
 ## Example

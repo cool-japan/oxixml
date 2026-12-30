@@ -3,8 +3,10 @@
 use crate::atomic::AtomicValue;
 use crate::error::{ErrorCode, XdmError};
 use crate::item::Item;
+use crate::memory::{Held, List};
 use crate::sequence::Sequence;
 use std::slice::Iter;
+use std::sync::Arc;
 
 /// An XDM 3.1 [array](https://www.w3.org/TR/xpath-datamodel-31/#dt-array): an ordered list of
 /// *members*, each of which is a whole [`Sequence`].
@@ -43,35 +45,83 @@ use std::slice::Iter;
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct XdmArray {
-    members: Vec<Sequence>,
+    /// Shared between copies, so that one costs the same however large or deep the array is.
+    /// `None` is the empty array.
+    members: Option<Arc<Members>>,
+}
+
+/// What an array takes besides its members: the counts of the references to it, and the list.
+const ARRAY_BYTES: usize = 32 + size_of::<List<Sequence>>();
+
+/// What a member takes: its place in the list and the buffer of its item, which counts only when
+/// there are several.
+const MEMBER_BYTES: usize = size_of::<Sequence>() + size_of::<Item>();
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct Members {
+    list: List<Sequence>,
+    held: Held,
+}
+
+impl Members {
+    /// Counts what the list does not count for.
+    fn count(&mut self) {
+        let items = self.list.len().saturating_mul(size_of::<Item>());
+        self.held = Held::new(items.saturating_add(ARRAY_BYTES));
+    }
+}
+
+impl From<List<Sequence>> for Members {
+    fn from(list: List<Sequence>) -> Self {
+        let mut members = Self {
+            list,
+            held: Held::default(),
+        };
+        members.count();
+        members
+    }
 }
 
 impl XdmArray {
     /// The empty array, `[]`.
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            members: Vec::new(),
-        }
+        Self { members: None }
     }
 
     /// Builds an array from its members, in order.
     pub fn from_members(members: impl IntoIterator<Item = Sequence>) -> Self {
+        let members: Vec<Sequence> = members.into_iter().collect();
         Self {
-            members: members.into_iter().collect(),
+            members: (!members.is_empty()).then(|| Arc::new(Members::from(List::from(members)))),
+        }
+    }
+
+    fn as_slice(&self) -> &[Sequence] {
+        self.members.as_deref().map_or(&[], |members| &members.list)
+    }
+
+    /// Changes the members, of which a copy is made first if another array shares them.
+    fn edit(self, change: impl FnOnce(&mut Vec<Sequence>)) -> Self {
+        let mut members = self.members.unwrap_or_default();
+        let own = Arc::make_mut(&mut members);
+        own.list.changing(change);
+        own.count();
+        Self {
+            members: (!members.list.is_empty()).then_some(members),
         }
     }
 
     /// The number of members.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.members.len()
+        self.as_slice().len()
     }
 
     /// Whether the array has no members.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.members.is_empty()
+        self.members.is_none()
     }
 
     /// The member at 1-based `position`, as `array:get` returns it.
@@ -87,11 +137,11 @@ impl XdmArray {
     /// The member at 0-based `index`.
     #[must_use]
     pub fn get_at(&self, index: usize) -> Option<&Sequence> {
-        self.members.get(index)
+        self.as_slice().get(index)
     }
 
     fn member_at(&self, index: Option<usize>) -> Option<&Sequence> {
-        self.members.get(index?)
+        self.as_slice().get(index?)
     }
 
     fn out_of_bounds(&self, position: usize) -> XdmError {
@@ -99,27 +149,30 @@ impl XdmArray {
             ErrorCode::Foay0001,
             format!(
                 "position {position} is outside the array's 1..={} range",
-                self.members.len()
+                self.len()
             ),
         )
     }
 
     /// Iterates over the members, in order.
     pub fn members(&self) -> Iter<'_, Sequence> {
-        self.members.iter()
+        self.as_slice().iter()
     }
 
     /// Consumes the array, yielding its members.
     #[must_use]
     pub fn into_members(self) -> Vec<Sequence> {
         self.members
+            .map(|members| Arc::try_unwrap(members).unwrap_or_else(|shared| (*shared).clone()))
+            .unwrap_or_default()
+            .list
+            .into_vec()
     }
 
     /// Returns this array with `member` appended, as `array:append` does.
     #[must_use]
-    pub fn append(mut self, member: Sequence) -> Self {
-        self.members.push(member);
-        self
+    pub fn append(self, member: Sequence) -> Self {
+        self.edit(|members| members.push(member))
     }
 
     /// Returns this array with `member` inserted *before* 1-based `position`.
@@ -129,21 +182,20 @@ impl XdmArray {
     /// # Errors
     ///
     /// [`ErrorCode::Foay0001`] if `position` is not in `1..=len + 1`.
-    pub fn insert_before(mut self, position: usize, member: Sequence) -> Result<Self, XdmError> {
+    pub fn insert_before(self, position: usize, member: Sequence) -> Result<Self, XdmError> {
         let index = position
             .checked_sub(1)
-            .filter(|index| *index <= self.members.len())
+            .filter(|index| *index <= self.len())
             .ok_or_else(|| {
                 XdmError::new(
                     ErrorCode::Foay0001,
                     format!(
                         "position {position} is outside the insertion range 1..={}",
-                        self.members.len() + 1
+                        self.len() + 1
                     ),
                 )
             })?;
-        self.members.insert(index, member);
-        Ok(self)
+        Ok(self.edit(|members| members.insert(index, member)))
     }
 
     /// Returns this array with the member at 1-based `position` removed.
@@ -151,13 +203,12 @@ impl XdmArray {
     /// # Errors
     ///
     /// [`ErrorCode::Foay0001`] if `position` is not in `1..=len`.
-    pub fn remove(mut self, position: usize) -> Result<Self, XdmError> {
+    pub fn remove(self, position: usize) -> Result<Self, XdmError> {
         let index = position
             .checked_sub(1)
-            .filter(|index| *index < self.members.len())
+            .filter(|index| *index < self.len())
             .ok_or_else(|| self.out_of_bounds(position))?;
-        self.members.remove(index);
-        Ok(self)
+        Ok(self.edit(|members| drop(members.remove(index))))
     }
 
     /// Replaces the member at 1-based `position`, as `array:put` does.
@@ -165,13 +216,12 @@ impl XdmArray {
     /// # Errors
     ///
     /// [`ErrorCode::Foay0001`] if `position` is not in `1..=len`.
-    pub fn put(mut self, position: usize, member: Sequence) -> Result<Self, XdmError> {
+    pub fn put(self, position: usize, member: Sequence) -> Result<Self, XdmError> {
         let index = position
             .checked_sub(1)
-            .filter(|index| *index < self.members.len())
+            .filter(|index| *index < self.len())
             .ok_or_else(|| self.out_of_bounds(position))?;
-        self.members[index] = member;
-        Ok(self)
+        Ok(self.edit(|members| members[index] = member))
     }
 
     /// The sub-array of `length` members starting at 1-based `start`, as `array:subarray` does.
@@ -190,19 +240,17 @@ impl XdmArray {
         let end = begin
             .checked_add(length)
             .ok_or_else(|| XdmError::new(ErrorCode::Foay0001, "the subarray range overflows"))?;
-        if end > self.members.len() {
+        if end > self.len() {
             return Err(XdmError::new(
                 ErrorCode::Foay0001,
                 format!(
                     "the subarray {start}..{} runs past the array's {} members",
                     start + length,
-                    self.members.len()
+                    self.len()
                 ),
             ));
         }
-        Ok(Self {
-            members: self.members[begin..end].to_vec(),
-        })
+        Ok(Self::from_members(self.as_slice()[begin..end].to_vec()))
     }
 
     /// The first member, as `array:head` returns it.
@@ -220,26 +268,33 @@ impl XdmArray {
     ///
     /// [`ErrorCode::Foay0001`] if the array is empty.
     pub fn tail(&self) -> Result<Self, XdmError> {
-        if self.members.is_empty() {
+        if self.is_empty() {
             return Err(self.out_of_bounds(1));
         }
-        self.subarray(2, self.members.len() - 1)
+        self.subarray(2, self.len() - 1)
     }
 
     /// This array with its members in the opposite order.
     #[must_use]
-    pub fn reverse(mut self) -> Self {
-        self.members.reverse();
-        self
+    pub fn reverse(self) -> Self {
+        self.edit(|members| members.reverse())
     }
 
     /// Concatenates several arrays, as `array:join` does.
     pub fn join(arrays: impl IntoIterator<Item = Self>) -> Self {
-        let mut members = Vec::new();
+        let mut joined = List::new();
         for array in arrays {
-            members.extend(array.members);
+            // The arrays may be one array many times over. What is left out here does not
+            // matter, since the evaluation then fails.
+            let bytes = array.len().saturating_mul(MEMBER_BYTES);
+            if crate::memory::reserve(bytes).is_err() {
+                break;
+            }
+            joined.extend(array.as_slice().iter().cloned());
         }
-        Self { members }
+        Self {
+            members: (!joined.is_empty()).then(|| Arc::new(Members::from(joined))),
+        }
     }
 
     /// Flattens the array into a single sequence, recursively replacing every array item by its
@@ -260,16 +315,29 @@ impl XdmArray {
     /// ```
     #[must_use]
     pub fn flatten(&self) -> Sequence {
-        let mut out = Sequence::empty();
-        for member in &self.members {
-            for item in member {
-                match item {
-                    Item::Array(nested) => out.append(nested.flatten()),
-                    other => out.push(other.clone()),
+        self.innermost()
+            .take_while(|_| !crate::memory::is_exceeded())
+            .fold(Sequence::empty(), |mut all, item| {
+                all.push(item.clone());
+                all
+            })
+    }
+
+    /// The items in the array and in those that it holds, however deep, except the arrays
+    /// themselves.
+    pub(crate) fn innermost(&self) -> impl Iterator<Item = &Item> {
+        let mut open = vec![self.members().flat_map(Sequence::iter)];
+        std::iter::from_fn(move || {
+            loop {
+                match open.last_mut()?.next() {
+                    Some(Item::Array(nested)) => {
+                        open.push(nested.members().flat_map(Sequence::iter));
+                    }
+                    Some(item) => return Some(item),
+                    None => drop(open.pop()),
                 }
             }
-        }
-        out
+        })
     }
 }
 
@@ -298,7 +366,7 @@ impl<'a> IntoIterator for &'a XdmArray {
     type IntoIter = Iter<'a, Sequence>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.members.iter()
+        self.as_slice().iter()
     }
 }
 
@@ -307,7 +375,7 @@ impl IntoIterator for XdmArray {
     type IntoIter = std::vec::IntoIter<Sequence>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.members.into_iter()
+        self.into_members().into_iter()
     }
 }
 

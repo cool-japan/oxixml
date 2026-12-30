@@ -13,6 +13,11 @@
 //! see [`parse`] and [`JsonOptions::max_depth`](crate::json::JsonOptions::max_depth).
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory::{self, Held};
+use std::collections::HashMap;
+
+/// So many keys of an object are compared with a new one without an index of them.
+const FEW_KEYS: usize = 16;
 
 /// The `duplicates` option of the JSON parsing functions,
 /// [F&O 3.1 §17.5.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-json).
@@ -108,12 +113,29 @@ pub fn parse(
     policy: &StringPolicy<'_>,
     max_depth: usize,
 ) -> FnResult<JsonValue> {
+    parse_held(input, duplicates, policy, max_depth).map(|(value, _)| value)
+}
+
+/// [`parse`] with the memory that the tree takes, which counts for as long as the caller keeps
+/// it.
+///
+/// # Errors
+///
+/// As [`parse`], and [`FnErrorCode::Xpdy0130`] when the tree takes more than the host allows.
+pub(super) fn parse_held(
+    input: &str,
+    duplicates: Duplicates,
+    policy: &StringPolicy<'_>,
+    max_depth: usize,
+) -> FnResult<(JsonValue, Held)> {
+    memory::reserve(input.len().saturating_mul(size_of::<char>()))?;
     let mut parser = Parser {
         chars: input.chars().collect(),
         position: 0,
         duplicates,
         policy,
         max_depth,
+        held: Held::default(),
     };
     parser.skip_whitespace();
     let value = parser.value(0)?;
@@ -121,7 +143,7 @@ pub fn parse(
     if parser.position < parser.chars.len() {
         return Err(syntax("unexpected content after the top-level JSON value"));
     }
-    Ok(value)
+    Ok((value, parser.held))
 }
 
 fn syntax(what: impl Into<String>) -> FnError {
@@ -135,9 +157,17 @@ struct Parser<'a> {
     policy: &'a StringPolicy<'a>,
     /// How many arrays and objects may be open at once — see [`parse`].
     max_depth: usize,
+    /// What the values that were scanned take.
+    held: Held,
 }
 
 impl Parser<'_> {
+    /// Counts `bytes` of the tree.
+    fn hold(&mut self, bytes: usize) -> FnResult<()> {
+        self.held.add(bytes);
+        Ok(memory::check()?)
+    }
+
     fn peek(&self) -> Option<char> {
         self.chars.get(self.position).copied()
     }
@@ -215,6 +245,8 @@ impl Parser<'_> {
         loop {
             self.skip_whitespace();
             members.push(self.value(inner)?);
+            // A list that grows has twice the room it needs.
+            self.hold(2 * size_of::<JsonValue>())?;
             self.skip_whitespace();
             match self.bump() {
                 Some(',') => {}
@@ -228,6 +260,7 @@ impl Parser<'_> {
         let inner = self.enter(depth)?;
         self.expect('{')?;
         let mut entries: Vec<(String, JsonValue)> = Vec::new();
+        let mut places = HashMap::new();
         self.skip_whitespace();
         if self.peek() == Some('}') {
             self.position += 1;
@@ -244,7 +277,8 @@ impl Parser<'_> {
                 .map_err(|_| syntax("expected `:` after a JSON object key"))?;
             self.skip_whitespace();
             let value = self.value(inner)?;
-            self.record(&mut entries, key, value)?;
+            self.record(&mut entries, &mut places, key, value)?;
+            self.hold(2 * size_of::<(String, JsonValue)>())?;
             self.skip_whitespace();
             match self.bump() {
                 Some(',') => {}
@@ -254,14 +288,28 @@ impl Parser<'_> {
         }
     }
 
-    /// Applies the `duplicates` policy as each entry arrives.
+    /// Applies the `duplicates` policy as each entry arrives. `places` has where each key is, once
+    /// there are more of them than are quickly looked through.
     fn record(
-        &self,
+        &mut self,
         entries: &mut Vec<(String, JsonValue)>,
+        places: &mut HashMap<String, usize>,
         key: String,
         value: JsonValue,
     ) -> FnResult<()> {
-        let existing = entries.iter().position(|(seen, _)| *seen == key);
+        if self.duplicates == Duplicates::Retain {
+            entries.push((key, value));
+            return Ok(());
+        }
+        let existing = if entries.len() < FEW_KEYS {
+            entries.iter().position(|(seen, _)| *seen == key)
+        } else {
+            for (index, (seen, _)) in entries.iter().enumerate().skip(places.len()) {
+                self.hold(seen.len() + 2 * size_of::<(String, usize)>())?;
+                places.insert(seen.clone(), index);
+            }
+            places.get(&key).copied()
+        };
         match (self.duplicates, existing) {
             (_, None) | (Duplicates::Retain, _) => entries.push((key, value)),
             (Duplicates::Reject, Some(_)) => {
@@ -322,6 +370,7 @@ impl Parser<'_> {
         let value = lexical
             .parse::<f64>()
             .map_err(|_| syntax(format!("`{lexical}` is not a JSON number")))?;
+        self.hold(lexical.len())?;
         Ok(JsonValue::Number(value, lexical))
     }
 
@@ -334,7 +383,10 @@ impl Parser<'_> {
                 return Err(syntax("an unterminated JSON string"));
             };
             match next {
-                '"' => return Ok(out),
+                '"' => {
+                    self.hold(out.capacity())?;
+                    return Ok(out);
+                }
                 '\\' => self.escape_sequence(&mut out)?,
                 c if (c as u32) < 0x20 => {
                     return Err(syntax(
@@ -416,7 +468,11 @@ impl Parser<'_> {
                     None => format!("\\u{codepoint:04X}"),
                 };
                 match self.policy.fallback {
-                    Some(fallback) => out.push_str(&fallback(&sequence)?),
+                    Some(fallback) => {
+                        let replacement = fallback(&sequence)?;
+                        memory::reserve(out.len() + replacement.len())?;
+                        out.push_str(&replacement);
+                    }
                     None => out.push('\u{FFFD}'),
                 }
             }
@@ -606,6 +662,64 @@ mod tests {
         assert!(parse("[[[]]]", Duplicates::UseFirst, &policy, 2).is_err());
         assert!(parse("1", Duplicates::UseFirst, &policy, 0).is_ok());
         assert!(parse("[]", Duplicates::UseFirst, &policy, 0).is_err());
+        Ok(())
+    }
+
+    /// An object is looked up by key, however many it has.
+    #[test]
+    fn the_keys_of_a_large_object_are_told_apart() -> FnResult<()> {
+        let count = 100_000;
+        let members = |last: &str| {
+            let keys = (0..count).map(|index| format!("\"{index}\":{index}"));
+            format!("{{{},{last}}}", keys.collect::<Vec<_>>().join(","))
+        };
+        let policy = StringPolicy::default();
+        let entries = |duplicates, last| match parse(&members(last), duplicates, &policy, 10)? {
+            JsonValue::Object(entries) => Ok(entries),
+            other => panic!("not an object: {other:?}"),
+        };
+        let started = std::time::Instant::now();
+        assert_eq!(entries(Duplicates::Reject, "\"x\":1")?.len(), count + 1);
+        let first = entries(Duplicates::UseFirst, "\"70000\":\"new\"")?;
+        let last = entries(Duplicates::UseLast, "\"70000\":\"new\"")?;
+        assert_eq!((first.len(), last.len()), (count, count));
+        assert_eq!(
+            first[70_000],
+            (
+                "70000".to_owned(),
+                JsonValue::Number(70_000.0, "70000".to_owned())
+            )
+        );
+        assert_eq!(last[70_000].1, JsonValue::String("new".to_owned()));
+        let error: FnResult<_> = entries(Duplicates::Reject, "\"70000\":1");
+        assert_eq!(
+            error.map_err(|error| error.code()),
+            Err(Some(FnErrorCode::Fojs0003))
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(10));
+        Ok(())
+    }
+
+    /// The tree takes many times what its text does, before there is any value that counts.
+    #[test]
+    fn the_tree_counts_while_it_is_made() -> FnResult<()> {
+        use oxixml_infoset::memory::MemoryLimit;
+        let ones = format!("[{}1]", "1,".repeat(20_000));
+        let keys = (0..10_000).map(|index| format!("\"{index}\":0"));
+        let object = format!("{{{}}}", keys.collect::<Vec<_>>().join(","));
+        let policy = StringPolicy::default();
+        for text in [ones, object] {
+            let limit = MemoryLimit::declare(1_000_000);
+            let error = parse(&text, Duplicates::Retain, &policy, 10).expect_err("over the limit");
+            assert_eq!(error.code(), Some(FnErrorCode::Xpdy0130));
+            drop(limit);
+            let _limit = MemoryLimit::declare(10_000_000);
+            let before = memory::available();
+            let (_, held) = parse_held(&text, Duplicates::Retain, &policy, 10)?;
+            assert!(before - memory::available() > 1_000_000);
+            drop(held);
+            assert_eq!(memory::available(), before);
+        }
         Ok(())
     }
 }

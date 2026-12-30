@@ -4,8 +4,8 @@
 use std::io::Cursor;
 
 use oxixml_relaxng::{
-    Position, RelaxNg, RelaxNgBuilder, RelaxNgError, ResolveError, SchemaError, SchemaErrorKind,
-    SchemaResolver, ValidationErrorKind,
+    FileResolver, Position, RelaxNg, RelaxNgBuilder, RelaxNgError, ResolveError, SchemaError,
+    SchemaErrorKind, SchemaResolver, ValidationErrorKind,
 };
 
 const RNG: &str = r#"xmlns="http://relaxng.org/ns/structure/1.0""#;
@@ -111,6 +111,39 @@ fn a_custom_resolver_serves_external_references() -> Result<(), SchemaError> {
         missing.err().map(|error| error.kind()),
         Some(SchemaErrorKind::Resource)
     );
+    Ok(())
+}
+
+/// A base URI says what an `href` is relative to, not that the file may be read.
+#[test]
+fn a_schema_given_as_text_reads_no_file_without_a_resolver()
+-> Result<(), Box<dyn std::error::Error>> {
+    let directory =
+        std::env::temp_dir().join(format!("oxixml-relaxng-no-resolver-{}", std::process::id()));
+    std::fs::create_dir_all(&directory)?;
+    std::fs::write(
+        directory.join("card.rng"),
+        format!("<element {RNG} name='card'><text/></element>"),
+    )?;
+    let base = format!("file://{}/deck.rng", directory.display());
+    let deck =
+        |href: &str| format!("<element {RNG} name='deck'><externalRef href='{href}'/></element>");
+    let relative = RelaxNgBuilder::new()
+        .base_uri(&base)
+        .compile_xml(&deck("card.rng"));
+    let absolute = RelaxNg::from_xml(&deck(&format!("file://{}/card.rng", directory.display())));
+    let allowed = RelaxNgBuilder::new()
+        .base_uri(&base)
+        .resolver(Box::new(FileResolver))
+        .compile_xml(&deck("card.rng"));
+    std::fs::remove_dir_all(&directory)?;
+    for refused in [relative, absolute] {
+        assert_eq!(
+            refused.err().map(|error| error.kind()),
+            Some(SchemaErrorKind::Resource)
+        );
+    }
+    assert!(allowed?.validate("<deck><card>ace</card></deck>").is_ok());
     Ok(())
 }
 

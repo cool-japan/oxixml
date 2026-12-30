@@ -1,6 +1,6 @@
 //! The vocabulary the `html` output method of [Serialization 3.1
 //! §7](https://www.w3.org/TR/xslt-xquery-serialization-31/#html-output) and the `xhtml` method of
-//! [§8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output) work from: which
+//! [§6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output) work from: which
 //! elements belong to an HTML vocabulary at all, which of them are empty, which hold unescaped
 //! script text, and which attributes carry a URI.
 
@@ -50,7 +50,7 @@ const HTML5_EMPTY_ELEMENTS: &[&str] = &[
 ];
 
 /// The HTML elements whose text content is CDATA rather than parsed character data, so that the
-/// `html` output method must not escape it (Serialization 3.1 §7.5, QT3 `Serialization-html-9`,
+/// `html` output method must not escape it (Serialization 3.1 §7.1, QT3 `Serialization-html-9`,
 /// `-10`).
 const HTML_RAW_TEXT_ELEMENTS: &[&str] = &["script", "style"];
 
@@ -121,7 +121,7 @@ pub(super) fn is_html_element(element: &NodeRef, parameters: &SerializationParam
 
 /// Whether the `xhtml` output method treats `element` as an element of the XHTML vocabulary.
 ///
-/// [Serialization 3.1 §8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output): an
+/// [Serialization 3.1 §6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output): an
 /// element in the XHTML namespace always is one, and an element in no namespace becomes one from
 /// HTML 5 onwards, where a document may leave the namespace off. Anything in another namespace —
 /// an XML island, or the SVG and MathML HTML 5 embeds — never is, and keeps XML's own rules
@@ -199,7 +199,7 @@ pub(super) fn is_uri_attribute(element: &str, attribute: &str) -> bool {
 }
 
 /// Whether `node` is the `<meta http-equiv="Content-Type" …>` element that the `meta` the
-/// `include-content-type` parameter asks for replaces (Serialization 3.1 §7.4).
+/// `include-content-type` parameter asks for replaces (Serialization 3.1 §7.4.13).
 pub(super) fn is_content_type_meta(node: &NodeRef) -> bool {
     if node.node_kind() != NodeKind::Element {
         return false;

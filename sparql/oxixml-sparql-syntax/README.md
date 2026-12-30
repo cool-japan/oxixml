@@ -21,9 +21,9 @@ reused from `oxixml-model`, exactly like `spargebra` reuses `oxrdf`.
 
 ```toml
 [dependencies]
-oxixml-sparql-syntax = "0.1.4"
+oxixml-sparql-syntax = "0.2.0"
 # or, for SPARQL 1.2 / SPARQL-star:
-# oxixml-sparql-syntax = { version = "0.1.4", features = ["sparql-12"] }
+# oxixml-sparql-syntax = { version = "0.2.0", features = ["sparql-12"] }
 ```
 
 ## Usage
@@ -42,13 +42,14 @@ fn main() -> Result<(), SparqlSyntaxError> {
 ## Conformance
 
 `tests/suite.rs` runs the W3C `rdf-tests/sparql` syntax corpus (via `OXIXML_TESTSUITE_DIR`),
-checking both accept/reject decisions and algebra round-trip stability. Current results:
+checking both accept/reject decisions and algebra round-trip stability. Results with the
+`rdf-tests` of 21 December 2026:
 
 | suite | positive | negative | round-trips |
 |---|---|---|---|
 | SPARQL 1.0 | 149 / 149 | 50 / 50 | 149 / 149 |
-| SPARQL 1.1 | 108 / 108 | 61 / 61 | 108 / 108 |
-| SPARQL 1.2 (`sparql-12`) | 126 / 126 | 72 / 72 | 126 / 126 |
+| SPARQL 1.1 | 110 / 110 | 62 / 62 | 110 / 110 |
+| SPARQL 1.2 (`sparql-12`) | 120 / 120 | 83 / 83 | 120 / 120 |
 
 ## License
 

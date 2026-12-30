@@ -13,6 +13,7 @@
 
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::function::XpathFunction;
+use oxixml_infoset::memory::List;
 use oxixml_infoset::{AtomicData, AtomicValue, Item, NodeRef, Sequence, XdmArray, XdmMap, XdmNode};
 use std::fmt;
 
@@ -408,20 +409,20 @@ impl fmt::Display for XpathItem {
 /// ```
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct XpathValue {
-    items: Vec<XpathItem>,
+    items: List<XpathItem>,
 }
 
 impl XpathValue {
     /// The empty sequence.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { items: Vec::new() }
+        Self { items: List::new() }
     }
 
     /// A sequence of exactly one item.
     pub fn singleton(item: impl Into<XpathItem>) -> Self {
         Self {
-            items: vec![item.into()],
+            items: List::from(vec![item.into()]),
         }
     }
 
@@ -434,11 +435,16 @@ impl XpathValue {
 
     /// Concatenates several values into one flat value, as the comma operator does.
     pub fn from_values(values: impl IntoIterator<Item = Self>) -> Self {
-        let mut items = Vec::new();
+        let mut all = Self::empty();
         for value in values {
-            items.extend(value.items);
+            all.append(value);
         }
-        Self { items }
+        all
+    }
+
+    /// What the buffer of a copy takes.
+    pub(crate) fn buffer_bytes(&self) -> usize {
+        self.items.len() * size_of::<XpathItem>()
     }
 
     /// The number of items.
@@ -485,7 +491,7 @@ impl XpathValue {
     /// Consumes the value, yielding its items.
     #[must_use]
     pub fn into_items(self) -> Vec<XpathItem> {
-        self.items
+        self.items.into_vec()
     }
 
     /// Appends an item.
@@ -495,7 +501,23 @@ impl XpathValue {
 
     /// Appends every item of `other`.
     pub fn append(&mut self, other: Self) {
-        self.items.extend(other.items);
+        self.items.append(other.items);
+    }
+
+    /// [`append`](Self::append) for a value that may become any size.
+    ///
+    /// # Errors
+    ///
+    /// [`XPathErrorCode::Xpdy0130`] when that would take more than the
+    /// [limit](crate::EvaluationLimits::declare_memory) allows.
+    #[inline]
+    pub fn try_append(&mut self, other: Self) -> XPathResult<()> {
+        // Nothing is to be made room for where the buffer of `other` can be had.
+        if !self.items.is_empty() {
+            self.items.make_room(other.items.len())?;
+        }
+        self.items.append(other.items);
+        Ok(())
     }
 
     /// Whether any item is a general function item — one that is neither a map nor an array.
@@ -519,17 +541,16 @@ impl XpathValue {
     /// Currently infallible; the fallible signature is kept because it is what every caller
     /// already threads, and because a future item kind may not convert.
     pub fn into_sequence(self) -> XPathResult<Sequence> {
-        let mut items = Vec::with_capacity(self.items.len());
-        for item in self.items {
-            match item {
-                XpathItem::Value(item) => items.push(item),
+        oxixml_infoset::memory::reserve(self.items.len() * size_of::<Item>())?;
+        Ok(Sequence::from_items(self.into_items().into_iter().map(
+            |item| match item {
+                XpathItem::Value(item) => item,
                 // A general function item is a data-model item too: XDM 3.1 §2.8.2 puts it in
                 // the same place as a node or an atomic value, and `oxixml_infoset::Item`
                 // carries it as an opaque handle.
-                XpathItem::Function(function) => items.push(Item::Function(function.to_xdm())),
-            }
-        }
-        Ok(Sequence::from_items(items))
+                XpathItem::Function(function) => Item::Function(function.to_xdm()),
+            },
+        )))
     }
 
     /// The nodes of this value, in document order and without duplicates.
@@ -579,9 +600,16 @@ impl XpathValue {
     /// [`XPathErrorCode::Foty0013`] for a map or a function item, and whatever
     /// [`XdmNode::typed_value`] raises for a node.
     pub fn atomize(&self) -> XPathResult<Vec<AtomicValue>> {
+        if let [item] = self.as_slice() {
+            return item.atomize();
+        }
         let mut out = Vec::with_capacity(self.items.len());
-        for item in &self.items {
-            out.extend(item.atomize()?);
+        for item in self.items.iter() {
+            oxixml_infoset::memory::check()?;
+            match item.as_atomic() {
+                Some(value) => out.push(value.clone()),
+                None => out.extend(item.atomize()?),
+            }
         }
         Ok(out)
     }
@@ -606,6 +634,12 @@ impl XpathValue {
 impl From<Sequence> for XpathValue {
     fn from(sequence: Sequence) -> Self {
         Self::from_items(sequence.into_items().into_iter().map(XpathItem::from))
+    }
+}
+
+impl From<List<XpathItem>> for XpathValue {
+    fn from(items: List<XpathItem>) -> Self {
+        Self { items }
     }
 }
 
@@ -653,7 +687,7 @@ impl FromIterator<NodeRef> for XpathValue {
 
 impl IntoIterator for XpathValue {
     type Item = XpathItem;
-    type IntoIter = std::vec::IntoIter<XpathItem>;
+    type IntoIter = oxixml_infoset::memory::IntoIter<XpathItem>;
 
     fn into_iter(self) -> Self::IntoIter {
         self.items.into_iter()

@@ -159,6 +159,7 @@ fn run_spectest_case(
     let base_uri = file_uri(&directory.join("schema.rng"));
     let compiled = RelaxNgBuilder::new()
         .base_uri(base_uri)
+        .resolver(Box::new(oxixml_relaxng::FileResolver))
         .compile_xml(&schema_text);
     let id = format!("spec-{index:04}");
     if (compiled.is_ok()) != expect_correct {

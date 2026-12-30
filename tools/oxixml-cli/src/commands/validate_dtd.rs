@@ -3,14 +3,13 @@
 
 use std::path::{Component, Path, PathBuf};
 
-use oxixml_catalog::Catalog;
 use oxixml_dtd::{
     DocumentValidator, EntityResolver, ExternalKind, FilesystemResolver, ResolveRequest,
     ResolvedEntity, ResolverError,
 };
 use oxixml_iri::{Iri, IriRef};
 
-use crate::catalog_support::uri_to_path;
+use crate::catalog_support::{Catalogs, uri_to_path};
 use crate::diagnostics::Diagnostic;
 use crate::io_util;
 use crate::well_formed::internal_subset;
@@ -30,7 +29,7 @@ pub struct DtdRun<'a> {
     pub root: Option<&'a str>,
     /// `--base`: the base IRI of the instance.
     pub base: Option<&'a str>,
-    pub catalog: Option<Catalog>,
+    pub catalog: Option<Catalogs>,
 }
 
 /// Validates as `run` says.
@@ -227,7 +226,7 @@ struct Files {
     directories: Vec<Directory>,
     /// The base IRI given for the instance.
     base: Option<String>,
-    catalog: Option<Catalog>,
+    catalog: Option<Catalogs>,
 }
 
 impl Files {
@@ -261,10 +260,7 @@ impl Files {
         place: Option<(usize, &str)>,
     ) -> Option<String> {
         let catalog = self.catalog.as_ref()?;
-        let look_up = |system_id: &str| match request.public_id {
-            Some(public_id) => catalog.resolve_public(public_id, Some(system_id)),
-            None => catalog.resolve_system(system_id),
-        };
+        let look_up = |system_id: &str| catalog.resolve_entity(request.public_id, system_id);
         self.absolute(request.system_id, place)
             .and_then(|absolute| look_up(&absolute))
             .or_else(|| look_up(request.system_id))

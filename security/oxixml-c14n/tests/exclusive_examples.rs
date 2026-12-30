@@ -1,6 +1,6 @@
 //! The worked examples of the Exclusive XML Canonicalization Recommendation.
 //!
-//! [Exclusive C14N §2](https://www.w3.org/TR/xml-exc-c14n/#sec-Motivation) makes
+//! [Exclusive C14N §2](https://www.w3.org/TR/xml-exc-c14n/#sec-ExclusiveNeed) makes
 //! its case by showing the same element canonicalized inclusively in two
 //! different envelopes — producing two different octet sequences, and therefore
 //! two different digests — and then exclusively, producing one. Both halves are

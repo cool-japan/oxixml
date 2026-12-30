@@ -91,7 +91,7 @@ impl ResourceLoader for SuiteFiles {
 /// A `<source role="." xinclude="true">` asks for [XInclude
 /// 1.0](https://www.w3.org/TR/xinclude/) processing *before* the transformation starts, so the
 /// document the stylesheet sees is the merged one — and, because
-/// [§4.5.5](https://www.w3.org/TR/xinclude/#base_uri_fixup)'s base-URI fixup writes an explicit
+/// [§4.5.5](https://www.w3.org/TR/xinclude/#base)'s base-URI fixup writes an explicit
 /// `xml:base` on every top-level included item, each grafted element keeps resolving relative
 /// references against the file it was acquired from rather than against the including document.
 /// That fixup is the whole point of the one case in the catalogue that asks for this.
@@ -269,6 +269,16 @@ impl Resolver for SuiteResolver {
 
     fn unparsed_text(&self, uri: &str, encoding: Option<&str>) -> Option<String> {
         self.modules.unparsed_text(uri, encoding)
+    }
+
+    /// Read as those of a document are: what is not in the checkout is declined.
+    fn external_entity(
+        &self,
+        entity: &oxixml_xslt::ExternalEntity<'_>,
+    ) -> Result<Option<String>, oxixml_xslt::ResourceError> {
+        Ok(self
+            .path_for(&entity.location())
+            .and_then(|path| read_xml_file(&path)))
     }
 
     fn collection(&self, uri: Option<&str>) -> Option<Vec<NodeRef>> {
@@ -508,7 +518,7 @@ mod tests {
     }
 
     /// A document the catalogue marks `xinclude="true"` is merged before the transformation sees
-    /// it, and [XInclude 1.0 §4.5.5](https://www.w3.org/TR/xinclude/#base_uri_fixup)'s base-URI
+    /// it, and [XInclude 1.0 §4.5.5](https://www.w3.org/TR/xinclude/#base)'s base-URI
     /// fixup is what makes the merge observable: each top-level included item carries an explicit
     /// `xml:base`, so an element keeps the base URI of the file it came from.
     #[test]

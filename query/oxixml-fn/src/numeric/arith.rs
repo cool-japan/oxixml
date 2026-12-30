@@ -1,5 +1,5 @@
 //! The arithmetic operators of [F&O 3.1 §4.2](https://www.w3.org/TR/xpath-functions-31/#op.numeric)
-//! and [§8.4](https://www.w3.org/TR/xpath-functions-31/#durations-dates-times-arith): the `op:`
+//! and [§8.4](https://www.w3.org/TR/xpath-functions-31/#duration-arithmetic): the `op:`
 //! functions behind XPath's `+`, `-`, `*`, `div`, `idiv` and `mod`.
 //!
 //! # Type promotion

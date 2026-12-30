@@ -1,6 +1,6 @@
 //! The parameters of Canonical XML 2.0.
 //!
-//! [Canonical XML 2.0 §2.2](https://www.w3.org/TR/xml-c14n2/#sec-Parameters)
+//! [Canonical XML 2.0 §2.2](https://www.w3.org/TR/xml-c14n2/#sec-Canonicalization-Parameters)
 //! replaces the family of algorithms of the earlier versions with a *single*
 //! algorithm plus four parameters. When the algorithm is named from an XML
 //! Signature, each parameter becomes a child element of
@@ -208,7 +208,7 @@ impl Default for C14n2Parameters {
 
 impl C14n2Parameters {
     /// Returns the defaults of
-    /// [§2.2](https://www.w3.org/TR/xml-c14n2/#sec-Parameters).
+    /// [§2.2](https://www.w3.org/TR/xml-c14n2/#sec-Canonicalization-Parameters).
     #[must_use]
     pub fn new() -> Self {
         Self::default()

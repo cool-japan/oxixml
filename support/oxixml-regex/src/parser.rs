@@ -24,6 +24,8 @@ use crate::charclass::{
     ClassExpr, ClassItem, PropName, Shorthand, category_from_abbreviation, resolve_block_name,
 };
 use crate::error::RegexError;
+use crate::interrupt;
+use std::rc::Rc;
 
 /// Which regular-expression dialect a pattern is written in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -94,6 +96,9 @@ pub(crate) fn parse(
     version: XsdVersion,
     flags: Flags,
 ) -> Result<Parsed, RegexError> {
+    // The tree has a node for each character at worst, in a list that doubles as it grows, and the
+    // program another one.
+    interrupt::ask_for(pattern.len().saturating_mul(4 * size_of::<Ast>()))?;
     // The `q` flag short-circuits all metacharacter handling.
     if flags.literal {
         let ast = Ast::Concat(pattern.chars().map(Ast::Literal).collect());
@@ -432,13 +437,13 @@ impl Parser {
         };
         match c {
             '(' => self.parse_group(),
-            '[' => Ok(Ast::Class(self.parse_class()?)),
+            '[' => Ok(Ast::Class(Rc::new(self.parse_class()?))),
             '.' => {
                 self.bump();
                 if self.flags.dot_all {
-                    Ok(Ast::Class(ClassExpr::any()))
+                    Ok(Ast::Class(Rc::new(ClassExpr::any())))
                 } else {
-                    Ok(Ast::Class(ClassExpr::dot()))
+                    Ok(Ast::Class(Rc::new(ClassExpr::dot())))
                 }
             }
             '\\' => self.parse_escape_atom(),
@@ -577,14 +582,15 @@ impl Parser {
         }
         if let Some(sh) = shorthand_escape(n) {
             self.bump();
-            return Ok(Ast::Class(ClassExpr::single_item(ClassItem::Shorthand(sh))));
+            return Ok(Ast::Class(Rc::new(ClassExpr::single_item(
+                ClassItem::Shorthand(sh),
+            ))));
         }
         if n == 'p' || n == 'P' {
             let (name, negated) = self.parse_property()?;
-            return Ok(Ast::Class(ClassExpr::single_item(ClassItem::Prop {
-                name,
-                negated,
-            })));
+            return Ok(Ast::Class(Rc::new(ClassExpr::single_item(
+                ClassItem::Prop { name, negated },
+            ))));
         }
         if n.is_ascii_digit() && n != '0' {
             if self.is_xpath() {

@@ -460,6 +460,7 @@ impl<'a> Parser<'a> {
                 "the expression nests more than {MAX_NESTING_DEPTH} levels deep"
             )));
         }
+        oxixml_xpath::EvaluationLimits::check_stack()?;
         self.depth += 1;
         let parsed = self.expr_single_inner();
         self.depth -= 1;

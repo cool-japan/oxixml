@@ -124,6 +124,54 @@ fn an_entity_matrix_covers_every_route_a_reference_can_take() -> Result<(), XdmE
     Ok(())
 }
 
+/// XML 1.0 §4.4.2 includes the entities that the replacement text of an internal entity refers to,
+/// whether they are internal or external, and whether or not the text has markup of its own.
+#[test]
+fn an_internal_entity_may_refer_to_external_ones_only() -> Result<(), XdmError> {
+    let rows: &[(&str, &str, &[NodeKind])] = &[
+        ("&one;&two;", "12", &[NodeKind::Element, NodeKind::Text]),
+        ("a &two; b", "a 2 b", &[NodeKind::Text]),
+        (
+            "&inner;",
+            "[1]",
+            &[NodeKind::Text, NodeKind::Element, NodeKind::Text],
+        ),
+        ("&amp;&#38;#38;&two;", "&&2", &[NodeKind::Text]),
+    ];
+    for &(text, expected, kinds) in rows {
+        let mut resolver = Table::with(&[("1.ent", "<one>1</one>"), ("2.ent", "2")]);
+        let xml = format!(
+            r#"<!DOCTYPE r [<!ENTITY one SYSTEM "1.ent"><!ENTITY two SYSTEM "2.ent">
+            <!ENTITY inner "[&one;]"><!ENTITY all "{text}">]><r>&all;</r>"#
+        );
+        let tree = parse_with(&xml, &mut resolver)?;
+        let root = tree.document_element().expect("root");
+        assert_eq!(root.string_value(), expected, "{text}");
+        assert_eq!(child_kinds(&tree), kinds, "{text}");
+    }
+    Ok(())
+}
+
+#[test]
+fn an_internal_entity_that_reaches_itself_through_an_external_one_is_an_error() {
+    let mut resolver = Table::with(&[("e.ent", "&all;")]);
+    let xml = r#"<!DOCTYPE r [<!ENTITY e SYSTEM "e.ent"><!ENTITY all "&e;">]><r>&all;</r>"#;
+    let error = parse_with(xml, &mut resolver).expect_err("XML 1.0 §4.1, WFC: No Recursion");
+    assert!(error.message().contains("refers to itself"), "{error}");
+}
+
+/// An entity that is declared but cannot be read is not reported as one that is not declared, and
+/// one that is not declared stays an error (XML 1.0 §4.1, WFC: Entity Declared).
+#[test]
+fn an_external_entity_within_an_internal_one_is_reported_as_what_it_is() {
+    let xml = r#"<!DOCTYPE r [<!ENTITY e SYSTEM "e.ent"><!ENTITY all "&e;">]><r>&all;</r>"#;
+    let error = Tree::parse_str(xml).expect_err("nothing can retrieve it");
+    assert!(error.message().contains("`&e;`, declared with"), "{error}");
+    let xml = r#"<!DOCTYPE r [<!ENTITY all "&e;"><!ENTITY x SYSTEM "x">]><r>&all;</r>"#;
+    let error = Tree::parse_str(xml).expect_err("it is not declared");
+    assert!(error.message().contains("undeclared"), "{error}");
+}
+
 #[test]
 fn without_a_resolver_an_external_entity_leaves_the_document_rejected() {
     let error = Tree::parse_str(&document("&e;")).expect_err("nothing can retrieve it");

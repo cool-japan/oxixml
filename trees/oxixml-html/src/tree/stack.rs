@@ -301,6 +301,13 @@ impl TreeBuilder<'_> {
         self.open.contains_html("template")
     }
 
+    /// Returns `true` when "the parser is parsing template contents": a
+    /// `template` element is open or is the context of the fragment
+    /// ([HTML § 13.2.4.4](https://html.spec.whatwg.org/multipage/parsing.html#parsing-template-contents)).
+    pub(crate) fn is_parsing_template_contents(&self) -> bool {
+        self.has_open_template() || self.context_is_html("template")
+    }
+
     /// "Clear the stack back to a table context".
     pub(crate) fn clear_stack_to_table_context(&mut self) {
         while let Some(node) = self.open.last() {

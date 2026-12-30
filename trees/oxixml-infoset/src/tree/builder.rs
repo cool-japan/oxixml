@@ -6,6 +6,7 @@ use super::position::SourcePosition;
 use super::store::{NodeData, TreeStore};
 use super::tree_impl::Tree;
 use crate::error::{ErrorCode, XdmError};
+use crate::memory::Held;
 use crate::node::{NodeKind, NodeRef, XdmNode};
 use crate::sequence::Sequence;
 use oxixml_iri::{Iri, IriRef};
@@ -151,7 +152,7 @@ enum RootKind {
 /// In-scope namespace nodes are materialized by [`build`](TreeBuilder::build), not as you go:
 /// every element ends up with a namespace node for each binding in scope on it, including
 /// those inherited from its ancestors and the implicit `xml` binding, exactly as
-/// [XDM 3.1 §6.2](https://www.w3.org/TR/xpath-datamodel-31/#NamespaceNode) requires.
+/// [XDM 3.1 §6.4](https://www.w3.org/TR/xpath-datamodel-31/#NamespaceNode) requires.
 ///
 /// # Examples
 ///
@@ -238,6 +239,8 @@ pub struct TreeBuilder {
     /// once it has a child, so no element ever goes back to taking attributes after another one
     /// has, and the next element given that many takes the table over.
     attribute_names: Option<NameIndex>,
+    /// What the tree counts for so far, when it is one that [counts](TreeBuilder::counted).
+    held: Option<Held>,
 }
 
 /// The attributes of one element, by the hash of their names: those after its first
@@ -395,7 +398,46 @@ impl TreeBuilder {
             entity_base: None,
             entity_bases: BTreeMap::new(),
             attribute_names: None,
+            held: None,
         }
+    }
+
+    /// Has the tree count as the [memory](crate::memory) of the values of this thread, from its
+    /// first node on.
+    ///
+    /// The nodes of a document are the host's to limit. This is for a tree that an expression
+    /// makes, of which it can make any number: adding to it fails with
+    /// [`ErrorCode::Xpdy0130`] where the limit does not allow for more.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::memory::MemoryLimit;
+    /// use oxixml_infoset::{ErrorCode, ExpandedName, TreeBuilder};
+    ///
+    /// let _limit = MemoryLimit::declare(100_000);
+    /// let mut builder = TreeBuilder::new().counted();
+    /// builder.start_element(ExpandedName::new(None::<&str>, "a"))?;
+    /// let error = builder.text("x".repeat(200_000)).expect_err("too much");
+    /// assert_eq!(error.code(), ErrorCode::Xpdy0130);
+    /// # Ok::<(), oxixml_infoset::XdmError>(())
+    /// ```
+    #[must_use]
+    pub fn counted(mut self) -> Self {
+        self.held = Some(Held::default());
+        self
+    }
+
+    /// Counts `text` bytes, and a node when it is a new one, if the tree counts.
+    fn hold(&mut self, node: bool, text: usize) -> Result<(), XdmError> {
+        let Some(held) = &mut self.held else {
+            return Ok(());
+        };
+        let node = if node { size_of::<NodeData>() } else { 0 };
+        let bytes = text.saturating_add(node);
+        crate::memory::reserve(bytes)?;
+        held.add(bytes);
+        Ok(())
     }
 
     /// Records where the *next* node this builder creates began in the source text.
@@ -517,6 +559,7 @@ impl TreeBuilder {
             }
             self.saw_document_element = true;
         }
+        self.hold(true, name_length(&name))?;
         let mut node = RawNode::new(NodeKind::Element);
         node.name = Some(name);
         node.annotation = annotation;
@@ -575,6 +618,7 @@ impl TreeBuilder {
             }
             _ => {}
         }
+        self.hold(false, 48 + prefix.map_or(0, str::len) + namespace.len())?;
         if let Some(data) = self.raw.get_mut(index) {
             data.declarations
                 .push((prefix.map(str::to_owned), namespace.to_owned()));
@@ -632,9 +676,11 @@ impl TreeBuilder {
                 format!("the element already has an attribute named `{name}`"),
             ));
         }
+        let value = value.into();
+        self.hold(true, value.len() + name_length(&name))?;
         let mut node = RawNode::new(NodeKind::Attribute);
         node.name = Some(name);
-        node.value = value.into();
+        node.value = value;
         node.annotation = annotation;
         let attribute_index = self.raw.len();
         self.raw.push(node);
@@ -758,6 +804,7 @@ impl TreeBuilder {
                 .get(*child)
                 .is_some_and(|data| data.kind == NodeKind::Text)
         });
+        self.hold(merge_into.is_none(), content.len())?;
         match merge_into {
             Some(child) => {
                 // The merged-into node keeps the position of its own first character, so the
@@ -978,8 +1025,10 @@ impl TreeBuilder {
     /// tree has no node above the root element for the comment to be a child of.
     pub fn comment(&mut self, content: impl Into<String>) -> Result<&mut Self, XdmError> {
         self.ensure_top_level_allowed("a comment")?;
+        let content = content.into();
+        self.hold(true, content.len())?;
         let mut node = RawNode::new(NodeKind::Comment);
-        node.value = content.into();
+        node.value = content;
         self.push_child(node);
         Ok(self)
     }
@@ -1003,9 +1052,11 @@ impl TreeBuilder {
             ));
         }
         self.ensure_top_level_allowed("a processing instruction")?;
+        let content = content.into();
+        self.hold(true, content.len())?;
         let mut node = RawNode::new(NodeKind::ProcessingInstruction);
         node.name = Some(ExpandedName::new(None::<&str>, target));
-        node.value = content.into();
+        node.value = content;
         self.push_child(node);
         Ok(self)
     }
@@ -1031,28 +1082,26 @@ impl TreeBuilder {
             .unwrap_or_default();
         let in_scope = vec![(Some("xml".to_owned()), XML_NAMESPACE.to_owned())];
         let base = self.document_uri.clone();
-        let mut out: Vec<NodeData> = Vec::with_capacity(self.raw.len());
-        let mut emitted_positions: BTreeMap<usize, SourcePosition> = BTreeMap::new();
+        let mut out = Emitted {
+            nodes: Vec::with_capacity(self.raw.len()),
+            positions: BTreeMap::new(),
+            held: self.held.is_some().then(Held::default),
+        };
 
         match self.root_kind {
             RootKind::Document => {
                 let mut document = NodeData::new(NodeKind::Document);
                 document.base_uri = base.clone();
-                out.push(document);
+                out.nodes.push(document);
                 let mut children = Vec::new();
                 for child in top_level {
-                    if let Some(id) = self.materialize(
-                        child,
-                        Some(0),
-                        &in_scope,
-                        base.as_deref(),
-                        &mut out,
-                        &mut emitted_positions,
-                    ) {
+                    if let Some(id) =
+                        self.materialize(child, Some(0), &in_scope, base.as_deref(), &mut out)?
+                    {
                         children.push(id);
                     }
                 }
-                if let Some(document) = out.first_mut() {
+                if let Some(document) = out.nodes.first_mut() {
                     document.children = children;
                 }
             }
@@ -1072,15 +1121,8 @@ impl TreeBuilder {
                 };
                 // The emitted index is 0 by construction, so it is the check below — not the
                 // return value — that decides whether the store has a usable root.
-                let _ = self.materialize(
-                    *only,
-                    None,
-                    &in_scope,
-                    base.as_deref(),
-                    &mut out,
-                    &mut emitted_positions,
-                );
-                if out.first().map(|root| root.kind) != Some(NodeKind::Element) {
+                let _ = self.materialize(*only, None, &in_scope, base.as_deref(), &mut out)?;
+                if out.nodes.first().map(|root| root.kind) != Some(NodeKind::Element) {
                     return Err(XdmError::new(
                         ErrorCode::Fodc0006,
                         "the root of an element-rooted tree must be an element",
@@ -1096,11 +1138,12 @@ impl TreeBuilder {
             RootKind::Element => None,
         };
         Ok(Tree::from_store(Arc::new(TreeStore::new(
-            out,
+            out.nodes,
             document_uri,
             self.resolved_unparsed_entities(),
             self.resolved_notations(),
-            emitted_positions,
+            out.positions,
+            out.held.unwrap_or_default(),
         ))))
     }
 
@@ -1163,12 +1206,14 @@ impl TreeBuilder {
         parent: Option<usize>,
         in_scope: &[(Option<String>, String)],
         base: Option<&str>,
-        out: &mut Vec<NodeData>,
-        emitted_positions: &mut BTreeMap<usize, SourcePosition>,
-    ) -> Option<usize> {
+        out: &mut Emitted,
+    ) -> Result<Option<usize>, XdmError> {
         let scope = Arc::new(in_scope.to_vec());
-        let (root_index, root_frame) = self.emit_node(index, parent, &scope, base, out)?;
-        self.carry_position(index, root_index, emitted_positions);
+        let Some((root_index, root_frame)) = self.emit_node(index, parent, &scope, base, out)?
+        else {
+            return Ok(None);
+        };
+        self.carry_position(index, root_index, &mut out.positions);
 
         let mut stack: Vec<ElementFrame> = Vec::new();
         if let Some(frame) = root_frame {
@@ -1192,7 +1237,7 @@ impl TreeBuilder {
 
             let Some((raw_index, is_attribute)) = next else {
                 let Some(frame) = stack.pop() else { break };
-                if let Some(element) = out.get_mut(frame.self_index) {
+                if let Some(element) = out.nodes.get_mut(frame.self_index) {
                     element.namespaces = frame.namespace_ids;
                     element.attributes = frame.attribute_ids;
                     element.children = frame.child_ids;
@@ -1220,8 +1265,8 @@ impl TreeBuilder {
                 &scope,
                 element_base.as_deref(),
                 out,
-            ) {
-                self.carry_position(raw_index, emitted, emitted_positions);
+            )? {
+                self.carry_position(raw_index, emitted, &mut out.positions);
                 let parent_frame = &mut stack[top];
                 if is_attribute {
                     parent_frame.attribute_ids.push(emitted);
@@ -1234,7 +1279,7 @@ impl TreeBuilder {
             }
         }
 
-        Some(root_index)
+        Ok(Some(root_index))
     }
 
     /// Re-keys the source position of the raw node `raw_index` onto the arena index the node was
@@ -1261,9 +1306,11 @@ impl TreeBuilder {
         parent: Option<usize>,
         in_scope: &Arc<Vec<(Option<String>, String)>>,
         base: Option<&str>,
-        out: &mut Vec<NodeData>,
-    ) -> Option<(usize, Option<ElementFrame>)> {
-        let raw = self.raw.get(index)?;
+        out: &mut Emitted,
+    ) -> Result<Option<(usize, Option<ElementFrame>)>, XdmError> {
+        let Some(raw) = self.raw.get(index) else {
+            return Ok(None);
+        };
         // Content spliced in from an external parsed entity is based on *that entity*, not on
         // the document that referenced it. An element and a processing instruction each have a
         // `[base URI]` property of their own (XML Infoset §2.2, §2.6) and so take it; a comment
@@ -1280,7 +1327,7 @@ impl TreeBuilder {
             }
             _ => base,
         };
-        let self_index = out.len();
+        let self_index = out.nodes.len();
         let mut data = NodeData::new(raw.kind);
         data.parent = parent;
         data.name = raw.name.clone();
@@ -1293,8 +1340,9 @@ impl TreeBuilder {
         data.base_uri = base.map(str::to_owned);
 
         if raw.kind != NodeKind::Element {
-            out.push(data);
-            return Some((self_index, None));
+            hold_nodes(&mut out.held, &data, &[])?;
+            out.nodes.push(data);
+            return Ok(Some((self_index, None)));
         }
 
         let scope = if raw.declarations.is_empty() {
@@ -1304,11 +1352,12 @@ impl TreeBuilder {
         };
         let element_base = self.element_base_uri(raw, base);
         data.base_uri = element_base.clone();
-        out.push(data);
+        hold_nodes(&mut out.held, &data, &scope)?;
+        out.nodes.push(data);
 
         let mut namespace_ids = Vec::with_capacity(scope.len());
         for (prefix, namespace) in scope.iter() {
-            let namespace_index = out.len();
+            let namespace_index = out.nodes.len();
             let mut node = NodeData::new(NodeKind::Namespace);
             node.parent = Some(self_index);
             node.name = prefix
@@ -1316,7 +1365,7 @@ impl TreeBuilder {
                 .map(|prefix| ExpandedName::new(None::<&str>, prefix.clone()));
             node.value = namespace.clone();
             // XDM 3.1 §6.2: a namespace node has no base URI.
-            out.push(node);
+            out.nodes.push(node);
             namespace_ids.push(namespace_index);
         }
 
@@ -1332,7 +1381,7 @@ impl TreeBuilder {
             next_child: 0,
             child_ids: Vec::with_capacity(raw.children.len()),
         };
-        Some((self_index, Some(frame)))
+        Ok(Some((self_index, Some(frame))))
     }
 
     /// Resolves the element's `xml:base` attribute, if any, against the inherited base URI.
@@ -1348,6 +1397,44 @@ impl TreeBuilder {
             Some(explicit) => resolve_base_uri(inherited, &explicit),
         }
     }
+}
+
+/// The nodes of a tree in document order, as far as they are emitted.
+struct Emitted {
+    nodes: Vec<NodeData>,
+    positions: BTreeMap<usize, SourcePosition>,
+    /// What the nodes take, if the tree counts.
+    held: Option<Held>,
+}
+
+/// Counts a node that is about to be emitted and the namespace nodes of `scope`, if the tree
+/// counts. A few levels of `xml:base`, or many bindings in scope, take far more than the markup.
+fn hold_nodes(
+    held: &mut Option<Held>,
+    node: &NodeData,
+    scope: &[(Option<String>, String)],
+) -> Result<(), XdmError> {
+    let Some(held) = held else {
+        return Ok(());
+    };
+    // The place among the children of its parent is that of an index.
+    const NODE: usize = size_of::<NodeData>() + size_of::<usize>();
+    let own = node.value.len()
+        + node.name.as_ref().map_or(0, name_length)
+        + node.base_uri.as_ref().map_or(0, String::len);
+    let bytes = scope.iter().fold(NODE + own, |bytes, (prefix, namespace)| {
+        bytes + NODE + namespace.len() + prefix.as_ref().map_or(0, String::len)
+    });
+    crate::memory::reserve(bytes)?;
+    held.add(bytes);
+    Ok(())
+}
+
+/// The bytes of the strings of a name.
+fn name_length(name: &ExpandedName) -> usize {
+    name.local_name().len()
+        + name.namespace().map_or(0, str::len)
+        + name.prefix().map_or(0, str::len)
 }
 
 /// Applies an element's namespace declarations to the bindings inherited from its ancestors.

@@ -19,7 +19,7 @@ alongside for round-tripping, and well-formed HTML is never rewritten at all.
 
 ```toml
 [dependencies]
-oxixml-html = "0.1.4"
+oxixml-html = "0.2.0"
 ```
 
 ## Usage
@@ -45,20 +45,22 @@ fn main() {
 
 ## Conformance
 
-Measured against the html5lib-tests corpus (via `OXIXML_HTML5LIB_TESTS_DIR` or
-`OXIXML_XML_SUITES_DIR`):
+Measured against the html5lib-tests corpus of September 2026 and, for tree construction, whose tests
+moved there in June 2026, `html/syntax/parsing/resources` of web-platform-tests of 16 November 2026
+(both in `OXIXML_XML_SUITES_DIR`, as `html5lib-tests/` and `wpt/`; `OXIXML_HTML5LIB_TESTS_DIR` names the
+directory of one of them):
 
 | suite | result |
 |---|---|
-| tokenizer (13 files, all six initial states) | **7032 / 7032** |
-| tree construction (57 files) | **1792 / 1792** |
+| tokenizer (13 files, all six initial states) | **7046 / 7046** |
+| tree construction (60 files, with scripting on, off or both) | **1967 / 1967** |
 | encoding (3 files, runnable blocks) | **82 / 82** |
 
 Tree construction is a clean 100%, including the four `<selectedcontent>` blocks that used to be
 a known gap: HTML's "clone an option into a selectedcontent" algorithm runs alongside tree
 construction proper, driven by the `option`/`selectedcontent` elements' own insertion, connection
 and pop reactions, and this crate now reproduces it (`src/tree/select.rs`). The suite's
-`scripted/` blocks are counted as skips, not runnable cases: their expected tree comes from
+`scripted_*.dat` blocks are counted as skips, not runnable cases: their expected tree comes from
 executing a script (`document.write`, or a script-driven DOM mutation), which needs a JavaScript
 engine this parser deliberately does not have.
 

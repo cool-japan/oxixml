@@ -1,6 +1,6 @@
 //! Shared machinery for the W3C JSON-LD test-suite harnesses.
 //!
-//! Suites are discovered through environment variables and the harness silently reports "skipped"
+//! Suites are discovered through environment variables and the harness reports `SKIPPED` on standard error
 //! when they are not set, so the crate's tests remain runnable without any external checkout:
 //!
 //! * `OXIXML_TESTSUITE_DIR` — the root of the oxigraph testsuite checkout, which contains the

@@ -176,7 +176,7 @@ pub(super) struct NotationDeclaration {
 /// normalized ([XML 1.0 §3.3.3](https://www.w3.org/TR/xml/#AVNormalize)); `ID`
 /// and the two reference types additionally decide the `is-id` and `is-idref`
 /// properties [XDM 3.1
-/// §5.10](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id) gives the
+/// §5.5](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id) gives the
 /// attribute node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum DeclaredType {

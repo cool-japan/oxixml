@@ -1,7 +1,7 @@
 //! The `xml`, `html` and `xhtml` output methods of
 //! [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output),
 //! [§7](https://www.w3.org/TR/xslt-xquery-serialization-31/#html-output) and
-//! [§8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output).
+//! [§6](https://www.w3.org/TR/xslt-xquery-serialization-31/#xhtml-output).
 //!
 //! The three share every structural rule — the same element, attribute, namespace, comment and
 //! CDATA handling — and differ in the places §7 and §8 name.
@@ -35,6 +35,7 @@ use html::{
     HTML_MEDIA_TYPE, XHTML_NAMESPACE, is_content_type_meta, is_html_element, is_html_empty_element,
     is_html_raw_text_element, is_unprefixed_namespace, is_xhtml_element, is_xhtml_empty_element,
 };
+use oxixml_infoset::memory;
 use oxixml_infoset::{Item, NodeKind, NodeRef, Sequence, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
 use std::fmt::Write as _;
@@ -76,7 +77,7 @@ pub(super) fn serialize_xml(
     let doctype_system = parameters.doctype_system();
     let doctype_public = parameters.doctype_public();
     let xhtml_method = parameters.method() == OutputMethod::Xhtml;
-    // Serialization 3.1 §7.2 and §8.2: with an effective HTML version of 5 and no
+    // Serialization 3.1 §7.4.6 and §6.1.7: with an effective HTML version of 5 and no
     // `doctype-system`, both methods write the HTML5 document type declaration. The `html`
     // method writes `<!DOCTYPE root PUBLIC "…">` when `doctype-public` stands alone, so a
     // `doctype-public` displaces the HTML5 declaration there; the `xhtml` method follows §5.1.4
@@ -94,9 +95,9 @@ pub(super) fn serialize_xml(
         out.push_str("<!DOCTYPE html>");
         out.push('\n');
     }
-    // Serialization 3.1 §5.1.4 gives the `xml` method a document type declaration only when
+    // Serialization 3.1 §5.1.7 gives the `xml` method a document type declaration only when
     // `doctype-system` is specified — `doctype-public` alone is ignored, because an external
-    // identifier needs a system identifier. §7.2 lifts that for the `html` method, whose
+    // identifier needs a system identifier. §7.4.6 lifts that for the `html` method, whose
     // `<!DOCTYPE html PUBLIC "…">` is complete without one (QT3 `Serialization-html-25`, `-27`).
     if doctype_system.is_some() || (html_method && doctype_public.is_some()) {
         let root = document_element_name(&items);
@@ -166,7 +167,7 @@ fn not_well_formed(parameters: &SerializationParameters) -> FnError {
 /// Whether the normalized value would be a well-formed XML *document*: exactly one element, and
 /// no character data outside it.
 ///
-/// [Serialization 3.1 §5.1.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+/// [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
 /// makes both `doctype-system` and a `standalone` other than `omit` an `SEPM0004` when this does
 /// not hold, because neither an internal subset nor a standalone declaration means anything for
 /// a fragment (QT3 `Serialization-026`, `-028`). Whitespace, comments and processing
@@ -283,6 +284,8 @@ fn write_node(
     context: WriteContext<'_>,
 ) -> FnResult<()> {
     let _guard = DepthGuard::enter(parameters.max_depth())?;
+    // One tree can be written any number of times.
+    memory::reserve(out.len())?;
     let kind = node.node_kind();
     if context.indent_here && kind != NodeKind::Document {
         out.push('\n');
@@ -312,7 +315,7 @@ fn write_node(
                 .map(|name| name.local_name().to_owned())
                 .unwrap_or_default();
             let content = node.string_value();
-            // Serialization 3.1 §7.6: the `html` output method closes a processing instruction
+            // Serialization 3.1 §7.3: the `html` output method closes a processing instruction
             // with `>` alone, because HTML has no `?>` terminator (QT3 `Serialization-html-48`,
             // `-58`, `-59`).
             let close = if parameters.method() == OutputMethod::Html {
@@ -390,7 +393,7 @@ fn write_element(
     // declaration: it would be read back in that namespace. The default binding it happens to
     // carry in scope is therefore suppressed, and undeclared with `xmlns=""` when an enclosing
     // element declared one — the namespace *undeclaration* of
-    // [Serialization 3.1 §2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam).
+    // [Serialization 3.1 §5.1.8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-undeclare-NS).
     // Only the default namespace can be undeclared in XML 1.0, so no `xmlns:p=""` is written.
     let in_no_namespace = element
         .node_name()
@@ -460,7 +463,7 @@ fn write_element(
             .node_name()
             .map_or_else(String::new, |name| name.local_name().to_owned());
         let value = attribute.string_value();
-        // Serialization 3.1 §7.3: HTML's boolean attributes are written in minimized form —
+        // Serialization 3.1 §7.2: HTML's boolean attributes are written in minimized form —
         // the name alone, with no value — and an attribute counts as one exactly when its value
         // is its own name, compared without regard to case (QT3 `Serialization-html-12`, `-13`).
         if html && attribute_name.eq_ignore_ascii_case(&value) {
@@ -477,7 +480,7 @@ fn write_element(
         out.push('"');
     }
 
-    // Serialization 3.1 §7.4: unless `include-content-type` says otherwise, the HTML and XHTML
+    // Serialization 3.1 §7.4.13: unless `include-content-type` says otherwise, the HTML and XHTML
     // output methods add a `meta` element declaring the media type and character encoding as the
     // first child of `head` — and *replace* one the source already carries (QT3
     // `Serialization-html-33`, `-34`, `-36`, `-37`, `-39`, `-40`,
@@ -504,7 +507,7 @@ fn write_element(
     // even when it has no children — `<spin></spin>`, not `<spin/>` (QT3 `Serialization-html-7`,
     // `-8`, `-23`, `-24`, `-45`).
     let empty_html_element = html && is_html_empty_element(&local);
-    // Serialization 3.1 §8: XHTML minimizes the same vocabulary — but to `<br />`, self-closed
+    // Serialization 3.1 §6: XHTML minimizes the same vocabulary — but to `<br />`, self-closed
     // with a space, because XHTML is XML and a start tag alone would swallow the rest of the
     // document. Every *other* empty element is written with an explicit end tag, `<div></div>`,
     // which is what an HTML reader recognizes (QT3 `Serialization-xhtml-1`, `-1a`, `-2`, `-4`,
@@ -529,12 +532,12 @@ fn write_element(
     if let Some(meta) = &content_type {
         out.push_str(meta);
     }
-    // Serialization 3.1 §5.1.1 and §7.3: indentation may only be added where doing so cannot
+    // Serialization 3.1 §5.1.4 and §7.4.3: indentation may only be added where doing so cannot
     // change what the content means — inside an element that holds elements and nothing that
     // reads as text. Mixed content is therefore left alone (QT3 `Serialization-html-49`…`-54`,
     // `Serialization-xhtml-61`), and so is content that holds no element at all, such as a lone
     // processing instruction (`Serialization-html-58`, `-59`).
-    // Serialization 3.1 §7: HTML element names are case-insensitive, and the `html` method matches
+    // Serialization 3.1 §7.1: HTML element names are case-insensitive, and the `html` method matches
     // the names a parameter lists that way throughout (QT3 `Serialization-html-56`, `-57`).
     let case_blind = parameters.method() == OutputMethod::Html;
     let preserve_space = declared_space_preservation(element).unwrap_or(context.preserve_space)
@@ -547,12 +550,12 @@ fn write_element(
         && children
             .iter()
             .any(|child| child.node_kind() == NodeKind::Element);
-    // Serialization 3.1 §7.1.4: HTML has no CDATA sections, so `cdata-section-elements` reaches
+    // Serialization 3.1 §7.4.4: HTML has no CDATA sections, so `cdata-section-elements` reaches
     // only the elements the `html` method is *not* writing as HTML — the XML islands (QT3
     // `Serialization-html-18`, `-19a`, `-19b`, `-19c`).
     let cdata = !html && parameters.writes_cdata_sections(element, case_blind);
     let replaces_content_type = content_type.is_some();
-    // Serialization 3.1 §7.5: no escaping is performed on the content of `script` and `style`,
+    // Serialization 3.1 §7.1: no escaping is performed on the content of `script` and `style`,
     // and the rule reaches every descendant, not only the direct children.
     let raw_text = context.raw_text || (html && is_html_raw_text_element(&local));
     let child_context = WriteContext {
@@ -593,7 +596,7 @@ fn write_element(
 /// writes that namespace as a *default* declaration instead.
 ///
 /// For the `html` method that is the one namespace the element itself is being written under. The
-/// `xhtml` method of Serialization 3.1 §8 goes further: XHTML, SVG and MathML are written without
+/// `xhtml` method of Serialization 3.1 §6 goes further: XHTML, SVG and MathML are written without
 /// a prefix wherever they occur, so a prefix bound to one of them is dropped rather than carried
 /// through the document — which is what `Serialization-xhtml-51` asks for when it wants
 /// `<svg xmlns="…/svg">` and not `<svg xmlns:h="…/xhtml" xmlns="…/svg">`. The prefix is kept when
@@ -620,8 +623,8 @@ fn drops_binding(
 
 /// Writes the XML 1.1 namespace *undeclarations* `undeclare-prefixes` asks for.
 ///
-/// [XML 1.1 §6](https://www.w3.org/TR/xml-names11/#nsc-NSDeclared) lets `xmlns:p=""` take a
-/// prefix out of scope, and Serialization 3.1 §5.1.1 has the `xml` output method write one for
+/// [Namespaces in XML 1.1 §6.1](https://www.w3.org/TR/xml-names11/#scoping) lets `xmlns:p=""` take a
+/// prefix out of scope, and Serialization 3.1 §5.1.8 has the `xml` output method write one for
 /// every prefix an ancestor declared that this element no longer has in scope — but only when the
 /// output is XML 1.1, because XML 1.0 has no such declaration (QT3
 /// `method-xml/K2-Serialization-20` against `-21`).

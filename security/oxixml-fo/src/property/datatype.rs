@@ -17,7 +17,7 @@ use crate::property::spec::PercentBase;
 /// `em` is the only *relative* unit; it is resolved against the font size in
 /// force for the formatting object being refined.
 ///
-/// [XSL 1.1 §5.9.13]: https://www.w3.org/TR/xsl11/#d0e6212
+/// [XSL 1.1 §5.9.13]: https://www.w3.org/TR/xsl11/#d0e5752
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Unit {
     /// Centimetres.
@@ -278,7 +278,23 @@ impl fmt::Display for Linear {
 /// A percentage whose reference value is unknown at refinement time (the width
 /// of a containing block, say) is *preserved* rather than guessed at; the
 /// downstream formatter resolves it once the area geometry is known.
+///
+/// More forms may follow, so a `match` outside of this crate needs an arm `_`.
+/// [`resolve`](Self::resolve) covers every form:
+///
+/// ```
+/// use oxixml_fo::property::{Length, Measure};
+///
+/// let width = Length::from_points(200.0);
+/// let points = |measure: Measure| match measure {
+///     Measure::Auto => None,
+///     Measure::Length(length) => Some(length.points()),
+///     other => other.resolve(width).map(Length::points),
+/// };
+/// assert_eq!(points(Measure::Percent(25.0)), Some(50.0));
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
+#[non_exhaustive]
 pub enum Measure {
     /// An absolute length.
     Length(Length),

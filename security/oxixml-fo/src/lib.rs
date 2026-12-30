@@ -9,7 +9,7 @@
 //! validates it against the content models of
 //! [XSL 1.1 §6](https://www.w3.org/TR/xsl11/#fo-section), and *refines* every
 //! property of every object according to
-//! [§5](https://www.w3.org/TR/xsl11/#prrefine) — shorthand expansion,
+//! [§5](https://www.w3.org/TR/xsl11/#refinement) — shorthand expansion,
 //! inheritance, initial values, expression evaluation, and the
 //! writing-mode-dependent correspondence between the relative and absolute
 //! spellings of a property.

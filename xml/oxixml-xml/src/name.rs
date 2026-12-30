@@ -735,6 +735,9 @@ pub struct NamespaceResolver {
     /// [`push`](Self::push) normalized that the document's encoding cannot
     /// spell. Every other value is in the encoding of the document.
     utf8_values: Vec<(usize, usize)>,
+    /// Where in `buffer` the values are that were bound as written because they
+    /// refer to an entity the document declares, in order.
+    written_values: Vec<(usize, usize)>,
     /// The number of currently open tags, used to know which declarations to
     /// remove when an `End` event is encountered. Widened to `usize` (rather
     /// than a fixed-width integer) so that raising
@@ -779,6 +782,7 @@ impl Clone for NamespaceResolver {
             bindings: self.bindings.clone(),
             far: self.far.clone(),
             utf8_values: self.utf8_values.clone(),
+            written_values: self.written_values.clone(),
             nesting_level: self.nesting_level,
             max_declarations_per_element: self.max_declarations_per_element,
             shared_end: self.shared_end,
@@ -797,6 +801,9 @@ impl Debug for NamespaceResolver {
         // UTF-8 makes.
         if !self.utf8_values.is_empty() {
             debug.field("utf8_values", &self.utf8_values);
+        }
+        if !self.written_values.is_empty() {
+            debug.field("written_values", &self.written_values);
         }
         // Likewise, for a document type declaration that declares prefixes.
         if let Some(defaults) = &self.defaults {
@@ -847,6 +854,7 @@ impl Default for NamespaceResolver {
             bindings,
             far: FarBindings::default(),
             utf8_values: Vec::new(),
+            written_values: Vec::new(),
             nesting_level: 0,
             max_declarations_per_element: DEFAULT_MAX_DECLARATIONS_PER_ELEMENT,
         }
@@ -858,6 +866,8 @@ impl Default for NamespaceResolver {
 enum NamespaceName {
     /// The raw bytes themselves.
     Raw,
+    /// The raw bytes, which hold a reference this resolver cannot replace.
+    AsWritten,
     /// The normalized value, in the encoding of the document.
     Encoded(Vec<u8>),
     /// The normalized value, which the encoding of the document cannot spell.
@@ -915,8 +925,20 @@ fn normalized_namespace(raw: &[u8], decoder: Decoder) -> NamespaceName {
             Ok(encoded) => NamespaceName::Encoded(encoded),
             Err(normalized) => NamespaceName::Utf8(normalized),
         },
-        Ok(Cow::Borrowed(_)) | Err(_) => NamespaceName::Raw,
+        Ok(Cow::Borrowed(_)) => NamespaceName::Raw,
+        Err(_) => NamespaceName::AsWritten,
     }
+}
+
+/// What [`NamespaceResolver`] records about a value beside the value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueKind {
+    /// It is in the encoding of the document, and normalized as far as it can be.
+    Plain,
+    /// It is in UTF-8, because the encoding of the document cannot spell it.
+    Utf8,
+    /// It refers to an entity the document declares, and is not normalized.
+    AsWritten,
 }
 
 /// The bytes of the prefix that a declaration of `prefix` as `namespace` binds,
@@ -999,6 +1021,20 @@ impl NamespaceResolver {
         Ok(())
     }
 
+    /// [`add`](Self::add) for a name that [is as written](Self::is_as_written).
+    pub(crate) fn add_as_written(
+        &mut self,
+        prefix: PrefixDeclaration,
+        namespace: Namespace,
+    ) -> Result<(), NamespaceError> {
+        self.add(prefix, namespace)?;
+        // Only the name of the reserved prefix `xml` binds nothing, and it refers to
+        // no entity.
+        let end = self.buffer.len();
+        self.written_values.push((end - namespace.0.len(), end));
+        Ok(())
+    }
+
     /// Supplies a namespace declaration that a document type declaration gives
     /// every element named `element`: what
     /// `<!ATTLIST element xmlns:prefix CDATA #FIXED "namespace">` says.
@@ -1053,7 +1089,7 @@ impl NamespaceResolver {
         prefix: PrefixDeclaration,
         namespace: Namespace,
     ) -> Result<(), NamespaceError> {
-        self.declare_default(element, prefix, Some((namespace, false)))
+        self.declare_default(element, prefix, Some((namespace, ValueKind::Plain)))
     }
 
     /// The declarations [`add_default`](Self::add_default) supplied for the
@@ -1106,19 +1142,33 @@ impl NamespaceResolver {
             Some((_, NamespaceName::Encoded(name))) => {
                 self.add_default(element, prefix, Namespace(&name))
             }
+            Some((raw, NamespaceName::AsWritten)) => {
+                self.add_default_as_written(element, prefix, Namespace(raw))
+            }
             Some((_, NamespaceName::Utf8(name))) => {
-                self.declare_default(element, prefix, Some((Namespace(name.as_bytes()), true)))
+                let namespace = Namespace(name.as_bytes());
+                self.declare_default(element, prefix, Some((namespace, ValueKind::Utf8)))
             }
         }
     }
 
-    /// Records a default declaration. `namespace` tells, beside the name, whether
-    /// it is in UTF-8 because the encoding of the document cannot spell it.
+    /// [`add_default`](Self::add_default) for a name that
+    /// [is as written](Self::is_as_written).
+    pub(crate) fn add_default_as_written(
+        &mut self,
+        element: QName,
+        prefix: PrefixDeclaration,
+        namespace: Namespace,
+    ) -> Result<(), NamespaceError> {
+        self.declare_default(element, prefix, Some((namespace, ValueKind::AsWritten)))
+    }
+
+    /// Records a default declaration.
     fn declare_default(
         &mut self,
         element: QName,
         prefix: PrefixDeclaration,
-        namespace: Option<(Namespace, bool)>,
+        namespace: Option<(Namespace, ValueKind)>,
     ) -> Result<(), NamespaceError> {
         let written = match prefix {
             PrefixDeclaration::Default => b"".as_slice(),
@@ -1132,7 +1182,7 @@ impl NamespaceResolver {
         if !defaults.declared.insert(written.to_vec()) {
             return Ok(());
         }
-        let Some((namespace, utf8)) = namespace else {
+        let Some((namespace, kind)) = namespace else {
             return Ok(());
         };
         let Some(prefix) = prefix_to_bind(prefix, namespace)? else {
@@ -1159,14 +1209,18 @@ impl NamespaceResolver {
         for binding in self.bindings.iter_mut().filter(|n| n.start >= at) {
             binding.start += length;
         }
-        let place = self.utf8_values.partition_point(|&(start, _)| start < at);
-        for value in self.utf8_values.iter_mut().skip(place) {
-            value.0 += length;
-            value.1 += length;
-        }
-        if utf8 {
-            self.utf8_values
-                .insert(place, (at + prefix.len(), at + length));
+        for (values, of) in [
+            (&mut self.utf8_values, ValueKind::Utf8),
+            (&mut self.written_values, ValueKind::AsWritten),
+        ] {
+            let place = values.partition_point(|&(start, _)| start < at);
+            for value in values.iter_mut().skip(place) {
+                value.0 += length;
+                value.1 += length;
+            }
+            if kind == of {
+                values.insert(place, (at + prefix.len(), at + length));
+            }
         }
         Ok(())
     }
@@ -1231,7 +1285,8 @@ impl NamespaceResolver {
     /// whose references are character references and the five predefined
     /// entities. A value that refers to an entity the document declares itself,
     /// which only the reader holding the internal subset can replace, is bound
-    /// as written, and so are bytes that do not decode.
+    /// as written, which [`is_as_written`](Self::is_as_written) tells, and so
+    /// are bytes that do not decode.
     ///
     /// The binding is kept in the encoding of `start`, like the names it
     /// qualifies, so it is read with the same decoder — the reader's
@@ -1271,6 +1326,7 @@ impl NamespaceResolver {
                     match normalized_namespace(&v, start.decoder()) {
                         NamespaceName::Raw => self.add(prefix, Namespace(&v))?,
                         NamespaceName::Encoded(name) => self.add(prefix, Namespace(&name))?,
+                        NamespaceName::AsWritten => self.add_as_written(prefix, Namespace(&v))?,
                         NamespaceName::Utf8(name) => {
                             let bound = self.bindings.len();
                             self.add(prefix, Namespace(name.as_bytes()))?;
@@ -1340,6 +1396,7 @@ impl NamespaceResolver {
                 self.bindings.clear();
                 self.far.clear();
                 self.utf8_values.clear();
+                self.written_values.clear();
             }
             Some(last_valid_pos) => {
                 if let Some(removed) = self.bindings.get(last_valid_pos + 1..)
@@ -1351,11 +1408,13 @@ impl NamespaceResolver {
                         .iter()
                         .find(|n| n.start >= self.shared_end)
                         .map_or(self.buffer.len(), |n| n.start);
-                    // The values bound as UTF-8 that go out of scope with the
-                    // bindings: a value bound later in their place is not one.
-                    if !self.utf8_values.is_empty() {
-                        let kept = self.utf8_values.partition_point(|&(start, _)| start < len);
-                        self.utf8_values.truncate(kept);
+                    // The values bound as UTF-8 or as written that go out of scope
+                    // with the bindings: a value bound later in their place is not one.
+                    for values in [&mut self.utf8_values, &mut self.written_values] {
+                        if !values.is_empty() {
+                            let kept = values.partition_point(|&(start, _)| start < len);
+                            values.truncate(kept);
+                        }
                     }
                     let indexed = *self.far.indexed.get_mut();
                     if indexed != 0 {
@@ -1593,13 +1652,51 @@ impl NamespaceResolver {
     /// told by where in `buffer` it is.
     #[inline(never)]
     fn is_utf8_value(&self, bytes: &[u8]) -> bool {
+        self.is_among(&self.utf8_values, bytes)
+    }
+
+    /// Whether `bytes` is one of `values`, places in `buffer`.
+    fn is_among(&self, values: &[(usize, usize)], bytes: &[u8]) -> bool {
         let start = bytes
             .as_ptr()
             .addr()
             .wrapping_sub(self.buffer.as_ptr().addr());
-        self.utf8_values
+        values
             .binary_search(&(start, start.wrapping_add(bytes.len())))
             .is_ok()
+    }
+
+    /// Whether `namespace`, a namespace name this resolver resolved a prefix to
+    /// or listed among its [`bindings`](Self::bindings), is what the document
+    /// wrote rather than the normalized value of the declaration: whether it
+    /// holds a reference that is still to be replaced.
+    ///
+    /// That is so when [`push`](Self::push) met a reference to an entity other
+    /// than the five that XML predefines. An `&` in any other name is that
+    /// character, and what follows it is not a reference, though it may look
+    /// like one.
+    ///
+    /// ```
+    /// use oxixml_xml::events::BytesStart;
+    /// use oxixml_xml::name::{NamespaceResolver, ResolveResult};
+    ///
+    /// let is_as_written = |declaration: &str| {
+    ///     let mut resolver = NamespaceResolver::default();
+    ///     let start = BytesStart::from_content(format!("e xmlns='{declaration}'"), 1);
+    ///     resolver.push(&start).expect("few declarations");
+    ///     let ResolveResult::Bound(namespace) = resolver.resolve_element(start.name()).0 else {
+    ///         panic!("the default namespace is declared");
+    ///     };
+    ///     resolver.is_as_written(namespace)
+    /// };
+    /// assert!(is_as_written("urn:?a&amp;b;c&entity;"));
+    /// // The name is `urn:?a&b;c`.
+    /// assert!(!is_as_written("urn:?a&amp;b;c"));
+    /// ```
+    #[inline]
+    pub fn is_as_written(&self, namespace: Namespace<'_>) -> bool {
+        !self.written_values.is_empty()
+            && self.is_among(&self.written_values, namespace.into_inner())
     }
 
     /// Returns all the bindings currently in effect except the default `xml` and

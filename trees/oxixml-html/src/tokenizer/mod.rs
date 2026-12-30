@@ -261,7 +261,7 @@ pub struct Tokenizer<'a> {
     character_reference_code: u32,
     last_start_tag: Option<String>,
     in_foreign_content: bool,
-    /// Whether the non-standard `<?…?>` extension is enabled; see
+    /// Whether `<?` can start a processing instruction; see
     /// [`Tokenizer::set_processing_instructions`].
     processing_instructions: bool,
     errors: Vec<ParseError>,
@@ -438,7 +438,7 @@ impl<'a> Tokenizer<'a> {
             character_reference_code: 0,
             last_start_tag: None,
             in_foreign_content: false,
-            processing_instructions: false,
+            processing_instructions: true,
             errors: Vec::new(),
             at_eof: false,
             closed: false,
@@ -574,23 +574,20 @@ impl<'a> Tokenizer<'a> {
         };
     }
 
-    /// Enables this crate's non-standard `<?…?>` processing instruction
-    /// extension, which is **off** by default.
+    /// Sets whether `<?` can start a processing instruction, which it can by
+    /// **default**.
     ///
-    /// [HTML § 13.2.5.6](https://html.spec.whatwg.org/multipage/parsing.html#tag-open-state)
-    /// makes `<?` an `unexpected-question-mark-instead-of-tag-name` parse error
-    /// that is reconsumed in the bogus comment state, so `<?php ?>` in an HTML
-    /// document is a comment whose data is `?php ?`. That is what this
-    /// tokenizer does by default, and what the html5lib tokenizer and tree
-    /// construction suites assert.
+    /// [HTML § 13.2.5.72](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-open-state)
+    /// and the four states after it, in the standard since June 2026, make
+    /// `<?target data>` or `<?target data?>` a [`Token::ProcessingInstruction`].
+    /// The target must match `[A-Za-z_][A-Za-z0-9_-]*` and must be neither `xml`
+    /// nor `xml-stylesheet` in any case; anything else is a comment whose data
+    /// starts with `?`, and one the input ends in is dropped.
     ///
-    /// Turning the extension on instead tokenizes a restricted XML-style
-    /// processing instruction — the target must match `[A-Za-z_][A-Za-z0-9_-]*`
-    /// and must be neither `xml` nor `xml-stylesheet` — so that a template
-    /// pipeline that round-trips `<?php … ?>` through this parser keeps it as a
-    /// [`Token::ProcessingInstruction`] rather than flattening it to a comment.
-    /// Anything the restrictions reject falls back to the bogus comment state
-    /// with the leading `?` restored, exactly as the standard would have done.
+    /// `false` gives what the standard said before: every `<?` is an
+    /// `unexpected-question-mark-instead-of-tag-name` parse error reconsumed in
+    /// the bogus comment state, so `<?php ?>` is a comment whose data is
+    /// `?php ?`.
     pub const fn set_processing_instructions(&mut self, enabled: bool) {
         self.processing_instructions = enabled;
     }

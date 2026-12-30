@@ -19,10 +19,9 @@ use crate::tree::{Mode, OpenElement, TreeBuilder};
 /// ordinary markup. A non-browser consumer — an RDFa extractor, a link
 /// checker, a templating engine — wants the default, `false`.
 ///
-/// `processing_instructions` enables this crate's non-standard `<?…?>`
-/// extension; see [`Tokenizer::set_processing_instructions`](crate::Tokenizer::set_processing_instructions).
-/// It is off by default, so `<?php ?>` is the bogus comment the HTML standard
-/// asks for.
+/// `processing_instructions` is on by default, so `<?name data>` is the
+/// processing instruction the HTML standard has had since June 2026; see
+/// [`Self::with_processing_instructions`].
 ///
 /// `max_depth` bounds how many elements may be open at once; see
 /// [`Self::with_max_depth`].
@@ -37,7 +36,7 @@ impl Default for ParseOptions {
     fn default() -> Self {
         Self {
             scripting: false,
-            processing_instructions: false,
+            processing_instructions: true,
             max_depth: Self::DEFAULT_MAX_DEPTH,
         }
     }
@@ -73,22 +72,25 @@ impl ParseOptions {
         self.scripting
     }
 
-    /// Enables this crate's non-standard `<?…?>` processing instruction
-    /// extension, which is off by default.
+    /// Sets whether `<?name data>` is a processing instruction, which it is by
+    /// default.
+    ///
+    /// The HTML standard has had that syntax since June 2026. `false` gives what
+    /// it said before: every `<?` starts a comment. See
+    /// [`Tokenizer::set_processing_instructions`](crate::Tokenizer::set_processing_instructions).
     ///
     /// # Examples
     ///
     /// ```
     /// use oxixml_html::{ParseOptions, dump_tree, parse_document_with};
     ///
-    /// // The HTML standard's behaviour: a bogus comment.
-    /// let plain = parse_document_with("<?php ?>", &ParseOptions::new());
-    /// assert!(dump_tree(&plain).starts_with("| <!-- ?php ? -->"));
+    /// let current = parse_document_with("<?php ?>", &ParseOptions::new());
+    /// assert!(dump_tree(&current).starts_with("| <?php ?>"));
     ///
-    /// // With the extension, a processing instruction survives.
-    /// let options = ParseOptions::new().with_processing_instructions(true);
-    /// let extended = parse_document_with("<?php ?>", &options);
-    /// assert!(dump_tree(&extended).starts_with("| <?php ?>"));
+    /// // The HTML standard before June 2026: a comment.
+    /// let options = ParseOptions::new().with_processing_instructions(false);
+    /// let earlier = parse_document_with("<?php ?>", &options);
+    /// assert!(dump_tree(&earlier).starts_with("| <!-- ?php ? -->"));
     /// ```
     #[must_use]
     pub const fn with_processing_instructions(mut self, enabled: bool) -> Self {
@@ -96,7 +98,7 @@ impl ParseOptions {
         self
     }
 
-    /// Returns whether the `<?…?>` extension is enabled.
+    /// Returns whether `<?name data>` is a processing instruction.
     #[must_use]
     pub const fn processing_instructions(&self) -> bool {
         self.processing_instructions
@@ -226,7 +228,7 @@ impl ParseOutput {
 
     /// The document fragment holding a `<template>` element's contents.
     ///
-    /// As [DOM § 4.2.7](https://dom.spec.whatwg.org/#concept-template-contents)
+    /// As [HTML § 4.12.3](https://html.spec.whatwg.org/multipage/scripting.html#template-contents)
     /// requires, the children of a `<template>` are not children of the element
     /// itself; they live in a separate fragment that this method looks up.
     ///
@@ -416,7 +418,7 @@ pub fn parse_fragment_with(
 }
 
 /// The fragment parsing algorithm's steps 3 to 7
-/// ([HTML § 13.2.4](https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments)):
+/// ([HTML § 13.4](https://html.spec.whatwg.org/multipage/parsing.html#parsing-html-fragments)):
 /// everything that has to happen before the token loop starts. Returns the
 /// `html` element the fragment is built inside.
 pub(crate) fn begin_fragment(

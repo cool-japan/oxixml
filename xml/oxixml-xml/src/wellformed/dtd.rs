@@ -22,9 +22,9 @@ use crate::XmlVersion;
 use crate::errors::PositionInEvent;
 use crate::errors::WellFormedError;
 use crate::reader::MAX_CONTENT_MODEL_DEPTH;
-use crate::wellformed::PREDEFINED_ENTITIES;
+use crate::wellformed::attribute_value::{ReplacementText, ValueChecker};
 use crate::wellformed::chars::{
-    is_char, is_literal_char, is_name, is_name_char, is_name_start_char, is_ncname, is_nmtoken,
+    is_char, is_literal_char, is_name_char, is_name_start_char, is_ncname, is_nmtoken,
     is_pubid_char, is_space,
 };
 use crate::wellformed::limits::{Budget, Limits};
@@ -35,7 +35,7 @@ pub(crate) enum Entity {
     /// An internal entity together with its replacement text, in which character
     /// references have already been expanded (as required by section 4.4.2) while
     /// general entity references have been left alone.
-    Internal(String),
+    Internal(ReplacementText),
     /// An external parsed entity; its replacement text is not available because
     /// this processor never retrieves external entities.
     External,
@@ -85,7 +85,7 @@ fn err(message: impl Into<String>) -> WellFormedError {
 }
 
 /// Result alias local to the DTD grammar checker.
-type Checked<T> = Result<T, WellFormedError>;
+pub(crate) type Checked<T> = Result<T, WellFormedError>;
 
 /// Validates the body of a `<!DOCTYPE ...>` declaration, that is the text
 /// between `<!DOCTYPE` (and the white space following it) and the closing `>`.
@@ -834,16 +834,14 @@ impl<'a> Scanner<'a> {
         let value = self.att_value()?;
         // The `Entity Declared` constraint requires every entity referenced from
         // an attribute default to have been declared *before* the reference.
-        let mut stack = Vec::new();
-        check_attribute_value(
-            value,
+        ValueChecker {
             dtd,
-            self.version,
-            self.namespace_aware,
-            &mut stack,
-            &self.budget,
-            &self.limits,
-        )
+            version: self.version,
+            namespace_aware: self.namespace_aware,
+            budget: &self.budget,
+            limits: &self.limits,
+        }
+        .check(value, &mut Vec::new(), &mut HashMap::new())
         .map_err(|error| self.error_at(value_start, error))?;
         Ok(Some(value))
     }
@@ -897,7 +895,7 @@ impl<'a> Scanner<'a> {
                 if !parameter {
                     dtd.entities
                         .entry(name)
-                        .or_insert(Entity::Internal(replacement));
+                        .or_insert(Entity::Internal(replacement.into()));
                 }
             }
             _ => {
@@ -1057,131 +1055,6 @@ impl<'a> Scanner<'a> {
     }
 }
 
-/// Validates every `&...;` reference of an attribute value, expanding internal
-/// general entities so that the constraints apply to their replacement text too.
-///
-/// `stack` carries the names of the entities currently being expanded and is used
-/// to detect the recursion that the [No Recursion] constraint forbids. When
-/// `namespace_aware` is set, an entity name referred to must be an `NCName`.
-///
-/// The replacement text of each entity being expanded is followed on a list, the
-/// innermost last, rather than by a call of its own: the nesting of entities,
-/// which `limits` bounds, does not grow the stack.
-///
-/// [No Recursion]: https://www.w3.org/TR/xml/#norecursion
-pub(crate) fn check_attribute_value(
-    value: &str,
-    dtd: &Dtd,
-    version: XmlVersion,
-    namespace_aware: bool,
-    stack: &mut Vec<String>,
-    budget: &Budget,
-    limits: &Limits,
-) -> Checked<()> {
-    // Most values refer to nothing, and need no list.
-    if !value.contains('&') {
-        return Ok(());
-    }
-    let open = stack.len();
-    // What remains to be checked of the value and of the replacement text of each
-    // entity `stack` holds past `open`, in the same order.
-    let mut texts: Vec<&str> = vec![value];
-    let outcome = loop {
-        let Some(rest) = texts.last_mut() else {
-            break Ok(());
-        };
-        let Some(at) = rest.find('&') else {
-            texts.pop();
-            if !texts.is_empty() {
-                stack.pop();
-            }
-            continue;
-        };
-        let after = &rest[at + 1..];
-        let Some(end) = after.find(';') else {
-            break Err(WellFormedError::InvalidReference(format!(
-                "&{}",
-                after.chars().take(12).collect::<String>()
-            )));
-        };
-        let (name, tail) = after.split_at(end);
-        *rest = &tail[1..];
-        match attribute_reference_text(name, dtd, version, namespace_aware, stack, budget, limits) {
-            // A replacement text that refers to nothing has nothing left to check.
-            Ok(Some(replacement)) if replacement.contains('&') => {
-                stack.push(name.to_owned());
-                texts.push(replacement);
-            }
-            Ok(_) => {}
-            Err(error) => break Err(error),
-        }
-    };
-    outcome.map_err(|error| {
-        let error = match error {
-            // Exhausting the expansion budget is a property of the document as a
-            // whole, so it is reported as such instead of as a problem of each
-            // entity being expanded.
-            limit @ WellFormedError::EntityExpansionLimit { .. } => limit,
-            other => stack.iter().skip(open).rev().fold(other, |error, entity| {
-                WellFormedError::IllFormedEntity {
-                    entity: entity.clone(),
-                    reason: error.to_string(),
-                }
-            }),
-        };
-        stack.truncate(open);
-        error
-    })
-}
-
-/// Validates one reference of an attribute value, given the text between `&`
-/// and `;`, and returns the replacement text of the internal entity it refers to,
-/// if it does, whose expansion it charges against `budget`.
-fn attribute_reference_text<'d>(
-    name: &str,
-    dtd: &'d Dtd,
-    version: XmlVersion,
-    namespace_aware: bool,
-    stack: &[String],
-    budget: &Budget,
-    limits: &Limits,
-) -> Checked<Option<&'d str>> {
-    if name.starts_with('#') {
-        return check_character_reference(name, version).map(|()| None);
-    }
-    let entity = dtd.entities.get(name);
-    // The name of a declared entity was checked with its declaration.
-    if entity.is_none() && !is_name(name) {
-        return Err(WellFormedError::InvalidName(name.to_owned()));
-    }
-    if namespace_aware && !is_ncname(name) {
-        return Err(WellFormedError::InvalidNcName(name.to_owned()));
-    }
-    if PREDEFINED_ENTITIES.contains(&name) {
-        return Ok(None);
-    }
-    match entity {
-        Some(Entity::Unparsed) => Err(WellFormedError::UnparsedEntityReference(name.to_owned())),
-        Some(Entity::External) => Err(WellFormedError::ExternalEntityInAttributeValue(
-            name.to_owned(),
-        )),
-        Some(Entity::Internal(replacement)) => {
-            if stack.iter().any(|open| open == name) {
-                return Err(WellFormedError::RecursiveEntity(name.to_owned()));
-            }
-            limits.check_depth(name, stack.len())?;
-            budget.reach(stack.len() + 1);
-            if replacement.contains('<') {
-                return Err(WellFormedError::LessThanInAttributeValue(name.to_owned()));
-            }
-            budget.charge(name, replacement.len(), limits)?;
-            Ok(Some(replacement))
-        }
-        None if dtd.incomplete => Ok(None),
-        None => Err(WellFormedError::UndeclaredEntity(name.to_owned())),
-    }
-}
-
 /// Validates a `&#...;` character reference, given the text between `&` and `;`.
 pub(crate) fn check_character_reference(name: &str, version: XmlVersion) -> Checked<()> {
     let digits = name.strip_prefix('#').unwrap_or(name);
@@ -1263,7 +1136,7 @@ mod tests {
         )?;
         assert_eq!(
             dtd.entities.get("e"),
-            Some(&Entity::Internal("<text".into()))
+            Some(&Entity::Internal(String::from("<text").into()))
         );
         assert_eq!(dtd.entities.get("u"), Some(&Entity::Unparsed));
         Ok(())

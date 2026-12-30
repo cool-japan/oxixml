@@ -34,7 +34,8 @@ use globals::Globals;
 pub(crate) use globals::global_failure;
 use messages::Messages;
 use oxixml_fn::FnContext;
-use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, Sequence, XdmNode};
+use oxixml_infoset::memory::{Held, List, TextBuffer};
+use oxixml_infoset::{AtomicValue, ExpandedName, ExternalEntity, Item, NodeRef, Sequence, XdmNode};
 use oxixml_xpath::{
     CompiledXPath, DocumentResolver, DynamicContext, Focus, ResourceError, TextRetrievalError,
     XpathValue,
@@ -121,6 +122,28 @@ fn runtime_of(globals: &Globals) -> Option<Rc<Runtime>> {
             _ => None,
         })
     })
+}
+
+/// Fails when the caller has cancelled the transformation or its deadline has passed.
+///
+/// # Errors
+///
+/// `OXIXML0004` or `XPDY0130`.
+pub(crate) fn check_time() -> XsltResult<()> {
+    oxixml_fn::function::CallLimits::check_deadline().map_err(|error| {
+        match oxixml_fn::function::CallLimits::is_cancelled() {
+            true => cancelled(),
+            false => error.into(),
+        }
+    })
+}
+
+/// The error of a transformation that its caller has cancelled.
+pub(crate) fn cancelled() -> XsltError {
+    XsltError::dynamic(
+        crate::error::CANCELLED,
+        "the transformation was cancelled by its caller",
+    )
 }
 
 /// Runs `body` with `runtime` published as the active transformation.
@@ -220,9 +243,10 @@ impl Bindings {
     /// Every binding, innermost first, with shadowed names dropped.
     pub(crate) fn visible(&self) -> Vec<(&ExpandedName, &XpathValue)> {
         let mut out: Vec<(&ExpandedName, &XpathValue)> = Vec::new();
+        let mut seen: HashSet<&ExpandedName> = HashSet::new();
         let mut current = self.0.as_deref();
         while let Some(binding) = current {
-            if !out.iter().any(|(name, _)| *name == &binding.name) {
+            if seen.insert(&binding.name) {
                 out.push((&binding.name, &binding.value));
             }
             current = binding.parent.as_deref();
@@ -365,6 +389,13 @@ impl DocumentResolver for RecordingResolver {
             .record(&self.resolver.resolve_uri(uri, self.base.as_deref()));
         self.inner.unparsed_text_result(uri, encoding)
     }
+
+    fn external_entity(
+        &self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ResourceError> {
+        self.inner.external_entity(entity)
+    }
 }
 
 pub(crate) struct Runtime {
@@ -434,7 +465,7 @@ pub(crate) struct Runtime {
     pub(crate) static_contexts: RefCell<Vec<Arc<oxixml_xpath::StaticContext>>>,
     /// The `(current group, current grouping key)` of every `xsl:for-each-group` in force,
     /// innermost last. The key is absent when the grouping was positional.
-    pub(crate) groups: RefCell<Vec<(Vec<Item>, Option<Sequence>)>>,
+    pub(crate) groups: RefCell<Vec<(List<Item>, Option<Sequence>)>>,
     pub(crate) regex_groups: RefCell<Vec<Vec<String>>>,
     pub(crate) keys: RefCell<HashMap<(ExpandedName, u64), Rc<KeyIndex>>>,
     /// The key indexes currently being built, so that a key whose pattern or `use` expression
@@ -451,6 +482,9 @@ pub(crate) struct Runtime {
     pub(crate) function_cache:
         RefCell<HashMap<(ExpandedName, usize), HashMap<FunctionCacheKey, Sequence>>>,
     pub(crate) messages: Messages,
+    /// What the function results that are kept take beside the values, and the secondary
+    /// results.
+    pub(crate) held: RefCell<Held>,
     /// Set when the transformation keeps the origins of the nodes it makes.
     pub(crate) origins: std::cell::OnceCell<Rc<Origins>>,
     /// The error a stylesheet function, or a key, last raised into the expression calling it.
@@ -499,13 +533,17 @@ pub(crate) struct Runtime {
     /// How many calls of function items were running when the transformation started.
     dynamic_calls_around: usize,
     /// Instructions executed so far, against [`Runtime::step_limit`].
-    pub(crate) steps: std::cell::Cell<u64>,
+    ///
+    /// A transformation that `fn:transform` starts counts on where the one around it is.
+    pub(crate) steps: Rc<std::cell::Cell<u64>>,
     /// The budget a caller set, or `None` for an unlimited transformation.
     pub(crate) step_limit: Option<u64>,
     /// The template-instantiation depth at which the engine stops, from
     /// [`Parameters::with_recursion_limit`](crate::Parameters::with_recursion_limit) or
     /// [`MAX_RECURSION`].
     pub(crate) recursion_limit: usize,
+    /// The same, where the host has set it: it holds for a transformation within this one too.
+    declared_recursion_limit: Option<usize>,
     /// How many templates one after the other may end in a call of the next, see
     /// [`MAX_TAIL_CALLS`].
     pub(crate) tail_call_limit: usize,
@@ -527,7 +565,9 @@ pub(crate) struct Runtime {
 /// engine has to stay inside by default. A caller running on a bigger stack — a process's main
 /// thread, or a thread it spawned with room for deep recursion on purpose — says so with
 /// [`Parameters::with_stack_size`](crate::Parameters::with_stack_size).
-pub const DEFAULT_STACK_SIZE: usize = 2 * 1024 * 1024;
+///
+/// On `wasm32` it is 1 MiB, which is what the linker sets aside unless it is told otherwise.
+pub const DEFAULT_STACK_SIZE: usize = oxixml_xpath::DEFAULT_STACK_SIZE;
 
 /// The share of the thread's stack a transformation may consume.
 ///
@@ -566,7 +606,7 @@ impl Runtime {
 
     /// The innermost group, which `current-group()` reports.
     pub(crate) fn current_group(&self) -> Option<Vec<Item>> {
-        self.groups.borrow().last().map(|(group, _)| group.clone())
+        self.groups.borrow().last().map(|(group, _)| group.to_vec())
     }
 
     /// The innermost grouping key, which `current-grouping-key()` reports.
@@ -879,7 +919,7 @@ impl Transformer {
         stack_size: Option<usize>,
         implicit_timezone: Option<TimezoneOffset>,
     ) -> Self {
-        let stack_size = stack_size.unwrap_or(DEFAULT_STACK_SIZE);
+        let stack_size = stack_size.unwrap_or_else(oxixml_xpath::EvaluationLimits::stack_size);
         // F&O 3.1 §5.7.1 ties `fn:codepoints-to-string`'s character check to the version of XML
         // the host processor uses, and this engine works over XML 1.1 documents, so the C0
         // controls XML 1.1 admits are characters here. XPath and XQuery entry points build
@@ -947,6 +987,19 @@ impl Transformer {
                 log: Arc::clone(&documents_read),
             }) as Arc<dyn DocumentResolver>
         });
+        // One within another, as `fn:transform` starts it, is on the same stack and bound by the
+        // same limit.
+        let around = current_runtime();
+        let (steps, step_limit) = match (&around, step_limit) {
+            (Some(around), None) => (Rc::clone(&around.steps), around.step_limit),
+            _ => (Rc::default(), step_limit),
+        };
+        let (depth, recursion_limit) = match (&around, recursion_limit) {
+            (Some(around), None) if around.declared_recursion_limit.is_some() => {
+                (*around.recursion.borrow(), around.declared_recursion_limit)
+            }
+            _ => (0, recursion_limit),
+        };
         Self {
             runtime: Rc::new(Runtime {
                 ir,
@@ -977,6 +1030,7 @@ impl Transformer {
                 keys_in_progress: RefCell::new(Vec::new()),
                 function_cache: RefCell::new(HashMap::new()),
                 messages: Messages::default(),
+                held: RefCell::default(),
                 origins: std::cell::OnceCell::new(),
                 escaped: RefCell::new(None),
                 result_documents: RefCell::new(Vec::new()),
@@ -985,18 +1039,19 @@ impl Transformer {
                 principal_claimed: std::cell::Cell::new(false),
                 documents_read,
                 open_result_document_uris: RefCell::new(Vec::new()),
-                recursion: RefCell::new(0),
+                recursion: RefCell::new(depth),
                 temporary_output: std::cell::Cell::new(0),
                 output_uri_cleared: std::cell::Cell::new(0),
                 dynamic_calls_around: oxixml_xpath::dynamic_call_depth(),
-                steps: std::cell::Cell::new(0),
+                steps,
                 step_limit,
+                declared_recursion_limit: recursion_limit,
                 recursion_limit: recursion_limit.unwrap_or(MAX_RECURSION),
                 tail_call_limit: recursion_limit.unwrap_or(MAX_TAIL_CALLS),
                 stack_size,
                 // The mark is taken here, one frame below the caller that is about to run the
                 // transformation, which is as close to its start as the engine can stand.
-                stack_base: stack_mark(),
+                stack_base: around.map_or_else(stack_mark, |around| around.stack_base),
                 stack_budget: stack_size / STACK_SHARE * (STACK_SHARE - 1),
             }),
         }
@@ -1029,8 +1084,15 @@ impl Transformer {
         if let Some(resolver) = &self.runtime.xpath_resolver {
             dynamic = dynamic.with_document_resolver(Arc::clone(resolver));
         }
-        for (name, value) in context.bindings.visible().into_iter().rev() {
-            dynamic = dynamic.with_variable_name(name.clone(), value.clone());
+        // Only the local variables the expression names: a sequence constructor may bind any number
+        // of them, and each of its expressions would pay for all.
+        let declared = compiled.static_context().variables();
+        for name in compiled.undeclared_variables().iter().chain(declared) {
+            if let Some(value) = context.bindings.get(name) {
+                #[cfg(test)]
+                cost_tests::note_local_bound();
+                dynamic = dynamic.with_variable_name(name.clone(), value.clone());
+            }
         }
         dynamic
     }
@@ -1045,6 +1107,8 @@ impl Transformer {
         compiled: &CompiledXPath,
         context: &Context,
     ) -> XsltResult<XpathValue> {
+        // An instruction may evaluate an expression for each of any number of items.
+        check_time()?;
         let dynamic = self.dynamic_context(compiled, context);
         self.runtime.current.borrow_mut().push(context.item.clone());
         self.runtime
@@ -1115,19 +1179,23 @@ impl Transformer {
     /// nodes from one document still yields nodes of one tree; a node whose counterpart cannot be
     /// located is left as it came, which matches on the unstripped tree rather than failing the
     /// transformation.
-    pub(crate) fn stripped_selection_item(&self, item: &Item) -> Item {
+    ///
+    /// # Errors
+    ///
+    /// Those of building the stripped tree.
+    pub(crate) fn stripped_selection_item(&self, item: &Item) -> XsltResult<Item> {
         if !self.runtime.ir.strips_any_space {
-            return item.clone();
+            return Ok(item.clone());
         }
         let Some(node) = item.as_node() else {
-            return item.clone();
+            return Ok(item.clone());
         };
         let root = node.root();
         // The global context item's tree has already been through the stripper; stripping it
         // again would build a second tree and break its identity with the one the global
         // variables were evaluated against.
         if self.runtime.global_root.borrow().as_ref() == Some(&root) {
-            return item.clone();
+            return Ok(item.clone());
         }
         let stripped = {
             let known = self
@@ -1140,10 +1208,7 @@ impl Transformer {
             match known {
                 Some(stripped) => stripped,
                 None => {
-                    let Ok(tree) = strip_whitespace(&self.runtime.ir, &root) else {
-                        return item.clone();
-                    };
-                    let stripped = tree.root();
+                    let stripped = strip_whitespace(&self.runtime.ir, &root)?.root();
                     self.runtime
                         .stripped_selections
                         .borrow_mut()
@@ -1152,10 +1217,12 @@ impl Transformer {
                 }
             }
         };
-        match locate_in_stripped(&self.runtime.ir, &root, &stripped, node, false) {
-            Some(found) => Item::Node(found),
-            None => item.clone(),
-        }
+        Ok(
+            match locate_in_stripped(&self.runtime.ir, &root, &stripped, node) {
+                Some(found) => Item::Node(found),
+                None => item.clone(),
+            },
+        )
     }
 
     /// Evaluates an expression to its effective boolean value.
@@ -1217,14 +1284,14 @@ impl Transformer {
         if let Some(constant) = template.constant() {
             return Ok(constant.to_owned());
         }
-        let mut out = String::new();
+        let mut out = TextBuffer::new();
         for part in template.parts() {
             match part {
-                crate::compile::AvtPart::Literal(text) => out.push_str(text),
-                crate::compile::AvtPart::Expression(compiled) => out.push_str(&value(compiled)?),
+                crate::compile::AvtPart::Literal(text) => out.push_str(text)?,
+                crate::compile::AvtPart::Expression(compiled) => out.push_str(&value(compiled)?)?,
             }
         }
-        Ok(out)
+        Ok(out.into_string())
     }
 
     /// Runs a sequence constructor into a fresh tree.
@@ -1483,31 +1550,51 @@ impl Transformer {
                 "template instantiation nested too deeply; the stylesheet is probably recursive",
             ));
         }
-        let used = self.runtime.stack_base.abs_diff(stack_mark());
-        if used > self.runtime.stack_budget {
+        if let Err(error) = self.check_stack() {
             *depth -= 1;
             self.runtime.note_dead_end();
-            return Err(XsltError::dynamic(
-                "XTDE0640",
-                format!(
-                    "the transformation has used {used} bytes of native stack, more than the \
-                     {} it may take on a thread of {} bytes; a stylesheet that recurses this \
-                     deeply needs a larger stack, declared with `Parameters::with_stack_size`",
-                    self.runtime.stack_budget, self.runtime.stack_size,
-                ),
-            ));
+            return Err(error);
         }
         Ok(())
+    }
+
+    /// Fails when the transformation has used what it may of the native stack, which nested
+    /// instructions take as well as nested calls do.
+    ///
+    /// # Errors
+    ///
+    /// `XTDE0640`.
+    #[inline]
+    pub(crate) fn check_stack(&self) -> XsltResult<()> {
+        let used = self.runtime.stack_base.abs_diff(stack_mark());
+        if used <= self.runtime.stack_budget {
+            return Ok(());
+        }
+        Err(self.out_of_stack(used))
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn out_of_stack(&self, used: usize) -> XsltError {
+        XsltError::dynamic(
+            "XTDE0640",
+            format!(
+                "the transformation has used {used} bytes of native stack, more than the {} it \
+                 may take on a thread of {} bytes; a stylesheet that recurses this deeply needs a \
+                 larger stack, declared with `Parameters::with_stack_size`",
+                self.runtime.stack_budget, self.runtime.stack_size,
+            ),
+        )
     }
 
     /// Charges one instruction against the step budget.
     ///
     /// # Errors
     ///
-    /// `OXIXML0001` when the budget a caller set is exhausted. The code is not one the
-    /// specification defines: a step limit is a resource limit, which
-    /// [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets an
-    /// implementation impose.
+    /// `OXIXML0002` when the budget a caller set is exhausted, and the errors of
+    /// [`check_time`]. The code is not one the specification defines: a step limit is a resource
+    /// limit, which [XPath 3.1 §2.3.1](https://www.w3.org/TR/xpath-31/#id-kinds-of-errors) lets
+    /// an implementation impose.
     pub(crate) fn charge(&self) -> XsltResult<()> {
         // A caller-supplied deadline stops the transformation between instructions, which is the
         // only place a running transformation can be stopped without leaving a half-built result
@@ -1516,7 +1603,7 @@ impl Transformer {
         // evaluates nothing — a deep sequence of `xsl:for-each` over a large tree — is bounded
         // here and a runaway expression is bounded there. The clock is read only when a deadline
         // was declared.
-        oxixml_fn::function::CallLimits::check_deadline()?;
+        check_time()?;
         let Some(limit) = self.runtime.step_limit else {
             return Ok(());
         };
@@ -1524,7 +1611,7 @@ impl Transformer {
         self.runtime.steps.set(steps);
         if steps > limit {
             return Err(XsltError::dynamic(
-                "OXIXML0001",
+                crate::error::STEP_LIMIT,
                 format!("the transformation exceeded its budget of {limit} instructions"),
             ));
         }
@@ -1570,8 +1657,8 @@ impl Transformer {
     }
 
     /// The secondary result documents, as `(href, serialized text)` pairs.
-    pub(crate) fn result_documents(&self) -> Vec<(String, String)> {
-        self.runtime.result_documents.borrow().clone()
+    pub(crate) fn take_result_documents(&self) -> Vec<(String, String)> {
+        std::mem::take(&mut *self.runtime.result_documents.borrow_mut())
     }
 
     /// The serialization properties the principal result must use, when an

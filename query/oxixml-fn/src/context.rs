@@ -4,7 +4,7 @@
 //! A function library is not an evaluator, so this is deliberately *not* the whole context of
 //! [XPath 3.1 §2.1](https://www.w3.org/TR/xpath-31/#context): there is no context item, no
 //! variable bindings and no function signatures here. What is here is exactly what
-//! [F&O 3.1 §2](https://www.w3.org/TR/xpath-functions-31/#context) lists as the context
+//! [F&O 3.1 §15](https://www.w3.org/TR/xpath-functions-31/#context) lists as the context
 //! components the functions depend on:
 //!
 //! * the **default collation** and the set of known collations;
@@ -18,7 +18,7 @@
 //!
 //! One further component is the processor's own, rather than the query's: the **version of XML**
 //! the processor implements. [XDM 3.1
-//! §2](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as an
+//! §2.1](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as an
 //! instance of the `Char` production of whichever XML version the implementation supports, so
 //! `fn:codepoints-to-string(8)` is a `FOCH0001` on an XML 1.0 processor and a backspace on an
 //! XML 1.1 one. The default is XML 1.0.

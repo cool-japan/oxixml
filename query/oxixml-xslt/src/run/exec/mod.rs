@@ -9,7 +9,7 @@ use super::{Bindings, Context, Emitter, Transformer};
 use crate::compile::{Instruction, VariableDecl};
 use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
-use oxixml_infoset::{ExpandedName, Item, Sequence};
+use oxixml_infoset::{AtomicValue, ExpandedName, Item, Sequence};
 use oxixml_xpath::XpathValue;
 use std::sync::Arc;
 
@@ -103,6 +103,7 @@ impl Transformer {
         context: &Context,
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
+        self.check_stack()?;
         // `xsl:on-empty` and `xsl:on-non-empty` ask about the *other* instructions of the same
         // sequence constructor, so their emptiness is settled before anything is written.
         if instructions
@@ -443,6 +444,12 @@ impl Transformer {
             // stops growing rather than becoming an unbounded memory sink, and the calls
             // beyond it simply recompute — always a correct answer.
             if table.len() < MAX_FUNCTION_CACHE_ENTRIES {
+                let atoms: usize = key.iter().map(|atoms| size_of_val(atoms.as_slice())).sum();
+                self.runtime.held.borrow_mut().add(
+                    atoms
+                        + key.len() * size_of::<Vec<AtomicValue>>()
+                        + size_of::<(super::FunctionCacheKey, Sequence)>(),
+                );
                 table.insert(key, output.clone());
             }
         }
@@ -453,7 +460,8 @@ impl Transformer {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::api::{Parameters, Stylesheet};
+    use crate::api::Stylesheet;
+    use crate::parameters::Parameters;
     use oxixml_infoset::Tree;
 
     /// A stack large enough to hold a recursion many levels deep: each `xsl:function` call is a

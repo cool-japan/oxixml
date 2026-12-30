@@ -424,6 +424,7 @@ fn validate_unlocated(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> Xslt
 ///
 /// `XTSE0010` outside any `xsl:iterate`, `XTSE3120` in the wrong position within one.
 fn walk_breaks(element: &NodeRef, position: BreakPosition) -> XsltResult<()> {
+    crate::nesting::check_compilation()?;
     let local = xslt_local_name(element);
     if let Some(local) = local
         && matches!(local, "break" | "next-iteration")
@@ -529,6 +530,7 @@ fn walk(
     extensions: &mut Vec<String>,
     conditional: &mut Vec<NodeRef>,
 ) -> XsltResult<()> {
+    crate::nesting::check_compilation()?;
     let (version, condition) = declared_version_and_condition(element);
     if condition {
         conditional.push(element.clone());
@@ -559,6 +561,7 @@ fn walk(
 ///
 /// As [`crate::content::check_prefix_lists`].
 fn check_prefix_lists_within(element: &NodeRef, conditional: &mut Vec<NodeRef>) -> XsltResult<()> {
+    crate::nesting::check_compilation()?;
     crate::content::check_prefix_lists(element)?;
     for child in element.children() {
         if child.node_kind() != NodeKind::Element || excluded_noting(&child, conditional) {

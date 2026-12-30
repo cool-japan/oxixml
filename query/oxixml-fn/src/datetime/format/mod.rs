@@ -25,13 +25,14 @@
 //!
 //! `$place` selects from a small database of civil timezones — see the module source's
 //! `CIVIL_ZONES`, whose contents §9.8.4.6 leaves to the implementation. Naming one of them
-//! adjusts the value to the offset in force there (§9.8.4.3), and naming a country narrows the
+//! adjusts the value to the offset in force there (§9.8.4.8), and naming a country narrows the
 //! search for the name `[ZN]` writes. A timezone the database cannot name is written as its
 //! numeric offset instead.
 
 use crate::context::FnContext;
 use crate::datetime::format_integer::{IntegerPicture, digit_family_zero, ordinal_suffix};
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_infoset::{AtomicData, AtomicValue};
 use oxixml_xsd::{Decimal, TimezoneOffset};
 
@@ -185,6 +186,8 @@ fn parse_marker(body: &str) -> FnResult<Marker> {
         None => (None, None),
         Some(width) => parse_width(&width)?,
     };
+    // The picture can ask for any width.
+    memory::reserve(min_width.unwrap_or(0).saturating_mul(4))?;
 
     Ok(Marker {
         specifier,
@@ -401,7 +404,7 @@ fn is_supported_language(language: &str) -> bool {
 /// Whether `calendar` names the one calendar this module computes in.
 ///
 /// `AD` and `ISO` are the same proleptic Gregorian reckoning the XDM date/time types use; every
-/// other calendar of §9.8.4.3 would need its own era and month arithmetic.
+/// other calendar of §9.8.4.8 would need its own era and month arithmetic.
 fn is_supported_calendar(calendar: &str) -> bool {
     let local = match calendar.strip_prefix("Q{") {
         Some(rest) => rest.split_once('}').map_or(calendar, |(_, local)| local),
@@ -412,7 +415,7 @@ fn is_supported_calendar(calendar: &str) -> bool {
     matches!(local.trim(), "" | "AD" | "ISO")
 }
 
-/// The calendars F&O 3.1 §9.8.4.3 names. A calendar *in no namespace* that is not one of these
+/// The calendars F&O 3.1 §9.8.4.8 names. A calendar *in no namespace* that is not one of these
 /// does not exist, and naming it is `FOFD1340`; one in a namespace is implementation-defined,
 /// and this implementation defines it as "ignored, the Gregorian calendar is used".
 const KNOWN_CALENDARS: &[&str] = &[
@@ -621,7 +624,7 @@ const WEEKDAY_NAMES: [&str; 7] = [
     "Sunday",
 ];
 
-/// The conventional English abbreviations §9.8.4.4 asks a name to be shortened to when the
+/// The conventional English abbreviations §9.8.4.3 asks a name to be shortened to when the
 /// picture's maximum width will not hold it.
 const MONTH_ABBREVIATIONS: [&str; 12] = [
     "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
@@ -643,7 +646,7 @@ fn named_or_numeric(
 ) -> FnResult<String> {
     match (is_name_presentation(presentation), name) {
         (true, Some(name)) => {
-            // F&O 3.1 §9.8.4.4: a name too long for the maximum width is abbreviated, and
+            // F&O 3.1 §9.8.4.3: a name too long for the maximum width is abbreviated, and
             // "abbreviation should follow any convention for the language in question" — so
             // `[FNn,3-4]` writes `Weds`, not the truncation `Wedn` (`format-date-en117`,
             // `-en118`). A conventional abbreviation that is *still* too long is then truncated
@@ -664,7 +667,7 @@ fn apply_name_case(name: &str, presentation: &str, marker: &Marker) -> String {
         "Nn" => title_case(name),
         _ => name.to_lowercase(),
     };
-    // F&O 3.1 §9.8.4.4: the maximum width truncates a name that no conventional abbreviation has
+    // F&O 3.1 §9.8.4.3: the maximum width truncates a name that no conventional abbreviation has
     // already shortened enough. The *minimum* width does not pad it: the padding the section
     // describes is the numbering sequence's own — leading zeros, or the trailing space
     // [`pad_non_numeric`] gives a Roman numeral — and a name is neither. `[PNn,4-8]` on `09:30`
@@ -730,7 +733,7 @@ fn numeric(marker: &Marker, presentation: &str, value: i64) -> String {
 
 /// Applies the minimum width to a component written with a *non-numeric* numbering sequence.
 ///
-/// [F&O 3.1 §9.8.4.4](https://www.w3.org/TR/xpath-functions-31/#date-time-examples) pads a
+/// [F&O 3.1 §9.8.4.3](https://www.w3.org/TR/xpath-functions-31/#formatting-integer-valued-components) pads a
 /// decimal digit pattern on the left with the zero digit — which [`widen`] does by adding
 /// mandatory digit signs — and everything else *on the right with spaces*. `[Yi,4-4]` on the
 /// year 1004 is `miv ` (`format-dateTime-006a`), and `[Yi,3-3]` on the same year, whose maximum
@@ -802,7 +805,7 @@ fn fractional_digits(second: Decimal) -> String {
     }
 }
 
-/// The `[f]` picture, which F&O 3.1 §9.8.4.2 reads *left to right*: the fractional digits are
+/// The `[f]` picture, which F&O 3.1 §9.8.4.5 reads *left to right*: the fractional digits are
 /// written from the decimal point outwards, so the mandatory digit signs come first and the
 /// optional `#` signs after them — the opposite of an integer picture.
 struct FractionPicture {
@@ -879,7 +882,7 @@ fn fractional_seconds(marker: &Marker, presentation: &str, second: Decimal) -> F
         digits.push('0');
     }
     let mut digits: Vec<char> = digits.chars().take(maximum).collect();
-    // F&O 3.1 §9.8.4.2: once the value has been truncated to the maximum width, a trailing zero
+    // F&O 3.1 §9.8.4.5: once the value has been truncated to the maximum width, a trailing zero
     // is dropped as long as the minimum width still allows it. `[f,*-2]` on `.006` therefore
     // truncates to `00` and then drops one zero, giving `0` (`format-time-023u`), while
     // `[f,2-2]` keeps both (`-023s`).
@@ -937,7 +940,7 @@ fn timezone(
     } else {
         let picture = OffsetPicture::parse(presentation);
         let full = render_offset(minutes, &picture);
-        // F&O 3.1 §9.8.4.2, and XSLT 2.0 Erratum E29 before it: the full representation of an
+        // F&O 3.1 §9.8.4.6, and XSLT 2.0 Erratum E29 before it: the full representation of an
         // offset is its sign, its hours, and — only when the offset is *not* a whole number of
         // hours — a colon and its minutes. A maximum width the full `±hh:mm` will not fit
         // therefore drops the `:00` of a whole-hour offset and keeps the `:30` of a half-hour
@@ -960,7 +963,7 @@ fn timezone(
 
 /// How a `[Z]`/`[z]` presentation modifier lays the offset out.
 ///
-/// F&O 3.1 §9.8.4.2 reads the modifier as a picture of the offset's digits: the digits before an
+/// F&O 3.1 §9.8.4.6 reads the modifier as a picture of the offset's digits: the digits before an
 /// (optional) separator are the hours and those after it the minutes, so `01:01` is `+05:30`,
 /// `00~00` is `-14~00`, `0:01` is `-9:30` and `999` is `-930`. The digit *family* is the
 /// picture's, which is how `[Z٠٠:٠٠]` writes `+٠٥:٣٠`.
@@ -1138,7 +1141,7 @@ fn civil_year_of(days: i64) -> i64 {
 
 /// The week within the month, numbered the way the ISO calendar numbers weeks within a year.
 ///
-/// [F&O 3.1 §9.8.4.2](https://www.w3.org/TR/xpath-functions-31/#date-time-examples) gives the
+/// [F&O 3.1 §9.8.4.8](https://www.w3.org/TR/xpath-functions-31/#lang-cal-place) gives the
 /// `w` component the ISO rule scaled down to a month: weeks run Monday to Sunday, and week one
 /// of a month is the week that contains that month's first Thursday. A date in the days before
 /// that week therefore belongs to the *last* week of the preceding month — `2006-09-01` is a
@@ -1288,7 +1291,7 @@ mod tests {
         assert_eq!(formatted("2002-12-31T19:20:00Z", "[ZZ]"), "Z");
         assert_eq!(formatted("2002-12-31T19:20:00-05:00", "[z]"), "GMT-05:00");
         // A request for the timezone *name* (`[ZN]`) has no name database to draw on, so F&O 3.1
-        // §9.8.4.2's fallback to the numeric offset applies.
+        // §9.8.4.6's fallback to the numeric offset applies.
         assert_eq!(formatted("2002-12-31T19:20:00-05:00", "[ZN]"), "-05:00");
         assert_eq!(formatted("2002-12-31T19:20:00+05:30", "[ZN]"), "+05:30");
         // A value with no timezone produces nothing at all.
@@ -1296,7 +1299,7 @@ mod tests {
         assert_eq!(formatted("2002-12-31T19:20:00", "[ZZ]"), "J");
     }
 
-    /// F&O 3.1 §9.8.4.2: a maximum width too small for the full `±hh:mm` drops the minutes of a
+    /// F&O 3.1 §9.8.4.6: a maximum width too small for the full `±hh:mm` drops the minutes of a
     /// whole-hour offset and keeps those of any other — `format-date-017` over the whole range of
     /// half-hour offsets, against `format-time-016`/`-017`/`-018`, which give the width room for
     /// the full form and must keep it.
@@ -1440,7 +1443,7 @@ mod tests {
         Ok(())
     }
 
-    /// §9.8.4.4: a name that will not fit the maximum width is shortened by the language's
+    /// §9.8.4.3: a name that will not fit the maximum width is shortened by the language's
     /// convention where there is one — `Wednesday` to `Weds`, not to `Wedn` (`format-date-en116`
     /// through `-en118`, `-en104` through `-en106`).
     #[test]

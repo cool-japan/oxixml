@@ -328,21 +328,20 @@ fn default_count_pattern(node: &NodeRef) -> Option<(NodeKind, Option<ExpandedNam
 }
 
 /// Walks a tree in document order, stopping when the visitor returns `false`.
-fn walk(node: &NodeRef, visit: &mut dyn FnMut(&NodeRef) -> XsltResult<bool>) -> XsltResult<bool> {
-    if !visit(node)? {
-        return Ok(false);
-    }
-    for attribute in node.attributes() {
-        if !visit(&attribute)? {
-            return Ok(false);
+fn walk(node: &NodeRef, visit: &mut dyn FnMut(&NodeRef) -> XsltResult<bool>) -> XsltResult<()> {
+    let mut pending = vec![node.clone()];
+    while let Some(node) = pending.pop() {
+        if !visit(&node)? {
+            return Ok(());
         }
-    }
-    for child in node.children() {
-        if !walk(&child, visit)? {
-            return Ok(false);
+        for attribute in node.attributes() {
+            if !visit(&attribute)? {
+                return Ok(());
+            }
         }
+        pending.extend(node.children().into_iter().rev());
     }
-    Ok(true)
+    Ok(())
 }
 
 /// The ancestor-or-self nodes of `node` that `matches` accepts, innermost first.
@@ -603,7 +602,10 @@ fn decimal(
 ) -> String {
     // The magnitude is taken unsigned so that the smallest representable integer, whose negation
     // does not fit, still prints one sign rather than two.
-    let digits = format!("{:0>width$}", number.magnitude(), width = width.max(1));
+    let magnitude = number.magnitude();
+    // A picture can ask for more digits than a width of `format!` can.
+    let mut digits = "0".repeat(width.saturating_sub(magnitude.len()));
+    digits.push_str(&magnitude);
     let grouped = match (grouping_separator, grouping_size) {
         (Some(separator), Some(size)) if size > 0 => {
             let characters: Vec<char> = digits.chars().collect();

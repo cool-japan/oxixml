@@ -12,9 +12,13 @@
 //! [`FunctionItem::from_array`], which is what makes `map:get($m, $k)` and `$m($k)` the same
 //! operation.
 
+use crate::cancel::Cancellation;
 use crate::context::FnContext;
 use crate::error::{FnError, FnErrorCode, FnResult};
-use oxixml_infoset::{AtomicData, AtomicValue, ExpandedName, Item, Sequence, XdmArray, XdmMap};
+use oxixml_infoset::{
+    AtomicData, AtomicValue, ExpandedName, Item, Sequence, XdmArray, XdmMap, memory,
+};
+use oxixml_regex::{InterruptGuard, interrupt_when};
 use std::cell::Cell;
 use std::fmt;
 use std::sync::Arc;
@@ -39,7 +43,14 @@ pub const DEFAULT_MAX_CALL_DEPTH: usize = 512;
 /// `std::thread::spawn` gives a new thread 2 MiB unless it is told otherwise, which is what a
 /// thread pool or an async executor's worker hands a library, so it is the figure to stay inside
 /// by default.
-pub const DEFAULT_STACK_SIZE: usize = 2 * 1024 * 1024;
+///
+/// On `wasm32` it is 1 MiB, which is what the linker sets aside unless it is told otherwise
+/// (`-z stack-size`). What a virtual machine keeps on a stack of its own cannot be measured.
+pub const DEFAULT_STACK_SIZE: usize = if cfg!(target_family = "wasm") {
+    1024 * 1024
+} else {
+    2 * 1024 * 1024
+};
 
 /// The stack one call is taken to cost, for the purpose of scaling [`DEFAULT_MAX_CALL_DEPTH`] to
 /// a declared stack.
@@ -70,6 +81,8 @@ struct Budget {
     max_calls: usize,
     /// The monotonic instant past which a call refuses to start, when one has been declared.
     deadline: Option<Instant>,
+    /// Whether a [`Cancellation`] is in force; it is kept apart, since it is not `Copy`.
+    cancellable: bool,
 }
 
 impl Budget {
@@ -78,7 +91,27 @@ impl Budget {
         stack_size: DEFAULT_STACK_SIZE,
         max_calls: call_ceiling(DEFAULT_STACK_SIZE),
         deadline: None,
+        cancellable: false,
     };
+}
+
+impl Budget {
+    #[inline]
+    fn is_cancelled(&self) -> bool {
+        self.cancellable && crate::cancel::is_cancelled()
+    }
+
+    #[inline]
+    fn check_time(&self) -> FnResult<()> {
+        if self.is_cancelled() {
+            return Err(cancelled());
+        }
+        memory::check()?;
+        match self.deadline {
+            Some(deadline) if Instant::now() >= deadline => Err(deadline_exceeded()),
+            _ => Ok(()),
+        }
+    }
 }
 
 thread_local! {
@@ -115,6 +148,10 @@ pub struct CallLimits {
     previous_stack_size: usize,
     previous_max_calls: usize,
     previous_deadline: Option<Instant>,
+    /// What was in force before, if this declaration brought a [`Cancellation`] of its own.
+    previous_cancellation: Option<Option<Cancellation>>,
+    /// Stops the regular expressions as well. It is only there to be dropped.
+    _regexes: InterruptGuard,
 }
 
 impl CallLimits {
@@ -137,10 +174,10 @@ impl CallLimits {
     /// A call that begins after `deadline` has passed raises [`FnErrorCode::Xpdy0130`] instead
     /// of running, so a host that has abandoned a computation — a test harness that has already
     /// declared a case timed out, a request whose client has gone — stops paying for it at the
-    /// next call boundary rather than at the end of the work. Nothing is interrupted *mid*-call:
-    /// see [`CallLimits::check_deadline`] for what a long-running implementation can do about
-    /// that, and note that a single builtin that runs for longer than the deadline still runs to
-    /// completion.
+    /// next call boundary rather than at the end of the work. The functions of this crate that
+    /// loop over their input ask within the loop as well, and so do the engines that evaluate
+    /// regular expressions; [`CallLimits::check_deadline`] is what a function of the host can
+    /// do the same with. Nothing else is interrupted *mid*-call.
     ///
     /// # Examples
     ///
@@ -176,6 +213,34 @@ impl CallLimits {
         Self::install(stack_size, max_call_depth, deadline)
     }
 
+    /// Lets `cancellation` stop the calls on this thread, leaving the other figures as they are.
+    ///
+    /// It is asked where a deadline is looked at, and raises the same
+    /// [`FnErrorCode::Xpdy0130`] with a message of its own. A declaration within another one adds
+    /// to it: either can stop the inner computation.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_fn::Cancellation;
+    /// use oxixml_fn::function::CallLimits;
+    ///
+    /// let _limits = CallLimits::declare_cancellation(Cancellation::new(|| true));
+    /// assert!(CallLimits::check_deadline().is_err());
+    /// ```
+    #[must_use]
+    pub fn declare_cancellation(cancellation: Cancellation) -> Self {
+        let budget = BUDGET.get();
+        let previous = crate::cancel::declare(cancellation);
+        BUDGET.set(Budget {
+            cancellable: true,
+            ..budget
+        });
+        let mut limits = Self::install(budget.stack_size, budget.max_calls, budget.deadline);
+        limits.previous_cancellation = Some(previous);
+        limits
+    }
+
     /// The call ceiling in force on this thread.
     #[must_use]
     pub fn max_call_depth() -> usize {
@@ -194,7 +259,17 @@ impl CallLimits {
         BUDGET.with(|budget| budget.get().deadline)
     }
 
-    /// Fails once the declared deadline has passed, and does nothing when none is declared.
+    /// Whether the computation on this thread has been cancelled, which needs a
+    /// [declaration](CallLimits::declare_cancellation).
+    #[must_use]
+    #[inline]
+    pub fn is_cancelled() -> bool {
+        BUDGET.get().is_cancelled()
+    }
+
+    /// Fails once the declared deadline has passed, the computation is cancelled or its values
+    /// hold more than a [`MemoryLimit`](oxixml_infoset::memory::MemoryLimit) allows, and does
+    /// nothing when none of these is declared.
     ///
     /// This is the poll a function implementation that loops over a large input can make from
     /// inside its own loop, so that the budget bounds it too. Reading the thread's declaration
@@ -203,10 +278,35 @@ impl CallLimits {
     ///
     /// # Errors
     ///
-    /// [`FnErrorCode::Xpdy0130`] once the deadline has passed.
+    /// [`FnErrorCode::Xpdy0130`] in each of the three cases.
+    #[inline]
     pub fn check_deadline() -> FnResult<()> {
-        match Self::deadline() {
-            Some(deadline) if Instant::now() >= deadline => Err(deadline_exceeded()),
+        BUDGET.get().check_time()
+    }
+
+    /// The same for a loop whose passes take next to no time: `passes` counts them, and only one
+    /// in a thousand looks at the clock.
+    ///
+    /// # Errors
+    ///
+    /// As [`CallLimits::check_deadline`].
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_fn::function::CallLimits;
+    ///
+    /// let mut passes = 0;
+    /// for _ in 0..10_000 {
+    ///     CallLimits::check_deadline_in_loop(&mut passes)?;
+    /// }
+    /// # Ok::<(), oxixml_fn::FnError>(())
+    /// ```
+    #[inline]
+    pub fn check_deadline_in_loop(passes: &mut u32) -> FnResult<()> {
+        *passes = passes.wrapping_add(1);
+        match *passes % 1024 {
+            0 => Self::check_deadline(),
             _ => Ok(()),
         }
     }
@@ -218,6 +318,11 @@ impl CallLimits {
                 previous_stack_size: budget.stack_size,
                 previous_max_calls: budget.max_calls,
                 previous_deadline: budget.deadline,
+                previous_cancellation: None,
+                _regexes: interrupt_when(
+                    (deadline.is_some() || budget.cancellable)
+                        .then_some(|| CallLimits::check_deadline().is_err()),
+                ),
             };
             budget.stack_size = stack_size;
             budget.max_calls = max_calls;
@@ -235,8 +340,14 @@ impl Drop for CallLimits {
             budget.stack_size = self.previous_stack_size;
             budget.max_calls = self.previous_max_calls;
             budget.deadline = self.previous_deadline;
+            if let Some(previous) = &self.previous_cancellation {
+                budget.cancellable = previous.is_some();
+            }
             cell.set(budget);
         });
+        if let Some(previous) = self.previous_cancellation.take() {
+            crate::cancel::restore(previous);
+        }
     }
 }
 
@@ -249,6 +360,23 @@ fn deadline_exceeded() -> FnError {
          configurable and is not set unless a host declares one"
             .to_owned(),
     )
+}
+
+/// The error of a call that starts when the computation has been cancelled.
+fn cancelled() -> FnError {
+    FnError::new(
+        FnErrorCode::Xpdy0130,
+        "the evaluation was cancelled by the host".to_owned(),
+    )
+}
+
+/// The error of a regular expression that was stopped halfway.
+pub(crate) fn stopped() -> FnError {
+    match CallLimits::check_deadline() {
+        Err(error) => error,
+        // A host can stop the regular expressions without a declaration here.
+        Ok(()) => cancelled(),
+    }
 }
 
 /// Holds one level of call depth for as long as it is alive, so the count is right however the
@@ -276,12 +404,10 @@ impl DepthGuard {
         }
         // The budget is already in hand, so a thread with no declared deadline pays one branch
         // for this and never reads the clock.
-        if let Some(deadline) = budget.deadline
-            && Instant::now() >= deadline
-        {
-            return Err(Self::refuse(deadline_exceeded()));
+        match budget.check_time() {
+            Ok(()) => Ok(Self),
+            Err(error) => Err(Self::refuse(error)),
         }
-        Ok(Self)
     }
 
     /// Gives back the level this guard took but will not hold, and returns `error` unchanged.

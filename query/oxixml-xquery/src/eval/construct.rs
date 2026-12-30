@@ -8,11 +8,12 @@
 //! resolution, namespace fixup and the boundary-space policy.
 
 use super::program::{CompiledConstructor, CompiledContent, CompiledElement, CompiledName};
-use super::{Frame, evaluate};
+use super::{Frame, evaluate, push_joined};
 use crate::context::{BoundarySpace, ConstructionMode, CopyNamespaces};
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
 use crate::nodes::{CopyOptions, Draft, copy_node, fixup, fixup_attribute, push_binding};
-use oxixml_infoset::{ExpandedName, NodeKind, XdmNode};
+use oxixml_infoset::memory::{self, TextBuffer};
+use oxixml_infoset::{AtomicValue, ExpandedName, NodeKind, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, is_ncname};
 use oxixml_xpath::{XpathItem, XpathValue};
 
@@ -63,7 +64,7 @@ pub(crate) fn evaluate_constructor(
                     "a document node may not have attribute or namespace children",
                 ));
             }
-            document.children = children;
+            document.children = children.into();
             Ok(XpathValue::singleton(document.build()))
         }
         CompiledConstructor::Text(content) => {
@@ -238,18 +239,19 @@ fn direct_element(element: &CompiledElement, frame: &Frame) -> XQueryResult<Xpat
                 ),
             ));
         }
-        let mut value = String::new();
+        let mut value = TextBuffer::new();
         for part in &attribute.value {
             match part {
                 CompiledContent::Text(text) | CompiledContent::BoundaryWhitespace(text) => {
-                    value.push_str(text);
+                    value.push_str(text)?;
                 }
                 // An attribute value has no nested constructors, so `Nested` cannot occur here.
                 CompiledContent::Enclosed(program) | CompiledContent::Nested(program) => {
-                    value.push_str(&atomized_string(&evaluate(program, &inner)?)?);
+                    push_joined(&mut value, &evaluate(program, &inner)?.atomize()?)?;
                 }
             }
         }
+        let value = value.into_string();
         check_special_attribute(&attribute_name.name, &value)?;
         let value = normalized_attribute_value(&attribute_name.name, value);
         attributes.push(Draft::attribute(attribute_name.name.clone(), value));
@@ -275,10 +277,10 @@ fn direct_element(element: &CompiledElement, frame: &Frame) -> XQueryResult<Xpat
     let mut content = Content::new(&content_frame);
     for part in &element.content {
         match part {
-            CompiledContent::Text(text) => content.push_literal(text),
+            CompiledContent::Text(text) => content.push_literal(text)?,
             CompiledContent::BoundaryWhitespace(text) => {
                 if inner.options.boundary_space == BoundarySpace::Preserve {
-                    content.push_literal(text);
+                    content.push_literal(text)?;
                 }
             }
             CompiledContent::Enclosed(program) => {
@@ -317,9 +319,9 @@ fn direct_element(element: &CompiledElement, frame: &Frame) -> XQueryResult<Xpat
     finish_bindings(&mut bindings, &mut name, &mut attribute_names);
     let mut draft = Draft::element(name.spelt());
     rename_attributes(&mut attributes, &attribute_names);
-    draft.namespaces = bindings;
+    draft.bind(bindings);
     draft.attributes = attributes;
-    draft.children = children;
+    draft.children = children.into();
     annotate(&mut draft, frame);
     Ok(XpathValue::singleton(draft.build()))
 }
@@ -450,9 +452,9 @@ fn build_element(
     finish_bindings(&mut bindings, &mut name, &mut attribute_names);
     rename_attributes(&mut attributes, &attribute_names);
     let mut draft = Draft::element(name.spelt());
-    draft.namespaces = bindings;
+    draft.bind(bindings);
     draft.attributes = attributes;
-    draft.children = children;
+    draft.children = children.into();
     annotate(&mut draft, frame);
     Ok(draft)
 }
@@ -480,6 +482,9 @@ fn flatten_arrays(items: Vec<XpathItem>) -> XQueryResult<Vec<XpathItem>> {
             Some(array) => {
                 let mut members = Vec::new();
                 for member in array.members() {
+                    memory::reserve(
+                        (members.len() + out.len() + member.len()) * size_of::<XpathItem>(),
+                    )?;
                     members.extend(member.clone().into_items().into_iter().map(XpathItem::from));
                 }
                 out.extend(flatten_arrays(members)?);
@@ -496,7 +501,7 @@ struct Content<'a> {
     attributes: Vec<Draft>,
     namespaces: Vec<(Option<String>, String)>,
     children: Vec<Draft>,
-    pending: Vec<String>,
+    pending: Vec<AtomicValue>,
     seen_content: bool,
     /// A document constructor rejects attribute and namespace content outright, with
     /// `XPTY0004` rather than the `XQTY0024` an element constructor raises.
@@ -516,19 +521,22 @@ impl<'a> Content<'a> {
         }
     }
 
-    fn push_literal(&mut self, text: &str) {
-        self.flush();
+    fn push_literal(&mut self, text: &str) -> XQueryResult<()> {
+        self.flush()?;
         self.seen_content = true;
         self.children.push(Draft::text(text));
+        Ok(())
     }
 
-    fn flush(&mut self) {
+    fn flush(&mut self) -> XQueryResult<()> {
         if self.pending.is_empty() {
-            return;
+            return Ok(());
         }
-        let joined = std::mem::take(&mut self.pending).join(" ");
+        let mut joined = TextBuffer::new();
+        push_joined(&mut joined, &std::mem::take(&mut self.pending))?;
         self.seen_content = true;
-        self.children.push(Draft::text(joined));
+        self.children.push(Draft::text(joined.into_string()));
+        Ok(())
     }
 
     fn copy_options(&self) -> CopyOptions {
@@ -585,7 +593,7 @@ impl<'a> Content<'a> {
         let options = self.copy_options();
         for item in flatten_arrays(items)? {
             if let Some(value) = item.as_atomic() {
-                self.pending.push(value.string_value());
+                self.pending.push(value.clone());
                 continue;
             }
             if let Some(node) = item.as_node() {
@@ -600,7 +608,7 @@ impl<'a> Content<'a> {
                 ),
             ));
         }
-        self.flush();
+        self.flush()?;
         Ok(())
     }
 
@@ -623,7 +631,7 @@ impl<'a> Content<'a> {
                         "an attribute node must come before any other content",
                     ));
                 }
-                self.attributes.push(copy_node(node, options));
+                self.attributes.push(copy_node(node, options)?);
             }
             NodeKind::Namespace => {
                 if self.seen_content || !self.pending.is_empty() {
@@ -650,16 +658,16 @@ impl<'a> Content<'a> {
                 }
             }
             NodeKind::Document => {
-                self.flush();
+                self.flush()?;
                 self.seen_content = true;
                 for child in node.children() {
-                    self.children.push(copy_node(&child, options));
+                    self.children.push(copy_node(&child, options)?);
                 }
             }
             _ => {
-                self.flush();
+                self.flush()?;
                 self.seen_content = true;
-                self.children.push(copy_node(node, options));
+                self.children.push(copy_node(node, options)?);
             }
         }
         Ok(())
@@ -667,7 +675,7 @@ impl<'a> Content<'a> {
 
     /// Merges adjacent text nodes, drops empty ones, and returns the finished content.
     fn finish(mut self) -> XQueryResult<BuiltContent> {
-        self.flush();
+        self.flush()?;
         let mut merged: Vec<Draft> = Vec::with_capacity(self.children.len());
         for child in self.children {
             if child.kind == NodeKind::Text {
@@ -677,7 +685,7 @@ impl<'a> Content<'a> {
                 if let Some(previous) = merged.last_mut()
                     && previous.kind == NodeKind::Text
                 {
-                    previous.value.push_str(&child.value);
+                    previous.push_text(&child.value);
                     continue;
                 }
             }
@@ -1024,9 +1032,7 @@ fn check_special_attribute(name: &ExpandedName, value: &str) -> XQueryResult<()>
 /// atomized, converted to a string, and joined with single spaces.
 fn atomized_string(value: &XpathValue) -> XQueryResult<String> {
     let atomized = value.atomize()?;
-    let parts: Vec<String> = atomized
-        .iter()
-        .map(oxixml_infoset::AtomicValue::string_value)
-        .collect();
-    Ok(parts.join(" "))
+    let mut out = TextBuffer::new();
+    push_joined(&mut out, &atomized)?;
+    Ok(out.into_string())
 }

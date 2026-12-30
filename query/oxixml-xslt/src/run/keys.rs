@@ -11,6 +11,7 @@
 use super::{Context, Transformer};
 use crate::error::{XsltError, XsltResult};
 use oxixml_fn::Collation;
+use oxixml_infoset::memory::{self, Held};
 use oxixml_infoset::{AtomicValue, ExpandedName, Item, NodeRef, XdmNode};
 use oxixml_xpath::{atomic_string_value, atomic_string_value_10};
 use oxixml_xsd::TimezoneOffset;
@@ -40,6 +41,9 @@ pub(crate) struct KeyIndex {
     to_string: Option<fn(&AtomicValue) -> String>,
     hashed: Option<HashMap<Vec<String>, Vec<NodeRef>>>,
     scanned: Vec<(Vec<AtomicValue>, Vec<NodeRef>)>,
+    /// What the index takes. It stays until the transformation ends, and a stylesheet can make
+    /// any number of documents to have one for.
+    held: Held,
 }
 
 impl KeyIndex {
@@ -57,6 +61,7 @@ impl KeyIndex {
             to_string,
             hashed,
             scanned: Vec::new(),
+            held: Held::default(),
         }
     }
 
@@ -80,6 +85,14 @@ impl KeyIndex {
     }
 
     fn insert(&mut self, key: Vec<AtomicValue>, node: NodeRef) {
+        let text: usize = key
+            .iter()
+            .filter_map(AtomicValue::as_str)
+            .map(str::len)
+            .sum();
+        self.held.add(
+            text + size_of_val(key.as_slice()) + size_of::<(Vec<String>, Vec<NodeRef>, NodeRef)>(),
+        );
         if self.hashed.is_some() {
             match hashable(&key) {
                 Some(hashable) => {
@@ -321,6 +334,7 @@ impl Transformer {
             };
             let dynamic = self.pattern_context_for(&definition.pattern, &Context::new(None));
             for node in &nodes {
+                memory::check()?;
                 // XSLT 3.0 §18.4: a pattern sees no captured substrings.
                 if !self.without_regex_groups(|_| definition.pattern.matches(node, &dynamic))? {
                     continue;
@@ -397,15 +411,13 @@ fn has_ancestor_or_self(node: &NodeRef, top: &NodeRef) -> bool {
 /// `match="namespace-node()"` and expects the three elements a single `xmlns:ext` declaration is
 /// in scope on. They precede the attributes, which is where document order puts them.
 fn collect(node: &NodeRef, out: &mut Vec<NodeRef>) {
-    out.push(node.clone());
-    for namespace in node.namespaces() {
-        out.push(namespace);
-    }
-    for attribute in node.attributes() {
-        out.push(attribute);
-    }
-    for child in node.children() {
-        collect(&child, out);
+    let mut pending = vec![node.clone()];
+    while let Some(node) = pending.pop() {
+        let children = node.children();
+        out.push(node.clone());
+        out.extend(node.namespaces());
+        out.extend(node.attributes());
+        pending.extend(children.into_iter().rev());
     }
 }
 

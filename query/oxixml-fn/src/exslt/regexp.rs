@@ -7,7 +7,9 @@
 use super::{REGULAR_EXPRESSIONS_NAMESPACE, boolean_result, elements, string_result, text};
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::registry::FunctionRegistry;
+use crate::strings::regexes_within_memory;
 use oxixml_infoset::Sequence;
+use oxixml_infoset::memory::{self, List, TextBuffer};
 use oxixml_regex::{Match, Regex};
 use std::iter::Peekable;
 use std::str::Chars;
@@ -19,6 +21,7 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
             "test",
             arity,
             |_, arguments| {
+                let _memory = regexes_within_memory();
                 let (regex, _) = compile(&text(arguments, 1)?, &text(arguments, 2)?)?;
                 Ok(boolean_result(regex.try_is_match(&text(arguments, 0)?)?))
             },
@@ -29,6 +32,7 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
             arity,
             |_, arguments| {
                 let input = text(arguments, 0)?;
+                let _memory = regexes_within_memory();
                 let (regex, global) = compile(&text(arguments, 1)?, &text(arguments, 2)?)?;
                 if global {
                     let all = matches(&regex, &input, true)?;
@@ -54,17 +58,18 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
         4,
         |_, arguments| {
             let input = text(arguments, 0)?;
+            let _memory = regexes_within_memory();
             let (regex, global) = compile(&text(arguments, 1)?, &text(arguments, 2)?)?;
             let replacement = text(arguments, 3)?;
-            let mut out = String::new();
+            let mut out = TextBuffer::new();
             let mut done = 0;
             for found in matches(&regex, &input, global)? {
-                out.push_str(input.get(done..found.start()).unwrap_or_default());
-                out.push_str(&replacement);
+                out.push_str(input.get(done..found.start()).unwrap_or_default())?;
+                out.push_str(&replacement)?;
                 done = found.end();
             }
-            out.push_str(input.get(done..).unwrap_or_default());
-            Ok(string_result(out))
+            out.push_str(input.get(done..).unwrap_or_default())?;
+            Ok(string_result(out.into_string()))
         },
     );
 }
@@ -74,7 +79,13 @@ fn matches<'t>(regex: &Regex, input: &'t str, global: bool) -> FnResult<Vec<Matc
     if !global {
         return Ok(regex.find(input)?.into_iter().collect());
     }
-    Ok(regex.find_iter(input).collect::<Result<_, _>>()?)
+    let mut found = List::new();
+    for one in regex.find_iter(input) {
+        // Each keeps where all of the groups are.
+        memory::reserve((found.len() + 1) * regex.group_count() * size_of::<Option<usize>>() * 2)?;
+        found.push(one?);
+    }
+    Ok(found.into_vec())
 }
 
 /// The compiled pattern, and whether the flags ask for all matches.

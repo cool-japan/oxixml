@@ -3,6 +3,9 @@
 //! Every test here reproduces a concrete input that used to be mis-parsed, wrongly accepted,
 //! wrongly rejected, mis-printed or that used to abort the process.
 
+use oxixml_sparql_syntax::algebra::{AggregateExpression, GraphPattern};
+use oxixml_sparql_syntax::query::SelectQuery;
+use oxixml_sparql_syntax::term::Variable;
 use oxixml_sparql_syntax::{Query, SparqlParser, Update};
 
 fn q(s: &str) -> Query {
@@ -705,4 +708,76 @@ fn projected_aggregates_are_printed_flat() {
         "SELECT (COUNT(*) AS ?c) WHERE { ?s ?p ?o . } GROUP BY ?p"
     );
     assert_eq!(q(&query.to_string()).to_sse(), query.to_sse());
+}
+
+// --- VALUES after GROUP BY --------------------------------------------------
+
+/// SPARQL 1.1 §18.2.4.3 joins the `VALUES` clause with the solutions of the groups, so its variables
+/// are in scope for the `SELECT` clause. Printed, it has to come after `GROUP BY` again: in the
+/// `WHERE` clause it would be grouped itself.
+///
+/// (The names that the parser gives to aggregates depend on the letters of the text, so the queries
+/// with one have no number, whose datatype is printed.)
+#[test]
+fn values_after_group_by_round_trips() {
+    for query in [
+        // syn-group-by-values-scope-01 and -02 of the W3C suite.
+        "SELECT ?s ?v WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?v { 1 }",
+        "SELECT ?s (STR(?v) AS ?w) WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?v { 1 }",
+        "SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?s { <http://e/a> UNDEF }",
+        "SELECT ?v (COUNT(*) AS ?c) WHERE { ?s ?p ?o } VALUES ?v { <http://e/a> }",
+        "SELECT ?s ?v (COUNT(*) AS ?c) WHERE { ?s ?p ?o } GROUP BY ?s ?p VALUES (?v ?s) { (<http://e/a> UNDEF) }",
+        "SELECT DISTINCT ?s ?v WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY ?v OFFSET 1 LIMIT 2 VALUES ?v { 1 2 }",
+        "SELECT ?s ?v WHERE { { SELECT ?s ?v WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?v { 1 } } ?s ?q ?v }",
+        // Without a group it is a part of the pattern, and stays one.
+        "SELECT ?s ?v WHERE { ?s ?p ?o } VALUES ?v { 1 }",
+    ] {
+        let parsed = q(query);
+        let printed = parsed.to_string();
+        assert_eq!(q(&printed), parsed, "{query}\n{printed}");
+    }
+    assert_eq!(
+        q("SELECT ?s WHERE { ?s ?p ?o } GROUP BY ?s ORDER BY ?s LIMIT 2 VALUES ?s { <http://e/a> }")
+            .to_string(),
+        "SELECT ?s WHERE { ?s ?p ?o . } GROUP BY ?s ORDER BY ASC(?s) LIMIT 2 \
+         VALUES ( ?s ) { ( <http://e/a> )  }"
+    );
+}
+
+/// syn-group-by-values-scope-03 and the like: `AS` must not name a variable of the `VALUES` clause.
+#[test]
+fn select_does_not_assign_to_a_variable_of_a_trailing_values() {
+    for query in [
+        "SELECT ?s (1 AS ?v) WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?v { 1 }",
+        "SELECT (COUNT(*) AS ?v) WHERE { ?s ?p ?o } GROUP BY ?s VALUES ?v { 1 }",
+    ] {
+        assert!(SparqlParser::new().parse_query(query).is_err(), "{query}");
+    }
+    // An algebra that was built by hand can do it; what is printed for it is still a query.
+    let (count, subject) = (Variable::new_unchecked("c"), Variable::new_unchecked("s"));
+    let grouped = GraphPattern::Group {
+        inner: Box::new(GraphPattern::Bgp { patterns: vec![] }),
+        variables: vec![],
+        aggregates: vec![(
+            count.clone(),
+            AggregateExpression::CountSolutions { distinct: false },
+        )],
+    };
+    let printed = SelectQuery {
+        dataset: None,
+        pattern: GraphPattern::Project {
+            inner: Box::new(GraphPattern::Join {
+                left: Box::new(grouped),
+                right: Box::new(GraphPattern::Values {
+                    variables: vec![count.clone(), subject],
+                    bindings: vec![vec![None, None]],
+                }),
+            }),
+            variables: vec![count],
+        },
+        base_iri: None,
+    }
+    .to_string();
+    q(&printed);
+    assert_eq!(count_occurrences(&printed, "SELECT"), 2, "{printed}");
 }

@@ -1,18 +1,11 @@
-//! This crate's optional `<?…?>` processing instruction extension.
+//! The processing instruction states
+//! ([HTML § 13.2.5.72](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-open-state)
+//! to [§ 13.2.5.76](https://html.spec.whatwg.org/multipage/parsing.html#processing-instruction-questionable-state)).
 //!
-//! **These states are not in the HTML standard.**
-//! [HTML § 13.2.5.6](https://html.spec.whatwg.org/multipage/parsing.html#tag-open-state)
-//! makes `<?` an `unexpected-question-mark-instead-of-tag-name` parse error
-//! that is reconsumed in the bogus comment state, and that is what this
-//! tokenizer does unless [`Tokenizer::set_processing_instructions`] turns the
-//! extension on.
-//!
-//! With the extension on, `<?php echo 1 ?>` in a template produces a
-//! processing instruction token rather than a comment, so a pipeline that
-//! round-trips such markup keeps it. The restrictions are that the target must
-//! match `[A-Za-z_][A-Za-z0-9_-]*` and must not be `xml` or `xml-stylesheet`;
-//! anything else falls back to the bogus comment state with the leading `?`
-//! restored, which is byte-for-byte the standard's behaviour.
+//! The HTML standard has them since June 2026. Before that `<?` was an
+//! `unexpected-question-mark-instead-of-tag-name` parse error reconsumed in the
+//! bogus comment state, which [`Tokenizer::set_processing_instructions`] brings
+//! back.
 
 use super::{State, Tokenizer, is_html_whitespace};
 use crate::error::codes;

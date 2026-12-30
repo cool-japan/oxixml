@@ -12,6 +12,8 @@ use super::program::{
 use super::{Frame, apply_type_check, as_comparable, evaluate};
 use crate::error::{XQueryError, XQueryErrorCode, XQueryResult};
 use oxixml_fn::Collation;
+use oxixml_fn::sorting::try_sort_by;
+use oxixml_infoset::memory::List;
 use oxixml_infoset::{AtomicData, AtomicValue, ExpandedName, compare_atomic_in_context};
 use oxixml_xpath::{EvaluationLimits, XpathItem, XpathValue};
 use oxixml_xsd::TimezoneOffset;
@@ -19,23 +21,23 @@ use std::cmp::Ordering;
 use std::sync::Arc;
 
 /// One tuple of the stream: the variables in scope and their values, in binding order.
-type Tuple = Vec<(ExpandedName, XpathValue)>;
+type Tuple = List<(ExpandedName, XpathValue)>;
 
 /// Evaluates a whole FLWOR expression.
 pub(crate) fn evaluate_flwor(flwor: &CompiledFlwor, frame: &Frame) -> XQueryResult<XpathValue> {
-    let mut tuples: Vec<Tuple> = vec![Vec::new()];
+    let mut tuples: Vec<Tuple> = vec![Tuple::new()];
     for step in &flwor.steps {
         tuples = apply_step(step, tuples, frame)?;
     }
-    let mut out = Vec::new();
+    let mut out = XpathValue::empty();
     for tuple in tuples {
         // The `return` clause runs once per surviving tuple, so this is the FLWOR's own
         // per-item loop and takes the same checkpoint the evaluator's do.
         EvaluationLimits::check_deadline()?;
         let inner = extend(frame, &tuple);
-        out.extend(evaluate(&flwor.result, &inner)?.into_items());
+        out.try_append(evaluate(&flwor.result, &inner)?)?;
     }
-    Ok(XpathValue::from_items(out))
+    Ok(out)
 }
 
 fn extend(frame: &Frame, tuple: &Tuple) -> Frame {
@@ -181,39 +183,32 @@ fn order_by(
     // F&O 3.1 §10.4.4: a date/time key with no timezone is read in the dynamic context's
     // implicit timezone before comparing, exactly as the `eq`/`lt` operators read it.
     let implicit_timezone = frame.context.fn_context().implicit_timezone();
-    let incomparable = std::cell::Cell::new(false);
-    keyed.sort_by(|left, right| {
+    let keyed = try_sort_by(keyed, |left, right| {
+        EvaluationLimits::check_deadline()?;
         for (index, spec) in specs.iter().enumerate() {
             let a = left.0.get(index).and_then(Option::as_ref);
             let b = right.0.get(index).and_then(Option::as_ref);
             let empty_greatest = spec.empty_greatest.unwrap_or(default_greatest);
-            let Some(collation) = collations.get(index) else {
-                incomparable.set(true);
-                return Ordering::Equal;
-            };
-            let mut ordering =
-                match compare_keys(a, b, empty_greatest, collation, implicit_timezone) {
-                    Some(ordering) => ordering,
-                    None => {
-                        incomparable.set(true);
-                        Ordering::Equal
-                    }
-                };
+            let mut ordering = collations
+                .get(index)
+                .and_then(|collation| {
+                    compare_keys(a, b, empty_greatest, collation, implicit_timezone)
+                })
+                .ok_or_else(|| {
+                    XQueryError::new(
+                        XQueryErrorCode::Xpty0004,
+                        "an `order by` clause compared values of incomparable types",
+                    )
+                })?;
             if !spec.ascending {
                 ordering = ordering.reverse();
             }
             if ordering != Ordering::Equal {
-                return ordering;
+                return Ok::<_, XQueryError>(ordering);
             }
         }
-        Ordering::Equal
-    });
-    if incomparable.get() {
-        return Err(XQueryError::new(
-            XQueryErrorCode::Xpty0004,
-            "an `order by` clause compared values of incomparable types",
-        ));
-    }
+        Ok(Ordering::Equal)
+    })?;
     Ok(keyed.into_iter().map(|(_, tuple)| tuple).collect())
 }
 
@@ -391,7 +386,7 @@ fn group_by(
 
     let mut out = Vec::with_capacity(groups.len());
     for (key, members) in groups {
-        let mut tuple: Tuple = Vec::new();
+        let mut tuple = Tuple::new();
         let mut names: Vec<ExpandedName> = Vec::new();
         for member in &members {
             for (name, _) in member {
@@ -404,13 +399,13 @@ fn group_by(
             if grouping_names.contains(&name) {
                 continue;
             }
-            let mut collected = Vec::new();
+            let mut collected = XpathValue::empty();
             for member in &members {
                 if let Some((_, value)) = member.iter().rev().find(|(bound, _)| *bound == name) {
-                    collected.extend(value.iter().cloned());
+                    collected.try_append(value.clone())?;
                 }
             }
-            tuple.push((name, XpathValue::from_items(collected)));
+            tuple.push((name, collected));
         }
         for (name, value) in grouping_names.iter().zip(key) {
             tuple.push((
@@ -468,10 +463,11 @@ fn windows(window: &CompiledWindow, tuples: Vec<Tuple>, frame: &Frame) -> XQuery
             }
             // The end condition may name the start condition's variables, so they are bound
             // before it is tested and again in the tuple the clause emits.
-            let mut started: Tuple = Vec::new();
+            let mut started = Tuple::new();
             bind_condition(&window.start, &items, position, &mut started);
             let (last, complete) = find_end(window, &items, position, &inner, &started)?;
             if complete || !window.only {
+                EvaluationLimits::check_deadline()?;
                 let mut emitted = tuple.clone();
                 let slice: Vec<XpathItem> = items
                     .get(position..=last)
@@ -538,7 +534,7 @@ fn holds(
     let Some(when) = &condition.when else {
         return Ok(true);
     };
-    let mut bindings: Tuple = extra.to_vec();
+    let mut bindings = Tuple::from(extra.to_vec());
     bind_condition(condition, items, position, &mut bindings);
     let inner = extend(frame, &bindings);
     Ok(evaluate(when, &inner)?.effective_boolean_value()?)

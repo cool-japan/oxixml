@@ -1,5 +1,5 @@
 //! The `NCName` and `QName` productions of [Namespaces in XML 1.0][ns], which
-//! [RELAX NG §3](https://relaxng.org/spec-20011203.html#syntax) references
+//! [RELAX NG §3](https://relaxng.org/spec-20011203.html#full-syntax) references
 //! normatively for the `name` attribute of `element`, `attribute`, `ref`,
 //! `parentRef`, `define` and `param`, and for the content of a `name` element.
 //!

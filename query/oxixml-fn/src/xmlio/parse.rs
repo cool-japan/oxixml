@@ -7,28 +7,24 @@
 //! *external general parsed entity* may contain several top-level elements, text, comments and
 //! processing instructions, which is a shape the in-memory `Tree` builder rejects because it
 //! enforces the one-document-element rule. The fragment is therefore parsed inside a synthetic
-//! wrapper element and then *re-rooted* onto a document node by `FragmentStore`, a store of its
-//! own.
+//! wrapper element, which `FragmentStore` then presents as a document node.
 //!
 //! # External entities
 //!
-//! [F&O 3.1 §14.10.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) leaves it
-//! implementation-defined whether `fn:parse-xml` retrieves the external entities the text it is
-//! given declares. It does, but only where retrieval cannot reach anything the *caller* could not
-//! already read: the entity is looked for below the directory of the **static base URI**, and
-//! only when that base URI is a `file:` URI. A call with no static base URI, or with an
-//! `http:` one, retrieves nothing at all — an external entity reference then stays the
-//! `FODC0006` it has always been. Within that directory the retrieval is
-//! [`oxixml_infoset::FileEntityResolver`]'s, which refuses an absolute path, a `..` that climbs
-//! out, a host-bearing `file://` authority, every other scheme, and anything past
-//! [`oxixml_infoset::DEFAULT_MAX_ENTITY_BYTES`].
+//! [F&O 3.1 §14.7.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) leaves it
+//! implementation-defined whether `fn:parse-xml` retrieves what the text it is given refers to:
+//! the external subset of its document type declaration and its external entities. Whoever wrote
+//! the text chooses the addresses, and that is seldom whoever wrote the query, so nothing here
+//! opens any. [`parse_xml_with_resolver`] asks the resolver of the host and [`parse_xml`] has none
+//! to ask; a reference to an external entity then is `FODC0006`. The text of a fragment has no
+//! document type declaration and so cannot refer to anything.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_infoset::{
-    AtomicValue, DocumentOrderKey, ExpandedName, FileEntityResolver, NodeId, NodeKind, NodeRef,
-    ParseOptions, Sequence, Tree, XdmError, XdmNode, XdmStore, next_tree_id,
+    DocumentOrderKey, ExpandedName, ExternalEntityResolver, NodeId, NodeKind, NodeRef,
+    ParseOptions, Sequence, Tree, XdmError, XdmStore,
 };
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// [`fn:parse-xml`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml): parses a string
@@ -40,14 +36,13 @@ use std::sync::Arc;
 /// written in the calling expression would. The result's `document-uri` property stays **absent**:
 /// the document was constructed from a string rather than retrieved from a URI.
 ///
-/// An external entity the text declares is retrieved from the directory of the static base URI,
-/// and only from there — see the [module documentation](self#external-entities).
+/// Nothing the text refers to is read: neither an external entity nor the external subset of its
+/// document type declaration. [`parse_xml_with_resolver`] is for a host that can say what may be.
 ///
 /// # Errors
 ///
-/// [`FnErrorCode::Fodc0006`] when the string is not a well-formed document, an external entity
-/// it declares cannot be retrieved included, and [`FnErrorCode::Fodc0007`] when `base_uri` is not
-/// an absolute URI.
+/// [`FnErrorCode::Fodc0006`] when the string is not a well-formed document or refers to an
+/// external entity, and [`FnErrorCode::Fodc0007`] when `base_uri` is not an absolute URI.
 ///
 /// # Examples
 ///
@@ -67,8 +62,56 @@ use std::sync::Arc;
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<NodeRef> {
-    let mut options = ParseOptions::default();
-    let mut entity_directory = None;
+    parse(xml, base_uri, None)
+}
+
+/// [`parse_xml`] for a host that has something to say about what the text refers to.
+///
+/// `resolver` is asked for the external subset of the document type declaration, for the external
+/// parameter entities and for each external general entity that the text refers to. What it
+/// declines, or refuses, is not read; for a general entity that makes the text an error, since its
+/// content would be missing.
+///
+/// # Errors
+///
+/// As [`parse_xml`], and [`FnErrorCode::Fodc0006`] when the resolver fails.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_fn::xmlio::{parse_xml, parse_xml_with_resolver};
+/// use oxixml_infoset::{ExternalEntity, ExternalEntityError, ExternalEntityResolver, XdmNode};
+///
+/// struct Greeting;
+/// impl ExternalEntityResolver for Greeting {
+///     fn resolve(
+///         &mut self,
+///         entity: &ExternalEntity<'_>,
+///     ) -> Result<Option<String>, ExternalEntityError> {
+///         Ok((entity.location() == "urn:greeting").then(|| "hello".to_owned()))
+///     }
+/// }
+///
+/// let text = r#"<!DOCTYPE a [<!ENTITY g SYSTEM "urn:greeting">]><a>&g;</a>"#;
+/// let document = parse_xml_with_resolver(text, None, &mut Greeting)?;
+/// assert_eq!(document.string_value(), "hello");
+/// assert!(parse_xml(text, None).is_err());
+/// # Ok::<(), oxixml_fn::FnError>(())
+/// ```
+pub fn parse_xml_with_resolver(
+    xml: &str,
+    base_uri: Option<&str>,
+    resolver: &mut dyn ExternalEntityResolver,
+) -> FnResult<NodeRef> {
+    parse(xml, base_uri, Some(resolver))
+}
+
+fn parse(
+    xml: &str,
+    base_uri: Option<&str>,
+    resolver: Option<&mut dyn ExternalEntityResolver>,
+) -> FnResult<NodeRef> {
+    let mut options = ParseOptions::default().counted(true);
     if let Some(base_uri) = base_uri {
         if !crate::strings::uri::is_absolute_uri(base_uri) {
             return Err(FnError::new(
@@ -80,15 +123,14 @@ pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<NodeRef> {
         // only way to give the whole tree a base URI to resolve `xml:base` against; the store
         // built around it then hides the document URI again.
         options = options.document_uri(base_uri);
-        entity_directory = entity_directory_of(base_uri);
     }
-    let parsed = match entity_directory {
-        Some(directory) => {
-            let mut resolver = FileEntityResolver::new(directory);
-            Tree::parse_str_with_resolver(xml, options, &mut resolver)
+    let parsed = match resolver {
+        Some(resolver) => {
+            Tree::parse_str_with_resolver(xml, options.read_external_subset(true), resolver)
         }
         None => Tree::parse_str_with(xml, options),
     };
+    memory::check()?;
     let tree = parsed.map_err(|error| {
         FnError::new(
             FnErrorCode::Fodc0006,
@@ -96,75 +138,6 @@ pub fn parse_xml(xml: &str, base_uri: Option<&str>) -> FnResult<NodeRef> {
         )
     })?;
     Ok(ParsedDocument::wrap(&tree))
-}
-
-/// The directory that external entities declared inside the parsed text are looked for in: the
-/// one holding the document the static base URI names.
-///
-/// `None` — meaning nothing is retrieved — for every base URI that does not name a file on this
-/// machine: another scheme, a `file://host/…` authority naming another machine, or a URI whose
-/// path has no parent directory at all.
-fn entity_directory_of(base_uri: &str) -> Option<PathBuf> {
-    let (scheme, rest) = base_uri.split_once(':')?;
-    if !scheme.eq_ignore_ascii_case("file") {
-        return None;
-    }
-    // A query or fragment is no part of the path.
-    let path = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
-    let path = match path.strip_prefix("//") {
-        // `file:///path` has an empty authority and means "this machine"; `file://host/path`
-        // names another one and is not read.
-        Some(authority_and_path) => {
-            if !authority_and_path.starts_with('/') {
-                return None;
-            }
-            authority_and_path
-        }
-        None => path,
-    };
-    let decoded = percent_decode(path);
-    // `file:///C:/dir/doc.xml` — the drive letter is preceded by the URI path's own separator,
-    // which is not part of the file-system path it denotes.
-    let decoded = match decoded.strip_prefix('/') {
-        Some(rest) if has_drive_prefix(rest) => rest.to_owned(),
-        _ => decoded,
-    };
-    Path::new(&decoded).parent().map(Path::to_path_buf)
-}
-
-/// Whether `path` opens with a `C:` drive specification.
-fn has_drive_prefix(path: &str) -> bool {
-    let mut characters = path.chars();
-    characters.next().is_some_and(|first| first.is_alphabetic())
-        && characters.next() == Some(':')
-        && matches!(characters.next(), Some('/') | Some('\\') | None)
-}
-
-/// Decodes the `%XX` escapes of a URI reference. A malformed escape is left alone rather than
-/// being an error: it is then just a character of the path.
-fn percent_decode(text: &str) -> String {
-    if !text.contains('%') {
-        return text.to_owned();
-    }
-    let bytes = text.as_bytes();
-    let mut decoded = Vec::with_capacity(bytes.len());
-    let mut index = 0;
-    while index < bytes.len() {
-        if bytes[index] == b'%' && index + 2 < bytes.len() {
-            let high = char::from(bytes[index + 1]).to_digit(16);
-            let low = char::from(bytes[index + 2]).to_digit(16);
-            if let (Some(high), Some(low)) = (high, low)
-                && let Ok(byte) = u8::try_from(high * 16 + low)
-            {
-                decoded.push(byte);
-                index += 3;
-                continue;
-            }
-        }
-        decoded.push(bytes[index]);
-        index += 1;
-    }
-    String::from_utf8(decoded).unwrap_or_else(|_| text.to_owned())
 }
 
 /// [`fn:parse-xml-fragment`](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml-fragment):
@@ -205,11 +178,13 @@ pub fn parse_xml_fragment(fragment: &str, base_uri: Option<&str>) -> FnResult<No
         "<{WRAPPER}>{}</{WRAPPER}>",
         without_text_declaration(fragment)?
     );
-    let mut options = ParseOptions::default();
+    let mut options = ParseOptions::default().counted(true);
     if let Some(base_uri) = base_uri {
         options = options.document_uri(base_uri);
     }
-    let tree = Tree::parse_str_with(&wrapped, options).map_err(|error| {
+    let parsed = Tree::parse_str_with(&wrapped, options);
+    memory::check()?;
+    let tree = parsed.map_err(|error| {
         FnError::new(
             FnErrorCode::Fodc0006,
             format!("fn:parse-xml-fragment: {}", error.message()),
@@ -283,12 +258,12 @@ fn without_text_declaration(fragment: &str) -> FnResult<&str> {
 }
 
 /// The element name the fragment is wrapped in while it is parsed. It never appears in the
-/// result, because the wrapper's children are re-rooted onto a fresh document node.
+/// result, because the wrapper is seen as a document node.
 const WRAPPER: &str = "oxixml-parse-xml-fragment";
 
 /// A parsed document seen without its document URI.
 ///
-/// [XDM 3.1 §6.1.2](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNode) gives a document node
+/// [XDM 3.1 §6.1.2](https://www.w3.org/TR/xpath-datamodel-31/#DocumentNodeAccessors) gives a document node
 /// two independent URI properties: `base-uri`, which relative URIs inside the document resolve
 /// against, and `document-uri`, which is the URI the document was *retrieved* from and which
 /// `fn:doc($uri)` must round-trip. `fn:parse-xml` sets the first and leaves the second absent
@@ -380,208 +355,85 @@ impl XdmStore for ParsedDocument {
     }
 }
 
-/// One node of a re-rooted fragment. Every property is computed once, at construction time, so
-/// that the store's accessors are plain lookups.
-#[derive(Debug, Clone)]
-struct FragmentNode {
-    kind: NodeKind,
-    name: Option<ExpandedName>,
-    string_value: String,
-    typed_value: Option<Sequence>,
-    type_name: Option<ExpandedName>,
-    nilled: Option<bool>,
-    parent: Option<usize>,
-    children: Vec<usize>,
-    attributes: Vec<usize>,
-    namespaces: Vec<usize>,
-    base_uri: Option<String>,
-    is_id: bool,
-    is_idref: bool,
-}
-
-/// An [`XdmStore`] holding a document node whose children are the top-level nodes of a parsed
-/// external entity.
+/// The parsed wrapper element of a fragment, seen as the document node the fragment belongs to.
+///
+/// The nodes are those of the tree that was parsed. Only what is different about a document node
+/// is answered here: it has no name, no attributes, no namespaces and no parent, and is the root.
 #[derive(Debug)]
 struct FragmentStore {
-    tree_id: u64,
-    nodes: Vec<FragmentNode>,
+    tree: Arc<dyn XdmStore>,
+    document: NodeId,
+    base_uri: Option<String>,
 }
 
 impl FragmentStore {
-    /// Copies the children of `wrapper` under a fresh document node and returns that node.
+    /// The document node whose children are those of `wrapper`.
     fn reroot(wrapper: &NodeRef, base_uri: Option<&str>) -> NodeRef {
-        let mut store = Self {
-            tree_id: next_tree_id(),
-            nodes: Vec::new(),
-        };
-        store.nodes.push(FragmentNode {
-            kind: NodeKind::Document,
-            name: None,
-            string_value: String::new(),
-            typed_value: None,
-            type_name: None,
-            nilled: None,
-            parent: None,
-            children: Vec::new(),
-            attributes: Vec::new(),
-            namespaces: Vec::new(),
+        let store = Self {
+            tree: Arc::clone(wrapper.store()),
+            document: wrapper.id(),
             base_uri: base_uri.map(str::to_owned),
-            is_id: false,
-            is_idref: false,
-        });
-        let mut children = Vec::new();
-        for child in wrapper.children() {
-            children.push(store.copy(&child, 0));
-        }
-        let mut text = String::new();
-        for child in &children {
-            if let Some(node) = store.nodes.get(*child) {
-                text.push_str(&node.string_value);
-            }
-        }
-        if let Some(document) = store.nodes.first_mut() {
-            document.children = children;
-            document.string_value.clone_from(&text);
-            document.typed_value = Some(Sequence::from(AtomicValue::untyped_atomic(text)));
-        }
-        NodeRef::new(Arc::new(store), NodeId(0))
+        };
+        NodeRef::new(Arc::new(store), wrapper.id())
     }
 
-    /// Copies `source` and its subtree into the arena, in document order, and returns its index.
-    fn copy(&mut self, source: &NodeRef, parent: usize) -> usize {
-        let index = self.nodes.len();
-        self.nodes.push(FragmentNode {
-            kind: source.node_kind(),
-            name: source.node_name(),
-            string_value: source.string_value(),
-            typed_value: source.typed_value().ok(),
-            type_name: source.type_name(),
-            nilled: source.nilled(),
-            parent: Some(parent),
-            children: Vec::new(),
-            attributes: Vec::new(),
-            namespaces: Vec::new(),
-            base_uri: source.base_uri(),
-            is_id: source.is_id(),
-            is_idref: source.is_idref(),
-        });
-
-        let namespaces: Vec<usize> = source
-            .namespaces()
-            .iter()
-            .map(|node| self.copy_leaf(node, index))
-            .collect();
-        let attributes: Vec<usize> = source
-            .attributes()
-            .iter()
-            .map(|node| self.copy_leaf(node, index))
-            .collect();
-        let mut children = Vec::new();
-        for child in source.children() {
-            children.push(self.copy(&child, index));
-        }
-
-        if let Some(node) = self.nodes.get_mut(index) {
-            node.namespaces = namespaces;
-            node.attributes = attributes;
-            node.children = children;
-        }
-        index
-    }
-
-    fn copy_leaf(&mut self, source: &NodeRef, parent: usize) -> usize {
-        let index = self.nodes.len();
-        self.nodes.push(FragmentNode {
-            kind: source.node_kind(),
-            name: source.node_name(),
-            string_value: source.string_value(),
-            typed_value: source.typed_value().ok(),
-            type_name: source.type_name(),
-            nilled: source.nilled(),
-            parent: Some(parent),
-            children: Vec::new(),
-            attributes: Vec::new(),
-            namespaces: Vec::new(),
-            base_uri: source.base_uri(),
-            is_id: source.is_id(),
-            is_idref: source.is_idref(),
-        });
-        index
-    }
-
-    fn node(&self, node: NodeId) -> Option<&FragmentNode> {
-        usize::try_from(node.0)
-            .ok()
-            .and_then(|index| self.nodes.get(index))
-    }
-
-    fn ids(indices: &[usize]) -> Vec<NodeId> {
-        indices
-            .iter()
-            .map(|index| NodeId(u64::try_from(*index).unwrap_or_default()))
-            .collect()
+    /// `answer` for a node of the fragment, and `None` for the document node.
+    fn below<R>(&self, node: NodeId, answer: impl FnOnce(&dyn XdmStore) -> Option<R>) -> Option<R> {
+        (node != self.document)
+            .then(|| answer(&*self.tree))
+            .flatten()
     }
 }
 
 impl XdmStore for FragmentStore {
     fn node_kind(&self, node: NodeId) -> NodeKind {
-        self.node(node).map_or(NodeKind::Document, |data| data.kind)
+        self.below(node, |tree| Some(tree.node_kind(node)))
+            .unwrap_or(NodeKind::Document)
     }
 
     fn node_name(&self, node: NodeId) -> Option<ExpandedName> {
-        self.node(node).and_then(|data| data.name.clone())
+        self.below(node, |tree| tree.node_name(node))
     }
 
     fn string_value(&self, node: NodeId) -> String {
-        self.node(node)
-            .map(|data| data.string_value.clone())
-            .unwrap_or_default()
+        self.tree.string_value(node)
     }
 
     fn typed_value(&self, node: NodeId) -> Result<Sequence, XdmError> {
-        match self.node(node).and_then(|data| data.typed_value.clone()) {
-            Some(value) => Ok(value),
-            None => Err(XdmError::new(
-                oxixml_infoset::ErrorCode::Foty0012,
-                "the node has no typed value",
-            )),
-        }
+        self.tree.typed_value(node)
     }
 
     fn type_name(&self, node: NodeId) -> Option<ExpandedName> {
-        self.node(node).and_then(|data| data.type_name.clone())
+        self.below(node, |tree| tree.type_name(node))
     }
 
     fn nilled(&self, node: NodeId) -> Option<bool> {
-        self.node(node).and_then(|data| data.nilled)
+        self.below(node, |tree| tree.nilled(node))
     }
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.node(node)
-            .and_then(|data| data.parent)
-            .map(|index| NodeId(u64::try_from(index).unwrap_or_default()))
+        self.below(node, |tree| tree.parent(node))
     }
 
     fn children(&self, node: NodeId) -> Vec<NodeId> {
-        self.node(node)
-            .map(|data| Self::ids(&data.children))
-            .unwrap_or_default()
+        self.tree.children(node)
     }
 
     fn attributes(&self, node: NodeId) -> Vec<NodeId> {
-        self.node(node)
-            .map(|data| Self::ids(&data.attributes))
+        self.below(node, |tree| Some(tree.attributes(node)))
             .unwrap_or_default()
     }
 
     fn namespaces(&self, node: NodeId) -> Vec<NodeId> {
-        self.node(node)
-            .map(|data| Self::ids(&data.namespaces))
+        self.below(node, |tree| Some(tree.namespaces(node)))
             .unwrap_or_default()
     }
 
     fn base_uri(&self, node: NodeId) -> Option<String> {
-        self.node(node).and_then(|data| data.base_uri.clone())
+        match node == self.document {
+            true => self.base_uri.clone(),
+            false => self.tree.base_uri(node),
+        }
     }
 
     fn document_uri(&self, _node: NodeId) -> Option<String> {
@@ -590,29 +442,26 @@ impl XdmStore for FragmentStore {
     }
 
     fn document_order_key(&self, node: NodeId) -> DocumentOrderKey {
-        DocumentOrderKey {
-            tree: self.tree_id,
-            position: node.0,
-        }
+        self.tree.document_order_key(node)
     }
 
     fn is_id(&self, node: NodeId) -> bool {
-        self.node(node).is_some_and(|data| data.is_id)
+        self.tree.is_id(node)
     }
 
     fn is_idref(&self, node: NodeId) -> bool {
-        self.node(node).is_some_and(|data| data.is_idref)
+        self.tree.is_idref(node)
     }
 
     fn root(&self, _node: NodeId) -> NodeId {
-        NodeId(0)
+        self.document
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use oxixml_infoset::{Axis, axis_nodes};
+    use oxixml_infoset::{Axis, XdmNode, axis_nodes};
 
     /// XML §4.3.1: `TextDecl ::= '<?xml' VersionInfo? EncodingDecl S? '?>'` — the encoding is
     /// required, and `standalone` is not part of it.
@@ -790,6 +639,33 @@ mod tests {
         Ok(())
     }
 
+    /// XDM 3.1 §6.1: a document node has no name, no parent and no attributes, and is the root of
+    /// the nodes below it. An element knows its own text and no copy of it is kept.
+    #[test]
+    fn the_nodes_of_a_fragment_are_below_a_document_node() -> FnResult<()> {
+        let document = parse_xml_fragment("<a xml:id='i'>x<b>y</b></a>z", Some("urn:base:"))?;
+        assert_eq!(document.node_name(), None);
+        assert_eq!((document.type_name(), document.nilled()), (None, None));
+        assert!(document.attributes().is_empty() && document.namespaces().is_empty());
+        assert_eq!(document.string_value(), "xyz");
+        assert_eq!(document.base_uri().as_deref(), Some("urn:base:"));
+        let a = document.children().first().cloned().expect("an element");
+        assert_eq!((a.string_value().as_str(), a.document_uri()), ("xy", None));
+        assert_eq!(a.base_uri().as_deref(), Some("urn:base:"));
+        assert_eq!(a.attributes()[0].root(), document);
+        let depth = 5_000;
+        let text = format!(
+            "{}{}{}",
+            "<a>".repeat(depth),
+            "x".repeat(200_000),
+            "</a>".repeat(depth)
+        );
+        let deep = parse_xml_fragment(&text, None)?;
+        assert_eq!(axis_nodes(&deep, Axis::Descendant).len(), depth + 1);
+        assert_eq!(deep.string_value().len(), 200_000);
+        Ok(())
+    }
+
     #[test]
     fn an_empty_fragment_has_no_children() -> FnResult<()> {
         let document = parse_xml_fragment("", None)?;
@@ -837,79 +713,74 @@ mod tests {
         Ok(())
     }
 
-    /// F&O 3.1 §14.10.1 leaves external-entity retrieval implementation-defined, and this
-    /// implementation retrieves — from the directory of the static base URI, and only when that
-    /// base URI names a file (QT3 `fn/parse-xml/parse-xml-010`, whose document declares
-    /// `<!ENTITY foo SYSTEM 'parse-xml/foo.entity'>` and expects `<a><bar>baz</bar></a>`).
-    ///
-    /// Both directions are pinned here: with a `file:` base URI the entity contributes its
-    /// nodes, and without one the same document is `FODC0006`, so no caller acquires the ability
-    /// to read a file by accident.
+    /// A resolver that keeps what it was asked for, and has one entity.
+    #[derive(Default)]
+    struct Host(Vec<String>);
+
+    impl ExternalEntityResolver for Host {
+        fn resolve(
+            &mut self,
+            entity: &oxixml_infoset::ExternalEntity<'_>,
+        ) -> Result<Option<String>, oxixml_infoset::ExternalEntityError> {
+            self.0.push(entity.location());
+            Ok(entity
+                .location()
+                .ends_with("/foo.entity")
+                .then(|| "<bar>baz</bar>".to_owned()))
+        }
+    }
+
+    /// F&O 3.1 §14.7.1 leaves external-entity retrieval implementation-defined. It is up to the
+    /// host here (QT3 `fn/parse-xml/parse-xml-010`, whose document this is).
     #[test]
-    fn an_external_entity_is_retrieved_beside_the_static_base_uri()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn an_external_entity_is_the_hosts_to_give() -> FnResult<()> {
+        let document = concat!(
+            "<!DOCTYPE a [<!ELEMENT a (#PCDATA)>",
+            "<!ENTITY foo SYSTEM 'parse-xml/foo.entity'>]><a>&foo;</a>"
+        );
+        let base = Some("file:///suite/parse-xml.xml");
+        let mut host = Host::default();
+        let parsed = parse_xml_with_resolver(document, base, &mut host)?;
+        assert_eq!(
+            crate::xmlio::serialize(
+                &Sequence::from(parsed),
+                &crate::xmlio::SerializationParameters::default(),
+            )?,
+            "<a><bar>baz</bar></a>"
+        );
+        assert_eq!(host.0, ["file:///suite/parse-xml/foo.entity"]);
+        let declined = "<!DOCTYPE a [<!ENTITY x SYSTEM 'x'>]><a>&x;</a>";
+        let error = parse_xml_with_resolver(declined, base, &mut host).expect_err("it has none");
+        assert!(error.is(FnErrorCode::Fodc0006), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn the_external_subset_is_asked_for_and_may_be_declined() -> FnResult<()> {
+        let mut host = Host::default();
+        let document = "<!DOCTYPE a SYSTEM 'a.dtd'><a/>";
+        parse_xml_with_resolver(document, Some("urn:x:y"), &mut host)?;
+        assert_eq!(host.0.len(), 1, "{:?}", host.0);
+        parse_xml(document, None)?;
+        Ok(())
+    }
+
+    /// No base URI gives leave to read anything, whatever lies beside it.
+    #[test]
+    fn without_a_host_no_file_is_read() -> Result<(), Box<dyn std::error::Error>> {
         let directory = std::env::temp_dir().join(format!(
             "oxixml-fn-parse-xml-{}-{:?}",
             std::process::id(),
             std::thread::current().id()
         ));
-        let entities = directory.join("parse-xml");
-        std::fs::create_dir_all(&entities)?;
-        std::fs::write(entities.join("foo.entity"), "<bar>baz</bar>")?;
-
-        // The case's document, verbatim.
-        let document = concat!(
-            "<!DOCTYPE a [<!ELEMENT a (#PCDATA)>",
-            "<!ENTITY foo SYSTEM 'parse-xml/foo.entity'>]><a>&foo;</a>"
-        );
-        let base_uri = format!("file://{}/parse-xml.xml", directory.display());
-        let parsed = parse_xml(document, Some(&base_uri));
-        let outcome = parsed.map(|node| {
-            crate::xmlio::serialize(
-                &Sequence::from(node),
-                &crate::xmlio::SerializationParameters::default(),
-            )
-        });
-        std::fs::remove_dir_all(&directory).ok();
-        assert_eq!(outcome??, "<a><bar>baz</bar></a>");
-
-        // No static base URI, and a base URI in another scheme, retrieve nothing at all.
-        for base in [None, Some("http://example.com/query.xq")] {
-            let error = parse_xml(document, base).expect_err("no entity may be retrieved");
-            assert!(error.is(FnErrorCode::Fodc0006), "{base:?} gave {error}");
-        }
+        std::fs::create_dir_all(&directory)?;
+        std::fs::write(directory.join("foo.entity"), "<bar>baz</bar>")?;
+        let document = "<!DOCTYPE a [<!ENTITY foo SYSTEM 'foo.entity'>]><a>&foo;</a>";
+        let base = format!("file://{}/parse-xml.xml", directory.display());
+        let outcome = parse_xml(document, Some(&base));
+        std::fs::remove_dir_all(&directory)?;
+        let error = outcome.expect_err("nobody has allowed it");
+        assert!(error.is(FnErrorCode::Fodc0006), "{error}");
         Ok(())
-    }
-
-    /// The entity directory is the *parent* of the file the static base URI names, and only a
-    /// `file:` URI naming this machine has one.
-    #[test]
-    fn only_a_local_file_base_uri_names_an_entity_directory() {
-        assert_eq!(
-            entity_directory_of("file:///suite/fn/parse-xml.xml"),
-            Some(PathBuf::from("/suite/fn"))
-        );
-        // A percent escape in the path is decoded, and `file:/…` is the same as `file:///…`.
-        assert_eq!(
-            entity_directory_of("file:///suite/my%20tests/parse-xml.xml"),
-            Some(PathBuf::from("/suite/my tests"))
-        );
-        assert_eq!(
-            entity_directory_of("file:/suite/fn/parse-xml.xml"),
-            Some(PathBuf::from("/suite/fn"))
-        );
-        // A query or fragment is not part of the path.
-        assert_eq!(
-            entity_directory_of("file:///suite/fn/parse-xml.xml?v=1#top"),
-            Some(PathBuf::from("/suite/fn"))
-        );
-        for elsewhere in [
-            "http://example.com/query.xq",
-            "https://example.com/query.xq",
-            "urn:example:query",
-            "file://elsewhere/suite/fn/parse-xml.xml",
-        ] {
-            assert_eq!(entity_directory_of(elsewhere), None, "{elsewhere}");
-        }
     }
 }

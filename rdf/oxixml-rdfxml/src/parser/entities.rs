@@ -1,7 +1,9 @@
 //! The general entities a document declares in its internal DTD subset.
 
 use crate::error::RdfXmlSyntaxError;
+use oxixml_xml::encoding::{Decoder, EncodingError};
 use oxixml_xml::escape::{resolve_xml_entity, unescape_with};
+use oxixml_xml::name::{Namespace, NamespaceResolver};
 use oxixml_xml::reader::DEFAULT_MAX_EXPANDED_ENTITY_BYTES;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -17,8 +19,8 @@ const MAX_AMPLIFICATION: usize = 10;
 pub(crate) struct EntityRegistry {
     /// The text of each entity, with every reference in it replaced.
     texts: HashMap<String, String>,
-    /// The entities whose replacement text holds markup.
-    markup: HashSet<String>,
+    /// The replacement text of each entity that holds markup, itself or in an entity it refers to.
+    markup: HashMap<String, String>,
     /// How many bytes [`expand`](Self::expand) has given. Atomic only so that a parser stays
     /// `Sync`.
     expanded: AtomicUsize,
@@ -30,9 +32,10 @@ impl EntityRegistry {
         self.texts.is_empty()
     }
 
-    /// Whether `name` is declared, with a replacement text that holds markup.
-    pub(crate) fn is_markup(&self, name: &str) -> bool {
-        self.markup.contains(name)
+    /// The name and the replacement text of the entity `name` when that text holds markup.
+    pub(crate) fn markup(&self, name: &str) -> Option<(&str, &str)> {
+        let (name, text) = self.markup.get_key_value(name)?;
+        Some((name, text))
     }
 
     /// Resolves an entity name, preferring the predefined XML entities.
@@ -59,31 +62,49 @@ impl EntityRegistry {
     ) -> Result<Option<&str>, RdfXmlSyntaxError> {
         let text = self.resolve(name);
         if let (Some(text), Some(read)) = (text, read) {
-            let before = self.expanded.fetch_add(text.len(), Ordering::Relaxed);
-            let limit = usize::try_from(read)
-                .unwrap_or(usize::MAX)
-                .saturating_mul(MAX_AMPLIFICATION)
-                .max(DEFAULT_MAX_EXPANDED_ENTITY_BYTES);
-            if before.saturating_add(text.len()) > limit {
-                return Err(too_large(limit));
-            }
+            self.charge(text, read)?;
         }
         Ok(text)
     }
 
-    /// The namespace name that the namespace resolver has bound as `bound`.
+    /// Counts `text`, which a lenient parser that has read `read` bytes includes in the document.
+    ///
+    /// # Errors
+    ///
+    /// As [`expand`](Self::expand).
+    pub(crate) fn charge(&self, text: &str, read: u64) -> Result<(), RdfXmlSyntaxError> {
+        let before = self.expanded.fetch_add(text.len(), Ordering::Relaxed);
+        let limit = usize::try_from(read)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(MAX_AMPLIFICATION)
+            .max(DEFAULT_MAX_EXPANDED_ENTITY_BYTES);
+        if before.saturating_add(text.len()) > limit {
+            return Err(too_large(limit));
+        }
+        Ok(())
+    }
+
+    /// The namespace name that `resolver` has bound as `bound`.
     ///
     /// The resolver binds the normalized value of the declaration, except when it refers to an
     /// entity the document declares: it does not know those, and binds the value as written.
-    pub(crate) fn namespace_name<'a>(&self, bound: Cow<'a, str>) -> Cow<'a, str> {
-        if self.is_empty() || !bound.contains('&') {
-            return bound;
+    ///
+    /// # Errors
+    ///
+    /// When the name does not decode.
+    pub(crate) fn namespace_name<'a>(
+        &self,
+        resolver: &NamespaceResolver,
+        bound: Namespace<'a>,
+        decoder: Decoder,
+    ) -> Result<Cow<'a, str>, EncodingError> {
+        let name = resolver.decode_namespace(bound, decoder)?;
+        if resolver.is_as_written(bound)
+            && let Ok(Cow::Owned(replaced)) = unescape_with(&name, |entity| self.resolve(entity))
+        {
+            return Ok(Cow::Owned(replaced));
         }
-        match unescape_with(&bound, |entity| self.resolve(entity)) {
-            Ok(Cow::Owned(name)) => Cow::Owned(name),
-            // Nothing to replace, or an `&` that is no reference: the value was normalized.
-            Ok(Cow::Borrowed(_)) | Err(_) => bound,
-        }
+        Ok(name)
     }
 
     /// Reads the entity declarations of `doctype`, the content of a document type declaration.
@@ -119,7 +140,10 @@ impl EntityRegistry {
             }
         }
 
-        let mut registry = Self::default();
+        let mut registry = Self {
+            markup: holding_markup(&replacements),
+            ..Self::default()
+        };
         let mut left = DEFAULT_MAX_EXPANDED_ENTITY_BYTES;
         // The entities an entity refers to get their texts before it does. An entity is on the
         // list twice: to reach those first, and then to put its own text together. One that is
@@ -143,18 +167,16 @@ impl EntityRegistry {
         Ok(registry)
     }
 
-    /// Registers the text of the entity `name`, whose replacement text refers to registered
-    /// entities only if it has a text. `left` is how many bytes the texts may still take.
+    /// Registers the text of the entity `name`, unless it holds markup. Its replacement text refers
+    /// to registered entities only if it has a text. `left` is how many bytes the texts may still
+    /// take.
     fn register(
         &mut self,
         name: &str,
         replacement: &str,
         left: &mut usize,
     ) -> Result<(), RdfXmlSyntaxError> {
-        if replacement.contains('<')
-            || references(replacement).any(|entity| self.markup.contains(entity))
-        {
-            self.markup.insert(name.to_owned());
+        if self.markup.contains_key(name) {
             return Ok(());
         }
         let size = references(replacement)
@@ -171,6 +193,35 @@ impl EntityRegistry {
         }
         Ok(())
     }
+}
+
+/// The entities of `replacements`, names and replacement texts, that hold markup, themselves or in an
+/// entity they refer to.
+fn holding_markup(replacements: &HashMap<String, String>) -> HashMap<String, String> {
+    let mut found = HashMap::new();
+    let mut list: Vec<&str> = replacements
+        .iter()
+        .filter(|(_, text)| text.contains('<'))
+        .map(|(name, _)| name.as_str())
+        .collect();
+    if list.is_empty() {
+        return found;
+    }
+    let mut referring: HashMap<&str, Vec<&str>> = HashMap::new();
+    for (name, text) in replacements {
+        for entity in references(text) {
+            referring.entry(entity).or_default().push(name);
+        }
+    }
+    while let Some(name) = list.pop() {
+        if let Some(text) = replacements.get(name)
+            && !found.contains_key(name)
+        {
+            found.insert(name.to_owned(), text.clone());
+            list.extend(referring.get(name).into_iter().flatten());
+        }
+    }
+    found
 }
 
 /// The error of a document whose entities stand for too much text.
@@ -302,7 +353,9 @@ mod tests {
         }
         chain.push(']');
         assert!(EntityRegistry::from_doctype(&chain)?.is_empty());
-        assert!(registry.is_markup("e") && registry.is_markup("f") && !registry.is_markup("a"));
+        assert_eq!(registry.markup("e"), Some(("e", "&f;")));
+        assert_eq!(registry.markup("f"), Some(("f", "<g/>")));
+        assert_eq!(registry.markup("a"), None);
         Ok(())
     }
 

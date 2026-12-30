@@ -447,6 +447,35 @@ fn numbered(pattern: &str, select: &str) -> String {
     outcome(&text, NUMBERED)
 }
 
+/// "The value of the numeric predicate is true if the value is equal to the context position" ([XPath
+/// 3.1 §3.3.3](https://www.w3.org/TR/xpath-31/#id-predicate)), and `position() = N` compares the same
+/// two numbers, an `xs:decimal` exactly: one that is no position keeps nothing, however near it is.
+#[test]
+fn a_number_that_is_no_position_keeps_nothing() {
+    for path in ["b", "(//b | x)", "(/r/a/b | x)", "a/(b)", "a/b"] {
+        assert_eq!(matched(&format!("{path}[1]"), SOURCE), B1, "{path}");
+        let near = ["1.00000000000000001", "0.9999999999999999999999999"];
+        let numbers = ["0", "0.5", "1.5", "1e30", "99999999999999999999"];
+        let alone = numbers.map(str::to_owned).into_iter();
+        let compared = numbers.iter().chain(&near).flat_map(|number| {
+            [
+                format!("position() = {number}"),
+                format!("{number} eq position()"),
+            ]
+        });
+        for predicate in alone.chain(compared) {
+            let pattern = format!("{path}[{predicate}]");
+            assert_eq!(matched(&pattern, SOURCE), "", "{pattern}");
+        }
+    }
+    // The rooted path is counted together with what `x` selects from each node.
+    let source = "<a><b/><b/><b><x/></b></a>";
+    for predicate in ["0", "0.5", "position() = 0", "position() = 0.5"] {
+        let pattern = format!("(/a/b | x)[{predicate}]");
+        assert_eq!(matched(&pattern, source), "", "{pattern}");
+    }
+}
+
 /// A predicate whose value is a number keeps the node at that position among those its step
 /// selects ([XPath 3.1 §3.3.3](https://www.w3.org/TR/xpath-31/#id-predicate)), wherever the
 /// number comes from. On the right of `!` the context item is an item of the left-hand side,

@@ -42,7 +42,7 @@
 //!   path is not rewritten to `/`) and no protocol-based normalization.
 //!
 //! That is deliberate: RDF defines IRI term identity as *exact string* equality
-//! ([RDF 1.1 Concepts §3.1](https://www.w3.org/TR/rdf11-concepts/#section-IRIs)), so
+//! ([RDF 1.1 Concepts §3.2](https://www.w3.org/TR/rdf11-concepts/#section-IRIs)), so
 //! normalizing would silently merge terms that RDF, SPARQL and XML consider different. But it
 //! does differ from a typical URL library — code ported from one that normalizes will observe
 //! different equality, hashing and deduplication results, and must normalize explicitly

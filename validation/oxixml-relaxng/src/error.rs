@@ -86,10 +86,10 @@ impl fmt::Display for Position {
 ///
 /// This covers every failure of the schema-compilation pipeline: the XML (or
 /// compact) syntax itself, the full-syntax grammar of
-/// [§3](https://relaxng.org/spec-20011203.html#syntax), the constraints attached
+/// [§3](https://relaxng.org/spec-20011203.html#full-syntax), the constraints attached
 /// to the simplification rules of
 /// [§4](https://relaxng.org/spec-20011203.html#simplification), and the
-/// restrictions of [§7](https://relaxng.org/spec-20011203.html#restrictions).
+/// restrictions of [§7](https://relaxng.org/spec-20011203.html#restriction).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaError {
     kind: SchemaErrorKind,

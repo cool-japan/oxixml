@@ -3,10 +3,9 @@
 
 use std::io::Read;
 
-use oxixml_catalog::Catalog;
 use oxixml_dom::{BuildError, BuilderOptions, Document, build};
 
-use crate::catalog_support;
+use crate::catalog_support::{self, Catalogs};
 use crate::global;
 use crate::io_util;
 use crate::well_formed::first_problem;
@@ -19,9 +18,9 @@ use crate::well_formed::first_problem;
 pub fn load_catalog(
     globals: &global::Options,
     stdin: &mut dyn Read,
-) -> Result<Option<Catalog>, String> {
+) -> Result<Option<Catalogs>, String> {
     match &globals.catalog {
-        Some(path) => catalog_support::load(path, stdin).map(Some),
+        Some(path) => catalog_support::load(path, &globals.warnings, stdin).map(Some),
         None => Ok(None),
     }
 }
@@ -36,7 +35,7 @@ pub fn load_catalog(
 pub fn load_document(
     input_path: &str,
     globals: &global::Options,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     check_well_formedness: bool,
     stdin: &mut dyn Read,
 ) -> Result<Document, String> {
@@ -57,7 +56,7 @@ pub fn load_document(
 pub fn load_located_document(
     input_path: &str,
     globals: &global::Options,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     stdin: &mut dyn Read,
 ) -> Result<Document, String> {
     let options = BuilderOptions::new()
@@ -105,7 +104,7 @@ pub fn parse(
     text: &str,
     input_path: &str,
     globals: &global::Options,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     options: &BuilderOptions,
 ) -> Result<Document, String> {
     let document = build::parse_str_with(text, options)
@@ -146,7 +145,7 @@ fn process_xinclude(
     mut document: Document,
     input_path: &str,
     globals: &global::Options,
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
 ) -> Result<Document, String> {
     if globals.xinclude {
         let loader = catalog_support::XIncludeLoader::new(catalog.cloned());

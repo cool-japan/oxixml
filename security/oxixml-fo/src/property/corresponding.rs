@@ -1,5 +1,5 @@
 //! Writing modes and the *corresponding property* relation of
-//! [XSL 1.1 §5.3](https://www.w3.org/TR/xsl11/#prcorrespond).
+//! [XSL 1.1 §5.3](https://www.w3.org/TR/xsl11/#compcorr).
 //!
 //! Many properties come in two spellings: a *relative* one, named after the
 //! writing-mode-relative edges (`padding-start`), and an *absolute* one, named

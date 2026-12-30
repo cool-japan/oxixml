@@ -103,8 +103,10 @@ pub mod codes {
     pub const INVALID_FIRST_CHARACTER_OF_TAG_NAME: &str = "invalid-first-character-of-tag-name";
     /// `</>`, an end tag with no name.
     pub const MISSING_END_TAG_NAME: &str = "missing-end-tag-name";
-    /// `<?` where a tag name was expected, which the standard reconsumes in
-    /// the bogus comment state.
+    /// `<?` where a tag name was expected, which the standard before June 2026
+    /// reconsumed in the bogus comment state. Only a parse without
+    /// [processing instructions](crate::ParseOptions::with_processing_instructions)
+    /// reports it.
     pub const UNEXPECTED_QUESTION_MARK_INSTEAD_OF_TAG_NAME: &str =
         "unexpected-question-mark-instead-of-tag-name";
     /// End of file inside a `<?…?>` processing instruction.

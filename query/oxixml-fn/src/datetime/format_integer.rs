@@ -1,6 +1,6 @@
 //! [`fn:format-integer`](https://www.w3.org/TR/xpath-functions-31/#func-format-integer) and the
 //! *format token* language of
-//! [F&O 3.1 §4.6.1](https://www.w3.org/TR/xpath-functions-31/#formatting-integers).
+//! [F&O 3.1 §4.6.1](https://www.w3.org/TR/xpath-functions-31/#func-format-integer).
 //!
 //! The date/time formatting functions of §9.8 are specified by reference to this one, so the
 //! numbering sequences live here rather than beside `fn:format-dateTime`.
@@ -18,6 +18,7 @@
 //! is *not* an error: the value is formatted with the token `1` instead.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_unicode::gc::{GeneralCategory, general_category};
 
 /// The parsed form of `fn:format-integer`'s second argument.
@@ -59,6 +60,7 @@ impl IntegerPicture {
         }
         let (ordinal, variation) = parse_modifier(modifier)?;
         if is_decimal_digit_pattern(primary) {
+            memory::reserve(primary.len().saturating_mul(WORK_PER_BYTE))?;
             validate_decimal_digit_pattern(primary)?;
         }
         Ok(Self {
@@ -72,7 +74,7 @@ impl IntegerPicture {
     ///
     /// [`IntegerPicture::parse`] reads `;` as the separator before `fn:format-integer`'s ordinal
     /// modifier. A *date/time* component's presentation modifier has no such syntax — F&O 3.1
-    /// §9.8.4.2 lets `;` be an ordinary grouping separator there, so `[Y9;999]` is `2;012` —
+    /// §9.8.4.3 lets `;` be an ordinary grouping separator there, so `[Y9;999]` is `2;012` —
     /// and that caller uses this constructor instead.
     ///
     /// # Errors
@@ -83,6 +85,7 @@ impl IntegerPicture {
             return Err(invalid("the primary format token is empty"));
         }
         if is_decimal_digit_pattern(primary) {
+            memory::reserve(primary.len().saturating_mul(WORK_PER_BYTE))?;
             validate_decimal_digit_pattern(primary)?;
         }
         Ok(Self {
@@ -116,6 +119,10 @@ impl IntegerPicture {
         format_with_token(value, &self.primary, self.ordinal)
     }
 }
+
+/// What a decimal digit pattern takes for each of its bytes while a number is formatted: its
+/// characters twice, those of the result, and the place of each separator.
+const WORK_PER_BYTE: usize = 24;
 
 fn invalid(reason: &str) -> FnError {
     FnError::new(
@@ -307,24 +314,22 @@ fn decimal_pattern(value: i64, token: &str, ordinal: bool) -> String {
         .filter(|c| is_digit_sign(*c))
         .count();
 
+    // Each separator with the number of digit signs to its right, which falls from left to right.
     let mut separators: Vec<(usize, char)> = Vec::new();
-    for (index, character) in characters.iter().copied().enumerate() {
-        if !is_digit_sign(character) {
-            let position = characters[index + 1..]
-                .iter()
-                .copied()
-                .filter(|c| is_digit_sign(*c))
-                .count();
-            separators.push((position, character));
+    let mut to_the_right = digit_positions;
+    for character in characters.iter().copied() {
+        if is_digit_sign(character) {
+            to_the_right -= 1;
+        } else {
+            separators.push((to_the_right, character));
         }
     }
     let regular = regular_grouping(&separators, digit_positions);
 
     let magnitude = value.unsigned_abs().to_string();
-    let mut digits: Vec<char> = magnitude.chars().collect();
-    while digits.len() < mandatory {
-        digits.insert(0, '0');
-    }
+    let digits: Vec<char> = std::iter::repeat_n('0', mandatory.saturating_sub(magnitude.len()))
+        .chain(magnitude.chars())
+        .collect();
 
     let mut rendered: Vec<char> = Vec::with_capacity(digits.len() * 2);
     for (index, digit) in digits.iter().copied().enumerate() {
@@ -362,9 +367,7 @@ fn regular_grouping(separators: &[(usize, char)], digit_positions: usize) -> Opt
     }
     let mut multiple = smallest;
     while multiple < digit_positions {
-        if !separators.iter().any(|(position, _)| *position == multiple) {
-            return None;
-        }
+        separator_among(separators, multiple)?;
         multiple += smallest;
     }
     Some((smallest, character))
@@ -380,11 +383,17 @@ fn separator_at(
             Some((size, character))
         }
         Some(_) => None,
-        None => separators
-            .iter()
-            .copied()
-            .find(|(candidate, _)| *candidate == position),
+        None => separator_among(separators, position),
     }
+}
+
+/// The separator with `position` digit signs to its right. `separators` are in the order of the
+/// picture.
+fn separator_among(separators: &[(usize, char)], position: usize) -> Option<(usize, char)> {
+    let index = separators
+        .binary_search_by(|(candidate, _)| position.cmp(candidate))
+        .ok()?;
+    separators.get(index).copied()
 }
 
 /// The `a`/`A` sequence: `a b c … z aa ab …`.
@@ -584,6 +593,23 @@ mod tests {
         assert_eq!(format_integer(15, "#'##0")?, "15");
         assert_eq!(format_integer(300, "01")?, "300");
         assert_eq!(format_integer(-42, "000")?, "-042");
+        // Separators at irregular positions stand where the picture has them, and only there.
+        assert_eq!(format_integer(12_345, "#,#0.0")?, "12,34.5");
+        Ok(())
+    }
+
+    /// A picture is a string like any other, of any length.
+    #[test]
+    fn a_long_picture_takes_no_time() -> FnResult<()> {
+        let digits = 1_000_000;
+        assert_eq!(
+            format_integer(7, &"0".repeat(digits))?,
+            "0".repeat(digits - 1) + "7"
+        );
+        let grouped = "0,".repeat(digits) + "0";
+        assert_eq!(format_integer(0, &grouped)?, grouped);
+        let irregular = "0.".to_owned() + &grouped;
+        assert_eq!(format_integer(0, &irregular)?, irregular);
         Ok(())
     }
 

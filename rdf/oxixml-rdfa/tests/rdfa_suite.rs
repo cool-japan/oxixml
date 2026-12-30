@@ -10,7 +10,7 @@
 //! ```
 //!
 //! Without `OXIXML_RDFA_SUITE_DIR` — or with it pointing somewhere without a `manifest.ttl` — the
-//! harness skips silently and reports zero cases, so the crate's tests stay green on a machine
+//! harness skips with a `SKIPPED` line and reports zero cases, so the crate's tests stay green on a machine
 //! that does not have the suite.
 //!
 //! # How a case is run
@@ -36,6 +36,7 @@ mod sparql_ask;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_model::{NamedOrBlankNode, Term, Triple};
@@ -81,7 +82,10 @@ struct TestCase {
 #[test]
 fn rdfa_test_suite() {
     let Some(root) = suite_root() else {
-        eprintln!("{SUITE_DIR} is not set or has no manifest.ttl; skipping the RDFa test suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {SUITE_DIR} is not set or has no manifest.ttl (RDFa test suite)"
+        );
         return;
     };
     let cases = load_manifest(&root).expect("the manifest parses");
@@ -395,6 +399,10 @@ fn parse_json_object(text: &str) -> Vec<(String, String)> {
 #[test]
 fn the_document_builder_matches_the_suites_own_wrapping() {
     let Some(root) = suite_root() else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {SUITE_DIR} is not set or has no manifest.ttl (RDFa test suite)"
+        );
         return;
     };
     let document = build_document(&root, "0001", "html5").expect("test 0001 builds");

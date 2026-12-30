@@ -365,7 +365,13 @@ fn parse_message_parts(node: &NodeRef) -> Vec<MessagePart> {
 }
 
 fn collect_message_parts(node: &NodeRef, parts: &mut Vec<MessagePart>) {
-    for child in node.children() {
+    // Foreign markup may be nested as deep as its author likes.
+    let mut open = vec![node.children().into_iter()];
+    while let Some(children) = open.last_mut() {
+        let Some(child) = children.next() else {
+            open.pop();
+            continue;
+        };
         match child.node_kind() {
             NodeKind::Text => {
                 let text = child.string_value();
@@ -381,7 +387,7 @@ fn collect_message_parts(node: &NodeRef, parts: &mut Vec<MessagePart>) {
             NodeKind::Element if is_sch(&child, "name") => {
                 parts.push(MessagePart::Name(attr(&child, "path")));
             }
-            NodeKind::Element => collect_message_parts(&child, parts),
+            NodeKind::Element => open.push(child.children().into_iter()),
             _ => {}
         }
     }

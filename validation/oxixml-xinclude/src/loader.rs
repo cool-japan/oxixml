@@ -14,7 +14,7 @@ use std::fmt;
 /// Why a [`ResourceLoader`] could not produce the bytes of a resource.
 ///
 /// Every variant is a *resource error* in the vocabulary of
-/// [XInclude 1.0 §4.4](https://www.w3.org/TR/xinclude/#fallback_element): the processor reacts
+/// [XInclude 1.0 §4.4](https://www.w3.org/TR/xinclude/#fallback): the processor reacts
 /// to it by running `xi:fallback` processing, never by failing the whole document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]

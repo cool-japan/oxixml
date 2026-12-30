@@ -44,6 +44,7 @@ use crate::qnames;
 use crate::sequences;
 use crate::strings;
 use crate::xmlio;
+use oxixml_infoset::memory;
 use oxixml_infoset::{
     AtomicData, AtomicValue, DuplicateKeys, ExpandedName, Item, NodeRef, QNameValue, Sequence,
     XdmArray, XdmMap,
@@ -206,7 +207,7 @@ fn string_argument(sequence: &Sequence) -> FnResult<String> {
 
 /// Reads `fn:format-number`'s `$decimal-format-name` argument.
 ///
-/// F&O 3.1 §4.7.3 says the argument "is interpreted as an `EQName`", after leading and trailing
+/// F&O 3.1 §4.7.2 says the argument "is interpreted as an `EQName`", after leading and trailing
 /// whitespace has been stripped, so ` Q{http://a.ns/}test ` and `Q{http://a.ns/}test` name the
 /// same decimal format. A `prefix:local` spelling cannot be expanded here — the function library
 /// has no namespace bindings — so it is passed on as written and matched against the spellings
@@ -585,6 +586,7 @@ fn register_strings(registry: &mut FunctionRegistry) {
     );
     registry.add(FN_NAMESPACE, "string-to-codepoints", 1, |_, arguments| {
         let value = text(arguments, 0)?;
+        memory::reserve(value.chars().count().saturating_mul(size_of::<Item>()))?;
         Ok(Sequence::from_iter(
             strings::string_to_codepoints(&value)
                 .into_iter()
@@ -658,15 +660,15 @@ fn register_strings(registry: &mut FunctionRegistry) {
     });
     registry.add(FN_NAMESPACE, "normalize-unicode", 1, |_, arguments| {
         let value = text(arguments, 0)?;
-        Ok(as_string(strings::normalize_unicode(
+        Ok(as_string(strings::normalize_within_memory(
             &value,
             strings::NormalizationForm::Nfc,
-        )))
+        )?))
     });
     registry.add(FN_NAMESPACE, "normalize-unicode", 2, |_, arguments| {
         let value = text(arguments, 0)?;
         let form = strings::NormalizationForm::parse(&text(arguments, 1)?)?;
-        Ok(as_string(strings::normalize_unicode(&value, form)))
+        Ok(as_string(strings::normalize_within_memory(&value, form)?))
     });
     registry.add(FN_NAMESPACE, "upper-case", 1, |_, arguments| {
         Ok(as_string(strings::upper_case(&text(arguments, 0)?)))
@@ -1190,7 +1192,7 @@ fn register_nodes(registry: &mut FunctionRegistry) {
     ids!("idref", nodes::idref);
     ids!("element-with-id", nodes::element_with_id);
 
-    // [XSLT 3.0 §18.9](https://www.w3.org/TR/xslt-30/#func-copy-of): `item()* -> item()*` — a
+    // [XSLT 3.0 §18.3](https://www.w3.org/TR/xslt-30/#func-copy-of): `item()* -> item()*` — a
     // node in the input is replaced by a fresh copy, and every other item passes through
     // unchanged. Only the one-argument form lives here: the zero-argument form (defaulting to
     // the context item) needs the dynamic context this crate's functions do not have access to,
@@ -1589,7 +1591,8 @@ fn register_xmlio(registry: &mut FunctionRegistry) {
     // F&O 3.1 §14.7.1–2 declare `fn:parse-xml` and `fn:parse-xml-fragment` with *one* argument
     // each; the two-argument forms of the working drafts were dropped, and calling one is
     // `XPST0017` (QT3 `parse-xml-002`, `parse-xml-fragment-002`). The base URI of the result is
-    // the static base URI of the caller.
+    // the static base URI of the caller. A host that lets the text refer to external entities
+    // implements `fn:parse-xml` itself, with `xmlio::parse_xml_with_resolver`.
     registry.add(FN_NAMESPACE, "parse-xml", 1, |context, arguments| {
         let Some(xml) = optional_text(arguments, 0)? else {
             return Ok(Sequence::empty());
@@ -1784,7 +1787,7 @@ fn serialization_parameters(sequence: &Sequence) -> FnResult<xmlio::Serializatio
                 parameters.with_cdata_section_elements(xmlio::qnames_from_option(value, &name)?)
             }
             "suppress-indentation" => {
-                // Accepted, not acted on — but Serialization 3.1 §3.2 types the entry `xs:QName*`,
+                // Accepted, not acted on — but F&O 3.1 §14.7.3 types the entry `xs:QName*`,
                 // so a value of the wrong type is `XPTY0004` (QT3 `serialize-xml-108`, `-109`).
                 xmlio::qnames_from_option(value, &name)?;
                 parameters
@@ -1797,7 +1800,7 @@ fn serialization_parameters(sequence: &Sequence) -> FnResult<xmlio::Serializatio
 
 /// Parses a serialization `method`/`json-node-output-method` value.
 ///
-/// [Serialization 3.1 §2](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam-error-codes)
+/// [Serialization 3.1 §3](https://www.w3.org/TR/xslt-xquery-serialization-31/#serparam)
 /// mandates `SEPM0016` for a serialization parameter whose *value* is invalid, so the generic
 /// `FORG0006` [`xmlio::OutputMethod::parse`] raises is re-labelled here.
 fn output_method(value: &str, name: &str) -> FnResult<xmlio::OutputMethod> {
@@ -1825,7 +1828,7 @@ fn required_string(value: &Sequence, name: &str) -> FnResult<String> {
     }
 }
 
-/// One `xs:boolean`. F&O 3.1 §2.1.1, the option parameter conventions: an `xs:untypedAtomic`
+/// One `xs:boolean`. F&O 3.1 §1.5, the option parameter conventions: an `xs:untypedAtomic`
 /// value carries no type of its own and is *cast* to the required type, so
 /// `xs:untypedAtomic("false")` is the boolean `false`; a genuine `xs:string` is not, and the
 /// strings `yes`/`true` are therefore `XPTY0004` (QT3 `serialize-json-134`).

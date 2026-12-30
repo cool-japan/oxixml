@@ -2,7 +2,7 @@
 //!
 //! The suite is discovered through the `OXIXML_XML_SUITES_DIR` environment variable, which must
 //! point at a directory containing an `xmlts*` subdirectory. When the variable is unset — the
-//! normal case on a machine without the suites — every test here silently succeeds without
+//! normal case on a machine without the suites — every test here succeeds with a `SKIPPED` line without
 //! asserting anything.
 //!
 //! What is checked is not "does this document parse the way the suite says it should" (that is
@@ -13,6 +13,7 @@
 use oxixml_infoset::{Axis, NodeKind, NodeRef, Tree, XdmNode, axis_nodes, compare_document_order};
 use std::cmp::Ordering;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The root of the `xmlts*` suite, or `None` when the suites are not configured.
@@ -188,7 +189,10 @@ fn assert_axis_orders(tree: &Tree, source: &Path) {
 #[test]
 fn every_tree_built_from_the_w3c_suite_satisfies_the_data_model_axioms() {
     let Some(root) = suite_root() else {
-        // The suites are not configured on this machine; nothing to check.
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no xmlts* directory"
+        );
         return;
     };
 
@@ -225,6 +229,10 @@ fn every_tree_built_from_the_w3c_suite_satisfies_the_data_model_axioms() {
 #[test]
 fn round_tripping_document_order_is_stable_across_trees() {
     let Some(root) = suite_root() else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no xmlts* directory"
+        );
         return;
     };
     let files = xml_files(&root, 200);

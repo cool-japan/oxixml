@@ -102,7 +102,7 @@ pub fn run(
         ),
     );
 
-    match execute(
+    let outcome = execute(
         xsl_path,
         &input,
         &params,
@@ -110,7 +110,11 @@ pub fn run(
         &globals,
         stdin,
         stdout,
-    ) {
+    );
+    globals
+        .warnings
+        .report(stderr, SUBCOMMAND, globals.verbosity.is_quiet());
+    match outcome {
         Ok(()) => crate::exit::OK,
         Err(message) => report::processing_error(stderr, SUBCOMMAND, message),
     }

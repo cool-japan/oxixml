@@ -12,6 +12,7 @@
 //! DTD", so the prefix it binds is in scope on the element.
 
 use oxixml_infoset::{Tree, XdmNode};
+use std::io::Write as _;
 
 /// The prefixes in scope on `node`, sorted, with the default-namespace binding spelled `""`.
 fn in_scope_prefixes(node: &oxixml_infoset::NodeRef) -> Vec<String> {
@@ -256,8 +257,9 @@ fn the_query_test_suites_own_document_reports_the_prefixes_it_expects()
     // `fn:in-scope-prefixes` over the document element of this file must answer
     // `("", "xml", "xlink")`. The file is found through `OXIXML_XML_SUITES_DIR`, the same
     // variable the conformance tests use; without it there is nothing to check and the test
-    // succeeds silently, exactly as they do.
+    // succeeds and says so, exactly as they do.
     let Some(root) = std::env::var_os("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: OXIXML_XML_SUITES_DIR is unset");
         return Ok(());
     };
     let path = std::path::Path::new(&root)
@@ -266,6 +268,11 @@ fn the_query_test_suites_own_document_reports_the_prefixes_it_expects()
         .join("in-scope-prefixes")
         .join("NamespaceSuppliedInternally.xml");
     let Ok(text) = std::fs::read_to_string(&path) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there",
+            path.display()
+        );
         return Ok(());
     };
     let tree = Tree::parse_str(&text)?;

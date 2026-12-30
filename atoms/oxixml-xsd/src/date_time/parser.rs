@@ -1,5 +1,5 @@
 //! Lexical-representation parsing for the date/time datatypes, following the
-//! grammar productions of [XML Schema Part 2 §D.3](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping).
+//! grammar productions of [XML Schema Part 2 §3.3.7.2](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping).
 
 use super::{
     DateTimeOverflowError, ParseDateTimeError, ParseDateTimeErrorKind, TimezoneOffset,

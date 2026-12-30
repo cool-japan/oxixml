@@ -32,6 +32,7 @@
 //! # Ok::<(), oxixml_dtd::DtdError>(())
 //! ```
 
+use oxixml_encoding::{ByteOrderGuess, Encoding, sniff_xml_encoding};
 use oxixml_support::fs::{ReadError, read_within};
 use std::collections::BTreeMap;
 use std::fmt;
@@ -263,8 +264,11 @@ impl EntityResolver for MemoryResolver {
 /// are read; a larger file is refused once one byte more than that has been
 /// read.
 ///
-/// The file is decoded as UTF-8, or as UTF-16 when it starts with a UTF-16
-/// byte order mark; a byte order mark is stripped.
+/// The file is decoded as [XML 1.0 §4.3.3](https://www.w3.org/TR/xml/#charencoding)
+/// has it: as its byte order mark says, which is stripped, or else in the
+/// encoding its text declaration names, or else as UTF-8. A file in an encoding
+/// [`oxixml_encoding`] does not know, or in another one than it declares, is an
+/// error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FilesystemResolver {
     root: PathBuf,
@@ -392,7 +396,12 @@ impl EntityResolver for FilesystemResolver {
                     other => ResolverError::Unavailable(format!("`{}` {other}", request.system_id)),
                 },
             )?;
-        let text = decode(bytes).map_err(ResolverError::Unavailable)?;
+        let text = decode(bytes).map_err(|reason| {
+            ResolverError::Unavailable(format!(
+                "`{}` cannot be decoded: {reason}",
+                request.system_id
+            ))
+        })?;
         let base = relative.to_string_lossy().replace('\\', "/");
         Ok(ResolvedEntity {
             text,
@@ -401,38 +410,58 @@ impl EntityResolver for FilesystemResolver {
     }
 }
 
-/// Decodes UTF-8 (or UTF-16, when a byte-order mark says so), stripping any BOM, without
-/// copying UTF-8.
+/// The characters of an external parsed entity, in the encoding its byte order mark or its text
+/// declaration names, and in UTF-8 without either (XML 1.0 §4.3.3), without copying UTF-8. A byte
+/// order mark is taken off.
 fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
-    if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-        bytes.drain(..3);
+    let sniffed = sniff_xml_encoding(&bytes);
+    let from_bytes = match sniffed.byte_order_guess {
+        None => None,
+        Some(guess) => Some(guess.supported_encoding().ok_or_else(|| {
+            let family = match guess {
+                ByteOrderGuess::Ebcdic => "EBCDIC",
+                _ => "UTF-32",
+            };
+            format!("it is in {family}, which is not supported")
+        })?),
+    };
+    let declared = match (&sniffed.declared_label, sniffed.declared_encoding) {
+        (Some(label), None) => return Err(format!("the encoding `{label}` is not supported")),
+        (Some(label), Some(encoding)) => Some((label, encoding)),
+        (None, _) => None,
+    };
+    // "it is a fatal error for an entity including an encoding declaration to be presented to the
+    // XML processor in an encoding other than that named in the declaration". What the bytes tell
+    // is UTF-16 or not: `ucs-2` and `unicode` name it as `UTF-16` does, without a byte order. A byte
+    // order mark that is not of UTF-16 is that of UTF-8, and tells that, too.
+    let is_marked_utf8 = sniffed.bom_len > 0 && !from_bytes.is_some_and(is_utf16);
+    if let Some((label, encoding)) = declared
+        && (is_utf16(encoding) != from_bytes.is_some_and(is_utf16)
+            || is_marked_utf8 && encoding != Encoding::Utf8)
+    {
+        return Err(format!(
+            "its text declaration names the encoding `{label}`, which it is not in"
+        ));
+    }
+    let encoding = match from_bytes {
+        Some(encoding) if is_utf16(encoding) => encoding,
+        _ => declared.map_or(Encoding::Utf8, |(_, encoding)| encoding),
+    };
+    if encoding == Encoding::Utf8 {
+        bytes.drain(..sniffed.bom_len);
         return String::from_utf8(bytes).map_err(|error| error.to_string());
     }
-    if let Some(rest) = bytes.strip_prefix(&[0xFE, 0xFF]) {
-        return decode_utf16(rest, true);
-    }
-    if let Some(rest) = bytes.strip_prefix(&[0xFF, 0xFE]) {
-        return decode_utf16(rest, false);
-    }
-    String::from_utf8(bytes).map_err(|error| error.to_string())
+    let content = bytes.get(sniffed.bom_len..).unwrap_or_default();
+    let mut text = String::with_capacity(content.len());
+    encoding
+        .new_decoder()
+        .decode_to_string(content, &mut text, true)
+        .map_err(|error| error.to_string())?;
+    Ok(text)
 }
 
-/// Decodes UTF-16 code units of the given endianness.
-fn decode_utf16(bytes: &[u8], big_endian: bool) -> Result<String, String> {
-    if !bytes.len().is_multiple_of(2) {
-        return Err("truncated UTF-16 input".to_owned());
-    }
-    let units = bytes.chunks_exact(2).map(|pair| {
-        let pair = [pair[0], pair[1]];
-        if big_endian {
-            u16::from_be_bytes(pair)
-        } else {
-            u16::from_le_bytes(pair)
-        }
-    });
-    char::decode_utf16(units)
-        .collect::<Result<String, _>>()
-        .map_err(|error| error.to_string())
+const fn is_utf16(encoding: Encoding) -> bool {
+    matches!(encoding, Encoding::Utf16Le | Encoding::Utf16Be)
 }
 
 #[cfg(test)]
@@ -570,5 +599,50 @@ mod tests {
         bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
         assert_eq!(decode(bytes), Ok("ab".to_owned()));
         assert_eq!(decode(b"\xEF\xBB\xBFab".to_vec()), Ok("ab".to_owned()));
+    }
+
+    /// XML 1.0 §4.3.3: "parsed entities which are stored in an encoding other than UTF-8 or UTF-16
+    /// MUST begin with a text declaration containing an encoding declaration", and it is a fatal
+    /// error for an entity to be in another encoding than the one it declares.
+    #[test]
+    fn a_text_declaration_names_the_encoding() {
+        let entity = |label: &str, content: &[u8]| {
+            let mut bytes = format!("<?xml encoding='{label}'?>").into_bytes();
+            bytes.extend_from_slice(content);
+            decode(bytes).map(|text| text.split_once("?>").map(|(_, rest)| rest.to_owned()))
+        };
+        for (label, content, text) in [
+            ("ISO-8859-1", &b"caf\xE9"[..], "café"),
+            ("iso-8859-2", b"\xB3", "ł"),
+            ("Shift_JIS", b"\x82\xA0", "あ"),
+            ("EUC-JP", b"\xA4\xA2", "あ"),
+            ("UTF-8", "あ".as_bytes(), "あ"),
+        ] {
+            assert_eq!(entity(label, content), Ok(Some(text.to_owned())), "{label}");
+        }
+        for label in ["UTF-16", "UTF-16LE", "x-unheard-of"] {
+            let error = entity(label, b"a").expect_err(label);
+            assert!(error.contains(label), "{error}");
+        }
+        // A byte order mark of UTF-8 does not go with another encoding, though it does without one.
+        let marked =
+            |label: &str| decode(format!("\u{feff}<?xml encoding='{label}'?>é").into_bytes());
+        assert_eq!(marked("utf-8"), Ok("<?xml encoding='utf-8'?>é".to_owned()));
+        for label in ["ISO-8859-1", "Shift_JIS", "UTF-16"] {
+            let error = marked(label).expect_err(label);
+            assert!(error.contains(label), "{error}");
+        }
+        assert!(entity("UTF-8", b"\xE9").is_err());
+        assert!(decode(b"caf\xE9".to_vec()).is_err());
+
+        let utf16 = |label: &str| {
+            let text = format!("\u{feff}<?xml encoding='{label}'?>é");
+            decode(text.encode_utf16().flat_map(u16::to_be_bytes).collect())
+        };
+        assert_eq!(utf16("UTF-16"), Ok("<?xml encoding='UTF-16'?>é".to_owned()));
+        assert!(utf16("ISO-8859-1").is_err());
+        // UTF-32 and EBCDIC, by their first four bytes (Appendix F.1).
+        assert!(decode(vec![0, 0, 0xFE, 0xFF, 0, 0, 0, b'a']).is_err());
+        assert!(decode(vec![0x4C, 0x6F, 0xA7, 0x94]).is_err());
     }
 }

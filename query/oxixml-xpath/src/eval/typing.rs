@@ -14,7 +14,7 @@ use crate::context::DynamicContext;
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::types::{ItemType, ListType, SequenceType, SingleType};
 use crate::value::{XpathItem, XpathValue};
-use oxixml_infoset::{AtomicType, AtomicValue};
+use oxixml_infoset::{AtomicType, AtomicValue, memory};
 
 /// `E cast as T`.
 ///
@@ -185,6 +185,7 @@ pub(crate) fn cast_tokens(value: &AtomicValue, target: &ListType) -> XPathResult
         .split([' ', '\t', '\r', '\n'])
         .filter(|token| !token.is_empty())
     {
+        memory::reserve((items.len() + 1) * memory::TOKEN_BYTES)?;
         items.push(AtomicValue::parse(target.member, token)?);
     }
     if items.is_empty() {

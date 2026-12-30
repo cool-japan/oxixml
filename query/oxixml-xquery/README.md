@@ -19,7 +19,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xquery = "0.1.4"
+oxixml-xquery = "0.2.0"
 ```
 
 ## Example
@@ -53,10 +53,9 @@ awareness and Full Text are documented gaps; see the crate's rustdoc.
 ## Conformance
 
 Gated against the W3C *QT3* test suite (FOTS), compiling every case as XQuery 3.1, via
-`tests/qt3.rs` whenever `OXIXML_XML_SUITES_DIR` is set. Measured for 0.1.4: **99.9%** of the 3,092
-attempted XQuery-only cases (FLWOR, constructors, prolog) and **99.9%** of the 29,413 cases
-attempted across the whole suite (35 failed). The workspace driver, `testsuite/oxixml-testsuite`,
-passes all 29,744 cases it runs.
+`tests/qt3.rs` whenever `OXIXML_XML_SUITES_DIR` is set. Last measured: **99.7%** of the 3,092
+attempted XQuery-only cases (FLWOR, constructors, prolog) and **99.4%** of the 29,407 cases
+attempted across the whole suite.
 
 ## License
 

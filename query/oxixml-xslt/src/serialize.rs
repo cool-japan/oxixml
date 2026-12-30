@@ -10,7 +10,10 @@ use crate::error::{XsltError, XsltResult};
 use crate::names::XmlText as _;
 use crate::output::{OutputMethod, OutputProperties, Standalone};
 use crate::tree::ResultTree;
+use oxixml_fn::function::CallLimits;
+use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{ExpandedName, NodeKind, Sequence};
+use oxixml_unicode::norm::{Form, normalize_by_pieces};
 
 /// The HTML elements written without an end tag.
 const HTML_VOID_ELEMENTS: &[&str] = &[
@@ -84,7 +87,7 @@ pub fn serialize(tree: &ResultTree, properties: &OutputProperties) -> String {
     }
     let method = effective_method(tree, properties);
     let mut writer = Writer {
-        out: String::new(),
+        out: Output::default(),
         properties,
         method,
         scope: vec![(
@@ -94,7 +97,7 @@ pub fn serialize(tree: &ResultTree, properties: &OutputProperties) -> String {
         suppressing: false,
     };
     writer.document(tree);
-    writer.out
+    writer.out.into_string()
 }
 
 /// Whether a destination under `properties` builds a final result tree at all.
@@ -131,6 +134,7 @@ pub(crate) fn serialize_raw(
     sequence: &Sequence,
     properties: &OutputProperties,
 ) -> XsltResult<String> {
+    memory::reserve(properties.size())?;
     let parameters = raw_parameters(properties);
     Ok(oxixml_fn::xmlio::serialize(sequence, &parameters)?)
 }
@@ -260,7 +264,7 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
         let mut elements = 0usize;
         let mut text = false;
         for index in tree.root_children() {
-            match tree.raw(index).map(|node| node.kind) {
+            match tree.raw(index).map(|node| node.kind()) {
                 Some(NodeKind::Element) => elements += 1,
                 Some(NodeKind::Text) => text = true,
                 _ => {}
@@ -352,12 +356,9 @@ fn is_xml_character(character: char, version: &str) -> bool {
 /// document holding `#x7` and serializes it as XML 1.0, where no spelling of that character
 /// exists: a character reference to it is as ill-formed as the character itself.
 fn check_xml_characters(tree: &ResultTree, version: &str) -> XsltResult<()> {
-    for index in 0..tree.len() {
-        let Some(node) = tree.raw(index) else {
-            continue;
-        };
+    for node in tree.nodes() {
         if !matches!(
-            node.kind,
+            node.kind(),
             NodeKind::Text
                 | NodeKind::Attribute
                 | NodeKind::Comment
@@ -366,7 +367,7 @@ fn check_xml_characters(tree: &ResultTree, version: &str) -> XsltResult<()> {
             continue;
         }
         if let Some(character) = node
-            .value
+            .value()
             .chars()
             .find(|character| !is_xml_character(*character, version))
         {
@@ -403,14 +404,11 @@ fn states_html_before_5(properties: &OutputProperties) -> bool {
 /// `SERE0014` for a `C1` control character, which HTML 4 gives no meaning to, and `SERE0015` for
 /// a `>` inside a processing instruction, which ends the instruction in HTML syntax.
 fn check_html_content(tree: &ResultTree) -> XsltResult<()> {
-    for index in 0..tree.len() {
-        let Some(node) = tree.raw(index) else {
-            continue;
-        };
-        match node.kind {
+    for node in tree.nodes() {
+        match node.kind() {
             NodeKind::Text | NodeKind::Attribute | NodeKind::Comment => {
                 if let Some(character) = node
-                    .value
+                    .value()
                     .chars()
                     .find(|character| ('\u{7f}'..='\u{9f}').contains(character))
                 {
@@ -437,11 +435,8 @@ fn check_html_content(tree: &ResultTree) -> XsltResult<()> {
 /// `SERE0015` for a `>` inside a processing instruction, which ends the instruction in HTML
 /// syntax whatever the version.
 fn check_html_processing_instructions(tree: &ResultTree) -> XsltResult<()> {
-    for index in 0..tree.len() {
-        let Some(node) = tree.raw(index) else {
-            continue;
-        };
-        if node.kind == NodeKind::ProcessingInstruction && node.value.contains('>') {
+    for node in tree.nodes() {
+        if node.kind() == NodeKind::ProcessingInstruction && node.value().contains('>') {
             return Err(XsltError::dynamic(
                 "SERE0015",
                 "a `>` inside a processing instruction ends it in HTML syntax",
@@ -489,14 +484,18 @@ fn is_known_encoding(name: &str) -> bool {
 /// names the four Unicode normalization forms plus `none`; `fully-normalized` is a documented
 /// gap and is treated as `none`.
 #[must_use]
-fn normalize(text: String, form: Option<&str>) -> String {
-    match form.map(crate::names::XmlText::xml_trim) {
-        Some("NFC") => oxixml_unicode::norm::nfc(&text),
-        Some("NFD") => oxixml_unicode::norm::nfd(&text),
-        Some("NFKC") => oxixml_unicode::norm::nfkc(&text),
-        Some("NFKD") => oxixml_unicode::norm::nfkd(&text),
-        _ => text,
-    }
+fn normalize(text: &str, form: Option<&str>) -> String {
+    let form = match form.map(crate::names::XmlText::xml_trim) {
+        Some("NFC") => Form::Nfc,
+        Some("NFD") => Form::Nfd,
+        Some("NFKC") => Form::Nfkc,
+        Some("NFKD") => Form::Nfkd,
+        _ => return text.to_owned(),
+    };
+    let mut out = TextBuffer::new();
+    // The text can become many times longer. What does not fit is left out, see `Output`.
+    let _ = normalize_by_pieces(text, form, |piece| out.push_str(piece));
+    out.into_string()
 }
 
 /// Applies the specification's method-sniffing rule.
@@ -514,9 +513,9 @@ fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputM
         let Some(node) = tree.raw(index) else {
             continue;
         };
-        match node.kind {
+        match node.kind() {
             NodeKind::Element => {
-                let Some(name) = node.name.as_ref() else {
+                let Some(name) = node.name() else {
                     return OutputMethod::Xml;
                 };
                 if !name.local_name().eq_ignore_ascii_case("html") {
@@ -528,15 +527,62 @@ fn effective_method(tree: &ResultTree, properties: &OutputProperties) -> OutputM
                     Some(_) => OutputMethod::Xml,
                 };
             }
-            NodeKind::Text if !node.value.is_xml_blank() => return OutputMethod::Xml,
+            NodeKind::Text if !node.value().is_xml_blank() => return OutputMethod::Xml,
             _ => {}
         }
     }
     OutputMethod::Xml
 }
 
+/// An element whose start tag has been written.
+struct OpenElement {
+    /// The children that are still to be written.
+    children: std::vec::IntoIter<usize>,
+    name: String,
+    depth: usize,
+    /// Whether each child goes on a line of its own.
+    indent: bool,
+    /// How the text directly in it is written.
+    text: TextStyle,
+    /// How many namespace bindings were declared outside of it.
+    outer: usize,
+    /// [`Writer::suppressing`] as it was outside of it.
+    suppressing: bool,
+}
+
+/// How text is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TextStyle {
+    Escaped,
+    /// As it is, which is how HTML reads the content of `script` and `style`.
+    Raw,
+    /// In CDATA sections.
+    Cdata,
+}
+
+/// The text as far as it is written.
+///
+/// What would take more memory than the host allows is left out. The transformation then fails
+/// whatever becomes of the text.
+#[derive(Default)]
+struct Output(TextBuffer);
+
+impl Output {
+    fn push_str(&mut self, text: &str) {
+        let _ = self.0.push_str(text);
+    }
+
+    fn push(&mut self, character: char) {
+        let _ = self.0.push(character);
+    }
+
+    fn into_string(self) -> String {
+        self.0.into_string()
+    }
+}
+
 struct Writer<'a> {
-    out: String,
+    out: Output,
     properties: &'a OutputProperties,
     method: OutputMethod,
     /// The namespace bindings an ancestor already declared, so that only the ones a start tag
@@ -556,7 +602,7 @@ impl Writer<'_> {
             self.out.push('\u{feff}');
         }
         if self.method == OutputMethod::Text {
-            self.text_only(tree, 0);
+            self.text_only(tree);
             return;
         }
         self.declaration();
@@ -566,7 +612,7 @@ impl Writer<'_> {
         // comment or processing instruction the result starts with precedes it.
         let first_element = children.iter().position(|index| {
             tree.raw(*index)
-                .is_some_and(|node| node.kind == NodeKind::Element)
+                .is_some_and(|node| node.kind() == NodeKind::Element)
         });
         for (position, index) in children.iter().enumerate() {
             if indent && position > 0 {
@@ -577,7 +623,8 @@ impl Writer<'_> {
             }
             self.node(tree, *index, 0, indent);
         }
-        if self.properties.indent && !self.out.is_empty() && !self.out.ends_with('\n') {
+        if self.properties.indent && !self.out.0.is_empty() && !self.out.0.as_str().ends_with('\n')
+        {
             self.out.push('\n');
         }
     }
@@ -626,7 +673,7 @@ impl Writer<'_> {
             .as_deref()
             .filter(|value| !value.is_empty());
         let Some(node) = tree.raw(index) else { return };
-        let name = qualified_name(node.prefix.as_deref(), node.name.as_ref());
+        let name = qualified_name(node.prefix(), node.name());
         match system {
             Some(system) => {
                 self.out.push_str("<!DOCTYPE ");
@@ -649,7 +696,7 @@ impl Writer<'_> {
                 // Serialization 3.1 §7.1: the HTML5 document type declaration goes in front of
                 // an `html` document element only. `output-0215`, whose document element is
                 // `html` in an alien namespace, asserts that no `DOCTYPE` appears at all.
-                let qualifies = node.name.as_ref().is_some_and(|name| {
+                let qualifies = node.name().is_some_and(|name| {
                     name.local_name().eq_ignore_ascii_case("html")
                         && match self.method {
                             OutputMethod::Xhtml => name.namespace() == Some(XHTML_NAMESPACE),
@@ -663,8 +710,7 @@ impl Writer<'_> {
                 // a prefix the result tree carried on its `html` element plays no part in it.
                 let name = match self.method {
                     OutputMethod::Xhtml => node
-                        .name
-                        .as_ref()
+                        .name()
                         .map(ExpandedName::local_name)
                         .unwrap_or(&name)
                         .to_owned(),
@@ -675,19 +721,13 @@ impl Writer<'_> {
         }
     }
 
-    fn text_only(&mut self, tree: &ResultTree, index: usize) {
-        let Some(node) = tree.raw(index) else { return };
-        match node.kind {
-            NodeKind::Text => {
-                let text = self.prepare_raw(&node.value);
+    fn text_only(&mut self, tree: &ResultTree) {
+        let Some(document) = tree.raw(0) else { return };
+        for node in document.below().filter_map(|index| tree.raw(index)) {
+            if node.kind() == NodeKind::Text {
+                let text = self.prepare_raw(node.value());
                 self.out.push_str(&text);
             }
-            NodeKind::Document | NodeKind::Element => {
-                for child in &node.children {
-                    self.text_only(tree, *child);
-                }
-            }
-            _ => {}
         }
     }
 
@@ -698,21 +738,19 @@ impl Writer<'_> {
             return Vec::new();
         };
         if !self.properties.indent {
-            return node.children.clone();
+            return node.children().collect();
         }
-        let has_significant_text = node.children.iter().any(|child| {
-            tree.raw(*child)
-                .is_some_and(|data| data.kind == NodeKind::Text && !data.value.is_xml_blank())
+        let has_significant_text = node.children().any(|child| {
+            tree.raw(child)
+                .is_some_and(|data| data.kind() == NodeKind::Text && !data.value().is_xml_blank())
         });
         if has_significant_text {
-            return node.children.clone();
+            return node.children().collect();
         }
-        node.children
-            .iter()
-            .copied()
+        node.children()
             .filter(|child| {
                 tree.raw(*child)
-                    .is_some_and(|data| data.kind != NodeKind::Text)
+                    .is_some_and(|data| data.kind() != NodeKind::Text)
             })
             .collect()
     }
@@ -722,40 +760,105 @@ impl Writer<'_> {
         !children.is_empty()
             && children.iter().all(|child| {
                 tree.raw(*child)
-                    .is_some_and(|data| data.kind != NodeKind::Text)
+                    .is_some_and(|data| data.kind() != NodeKind::Text)
             })
     }
 
+    /// Writes the node at `index` and everything below it.
+    ///
+    /// The tree is as deep as the stylesheet made it, so the elements that are open are kept here
+    /// and not on the stack.
     fn node(&mut self, tree: &ResultTree, index: usize, depth: usize, indented: bool) {
-        let Some(node) = tree.raw(index) else { return };
+        let mut open: Vec<OpenElement> = Vec::new();
+        open.extend(self.start(tree, index, depth, indented));
+        while let Some(element) = open.last_mut() {
+            // What is written of a tree is of no use once the transformation is stopped, which
+            // it is told when it asks the next time.
+            if CallLimits::check_deadline().is_err() || memory::check().is_err() {
+                return;
+            }
+            let Some(child) = element.children.next() else {
+                if let Some(element) = open.pop() {
+                    self.end_tag(&element);
+                }
+                continue;
+            };
+            let (depth, indent) = (element.depth + 1, element.indent);
+            if indent {
+                self.out.push('\n');
+            }
+            let text = tree
+                .raw(child)
+                .filter(|data| data.kind() == NodeKind::Text && element.text != TextStyle::Escaped);
+            if let Some(data) = text {
+                // Serialization 3.1 §5.1.2: text written with `disable-output-escaping="yes"`
+                // is already-serialized markup, and a CDATA section escapes nothing — it only
+                // spells the escaping differently. Wrapping such text would turn the markup it
+                // carries back into character data, which is the opposite of what was asked
+                // for, so `cdata-section-elements` passes over it (`bug-3801`).
+                if element.text == TextStyle::Raw || data.unescaped() {
+                    self.out.push_str(&self.prepare_raw(data.value()));
+                } else {
+                    // Serialization 3.1 §5.1.6 applies a character map to a text node only where
+                    // the text is escaped; the content of a CDATA section is written verbatim, so
+                    // `output-0115c` asserts that the map leaves it alone.
+                    self.write_cdata(&self.normalized(data.value()));
+                }
+                continue;
+            }
+            open.extend(self.start(tree, child, depth, indent));
+        }
+    }
+
+    /// Writes the end tag of an element whose content has been written.
+    fn end_tag(&mut self, element: &OpenElement) {
+        if element.indent {
+            self.out.push('\n');
+            self.push_indent(element.depth);
+        }
+        self.suppressing = element.suppressing;
+        self.out.push_str("</");
+        self.out.push_str(&element.name);
+        self.out.push('>');
+        self.scope.truncate(element.outer);
+    }
+
+    /// Writes a node without what is below it. An element that has content is returned open.
+    fn start(
+        &mut self,
+        tree: &ResultTree,
+        index: usize,
+        depth: usize,
+        indented: bool,
+    ) -> Option<OpenElement> {
+        let node = tree.raw(index)?;
         if indented {
             self.push_indent(depth);
         }
-        match node.kind {
-            NodeKind::Element => self.element(tree, index, depth),
+        match node.kind() {
+            NodeKind::Element => return self.start_tag(tree, index, depth),
             NodeKind::Text => {
-                if node.unescaped {
-                    self.out.push_str(&self.prepare_raw(&node.value));
+                if node.unescaped() {
+                    self.out.push_str(&self.prepare_raw(node.value()));
                 } else {
-                    self.out.push_str(&self.escape_text(&node.value));
+                    self.out.push_str(&self.escape_text(node.value()));
                 }
             }
             NodeKind::Comment => {
                 self.out.push_str("<!--");
-                self.out.push_str(&node.value);
+                self.out.push_str(node.value());
                 self.out.push_str("-->");
             }
             NodeKind::ProcessingInstruction => {
                 let target = node
-                    .name
-                    .as_ref()
+                    .name()
                     .map(ExpandedName::local_name)
                     .unwrap_or_default();
                 self.out.push_str("<?");
                 self.out.push_str(target);
-                if !node.value.is_empty() {
+                if !node.value().is_empty() {
                     self.out.push(' ');
-                    self.out.push_str(&node.value);
+                    self.out.push_str(node.value());
                 }
                 self.out.push_str(if self.method == OutputMethod::Html {
                     ">"
@@ -763,13 +866,9 @@ impl Writer<'_> {
                     "?>"
                 });
             }
-            NodeKind::Document => {
-                for child in node.children.clone() {
-                    self.node(tree, child, depth, false);
-                }
-            }
-            NodeKind::Attribute | NodeKind::Namespace => {}
+            NodeKind::Document | NodeKind::Attribute | NodeKind::Namespace => {}
         }
+        None
     }
 
     /// Whether the *prefix normalization* of
@@ -802,7 +901,7 @@ impl Writer<'_> {
     fn drops_binding(
         &self,
         tree: &ResultTree,
-        node: &crate::tree::ResultNode,
+        node: crate::tree::ResultNode<'_>,
         prefix: Option<&str>,
         namespace: &str,
         unprefixed: bool,
@@ -814,9 +913,9 @@ impl Writer<'_> {
         }
         // An attribute without a prefix is in no namespace, so none carries the default one.
         prefix.is_none()
-            || !node.attributes.iter().any(|attribute| {
-                tree.raw(*attribute)
-                    .is_some_and(|data| data.prefix.as_deref() == prefix)
+            || !node.attributes().any(|attribute| {
+                tree.raw(attribute)
+                    .is_some_and(|data| data.prefix() == prefix)
             })
     }
 
@@ -846,12 +945,9 @@ impl Writer<'_> {
         if !inherited {
             return;
         }
-        let keeps_default = tree.raw(index).is_some_and(|node| {
-            node.namespaces.iter().any(|namespace| {
-                tree.raw(*namespace)
-                    .is_some_and(|binding| binding.name.is_none())
-            })
-        });
+        let keeps_default = tree
+            .raw(index)
+            .is_some_and(|node| node.namespaces().any(|(prefix, _)| prefix.is_none()));
         if keeps_default {
             return;
         }
@@ -862,7 +958,7 @@ impl Writer<'_> {
     /// Writes `xmlns:p=""` for each prefix that an ancestor start tag declared and that the element
     /// at `index` has not in scope, when `undeclare-prefixes` asks for it.
     ///
-    /// [Serialization 3.1 §5.1.8](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_UNDECLARE-PREFIXES)
+    /// [Serialization 3.1 §5.1.8](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-undeclare-NS)
     /// allows it from Namespaces in XML 1.1 on, that is, when XML 1.1 is written
     /// (`xml-version-026`).
     fn undeclare_prefixes(&mut self, tree: &ResultTree, index: usize, outer: usize) {
@@ -874,16 +970,8 @@ impl Writer<'_> {
             return;
         }
         let kept = |prefix: &str| {
-            tree.raw(index).is_some_and(|node| {
-                node.namespaces.iter().any(|namespace| {
-                    tree.raw(*namespace).is_some_and(|binding| {
-                        binding
-                            .name
-                            .as_ref()
-                            .is_some_and(|name| name.local_name() == prefix)
-                    })
-                })
-            })
+            tree.raw(index)
+                .is_some_and(|node| node.namespaces().any(|(bound, _)| bound == Some(prefix)))
         };
         let inherited = self.scope.get(..outer).unwrap_or_default();
         let mut undeclared: Vec<String> = Vec::new();
@@ -908,8 +996,9 @@ impl Writer<'_> {
         binding_in(&self.scope, prefix)
     }
 
-    fn element(&mut self, tree: &ResultTree, index: usize, depth: usize) {
-        let Some(node) = tree.raw(index) else { return };
+    /// Writes the start tag of an element, and the end tag as well if it has no content.
+    fn start_tag(&mut self, tree: &ResultTree, index: usize, depth: usize) -> Option<OpenElement> {
+        let node = tree.raw(index)?;
         // Serialization 3.1 §7 (as amended by the resolution of W3C bug 20261): an HTML5
         // serialization is markup an HTML5 parser can read, and an HTML5 parser has no notion of
         // namespace prefixes. Every element in one of the three vocabularies HTML5 embeds is
@@ -919,29 +1008,26 @@ impl Writer<'_> {
         // precisely because an alien namespace has no unprefixed HTML5 spelling.
         let unprefixed = self.normalizes_prefixes()
             && node
-                .name
-                .as_ref()
+                .name()
                 .and_then(ExpandedName::namespace)
                 .is_some_and(is_html5_namespace);
         let name = if unprefixed {
-            node.name
-                .as_ref()
+            node.name()
                 .map(ExpandedName::local_name)
                 .unwrap_or_default()
                 .to_owned()
         } else {
-            qualified_name(node.prefix.as_deref(), node.name.as_ref())
+            qualified_name(node.prefix(), node.name())
         };
         let local = node
-            .name
-            .as_ref()
+            .name()
             .map(ExpandedName::local_name)
             .unwrap_or_default()
             .to_owned();
         // The `html` method treats elements in no namespace as HTML; the `xhtml` method treats
         // elements in the XHTML namespace as HTML. Accepting either under both methods is what
         // a result tree built by a stylesheet that declares `xmlns="…xhtml"` needs.
-        let html_element = node.name.as_ref().is_some_and(|name| {
+        let html_element = node.name().is_some_and(|name| {
             matches!(name.namespace(), None | Some(XHTML_NAMESPACE))
                 && matches!(self.method, OutputMethod::Html | OutputMethod::Xhtml)
         });
@@ -950,7 +1036,7 @@ impl Writer<'_> {
 
         let outer = self.scope.len();
         if unprefixed
-            && let Some(uri) = node.name.as_ref().and_then(ExpandedName::namespace)
+            && let Some(uri) = node.name().and_then(ExpandedName::namespace)
             && self.bound_to(None) != Some(uri)
         {
             self.scope.push((None, uri.to_owned()));
@@ -958,21 +1044,19 @@ impl Writer<'_> {
             self.out.push_str(&self.escape_markup(uri));
             self.out.push('"');
         }
-        for namespace in node.namespaces.clone() {
-            let Some(binding) = tree.raw(namespace) else {
-                continue;
-            };
-            let prefix = binding.name.as_ref().map(ExpandedName::local_name);
+        for (prefix, namespace) in node.namespaces() {
             if prefix == Some("xml") {
                 continue;
             }
-            if self.drops_binding(tree, node, prefix, &binding.value, unprefixed) {
+            if self.drops_binding(tree, node, prefix, namespace, unprefixed) {
                 continue;
             }
-            let owned = prefix.map(str::to_owned);
-            let already = self.bound_to(prefix) == Some(binding.value.as_str());
-            self.scope.push((owned.clone(), binding.value.clone()));
-            if already || (self.method == OutputMethod::Html && !self.normalizes_prefixes()) {
+            if self.bound_to(prefix) == Some(namespace) {
+                continue;
+            }
+            self.scope
+                .push((prefix.map(str::to_owned), namespace.to_owned()));
+            if self.method == OutputMethod::Html && !self.normalizes_prefixes() {
                 continue;
             }
             match prefix {
@@ -981,20 +1065,20 @@ impl Writer<'_> {
                 }
                 None => self.out.push_str(" xmlns=\""),
             }
-            self.out.push_str(&self.escape_markup(&binding.value));
+            self.out.push_str(&self.escape_markup(namespace));
             self.out.push('"');
         }
         self.undeclare_default_namespace(tree, index, outer, unprefixed);
         self.undeclare_prefixes(tree, index, outer);
 
-        for attribute in node.attributes.clone() {
+        for attribute in node.attributes() {
             let Some(data) = tree.raw(attribute) else {
                 continue;
             };
-            let attribute_name = qualified_name(data.prefix.as_deref(), data.name.as_ref());
+            let attribute_name = qualified_name(data.prefix(), data.name());
             if self.method == OutputMethod::Html
                 && HTML_BOOLEAN_ATTRIBUTES.contains(&attribute_name.to_ascii_lowercase().as_str())
-                && data.value.eq_ignore_ascii_case(&attribute_name)
+                && data.value().eq_ignore_ascii_case(&attribute_name)
             {
                 self.out.push(' ');
                 self.out.push_str(&attribute_name);
@@ -1003,12 +1087,12 @@ impl Writer<'_> {
             // Serialization 3.1 §5.1.5 and the resolution of CR bug 2459: URI escaping
             // happens on the attribute's own value, and the character map is applied
             // afterwards, as part of writing the escaped value out.
-            let mut value = data.value.clone();
+            let mut value = std::borrow::Cow::Borrowed(data.value());
             let uri_escaped = html_element
                 && self.properties.escape_uri_attributes
                 && is_uri_attribute(&local, &attribute_name);
             if uri_escaped {
-                value = escape_uri(&value);
+                value = std::borrow::Cow::Owned(escape_uri(&value));
             }
             self.out.push(' ');
             self.out.push_str(&attribute_name);
@@ -1018,7 +1102,7 @@ impl Writer<'_> {
                 // has been. `character-map-009` maps `z` and expects `href="z-linkage.html"`
                 // to come through untouched.
                 self.out.push_str(&self.escape_attribute_run(&value));
-            } else if data.unescaped {
+            } else if data.unescaped() {
                 self.out.push_str(&self.prepare_raw(&value));
             } else {
                 self.out.push_str(&self.escape_attribute(&value));
@@ -1051,7 +1135,7 @@ impl Writer<'_> {
                 _ => self.out.push_str("/>"),
             }
             self.scope.truncate(outer);
-            return;
+            return None;
         }
         self.out.push('>');
 
@@ -1066,56 +1150,29 @@ impl Writer<'_> {
             && self.method == OutputMethod::Html
             && HTML_RAW_TEXT_ELEMENTS.contains(&local.to_ascii_lowercase().as_str());
         let cdata = node
-            .name
-            .as_ref()
+            .name()
             .is_some_and(|name| self.properties.is_cdata_element(name));
         // `suppress-indentation` names an element whose *content* is laid out as written, and
         // that applies to everything below it as well: `output-0232` suppresses `p` and expects
         // the `wizard`/`cap`/`small` elements nested inside one `p` to stay on its line.
         let enclosing_suppression = self.suppressing;
-        self.suppressing = enclosing_suppression || self.suppressed(node.name.as_ref());
+        self.suppressing = enclosing_suppression || self.suppressed(node.name());
         let indent =
             self.properties.indent && self.indentable(tree, &children) && !self.suppressing;
 
-        for child in &children {
-            if indent {
-                self.out.push('\n');
-            }
-            if raw_text
-                && let Some(data) = tree.raw(*child)
-                && data.kind == NodeKind::Text
-            {
-                self.out.push_str(&self.prepare_raw(&data.value));
-                continue;
-            }
-            if cdata
-                && let Some(data) = tree.raw(*child)
-                && data.kind == NodeKind::Text
-            {
-                // Serialization 3.1 §5.1.2: text written with `disable-output-escaping="yes"`
-                // is already-serialized markup, and a CDATA section escapes nothing — it only
-                // spells the escaping differently. Wrapping such text would turn the markup it
-                // carries back into character data, which is the opposite of what was asked
-                // for, so `cdata-section-elements` passes over it (`bug-3801`).
-                if data.unescaped {
-                    self.out.push_str(&self.prepare_raw(&data.value));
-                    continue;
-                }
-                // Serialization 3.1 §5.1.6 applies a character map to a text node only where
-                // the text is escaped; the content of a CDATA section is written verbatim, so
-                // `output-0115c` asserts that the map leaves it alone.
-                self.write_cdata(&self.normalized(&data.value));
-                continue;
-            }
-            self.node(tree, *child, depth + 1, indent);
-        }
-        if indent {
-            self.out.push('\n');
-            self.push_indent(depth);
-        }
-        self.suppressing = enclosing_suppression;
-        self.out.push_str(&format!("</{name}>"));
-        self.scope.truncate(outer);
+        Some(OpenElement {
+            children: children.into_iter(),
+            name,
+            depth,
+            indent,
+            text: match (raw_text, cdata) {
+                (true, _) => TextStyle::Raw,
+                (_, true) => TextStyle::Cdata,
+                _ => TextStyle::Escaped,
+            },
+            outer,
+            suppressing: enclosing_suppression,
+        })
     }
 
     /// Whether the node is a `meta` element that states the content type, which
@@ -1124,22 +1181,21 @@ impl Writer<'_> {
         let Some(node) = tree.raw(index) else {
             return false;
         };
-        if node.kind != NodeKind::Element {
+        if node.kind() != NodeKind::Element {
             return false;
         }
-        let is_meta = node.name.as_ref().is_some_and(|name| {
+        let is_meta = node.name().is_some_and(|name| {
             matches!(name.namespace(), None | Some(XHTML_NAMESPACE))
                 && name.local_name().eq_ignore_ascii_case("meta")
         });
         if !is_meta {
             return false;
         }
-        node.attributes.iter().any(|attribute| {
-            tree.raw(*attribute).is_some_and(|data| {
-                data.name
-                    .as_ref()
+        node.attributes().any(|attribute| {
+            tree.raw(attribute).is_some_and(|data| {
+                data.name()
                     .is_some_and(|name| name.local_name().eq_ignore_ascii_case("http-equiv"))
-                    && data.value.xml_trim().eq_ignore_ascii_case("content-type")
+                    && data.value().xml_trim().eq_ignore_ascii_case("content-type")
             })
         })
     }
@@ -1192,12 +1248,12 @@ impl Writer<'_> {
     /// Writes a CDATA section, splitting it around any `]]>` the text contains and around any
     /// character that has to be written as a reference, which a CDATA section cannot spell.
     fn write_cdata(&mut self, text: &str) {
-        let escaped = text
-            .split("]]>")
-            .collect::<Vec<_>>()
-            .join("]]]]><![CDATA[>");
+        let parts = text.split("]]>").enumerate().flat_map(|(index, part)| {
+            let around = if index > 0 { "]]]]><![CDATA[>" } else { "" };
+            around.chars().chain(part.chars())
+        });
         let mut open = false;
-        for character in escaped.chars() {
+        for character in parts {
             if self.representable(character) && !self.escapes_as_reference(character) {
                 if !open {
                     self.out.push_str("<![CDATA[");
@@ -1235,50 +1291,42 @@ impl Writer<'_> {
     /// decomposed `c` to stay inside the CDATA section with only the combining cedilla
     /// escaped.
     fn normalized(&self, text: &str) -> String {
-        match self.properties.normalization_form.as_deref() {
-            None => text.to_owned(),
-            Some(form) => normalize(text.to_owned(), Some(form)),
-        }
+        normalize(text, self.properties.normalization_form.as_deref())
     }
 
-    /// Splits `text` into the runs a character map leaves alone and the replacements it
-    /// substitutes.
+    /// Writes content out the way a text node or an attribute value needs it: character-map
+    /// replacements verbatim, everything else normalized and then escaped.
     ///
     /// [Serialization 3.1 §11](https://www.w3.org/TR/xslt-xquery-serialization-31/#character-maps)
     /// makes a replacement immune to everything that follows: it is neither escaped nor
     /// Unicode-normalized. `character-map-028` pins the consequence down — with
     /// `normalization-form="NFD"` and a map from `c` to `#ç#`, the `ç` the *map* produced stays
     /// composed while the `ç` the *source* held is decomposed.
-    fn runs(&self, text: &str) -> Vec<(bool, String)> {
-        if self.properties.character_map.is_empty() {
-            return vec![(false, text.to_owned())];
-        }
-        let mut out: Vec<(bool, String)> = Vec::new();
-        for character in text.chars() {
-            let (replacement, piece) = match self.properties.character_map.get(&character) {
-                Some(replacement) => (true, replacement.clone()),
-                None => (false, character.to_string()),
-            };
-            match out.last_mut() {
-                Some((kind, run)) if *kind == replacement => run.push_str(&piece),
-                _ => out.push((replacement, piece)),
-            }
-        }
-        out
-    }
-
-    /// Writes content out the way a text node or an attribute value needs it: character-map
-    /// replacements verbatim, everything else normalized and then escaped.
     fn prepare(&self, text: &str, escape: fn(&Self, &str) -> String) -> String {
-        let mut out = String::with_capacity(text.len());
-        for (replacement, run) in self.runs(text) {
-            if replacement {
-                out.push_str(&run);
-                continue;
-            }
-            out.push_str(&escape(self, &self.normalized(&run)));
+        let map = &self.properties.character_map;
+        if map.is_empty() {
+            return escape(self, &self.normalized(text));
         }
-        out
+        let mut out = Output::default();
+        let mut rest = text;
+        while let Some((at, character, replacement)) = rest
+            .char_indices()
+            .find_map(|(at, character)| map.get(&character).map(|to| (at, character, to)))
+        {
+            // A replacement can be of any length.
+            if memory::check().is_err() {
+                break;
+            }
+            if at > 0 {
+                out.push_str(&escape(self, &self.normalized(&rest[..at])));
+            }
+            out.push_str(replacement);
+            rest = &rest[at + character.len_utf8()..];
+        }
+        if !rest.is_empty() {
+            out.push_str(&escape(self, &self.normalized(rest)));
+        }
+        out.into_string()
     }
 
     /// The same, for text that is written without escaping — `disable-output-escaping`, and

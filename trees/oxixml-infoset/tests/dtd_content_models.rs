@@ -4,7 +4,7 @@
 //! declared with a `children` content model *element content*: child elements "optionally
 //! separated by white space". [XML 1.0 §2.10](https://www.w3.org/TR/xml/#sec-white-space) names
 //! that separating white space, and constructing an XDM tree from the infoset discards it —
-//! [XSLT 3.0 §4.4](https://www.w3.org/TR/xslt-30/#stylesheet-stripping) states the consequence
+//! [XSLT 3.0 §4.4.2](https://www.w3.org/TR/xslt-30/#strip) states the consequence
 //! outright: "elements that are defined in a DTD or a Schema to contain element-only content will
 //! have whitespace text nodes stripped, regardless of the `xsl:strip-space` and
 //! `xsl:preserve-space` declarations in the stylesheet".

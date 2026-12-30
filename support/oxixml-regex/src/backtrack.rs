@@ -23,6 +23,7 @@ use std::rc::Rc;
 use crate::ast::Ast;
 use crate::charclass::{ClassExpr, any_variant};
 use crate::error::RegexError;
+use crate::interrupt::{Kept, Watch};
 use crate::pikevm::{Captures, at_end, at_start};
 
 /// The number of interpreter steps a single search is allowed before it is
@@ -108,7 +109,7 @@ fn emit(node: &Ast, insts: &mut Vec<BtInst>) -> Result<(), RegexError> {
     match node {
         Ast::Empty => {}
         Ast::Literal(c) => insts.push(BtInst::Literal(*c)),
-        Ast::Class(cl) => insts.push(BtInst::Class(Rc::new(cl.clone()))),
+        Ast::Class(cl) => insts.push(BtInst::Class(Rc::clone(cl))),
         Ast::AnchorStart => insts.push(BtInst::AssertStart),
         Ast::AnchorEnd => insts.push(BtInst::AssertEnd),
         Ast::Backref(n) => insts.push(BtInst::Backref(*n)),
@@ -281,8 +282,11 @@ fn match_at(
         loops: Vec::new(),
     }];
 
+    let mut watch = Watch::new();
+    let mut kept = Kept::new(size_of::<BtThread>() + slots * size_of::<Option<usize>>());
     while let Some(mut t) = stack.pop() {
         loop {
+            watch.step(1)?;
             if *budget == 0 {
                 return Err(RegexError::BudgetExceeded);
             }
@@ -312,6 +316,7 @@ fn match_at(
                 }
                 BtInst::Jmp(x) => t.pc = *x,
                 BtInst::Split(a, b) => {
+                    kept.ask(stack.len() + 1)?;
                     let mut alt = t.clone();
                     alt.pc = *b;
                     stack.push(alt);

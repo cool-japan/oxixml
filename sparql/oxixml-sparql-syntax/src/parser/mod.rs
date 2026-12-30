@@ -89,7 +89,7 @@ pub(crate) struct Parser<'a> {
     /// Set while the argument of an aggregate is parsed, so nested aggregates can be rejected.
     pub(crate) in_aggregate: bool,
     /// Cleared while an expression that may not contain aggregates is parsed (`FILTER`, `BIND`
-    /// and `GROUP BY`), see [SPARQL 1.1 §18.2.4.1](https://www.w3.org/TR/sparql11-query/#convertGroupAggSelectExpressions).
+    /// and `GROUP BY`), see [SPARQL 1.1 §18.2.4.1](https://www.w3.org/TR/sparql11-query/#sparqlGroupAggregate).
     pub(crate) aggregates_allowed: bool,
     /// Current nesting depth of the recursive-descent productions, see [`Parser::enter_recursion`].
     pub(crate) depth: u32,
@@ -107,59 +107,6 @@ pub(crate) struct Parser<'a> {
 /// while remaining far above the nesting depth of any real-world query.
 pub(crate) const MAX_RECURSION_DEPTH: u32 = 48;
 
-/// Applies the [codepoint escape sequences](https://www.w3.org/TR/sparql12-query/#codepointEscape)
-/// pre-processing step of SPARQL 1.2 §19.2.
-///
-/// `\uXXXX` and `\UXXXXXXXX` are replaced by the codepoint they denote *before* tokenizing, and
-/// anywhere in the document. The scan is a plain left-to-right one, so `"\\u0041"` yields the
-/// (invalid) string escape `\A` rather than the six characters `A`, which is exactly what the
-/// specification prescribes.
-#[cfg(feature = "sparql-12")]
-fn decode_codepoint_escapes(text: &str) -> std::borrow::Cow<'_, str> {
-    if !text.contains('\\') {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    let bytes = text.as_bytes();
-    let mut out = String::with_capacity(text.len());
-    let mut i = 0;
-    let mut last_copied = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'\\' {
-            i += 1;
-            continue;
-        }
-        let (prefix, width) = match bytes.get(i + 1) {
-            Some(b'u') => (2, 4),
-            Some(b'U') => (2, 8),
-            _ => {
-                i += 1;
-                continue;
-            }
-        };
-        let start = i + prefix;
-        let Some(digits) = text.get(start..start + width) else {
-            i += 1;
-            continue;
-        };
-        let Some(decoded) = u32::from_str_radix(digits, 16)
-            .ok()
-            .and_then(char::from_u32)
-        else {
-            i += 1;
-            continue;
-        };
-        out.push_str(&text[last_copied..i]);
-        out.push(decoded);
-        i = start + width;
-        last_copied = i;
-    }
-    if last_copied == 0 {
-        return std::borrow::Cow::Borrowed(text);
-    }
-    out.push_str(&text[last_copied..]);
-    std::borrow::Cow::Owned(out)
-}
-
 /// Parses a SPARQL query.
 pub(crate) fn parse_query(
     text: &str,
@@ -167,10 +114,6 @@ pub(crate) fn parse_query(
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
 ) -> Result<Query, SparqlSyntaxError> {
-    #[cfg(feature = "sparql-12")]
-    let decoded = decode_codepoint_escapes(text);
-    #[cfg(feature = "sparql-12")]
-    let text = &*decoded;
     let mut parser = Parser::new(text, base_iri, prefixes, custom_aggregate_functions);
     match parser.query_unit() {
         Ok(query) => {
@@ -196,10 +139,6 @@ pub(crate) fn parse_update(
     prefixes: HashMap<String, String>,
     custom_aggregate_functions: HashSet<NamedNode>,
 ) -> Result<Update, SparqlSyntaxError> {
-    #[cfg(feature = "sparql-12")]
-    let decoded = decode_codepoint_escapes(text);
-    #[cfg(feature = "sparql-12")]
-    let text = &*decoded;
     let mut parser = Parser::new(text, base_iri, prefixes, custom_aggregate_functions);
     match parser.update_unit() {
         Ok(operations) => {

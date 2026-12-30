@@ -56,6 +56,12 @@ impl XQuery {
     /// Any static error: `XPST0003` for a syntax error, `XPST0081` for an unbound prefix,
     /// `XQST0033`, `XQST0034`, `XQST0049` and friends for a malformed prolog, `XQST0059` when an
     /// `import module` cannot be resolved, and `XQST0075` for a `validate` expression.
+    ///
+    /// How deep a query may nest is limited, but in a build without optimization a thread needs
+    /// more than the 2 MiB of stack that Rust gives it to compile the deepest. A host that says
+    /// how much there is, with
+    /// [`EvaluationLimits::declare`](oxixml_xpath::EvaluationLimits::declare) around the call,
+    /// gets `XPDY0130` before the stack is used up.
     pub fn compile(query: &str, static_context: StaticQueryContext) -> XQueryResult<CompiledQuery> {
         compile_query(query, static_context)
     }
@@ -278,6 +284,26 @@ impl CompiledQuery {
     /// # Errors
     ///
     /// Any dynamic error.
+    ///
+    /// # Examples
+    ///
+    /// A query can ask for more memory than there is. The host that runs it limits what its
+    /// values may take:
+    ///
+    /// ```
+    /// use oxixml_xpath::EvaluationLimits;
+    /// use oxixml_xquery::{DynamicQueryContext, XQuery};
+    ///
+    /// let query = XQuery::compile_default(
+    ///     "for $a in 1 to 100000, $b in 1 to 100000 return <pair>{$a, $b}</pair>",
+    /// )?;
+    /// let _limit = EvaluationLimits::declare_memory(10_000_000);
+    /// let error = query
+    ///     .execute_value(&DynamicQueryContext::new())
+    ///     .expect_err("ten thousand million elements");
+    /// assert_eq!(error.name().local_name(), "XPDY0130");
+    /// # Ok::<(), oxixml_xquery::XQueryError>(())
+    /// ```
     pub fn execute_value(&self, context: &DynamicQueryContext) -> XQueryResult<XpathValue> {
         let prepared = self.prepare(context)?;
         let _stack = declare_stack(context.stack_size);
@@ -285,7 +311,10 @@ impl CompiledQuery {
         let frame = Frame::new(Arc::clone(&self.options), prepared);
         let result = evaluate(&self.body, &frame);
         drop(guard);
-        result
+        let value = result?;
+        // The last function may have made do with what fitted into the limit.
+        oxixml_infoset::memory::check()?;
+        Ok(value)
     }
 
     /// `fn:string` of every item of the result, joined with single spaces.

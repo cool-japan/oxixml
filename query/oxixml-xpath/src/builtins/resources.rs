@@ -1,5 +1,5 @@
-//! `fn:doc`, `fn:collection` and `fn:unparsed-text` — the functions that reach outside the
-//! query.
+//! `fn:doc`, `fn:collection`, `fn:unparsed-text` and `fn:parse-xml` — the functions that reach
+//! outside the query.
 //!
 //! [F&O 3.1 §14.6.1](https://www.w3.org/TR/xpath-functions-31/#func-doc) makes the set of
 //! *available documents* implementation-defined, and a library has no business reading the
@@ -9,10 +9,10 @@
 //! retrieve.
 
 use super::string;
-use crate::context::{DynamicContext, TextRetrievalError};
+use crate::context::{DocumentResolver, DynamicContext, TextRetrievalError};
 use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::value::XpathValue;
-use oxixml_infoset::AtomicValue;
+use oxixml_infoset::{AtomicValue, ExternalEntity, ExternalEntityError, ExternalEntityResolver};
 
 /// Invokes one of the external-resource functions.
 ///
@@ -124,6 +124,22 @@ pub(crate) fn call(
                 _ => Ok(string(text?)),
             }
         }
+        // The text is at hand, and what it refers to is the host's to give or to refuse.
+        "parse-xml" => {
+            let Some(text) = require_text(&arguments[0], "the $arg of fn:parse-xml")? else {
+                return Ok(XpathValue::empty());
+            };
+            let base = context.fn_context().static_base_uri();
+            let document = match context.document_resolver() {
+                Some(resolver) => oxixml_fn::xmlio::parse_xml_with_resolver(
+                    &text,
+                    base,
+                    &mut EntitiesOfHost(resolver.as_ref()),
+                ),
+                None => oxixml_fn::xmlio::parse_xml(&text, base),
+            };
+            Ok(XpathValue::from(document?))
+        }
         // `fn:json-doc` is `fn:parse-json` applied to a retrieved resource, and the retrieval is
         // what keeps it out of the function library.
         "json-doc" => {
@@ -147,6 +163,20 @@ pub(crate) fn call(
         other => Err(XPathError::type_error(format!(
             "`fn:{other}` is not implemented"
         ))),
+    }
+}
+
+/// The external entities of a text, as the resolver of the host gives them.
+struct EntitiesOfHost<'a>(&'a dyn DocumentResolver);
+
+impl ExternalEntityResolver for EntitiesOfHost<'_> {
+    fn resolve(
+        &mut self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ExternalEntityError> {
+        self.0
+            .external_entity(entity)
+            .map_err(|error| error.of_entity(entity.system_id))
     }
 }
 
@@ -277,11 +307,13 @@ fn retrieval_error(uri: &str, reason: TextRetrievalError) -> XPathError {
     match reason {
         TextRetrievalError::UnsupportedEncoding => XPathError::new(
             XPathErrorCode::Fout1190,
-            format!("the encoding of the text resource at `{uri}` is not supported"),
+            format!(
+                "the encoding of the text resource at `{uri}` is not supported, or not the one asked for"
+            ),
         ),
         TextRetrievalError::InvalidOctets => XPathError::new(
             XPathErrorCode::Fout1200,
-            format!("the text resource at `{uri}` cannot be decoded in its encoding"),
+            format!("the text resource at `{uri}` is not UTF-8, and nothing says what else"),
         ),
         TextRetrievalError::Refused => XPathError::new(
             XPathErrorCode::Fout1170,
@@ -358,7 +390,7 @@ fn split_lines(text: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::context::{DocumentResolver, StaticContext};
+    use crate::context::StaticContext;
     use oxixml_infoset::{NodeRef, Tree};
     use std::sync::Arc;
 

@@ -12,10 +12,11 @@
 //! implemented and the rest are rejected rather than ignored, so that a stylesheet is never
 //! silently given a transformation it did not ask for.
 
-use crate::api::{CompiledStylesheet, Parameters, StaticOptions, Stylesheet};
+use crate::api::{CompiledStylesheet, StaticOptions, Stylesheet};
 use crate::error::XsltError;
 use crate::message::Message;
 use crate::names::XmlText as _;
+use crate::parameters::Parameters;
 use crate::run::current_runtime;
 use oxixml_fn::{FN_NAMESPACE, FnError, FnErrorCode, FnResult, FunctionRegistry};
 use oxixml_infoset::{
@@ -161,10 +162,20 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
     // variable). A relative `stylesheet-location` is resolved against the static base URI of the
     // call, which may be in another module than the principal one.
     let caller = current_runtime();
-    let (base_uri, resolver) = match &caller {
-        Some(runtime) => (runtime.base_uri.clone(), runtime.resolver.clone()),
+    let (base_uri, resolver, host_functions, backwards_compatibility) = match &caller {
+        Some(runtime) => (
+            runtime.base_uri.clone(),
+            runtime.resolver.clone(),
+            runtime.ir.host_functions.clone(),
+            runtime.ir.backwards_compatibility,
+        ),
         None => match crate::run::functions::compiling() {
-            Some(environment) => (environment.base_uri, environment.resolver),
+            Some(environment) => (
+                environment.base_uri,
+                environment.resolver,
+                environment.host_functions,
+                environment.backwards_compatibility,
+            ),
             None => {
                 return Err(FnError::new(
                     FnErrorCode::Foxt0004,
@@ -176,7 +187,16 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
     let base_uri = crate::run::calling_static_context()
         .and_then(|context| context.base_uri().map(str::to_owned))
         .or(base_uri);
-    let compiled = compile(options, base_uri.as_deref(), resolver)?;
+    // What the host has allowed the outer transformation is what it allows this one. The limits
+    // on time, steps, depth, memory and stack and the way to cancel are declared on the thread or
+    // read from the runtime around the call, so nothing is to be passed on for them.
+    let mut static_options =
+        StaticOptions::new().with_backwards_compatibility(backwards_compatibility);
+    static_options.functions = host_functions;
+    if let Some(resolver) = resolver {
+        static_options = static_options.with_resolver(resolver);
+    }
+    let compiled = compile(options, base_uri.as_deref(), static_options)?;
 
     let format =
         string_option(options, "delivery-format")?.unwrap_or_else(|| "document".to_owned());
@@ -240,7 +260,7 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
     // Serializing eagerly would report `SENR0001` for a result the caller never asked to see as
     // text, so that step is skipped where it can have no reader.
     if format == "raw" {
-        parameters = parameters.without_serialization();
+        parameters = parameters.delivering_items();
     }
     let source = options
         .get(&AtomicValue::string("source-node"))
@@ -306,7 +326,7 @@ fn secondary_result(text: &str, format: &str) -> FnResult<Sequence> {
     if format == "serialized" {
         return Ok(Sequence::from(AtomicValue::string(text)));
     }
-    match Tree::parse_str_with(text, ParseOptions::default()) {
+    match Tree::parse_str_with(text, ParseOptions::default().counted(true)) {
         Ok(tree) => Ok(Sequence::from(Item::Node(tree.root()))),
         Err(error) => Err(foxt(
             "FOXT0003",
@@ -327,17 +347,19 @@ fn lexical(name: &ExpandedName) -> String {
 fn compile(
     options: &XdmMap,
     base_uri: Option<&str>,
-    resolver: Option<std::sync::Arc<dyn crate::resolve::Resolver>>,
+    mut static_options: StaticOptions,
 ) -> FnResult<CompiledStylesheet> {
-    let mut static_options = StaticOptions::new();
-    if let Some(resolver) = resolver.clone() {
-        static_options = static_options.with_resolver(resolver);
-    }
+    let resolver = static_options.resolver().cloned();
+    // A host may give URIs a meaning of its own, and it does so for `xsl:include` too.
+    let resolve = |reference: &str| match &resolver {
+        Some(resolver) => resolver.resolve_uri(reference, base_uri),
+        None => crate::resolve::resolve_uri(reference, base_uri),
+    };
     for (name, value) in parameter_option(options, "static-params")? {
         static_options = static_options.with_static_parameter_name(name, value);
     }
-    let declared_base = string_option(options, "stylesheet-base-uri")?
-        .map(|declared| crate::resolve::resolve_uri(&declared, base_uri));
+    let declared_base =
+        string_option(options, "stylesheet-base-uri")?.map(|declared| resolve(&declared));
 
     if let Some(node) = options
         .get(&AtomicValue::string("stylesheet-node"))
@@ -363,7 +385,7 @@ fn compile(
             "fn:transform needs one of stylesheet-location, stylesheet-node and stylesheet-text",
         ));
     };
-    let resolved = crate::resolve::resolve_uri(&location, base_uri);
+    let resolved = resolve(&location);
     let module = match &resolver {
         Some(resolver) => resolver
             .stylesheet_result(&resolved)

@@ -97,7 +97,7 @@ fn a_doctype_declaration_can_be_emitted() -> Result<(), Box<dyn std::error::Erro
     Ok(())
 }
 
-/// Serialization 3.1 §7.2: the `html` output method writes a document type declaration whenever
+/// Serialization 3.1 §7.4.6: the `html` output method writes a document type declaration whenever
 /// `doctype-public` *or* `doctype-system` is specified, so a public identifier alone is enough —
 /// where §5.1.4 gives the `xml` method one only for a system identifier (QT3
 /// `Serialization-html-25`, `-27`).
@@ -140,7 +140,7 @@ fn indentation_is_applied_to_element_only_content() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
-/// Serialization 3.1 §5.1.1: indentation may only be added where it cannot change what the
+/// Serialization 3.1 §5.1.4: indentation may only be added where it cannot change what the
 /// content means, so an element that holds text is left exactly as it stands — the rule reaches
 /// the *whole* of that element's content, not only the text (QT3 `Serialization-html-49`…`-52`,
 /// `Serialization-xhtml-61`, `method-xml/K2-Serialization-42`).
@@ -194,7 +194,7 @@ fn indentation_needs_an_element_child() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Serialization 3.1 §5.1.1: within an element carrying `xml:space="preserve"` the serializer
+/// Serialization 3.1 §5.1.4: within an element carrying `xml:space="preserve"` the serializer
 /// may neither add nor remove whitespace, however element-only the content is — and
 /// `xml:space="default"` turns the rule off again (QT3 `method-xml/K2-Serialization-40`, `-41`).
 #[test]
@@ -239,7 +239,7 @@ fn suppress_indentation_names_elements() -> Result<(), Box<dyn std::error::Error
     Ok(())
 }
 
-/// Serialization 3.1 §7: HTML element names are case-insensitive, so the `html` method matches
+/// Serialization 3.1 §7.1: HTML element names are case-insensitive, so the `html` method matches
 /// the names `suppress-indentation` lists without regard to case — for a foreign vocabulary
 /// carried inside the page as much as for HTML's own (QT3 `Serialization-html-56`, `-57`).
 #[test]
@@ -386,7 +386,7 @@ fn a_cdata_section_is_split_where_it_has_to_be() -> Result<(), Box<dyn std::erro
     Ok(())
 }
 
-/// Serialization 3.1 §7.1.4: HTML has no CDATA sections, so `cdata-section-elements` reaches
+/// Serialization 3.1 §7.4.4: HTML has no CDATA sections, so `cdata-section-elements` reaches
 /// only the elements the `html` method is not writing as HTML — the XML islands. Which elements
 /// those are moves with the HTML version, because the XHTML namespace joins the vocabulary at
 /// HTML 5 (QT3 `Serialization-html-18`, `-19a`, `-19b`, `-19c`).
@@ -484,7 +484,7 @@ fn an_xhtml_element_is_written_without_a_prefix() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Serialization 3.1 §5.1.1: NEL, LINE SEPARATOR and the C1 controls are written as
+/// Serialization 3.1 §5: NEL, LINE SEPARATOR and the C1 controls are written as
 /// character references in both text nodes and attribute values, because writing them
 /// literally would not survive a round trip (QT3 `method-xml/K2-Serialization-5`, `-6`,
 /// `-9`, `-10`).
@@ -577,7 +577,7 @@ fn the_html_method_never_self_closes_an_element() -> Result<(), Box<dyn std::err
     Ok(())
 }
 
-/// Serialization 3.1 §7.3: a boolean attribute — one whose value is its own name, compared
+/// Serialization 3.1 §7.2: a boolean attribute — one whose value is its own name, compared
 /// without regard to case — is minimized to the name alone (QT3 `Serialization-html-12`,
 /// `-13`).
 #[test]
@@ -597,7 +597,7 @@ fn html_boolean_attributes_are_minimized() -> Result<(), Box<dyn std::error::Err
     Ok(())
 }
 
-/// Serialization 3.1 §7.3: an `&` immediately followed by `{` is left alone in an HTML
+/// Serialization 3.1 §7.2: an `&` immediately followed by `{` is left alone in an HTML
 /// attribute value (QT3 `Serialization-html-11`).
 #[test]
 fn an_ampersand_before_a_brace_is_not_escaped_in_html() -> Result<(), Box<dyn std::error::Error>> {
@@ -613,7 +613,7 @@ fn an_ampersand_before_a_brace_is_not_escaped_in_html() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Serialization 3.1 §7.5: `script` and `style` hold CDATA in HTML's own grammar, so nothing
+/// Serialization 3.1 §7.1: `script` and `style` hold CDATA in HTML's own grammar, so nothing
 /// inside them is escaped — the markup they contain included, whose attribute values reach an
 /// HTML reader as script text — while the `script` element's *own* attributes are escaped like
 /// any others (QT3 `Serialization-html-9`, `-10`).
@@ -646,7 +646,7 @@ fn script_and_style_markup_is_not_escaped() -> Result<(), Box<dyn std::error::Er
     Ok(())
 }
 
-/// Serialization 3.1 §7.5: with `escape-uri-attributes` in force the `html` method
+/// Serialization 3.1 §7.4.12: with `escape-uri-attributes` in force the `html` method
 /// percent-encodes the non-ASCII characters of a URI-valued attribute, and leaves everything
 /// else — a space included — exactly as it stands (QT3 `Serialization-html-43`, `-43a`, `-44`,
 /// `-44a`).
@@ -677,7 +677,7 @@ fn uri_attributes_are_percent_encoded() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Serialization 3.1 §7.4: `include-content-type` puts a `meta` element declaring the media
+/// Serialization 3.1 §7.4.13: `include-content-type` puts a `meta` element declaring the media
 /// type and encoding first inside `head`, replacing one the source already declared, and its
 /// value of `no` suppresses it (QT3 `Serialization-html-33`, `-34`, `-36`, `-37`, `-39`,
 /// `-40`).
@@ -712,7 +712,7 @@ fn the_content_type_meta_follows_include_content_type() -> Result<(), Box<dyn st
     Ok(())
 }
 
-/// Serialization 3.1 §7.6: the `html` method closes a processing instruction with `>` alone
+/// Serialization 3.1 §7.3: the `html` method closes a processing instruction with `>` alone
 /// (QT3 `Serialization-html-48`, `-58`, `-59`).
 #[test]
 fn html_processing_instructions_end_with_a_single_bracket() -> Result<(), Box<dyn std::error::Error>>
@@ -726,7 +726,7 @@ fn html_processing_instructions_end_with_a_single_bracket() -> Result<(), Box<dy
     Ok(())
 }
 
-/// Serialization 3.1 §7.2: the HTML 5 document type declaration belongs to HTML 5 alone, and
+/// Serialization 3.1 §7.4.6: the HTML 5 document type declaration belongs to HTML 5 alone, and
 /// the `version` parameter identifies the HTML version when `html-version` is absent (QT3
 /// `Serialization-html-1` against `-2`, `-20` against `-22`).
 #[test]
@@ -743,7 +743,7 @@ fn the_html5_doctype_follows_the_effective_version() -> Result<(), Box<dyn std::
     Ok(())
 }
 
-/// Serialization 3.1 §5.1.1: with `undeclare-prefixes` and XML 1.1 the serializer writes the
+/// Serialization 3.1 §5.1.8: with `undeclare-prefixes` and XML 1.1 the serializer writes the
 /// namespace *undeclaration* `xmlns:p=""` for every prefix an ancestor declared that the element
 /// no longer has in scope — and writes none at all for XML 1.0, which has no such declaration
 /// (QT3 `method-xml/K2-Serialization-20` against `-21`).
@@ -798,7 +798,7 @@ fn xhtml(version: &str) -> SerializationParameters {
         .with_html_version(version)
 }
 
-/// Serialization 3.1 §8: the `xhtml` method minimizes an element of the XHTML vocabulary whose
+/// Serialization 3.1 §6: the `xhtml` method minimizes an element of the XHTML vocabulary whose
 /// content model is empty to `<br />` — self-closed, with the space an HTML reader needs before
 /// the slash — and the vocabulary is the effective HTML version's own, not the union the `html`
 /// method works from (QT3 `Serialization-xhtml-1` and `-1a`, `-2`, `-4`).
@@ -846,7 +846,7 @@ fn xhtml_minimizes_the_empty_elements_of_its_effective_version()
     Ok(())
 }
 
-/// Serialization 3.1 §8: every element the XHTML vocabulary does *not* know to be empty keeps an
+/// Serialization 3.1 §6: every element the XHTML vocabulary does *not* know to be empty keeps an
 /// explicit end tag, because `<div/>` is not something an HTML reader recognizes — whatever
 /// namespace the element is in (QT3 `Serialization-xhtml-20`, `-23`, `-24`, `-51`).
 #[test]
@@ -872,7 +872,7 @@ fn xhtml_never_self_closes_an_element_outside_the_vocabulary()
     Ok(())
 }
 
-/// Serialization 3.1 §8.2: the `xhtml` method writes the HTML 5 document type declaration when
+/// Serialization 3.1 §6.1.7: the `xhtml` method writes the HTML 5 document type declaration when
 /// the effective version is 5 and no `doctype-system` is given — a `doctype-public` on its own
 /// does not displace it, because §5.1.4's XML rule ignores a public identifier without a system
 /// one (QT3 `Serialization-xhtml-22`, `-25`…`-30`, against `Serialization-html-27`).
@@ -932,7 +932,7 @@ fn the_xhtml_doctype_follows_the_xml_rule_and_html5() -> Result<(), Box<dyn std:
     Ok(())
 }
 
-/// Serialization 3.1 §8: the three vocabularies an HTML 5 document holds without a prefix —
+/// Serialization 3.1 §6: the three vocabularies an HTML 5 document holds without a prefix —
 /// XHTML, SVG and MathML — are written under a default namespace declaration however the tree
 /// spells them, and the prefix that bound them is not carried through (QT3
 /// `Serialization-xhtml-50`, `-51`, `-52`).
@@ -988,7 +988,7 @@ fn xhtml_normalizes_the_prefixes_of_the_html5_vocabularies()
     Ok(())
 }
 
-/// Serialization 3.1 §7.4: the `xhtml` method adds the same content-type `meta` to `head` as the
+/// Serialization 3.1 §6.1.14: the `xhtml` method adds the same content-type `meta` to `head` as the
 /// `html` method — but written as XML, closed by ` />` with no separate end tag, which QT3
 /// `Serialization-xhtml-34` and `-37` pin by allowing at most one `meta` in the result
 /// (`Serialization-xhtml-33`, `-35`, `-39`).
@@ -1028,7 +1028,7 @@ fn the_xhtml_content_type_meta_closes_itself() -> Result<(), Box<dyn std::error:
     Ok(())
 }
 
-/// Serialization 3.1 §8: everything §8 does not name is the `xml` method's — the XML declaration,
+/// Serialization 3.1 §6: everything §6 does not name is the `xml` method's — the XML declaration,
 /// the `?>` of a processing instruction, XML escaping inside `script`, an attribute whose value
 /// repeats its name, and CDATA sections, which reach an XHTML element as they reach any other
 /// (QT3 `Serialization-xhtml-19a`, `-19b`, `-58`).
@@ -1081,7 +1081,7 @@ fn xhtml_keeps_the_xml_methods_syntax() -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
-/// Serialization 3.1 §8: indentation follows the same content model as the `xml` method's —
+/// Serialization 3.1 §6.1.4: indentation follows the same content model as the `xml` method's —
 /// mixed content is left alone — and `suppress-indentation` names elements by expanded name
 /// (QT3 `Serialization-xhtml-57`, `-59`, `-62`, `-65`, `-67`).
 #[test]

@@ -281,7 +281,7 @@ fn equals() -> Result<(), ParseDateTimeError> {
 }
 
 /// Regression test for the F&O `op:*-equal` family: when exactly one operand carries an
-/// explicit timezone, [F&O 3.1 §8.3](https://www.w3.org/TR/xpath-functions-31/#func-dateTime-equal)
+/// explicit timezone, [F&O 3.1 §9.4.1](https://www.w3.org/TR/xpath-functions-31/#func-dateTime-equal)
 /// mandates reading the other in the dynamic context's *implicit timezone*. Returning `false`
 /// unconditionally — the old behaviour — made
 /// `xs:dateTime('2000-01-01T00:00:00Z') eq xs:dateTime('2000-01-01T00:00:00')` answer `false`
@@ -327,7 +327,7 @@ fn equality_applies_the_implicit_timezone() -> Result<(), Box<dyn Error>> {
 }
 
 /// Regression test for `op:subtract-dateTimes` / `-dates` / `-times`
-/// ([F&O 3.1 §8.4](https://www.w3.org/TR/xpath-functions-31/#func-subtract-dateTimes)): a
+/// ([F&O 3.1 §9.7.2](https://www.w3.org/TR/xpath-functions-31/#func-subtract-dateTimes)): a
 /// missing timezone is filled in from the implicit timezone instead of making the subtraction
 /// fail (`FODT0001`).
 #[test]
@@ -430,7 +430,7 @@ fn cmp() -> Result<(), ParseDateTimeError> {
 }
 
 /// Regression test for `op:*-less-than` / `-greater-than`
-/// ([F&O 3.1 §8.3](https://www.w3.org/TR/xpath-functions-31/#func-dateTime-less-than)): the
+/// ([F&O 3.1 §9.4.2](https://www.w3.org/TR/xpath-functions-31/#func-dateTime-less-than)): the
 /// implicit timezone makes *every* pair comparable, so `fn:min`, `fn:max` and sorting never
 /// see the XSD partial order's indeterminate cases (which used to surface as `FORG0006`).
 #[test]
@@ -1097,7 +1097,7 @@ fn g_month_rejects_the_withdrawn_trailing_double_dash() -> Result<(), ParseDateT
     Ok(())
 }
 
-/// [XSD 1.1 §3.3.15](https://www.w3.org/TR/xmlschema11-2/#gMonthDay) requires only that a
+/// [XSD 1.1 §3.3.12](https://www.w3.org/TR/xmlschema11-2/#gMonthDay) requires only that a
 /// `gMonthDay`'s day be possible in its month in *some* year, so February 29 is legal (it
 /// occurs in leap years) even though no `xs:date` year is specified. The W3C XML Schema Test
 /// Suite agrees (`msData/datatypes/gMonthDay004.xml`: `--02-29`, `expected validity="valid"`).
@@ -1148,7 +1148,7 @@ fn date_time_duration_arithmetic_overflows_cleanly_rather_than_saturating()
 }
 
 /// Regression test for the `endOfDayFrag` production
-/// ([XSD 1.1 Part 2 §D.3](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping)
+/// ([XSD 1.1 Part 2 §3.3.7.2](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping)
 /// production [17]): `endOfDayFrag ::= '24:00:00' ('.' '0'+)?`, so hour 24 is legal only when
 /// **both** the minute and the second are zero. The guard used to be a conjunction (`minute
 /// != 0 && second != 0`), which silently accepted `24:30:00` / `24:00:30` and normalised them

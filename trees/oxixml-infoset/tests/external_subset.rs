@@ -14,6 +14,7 @@ use oxixml_infoset::{
     EXTERNAL_SUBSET_NAME, ErrorCode, ExternalEntity, ExternalEntityError, ExternalEntityResolver,
     ParseOptions, Tree, XdmError, XdmNode,
 };
+use std::io::Write as _;
 
 /// A resolver backed by one fixed answer, which also remembers what it was asked for.
 struct Subset {
@@ -334,6 +335,7 @@ fn a_document_of_the_transformation_test_suite_reads_its_own_subset() -> Result<
     // expects the *first* of two declarations of the same name to bind. The file is found through
     // `OXIXML_XML_SUITES_DIR`, and without it there is nothing to check.
     let Some(root) = std::env::var_os("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(std::io::stderr(), "SKIPPED: OXIXML_XML_SUITES_DIR is unset");
         return Ok(());
     };
     let directory = std::path::Path::new(&root)
@@ -342,6 +344,11 @@ fn a_document_of_the_transformation_test_suite_reads_its_own_subset() -> Result<
         .join("fn")
         .join("unparsed-entity-uri");
     let Ok(text) = std::fs::read_to_string(directory.join("unparsed-entity-uri-050.xml")) else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} has no such document",
+            directory.display()
+        );
         return Ok(());
     };
     let mut resolver = oxixml_infoset::FileEntityResolver::new(&directory);

@@ -1,5 +1,7 @@
 //! The arena and the [`XdmStore`] implementation behind a result tree.
 
+use super::budget::Account;
+use super::intern::{Binding, Id, NONE, NameTable, ScopeTable, StringTable};
 use crate::origin::NodeOrigin;
 use oxixml_infoset::{
     DocumentOrderKey, ExpandedName, NodeId, NodeKind, NodeRef, Notation, Sequence, SourcePosition,
@@ -7,6 +9,7 @@ use oxixml_infoset::{
 };
 use std::collections::BTreeMap;
 use std::fmt;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The DTD declarations a result tree carries on its document node.
@@ -29,93 +32,246 @@ impl Declarations {
     }
 }
 
-/// One node of a result tree, laid out in document order.
-#[derive(Debug, Clone)]
-pub(crate) struct ResultNode {
-    pub(crate) kind: NodeKind,
-    pub(crate) name: Option<ExpandedName>,
-    /// The prefix the serializer should use, when the stylesheet asked for a particular one.
-    pub(crate) prefix: Option<String>,
-    pub(crate) value: String,
-    /// Set on a text node produced with `disable-output-escaping="yes"`.
-    pub(crate) unescaped: bool,
-    pub(crate) parent: Option<usize>,
-    pub(crate) children: Vec<usize>,
-    pub(crate) attributes: Vec<usize>,
-    pub(crate) namespaces: Vec<usize>,
-    pub(crate) base_uri: Option<String>,
-    /// Set on an attribute whose source counterpart was typed as an ID.
-    pub(crate) typed_id: bool,
-    /// Set on an attribute whose source counterpart was typed as an IDREF or IDREFS.
-    pub(crate) typed_idref: bool,
-    /// Where the node is written, in the stripped copy of a source document.
-    pub(crate) position: Option<SourcePosition>,
-    /// What made the node, when the transformation keeps that.
-    pub(crate) origin: Option<Arc<NodeOrigin>>,
+/// Bits that say more about a node.
+pub(super) type Flags = u8;
+
+/// Set on a text node produced with `disable-output-escaping="yes"`.
+pub(super) const UNESCAPED: Flags = 1;
+/// Set on an attribute whose source counterpart was typed as an ID.
+pub(super) const IS_ID: Flags = 2;
+/// Set on an attribute whose source counterpart was typed as an IDREF or IDREFS.
+pub(super) const IDREF: Flags = 4;
+
+/// The [`Node::parent`] of a node that has none.
+pub(super) const ABSENT: u32 = u32::MAX;
+
+/// One node of a result tree.
+///
+/// The arena holds the nodes in document order: an element, its attributes, its children with
+/// all that is below them. A node therefore says where what is below it ends, and needs no list
+/// of its children. What nodes have in common is in the tables of [`super::intern`], which leaves
+/// 36 bytes for a node and its value in the text of the tree.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct Node {
+    pub(super) kind: NodeKind,
+    pub(super) flags: Flags,
+    /// Its entry in the table of names.
+    pub(super) name: Id,
+    /// Its parent, or [`ABSENT`].
+    pub(super) parent: u32,
+    /// The position after everything below it.
+    pub(super) end: u32,
+    /// How many of the nodes after it are its attributes.
+    pub(super) attributes: u32,
+    /// The namespaces in scope for an element. While the tree is being built, where its
+    /// declarations end.
+    pub(super) scope: Id,
+    /// Its base URI.
+    pub(super) base: Id,
+    /// Where its value is in the text of the tree.
+    pub(super) start: u32,
+    pub(super) length: u32,
 }
 
-impl ResultNode {
-    pub(crate) fn new(kind: NodeKind) -> Self {
+impl Node {
+    pub(super) const fn new(kind: NodeKind) -> Self {
         Self {
             kind,
-            name: None,
-            prefix: None,
-            value: String::new(),
-            unescaped: false,
-            parent: None,
-            children: Vec::new(),
-            attributes: Vec::new(),
-            namespaces: Vec::new(),
-            base_uri: None,
-            typed_id: false,
-            typed_idref: false,
-            position: None,
-            origin: None,
+            flags: 0,
+            name: NONE,
+            parent: ABSENT,
+            end: 1,
+            attributes: 0,
+            scope: NONE,
+            base: NONE,
+            start: 0,
+            length: 0,
         }
+    }
+
+    /// Where the content of the node starts, which is at `index`: after its attributes.
+    pub(super) fn content(&self, index: usize) -> usize {
+        index + 1 + usize::try_from(self.attributes).unwrap_or(usize::MAX - index - 1)
+    }
+
+    pub(super) fn value<'a>(&self, text: &'a str) -> Option<&'a str> {
+        let start = usize::try_from(self.start).ok()?;
+        let length = usize::try_from(self.length).ok()?;
+        text.get(start..start.checked_add(length)?)
+    }
+}
+
+/// The nodes of a tree with what they refer to.
+#[derive(Debug)]
+pub(super) struct Arena {
+    pub(super) nodes: Vec<Node>,
+    pub(super) text: String,
+    pub(super) strings: StringTable,
+    pub(super) names: NameTable,
+    pub(super) scopes: ScopeTable,
+    /// Where nodes are written, in the stripped copy of a source document. Empty in other trees.
+    pub(super) positions: Vec<Option<SourcePosition>>,
+    /// What made each node, when the transformation keeps that. Empty when it does not.
+    pub(super) origins: Vec<Option<Arc<NodeOrigin>>>,
+    /// Gives back what the tree took from the budget. Nothing reads it.
+    #[allow(dead_code)]
+    pub(super) account: Account,
+}
+
+/// A node of a result tree, with the prefix hints and the output-escaping flags that the XDM view
+/// does not model.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResultNode<'a> {
+    arena: &'a Arena,
+    index: usize,
+    node: &'a Node,
+}
+
+impl<'a> ResultNode<'a> {
+    pub(crate) fn kind(&self) -> NodeKind {
+        self.node.kind
+    }
+
+    pub(crate) fn name(&self) -> Option<&'a ExpandedName> {
+        Some(&self.arena.names.get(self.node.name)?.name)
+    }
+
+    /// The prefix the serializer should use, when the stylesheet asked for a particular one.
+    pub(crate) fn prefix(&self) -> Option<&'a str> {
+        self.arena
+            .strings
+            .get(self.arena.names.get(self.node.name)?.hint)
+    }
+
+    pub(crate) fn value(&self) -> &'a str {
+        self.node.value(&self.arena.text).unwrap_or_default()
+    }
+
+    pub(crate) fn unescaped(&self) -> bool {
+        self.node.flags & UNESCAPED != 0
+    }
+
+    pub(crate) fn children(&self) -> Children<'a> {
+        let below = self.below();
+        Children {
+            nodes: &self.arena.nodes,
+            next: below.start,
+            end: below.end,
+        }
+    }
+
+    /// The positions of everything below the node, however deep, with the attributes of the
+    /// elements there.
+    pub(crate) fn below(&self) -> Range<usize> {
+        let start = self.node.content(self.index);
+        let end = match self.node.kind {
+            NodeKind::Document | NodeKind::Element => usize::try_from(self.node.end).unwrap_or(0),
+            _ => start,
+        };
+        start..end
+    }
+
+    /// The positions of the attributes in the arena.
+    pub(crate) fn attributes(&self) -> Range<usize> {
+        self.index + 1..self.node.content(self.index)
+    }
+
+    /// The prefix, if there is one, and the name of each namespace in scope.
+    pub(crate) fn namespaces(&self) -> impl Iterator<Item = (Option<&'a str>, &'a str)> {
+        let arena = self.arena;
+        self.bindings().map(move |(_, binding)| {
+            (
+                arena.strings.get(binding.prefix),
+                arena.strings.get(binding.uri).unwrap_or_default(),
+            )
+        })
+    }
+
+    /// The namespaces in scope, each with its place among the bindings of the element.
+    fn bindings(&self) -> impl Iterator<Item = (usize, Binding)> {
+        let scope = match self.node.kind {
+            NodeKind::Element => self.arena.scopes.get(self.node.scope),
+            _ => &[],
+        };
+        scope
+            .iter()
+            .copied()
+            .enumerate()
+            .filter(|(_, binding)| binding.is_a_node())
+    }
+}
+
+/// The positions of the children of a node, in order.
+#[derive(Debug, Clone)]
+pub(crate) struct Children<'a> {
+    nodes: &'a [Node],
+    next: usize,
+    end: usize,
+}
+
+impl Iterator for Children<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<usize> {
+        if self.next >= self.end {
+            return None;
+        }
+        let child = self.next;
+        self.next = usize::try_from(self.nodes.get(child)?.end).ok()?;
+        Some(child)
     }
 }
 
 /// The arena a [`ResultTree`](super::ResultTree) hands [`NodeRef`]s into.
+///
+/// A [`NodeId`] is the position of a node in the arena and, in its [`NAMESPACE_BITS`] upper bits,
+/// zero for that node itself or one more than the place of a namespace among those in scope for
+/// it. A namespace node takes no room this way: a stylesheet with ten namespaces would otherwise
+/// add ten nodes to every element of its result. With the two parts exchanged the number is the
+/// position in document order, where the namespaces of an element come between the element and its
+/// attributes.
 pub(crate) struct ResultStore {
-    nodes: Vec<ResultNode>,
+    arena: Arena,
     tree: u64,
     document_uri: Option<String>,
     declarations: Declarations,
 }
 
+/// How many bits of a [`NodeId`] number the namespaces of one element.
+const NAMESPACE_BITS: u32 = 24;
+
+/// What the place of a namespace is multiplied with in a [`NodeId`].
+const NAMESPACE_UNIT: u64 = 1 << (u64::BITS - NAMESPACE_BITS);
+
 impl fmt::Debug for ResultStore {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("ResultStore")
-            .field("nodes", &self.nodes.len())
+            .field("nodes", &self.arena.nodes.len())
             .field("tree", &self.tree)
             .finish()
     }
 }
 
 impl ResultStore {
-    pub(crate) fn new(
-        nodes: Vec<ResultNode>,
+    pub(super) fn new(
+        arena: Arena,
         document_uri: Option<String>,
         declarations: Declarations,
     ) -> Self {
         Self {
-            nodes,
+            arena,
             tree: next_tree_id(),
             document_uri,
             declarations,
         }
     }
 
-    pub(crate) fn len(&self) -> usize {
-        self.nodes.len()
-    }
-
-    pub(crate) fn node(&self, id: NodeId) -> Option<&ResultNode> {
-        usize::try_from(id.0).ok().and_then(|id| self.nodes.get(id))
-    }
-
-    pub(crate) fn raw(&self, index: usize) -> Option<&ResultNode> {
-        self.nodes.get(index)
+    pub(crate) fn raw(&self, index: usize) -> Option<ResultNode<'_>> {
+        Some(ResultNode {
+            arena: &self.arena,
+            index,
+            node: self.arena.nodes.get(index)?,
+        })
     }
 
     /// The number that tells this tree from every other one.
@@ -124,11 +280,27 @@ impl ResultStore {
     }
 
     pub(crate) fn origin(&self, id: NodeId) -> Option<&Arc<NodeOrigin>> {
-        self.node(id)?.origin.as_ref()
+        let (index, None) = split(id)? else {
+            return None;
+        };
+        self.arena.origins.get(index)?.as_ref()
     }
 
-    fn get(&self, id: NodeId) -> Option<&ResultNode> {
-        self.node(id)
+    /// The node `id` numbers, unless that is the namespace node of an element.
+    fn get(&self, id: NodeId) -> Option<ResultNode<'_>> {
+        match split(id)? {
+            (index, None) => self.raw(index),
+            (_, Some(_)) => None,
+        }
+    }
+
+    /// The namespace node of an element that `id` numbers.
+    fn binding(&self, id: NodeId) -> Option<Binding> {
+        let (index, Some(place)) = split(id)? else {
+            return None;
+        };
+        let node = self.arena.nodes.get(index)?;
+        self.arena.scopes.get(node.scope).get(place).copied()
     }
 }
 
@@ -136,26 +308,51 @@ fn to_id(index: usize) -> NodeId {
     NodeId(index as u64)
 }
 
+/// The position in the arena, and the place of the namespace, that `id` stands for.
+fn split(id: NodeId) -> Option<(usize, Option<usize>)> {
+    let index = usize::try_from(id.0 & (NAMESPACE_UNIT - 1)).ok()?;
+    let slot = usize::try_from(id.0 / NAMESPACE_UNIT).ok()?;
+    Some((index, slot.checked_sub(1)))
+}
+
 impl XdmStore for ResultStore {
     fn node_kind(&self, node: NodeId) -> NodeKind {
-        self.get(node).map_or(NodeKind::Document, |data| data.kind)
+        match self.get(node) {
+            Some(data) => data.kind(),
+            None if self.binding(node).is_some() => NodeKind::Namespace,
+            None => NodeKind::Document,
+        }
     }
 
     fn node_name(&self, node: NodeId) -> Option<ExpandedName> {
-        self.get(node).and_then(|data| data.name.clone())
+        match self.get(node) {
+            Some(data) => data.name().cloned(),
+            None => self
+                .arena
+                .strings
+                .get(self.binding(node)?.prefix)
+                .map(|prefix| ExpandedName::new(None::<&str>, prefix)),
+        }
     }
 
     fn string_value(&self, node: NodeId) -> String {
         let Some(data) = self.get(node) else {
-            return String::new();
+            return self
+                .binding(node)
+                .and_then(|binding| self.arena.strings.get(binding.uri))
+                .unwrap_or_default()
+                .to_owned();
         };
-        match data.kind {
+        match data.kind() {
             NodeKind::Document | NodeKind::Element => {
+                let below = self.arena.nodes.get(data.below()).unwrap_or_default();
                 let mut out = String::new();
-                self.append_text(node, &mut out);
+                for text in below.iter().filter(|node| node.kind == NodeKind::Text) {
+                    out.push_str(text.value(&self.arena.text).unwrap_or_default());
+                }
                 out
             }
-            _ => data.value.clone(),
+            _ => data.value().to_owned(),
         }
     }
 
@@ -174,29 +371,41 @@ impl XdmStore for ResultStore {
     }
 
     fn parent(&self, node: NodeId) -> Option<NodeId> {
-        self.get(node).and_then(|data| data.parent).map(to_id)
+        let Some(data) = self.get(node) else {
+            self.binding(node)?;
+            return split(node).map(|(element, _)| to_id(element));
+        };
+        let parent = Some(data.node.parent).filter(|parent| *parent != ABSENT)?;
+        usize::try_from(parent).ok().map(to_id)
     }
 
     fn children(&self, node: NodeId) -> Vec<NodeId> {
         self.get(node)
-            .map(|data| data.children.iter().copied().map(to_id).collect())
+            .map(|data| data.children().map(to_id).collect())
             .unwrap_or_default()
     }
 
     fn attributes(&self, node: NodeId) -> Vec<NodeId> {
         self.get(node)
-            .map(|data| data.attributes.iter().copied().map(to_id).collect())
+            .map(|data| data.attributes().map(to_id).collect())
             .unwrap_or_default()
     }
 
     fn namespaces(&self, node: NodeId) -> Vec<NodeId> {
         self.get(node)
-            .map(|data| data.namespaces.iter().copied().map(to_id).collect())
+            .map(|data| {
+                data.bindings()
+                    .map(|(place, _)| NodeId(node.0 + (place as u64 + 1) * NAMESPACE_UNIT))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 
     fn base_uri(&self, node: NodeId) -> Option<String> {
-        self.get(node).and_then(|data| data.base_uri.clone())
+        self.arena
+            .strings
+            .get(self.get(node)?.node.base)
+            .map(str::to_owned)
     }
 
     fn document_uri(&self, node: NodeId) -> Option<String> {
@@ -208,17 +417,18 @@ impl XdmStore for ResultStore {
     fn document_order_key(&self, node: NodeId) -> DocumentOrderKey {
         DocumentOrderKey {
             tree: self.tree,
-            position: node.0,
+            position: node.0.rotate_left(NAMESPACE_BITS),
         }
     }
 
     fn source_position(&self, node: NodeId) -> Option<SourcePosition> {
-        self.get(node).and_then(|data| data.position)
+        let position = self.arena.positions.get(self.get(node)?.index)?;
+        *position
     }
 
     fn is_unescaped_text(&self, node: NodeId) -> bool {
         self.get(node)
-            .is_some_and(|data| data.kind == NodeKind::Text && data.unescaped)
+            .is_some_and(|data| data.kind() == NodeKind::Text && data.unescaped())
     }
 
     /// Whether the node is an ID.
@@ -238,9 +448,9 @@ impl XdmStore for ResultStore {
     /// a DTD-declared identifier (`id-028` … `id-031`).
     fn is_id(&self, node: NodeId) -> bool {
         self.get(node).is_some_and(|data| {
-            data.kind == NodeKind::Attribute
-                && (data.typed_id
-                    || data.name.as_ref().is_some_and(|name| {
+            data.kind() == NodeKind::Attribute
+                && (data.node.flags & IS_ID != 0
+                    || data.name().is_some_and(|name| {
                         name.namespace() == Some(oxixml_qname::XML_NAMESPACE)
                             && name.local_name() == "id"
                     }))
@@ -249,7 +459,7 @@ impl XdmStore for ResultStore {
 
     fn is_idref(&self, node: NodeId) -> bool {
         self.get(node)
-            .is_some_and(|data| data.kind == NodeKind::Attribute && data.typed_idref)
+            .is_some_and(|data| data.kind() == NodeKind::Attribute && data.node.flags & IDREF != 0)
     }
 
     fn unparsed_entity(&self, node: NodeId, name: &str) -> Option<UnparsedEntity> {
@@ -285,21 +495,6 @@ impl ResultStore {
     fn on_a_document_node(&self, node: NodeId) -> Option<&Declarations> {
         (!self.declarations.is_empty() && self.node_kind(node) == NodeKind::Document)
             .then_some(&self.declarations)
-    }
-
-    fn append_text(&self, node: NodeId, out: &mut String) {
-        let Some(data) = self.get(node) else {
-            return;
-        };
-        match data.kind {
-            NodeKind::Text => out.push_str(&data.value),
-            NodeKind::Document | NodeKind::Element => {
-                for child in &data.children {
-                    self.append_text(to_id(*child), out);
-                }
-            }
-            _ => {}
-        }
     }
 }
 
@@ -352,7 +547,7 @@ impl ResultTree {
     /// A handle to the node at `index` in the arena.
     #[must_use]
     pub(crate) fn node_at(&self, index: usize) -> Option<NodeRef> {
-        (index < self.store.len())
+        (index < self.store.arena.nodes.len())
             .then(|| NodeRef::new(Arc::clone(&self.store) as Arc<dyn XdmStore>, to_id(index)))
     }
 
@@ -370,10 +565,15 @@ impl ResultTree {
             .map(Arc::as_ref)
     }
 
-    /// The number of nodes in the tree.
+    /// The number of nodes in the tree, the namespace nodes of its elements included.
     #[must_use]
     pub fn len(&self) -> usize {
-        self.store.len()
+        self.nodes().map(|node| 1 + node.bindings().count()).sum()
+    }
+
+    /// The nodes of the tree, in document order, without the namespace nodes of its elements.
+    pub(crate) fn nodes(&self) -> impl Iterator<Item = ResultNode<'_>> {
+        (0..self.store.arena.nodes.len()).filter_map(|index| self.store.raw(index))
     }
 
     /// Always `false`: a result tree always has its document node.
@@ -382,9 +582,8 @@ impl ResultTree {
         false
     }
 
-    /// The arena entry at `index`, for the serializer, which needs the prefix hints and the
-    /// output-escaping flags that the XDM view does not model.
-    pub(crate) fn raw(&self, index: usize) -> Option<&ResultNode> {
+    /// The arena entry at `index`, for the serializer.
+    pub(crate) fn raw(&self, index: usize) -> Option<ResultNode<'_>> {
         self.store.raw(index)
     }
 
@@ -392,7 +591,7 @@ impl ResultTree {
     pub(crate) fn root_children(&self) -> Vec<usize> {
         self.store
             .raw(0)
-            .map(|data| data.children.clone())
+            .map(|data| data.children().collect())
             .unwrap_or_default()
     }
 }

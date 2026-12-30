@@ -15,7 +15,7 @@ use crate::property::datatype::{
 /// is the downstream formatter's job — so [`Value::Percent`] and
 /// [`Measure::Percent`] survive into the refined tree.
 ///
-/// [property refinement]: https://www.w3.org/TR/xsl11/#prrefine
+/// [property refinement]: https://www.w3.org/TR/xsl11/#refinement
 #[derive(Debug, Clone, PartialEq, Default)]
 #[non_exhaustive]
 pub enum Value {

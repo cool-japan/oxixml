@@ -20,14 +20,15 @@ use oxixml_model::{BlankNode, Literal, NamedNode, NamedOrBlankNode, OxString, Te
 use oxixml_xml::errors::IllFormedError;
 use oxixml_xml::escape::EscapeError;
 use oxixml_xml::events::attributes::Attribute;
-use oxixml_xml::events::{BytesEnd, BytesRef, BytesStart, BytesText, Event};
+use oxixml_xml::events::{BytesEnd, BytesPI, BytesRef, BytesStart, BytesText, Event};
 use oxixml_xml::name::{LocalName, Namespace, PrefixDeclaration, ResolveResult};
 use oxixml_xml::{Error, NsReader, Writer, XmlVersion};
 use std::borrow::Cow;
 use std::collections::HashSet;
+use std::sync::Arc;
 
 /// Maximum depth of nested entity expansions, guarding against billion-laughs style inputs.
-const MAX_ENTITY_NESTING: usize = 1024;
+pub(crate) const MAX_ENTITY_NESTING: usize = 1024;
 
 /// Maximum depth of nested triple terms, that of the N-Triples term parser of `oxixml-model`:
 /// comparing and dropping a term recurses into it.
@@ -44,7 +45,9 @@ pub(crate) struct InternalRdfXmlParser<R> {
     /// How many of the open productions are triple terms, whose triples are not asserted.
     pub(crate) triple_term_depth: usize,
     /// The `<!ENTITY …>` declarations of the internal DTD subset.
-    pub(crate) custom_entities: EntityRegistry,
+    pub(crate) custom_entities: Arc<EntityRegistry>,
+    /// How many bytes of the document have been read, while this parser reads an entity of it.
+    pub(crate) document_position: Option<u64>,
     /// How deep we currently are inside a captured `rdf:parseType="Literal"` subtree.
     pub(crate) in_literal_depth: usize,
     /// Every `rdf:ID`-derived IRI seen so far, to reject reuse.
@@ -122,7 +125,7 @@ fn is_reserved_element(name: &str) -> bool {
 }
 
 /// `value` as the value of an attribute between double quotes, escaped as [Canonical XML 1.1
-/// §1.1](https://www.w3.org/TR/xml-c14n11/#Example-Chars) has it.
+/// §2.3](https://www.w3.org/TR/xml-c14n11/#ProcessingModel) has it.
 fn escape_attribute_value(value: &str) -> Cow<'_, str> {
     if !value.contains(['&', '<', '"', '\t', '\n', '\r']) {
         return Cow::Borrowed(value);
@@ -175,16 +178,16 @@ impl<R> InternalRdfXmlParser<R> {
                     .push_str(&event.xml_content(self.xml_version)?);
                 Ok(())
             }
-            Event::GeneralRef(event) => {
-                self.decode_xml_entity(&event)?;
-                Ok(())
-            }
+            Event::GeneralRef(event) => match self.markup_entity(&event)? {
+                Some(name) => self.include_markup(&name, results),
+                None => self.decode_xml_entity(&event),
+            },
             Event::CData(event) => {
                 self.text_buffer
                     .push_str(&event.xml_content(self.xml_version)?);
                 Ok(())
             }
-            Event::Comment(_) | Event::PI(_) => Ok(()),
+            Event::Comment(_) | Event::PI(_) => self.capture_literal_markup(event),
             Event::Decl(event) => {
                 // XML 1.0 §2.8: a processor of XML 1.0 reads a document of any other version 1.x as one of
                 // version 1.0. The well-formedness check refuses what is no such number
@@ -245,7 +248,8 @@ impl<R> InternalRdfXmlParser<R> {
 
     /// Extracts the `<!ENTITY …>` declarations of an internal DTD subset.
     fn parse_doctype(&mut self, dt: &BytesText<'_>) -> Result<(), RdfXmlParseError> {
-        self.custom_entities = EntityRegistry::from_doctype(&dt.xml_content(self.xml_version)?)?;
+        let entities = EntityRegistry::from_doctype(&dt.xml_content(self.xml_version)?)?;
+        self.custom_entities = Arc::new(entities);
         Ok(())
     }
 
@@ -527,10 +531,10 @@ impl<R> InternalRdfXmlParser<R> {
         if self.in_literal_depth == 0 {
             for (prefix, namespace) in self.reader.resolver().bindings() {
                 let namespace = self.custom_entities.namespace_name(
-                    self.reader
-                        .resolver()
-                        .decode_namespace(namespace, self.reader.decoder())?,
-                );
+                    self.reader.resolver(),
+                    namespace,
+                    self.reader.decoder(),
+                )?;
                 if let Err(error) = Iri::parse(namespace.as_ref()) {
                     return Err(RdfXmlSyntaxError::invalid_iri(
                         OxString::new_owned(&namespace),
@@ -558,6 +562,42 @@ impl<R> InternalRdfXmlParser<R> {
         };
         writer.write_event(Event::Start(clean_event))?;
         self.in_literal_depth += 1;
+        Ok(())
+    }
+
+    /// Copies a comment or a processing instruction into the XML literal that is open, if one is.
+    /// Elsewhere it is no part of the RDF/XML data model.
+    fn capture_literal_markup(&mut self, event: Event<'_>) -> Result<(), RdfXmlParseError> {
+        if !matches!(
+            self.state.last(),
+            Some(RdfXmlState::ParseTypeLiteralPropertyElt { .. })
+        ) {
+            return Ok(());
+        }
+        self.flush_text_buffer()?;
+        let copy = match event {
+            Event::Comment(comment) => Event::Comment(BytesText::from_escaped(
+                comment.xml_content(self.xml_version)?.into_owned(),
+            )),
+            Event::PI(instruction) => {
+                let text = self.reader.decoder().decode(&instruction)?;
+                let text = BytesText::from_escaped(text).xml_content(self.xml_version)?;
+                // The white space between the target and the data is part of neither.
+                let blank = |character: char| matches!(character, ' ' | '\t' | '\n' | '\r');
+                Event::PI(BytesPI::new(match text.split_once(blank) {
+                    Some((target, data)) if !data.trim_start_matches(blank).is_empty() => {
+                        format!("{target} {}", data.trim_start_matches(blank))
+                    }
+                    Some((target, _)) => target.to_owned(),
+                    None => text.into_owned(),
+                }))
+            }
+            _ => return Ok(()),
+        };
+        if let Some(RdfXmlState::ParseTypeLiteralPropertyElt { writer, .. }) = self.state.last_mut()
+        {
+            writer.write_event(copy)?;
+        }
         Ok(())
     }
 
@@ -869,8 +909,10 @@ impl<R> InternalRdfXmlParser<R> {
                 // The resolver knows how the namespace name is bound: one that the encoding of the
                 // document cannot spell is not in that encoding.
                 let decoder = self.reader.decoder();
-                let namespace = self.reader.resolver().decode_namespace(ns, decoder)?;
-                let mut value = self.custom_entities.namespace_name(namespace).into_owned();
+                let mut value = self
+                    .custom_entities
+                    .namespace_name(self.reader.resolver(), ns, decoder)?
+                    .into_owned();
                 value.push_str(&decoder.decode(local_name.as_ref())?);
                 Ok(OxString::new_owned(&value))
             }
@@ -1158,8 +1200,10 @@ impl<R> InternalRdfXmlParser<R> {
     }
 
     /// How many bytes of the input have been read, for a lenient parser.
-    fn leniently_read(&self) -> Option<u64> {
-        self.lenient.then(|| self.reader.buffer_position())
+    pub(crate) fn leniently_read(&self) -> Option<u64> {
+        let read = || self.reader.buffer_position();
+        self.lenient
+            .then(|| self.document_position.unwrap_or_else(read))
     }
 
     /// Decodes and normalizes an attribute value, expanding custom entities.
@@ -1310,12 +1354,6 @@ impl<R> InternalRdfXmlParser<R> {
             .custom_entities
             .expand(&reference, self.leniently_read())?
         else {
-            if self.custom_entities.is_markup(&reference) {
-                return Err(RdfXmlSyntaxError::msg(format!(
-                    "The entity `{reference}` holds markup, which is not supported"
-                ))
-                .into());
-            }
             return Err(EscapeError::UnrecognizedEntity(0..event.len(), reference.into()).into());
         };
         self.text_buffer.push_str(value);

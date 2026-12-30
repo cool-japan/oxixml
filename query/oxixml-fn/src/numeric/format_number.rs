@@ -198,9 +198,8 @@ impl BigDecimal {
     }
 
     fn normalize(&mut self) {
-        while self.digits.first() == Some(&0) {
-            self.digits.remove(0);
-        }
+        let zeros = self.digits.iter().take_while(|digit| **digit == 0).count();
+        self.digits.drain(..zeros);
         while self.digits.last() == Some(&0) {
             self.digits.pop();
             self.scale += 1;
@@ -560,28 +559,28 @@ impl SubPicture {
             .copied()
             .filter(|c| is_digit_position(*c))
             .count();
+        // The number of digits to the right of each separator, in descending order.
         let mut integer_grouping = Vec::new();
-        for (index, character) in integer.iter().copied().enumerate() {
+        let mut to_the_right = integer_digit_count;
+        for character in integer.iter().copied() {
+            if is_digit_position(character) {
+                to_the_right -= 1;
+            }
             if character == format.grouping_separator {
-                let to_the_right = integer[index + 1..]
-                    .iter()
-                    .copied()
-                    .filter(|c| is_digit_position(*c))
-                    .count();
                 integer_grouping.push(to_the_right);
             }
         }
         let regular_grouping = regular_grouping_size(&integer_grouping, integer_digit_count);
 
+        // The number of digits to the left of each separator, in ascending order.
         let mut fractional_grouping = Vec::new();
-        for (index, character) in fraction.iter().copied().enumerate() {
+        let mut to_the_left = 0;
+        for character in fraction.iter().copied() {
             if character == format.grouping_separator {
-                let to_the_left = fraction[..index]
-                    .iter()
-                    .copied()
-                    .filter(|c| is_digit_position(*c))
-                    .count();
                 fractional_grouping.push(to_the_left);
+            }
+            if is_digit_position(character) {
+                to_the_left += 1;
             }
         }
 
@@ -635,6 +634,13 @@ impl SubPicture {
     }
 }
 
+/// Whether `position` is one of `positions`, which are in descending order.
+fn is_among_descending(positions: &[usize], position: usize) -> bool {
+    positions
+        .binary_search_by(|candidate| position.cmp(candidate))
+        .is_ok()
+}
+
 /// The grouping size `G` when the picture's grouping separators are *regular*, per §4.7.4.
 fn regular_grouping_size(positions: &[usize], digit_count: usize) -> Option<usize> {
     let smallest = positions.iter().copied().min()?;
@@ -646,7 +652,7 @@ fn regular_grouping_size(positions: &[usize], digit_count: usize) -> Option<usiz
     }
     let mut multiple = smallest;
     while multiple < digit_count {
-        if !positions.contains(&multiple) {
+        if !is_among_descending(positions, multiple) {
             return None;
         }
         multiple += smallest;
@@ -765,9 +771,10 @@ pub fn format_number(
 
     decimal.round_half_to_even(sub_picture.maximum_fractional_part_size);
     let (mut integer_digits, mut fraction_digits) = decimal.split();
-    while integer_digits.len() < sub_picture.minimum_integer_part_size {
-        integer_digits.insert(0, 0);
-    }
+    let zeros = sub_picture
+        .minimum_integer_part_size
+        .saturating_sub(integer_digits.len());
+    integer_digits.splice(..0, std::iter::repeat_n(0, zeros));
     while fraction_digits.len() < sub_picture.minimum_fractional_part_size {
         fraction_digits.push(0);
     }
@@ -820,14 +827,19 @@ fn group_integer(digits: &[u8], sub_picture: &SubPicture, format: &DecimalFormat
 fn grouped_at(position: usize, sub_picture: &SubPicture) -> bool {
     match sub_picture.regular_grouping {
         Some(size) => size > 0 && position.is_multiple_of(size),
-        None => sub_picture.integer_grouping.contains(&position),
+        None => is_among_descending(&sub_picture.integer_grouping, position),
     }
 }
 
 fn group_fraction(digits: &[u8], sub_picture: &SubPicture, format: &DecimalFormat) -> String {
     let mut rendered: Vec<char> = Vec::with_capacity(digits.len() * 2);
     for (index, digit) in digits.iter().copied().enumerate() {
-        if index > 0 && sub_picture.fractional_grouping.contains(&index) {
+        if index > 0
+            && sub_picture
+                .fractional_grouping
+                .binary_search(&index)
+                .is_ok()
+        {
             rendered.push(format.grouping_separator);
         }
         rendered.push(format.family_digit(digit));
@@ -1073,6 +1085,25 @@ mod tests {
             format_number(Some(&decimal("1234567.89")), "#.##0,00", &european).expect("valid"),
             "1.234.567,89"
         );
+    }
+
+    /// A picture is a string like any other, of any length.
+    #[test]
+    fn a_long_picture_takes_no_time() -> FnResult<()> {
+        let count = 500_000;
+        let format = DecimalFormat::default();
+        let one = AtomicValue::integer(1);
+        for picture in [
+            "0".repeat(count) + "1",
+            "0,".repeat(count) + "1",
+            "0,00,".to_owned() + &"0,".repeat(count) + "1",
+            "1.".to_owned() + &"0".repeat(count),
+            "1.0".to_owned() + &",0".repeat(count),
+        ] {
+            // It has the digits of the number 1 already.
+            assert!(format_number(Some(&one), &picture, &format)? == picture);
+        }
+        Ok(())
     }
 
     #[test]

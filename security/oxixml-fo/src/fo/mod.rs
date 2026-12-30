@@ -19,7 +19,7 @@ use crate::fo::element::{FO_ELEMENTS, FO_NAMES};
 /// The categories correspond to the `%block;` and `%inline;` parameter entities
 /// and to the prose that follows them.
 ///
-/// [XSL 1.1 §6.2]: https://www.w3.org/TR/xsl11/#fo_content
+/// [XSL 1.1 §6.2]: https://www.w3.org/TR/xsl11/#d0e6532
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Category {
     /// A member of `%block;`.
@@ -128,13 +128,25 @@ impl FoElement {
         }
     }
 
+    /// Whether this is one of the five regions of an `fo:simple-page-master`.
+    pub(crate) fn is_region(self) -> bool {
+        matches!(
+            self,
+            Self::RegionBody
+                | Self::RegionBefore
+                | Self::RegionAfter
+                | Self::RegionStart
+                | Self::RegionEnd
+        )
+    }
+
     /// Whether this formatting object generates a *reference area*.
     ///
     /// The distinction matters for the `start-indent` and `end-indent`
     /// formulae of [XSL 1.1 §5.3.2], which drop the inherited indent for
     /// reference-area generators.
     ///
-    /// [XSL 1.1 §5.3.2]: https://www.w3.org/TR/xsl11/#d0e4967
+    /// [XSL 1.1 §5.3.2]: https://www.w3.org/TR/xsl11/#refine-margin-space-indent
     #[must_use]
     pub fn generates_reference_area(self) -> bool {
         matches!(

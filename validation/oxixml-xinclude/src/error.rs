@@ -1,11 +1,11 @@
 //! The [`XIncludeError`] type: every *fatal* error the processor can raise.
 //!
-//! [XInclude 1.0 §4](https://www.w3.org/TR/xinclude/#events) draws a sharp line between two
+//! [XInclude 1.0 §2](https://www.w3.org/TR/xinclude/#terminology) draws a sharp line between two
 //! kinds of problems:
 //!
 //! * a **resource error** — the referenced resource cannot be fetched, or an `xpointer`
 //!   cannot be evaluated against it — which the processor recovers from by running
-//!   [`xi:fallback`](https://www.w3.org/TR/xinclude/#fallback_element) processing; and
+//!   [`xi:fallback`](https://www.w3.org/TR/xinclude/#fallback) processing; and
 //! * a **fatal error** — a violation of the XInclude vocabulary itself (a malformed `xi:include`,
 //!   an inclusion loop, non-well-formed XML, …) — which the processor cannot recover from at all.
 //!
@@ -54,7 +54,7 @@ pub enum XIncludeError {
         at: NodeId,
     },
     /// The `href` attribute contains a fragment identifier, which
-    /// [XInclude 1.0 §4.1.1](https://www.w3.org/TR/xinclude/#include_href) forbids: use the
+    /// [XInclude 1.0 §3.1](https://www.w3.org/TR/xinclude/#include_element) forbids: use the
     /// `xpointer` attribute to select a fragment instead.
     FragmentInHref {
         /// The offending attribute value.
@@ -77,7 +77,7 @@ pub enum XIncludeError {
         at: NodeId,
     },
     /// The `xpointer` attribute is present on an `xi:include` element whose `parse` attribute is
-    /// `text`, which [XInclude 1.0 §4.1.1](https://www.w3.org/TR/xinclude/#include_href)
+    /// `text`, which [XInclude 1.0 §3.1](https://www.w3.org/TR/xinclude/#include_element)
     /// forbids.
     XpointerNotAllowedForText {
         /// The `xi:include` element.
@@ -104,7 +104,7 @@ pub enum XIncludeError {
     /// A resource error occurred (the resource could not be fetched, the `xpointer` did not
     /// select anything, or the selected node was not an element) and the `xi:include` element's
     /// children did not contain exactly one `xi:fallback` element to recover with, as
-    /// [XInclude 1.0 §4.4](https://www.w3.org/TR/xinclude/#fallback_element) requires.
+    /// [XInclude 1.0 §4.4](https://www.w3.org/TR/xinclude/#fallback) requires.
     FallbackCount {
         /// How many `xi:fallback` children were actually found.
         found: usize,

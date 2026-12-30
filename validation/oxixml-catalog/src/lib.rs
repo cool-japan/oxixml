@@ -33,6 +33,11 @@
 //! (equivalent to passing `None`) only ever consult the entries already
 //! parsed into the [`Catalog`] itself.
 //!
+//! A catalog that a loader has supplied is parsed once and kept by the
+//! [`Catalog`] and its clones; [`Catalog::forget_loaded`] drops it. One that
+//! cannot be used contributes no match, and the loader is told so with
+//! [`CatalogLoader::unusable`].
+//!
 //! # Example
 //!
 //! ```
@@ -76,18 +81,22 @@
 #![forbid(unsafe_code)]
 
 mod error;
+mod loaded;
 mod model;
 mod normalize;
 mod parser;
 mod resolve;
 
 pub use error::CatalogError;
+pub use loaded::UnusableCatalog;
 pub use model::Prefer;
 pub use parser::MAX_GROUP_DEPTH;
-pub use resolve::{CatalogLoader, MAX_DELEGATE_DEPTH};
+pub use resolve::{CatalogLoader, MAX_CATALOGS, MAX_DELEGATE_DEPTH};
 
+use loaded::Loaded;
 use model::CatalogFile;
 use oxixml_iri::Iri;
+use resolve::Lookup;
 
 /// A parsed OASIS XML Catalog document, ready to answer
 /// [`resolve_system`](Self::resolve_system), [`resolve_public`](Self::resolve_public)
@@ -98,9 +107,26 @@ use oxixml_iri::Iri;
 pub struct Catalog {
     file: CatalogFile,
     default_prefer: Prefer,
+    loaded: Loaded,
 }
 
 impl Catalog {
+    fn lookup<'a>(&'a self, loader: Option<&'a dyn CatalogLoader>) -> Lookup<'a> {
+        Lookup {
+            root: &self.file,
+            loaded: &self.loaded,
+            loader,
+            default_prefer: self.default_prefer,
+        }
+    }
+
+    /// Forgets the catalogs that lookups have loaded, for this catalog and its clones, so that
+    /// the loader is asked for them again: because they have changed, or because it is another
+    /// loader that would not supply the same ones.
+    pub fn forget_loaded(&self) {
+        self.loaded.clear();
+    }
+
     /// Parses `xml` as a catalog document, resolving every relative
     /// `xml:base`, `uri`, and `catalog` reference against `base`.
     ///
@@ -155,6 +181,7 @@ impl Catalog {
         Ok(Self {
             file,
             default_prefer,
+            loaded: Loaded::default(),
         })
     }
 
@@ -179,20 +206,14 @@ impl Catalog {
     /// [`MAX_DELEGATE_DEPTH`] contributes no match, the same as a catalog
     /// `loader` cannot reach at all — this bounds how far a misbehaving
     /// `loader` that keeps delegating to new, never-before-seen catalog URIs
-    /// can recurse.
+    /// can go on.
     #[must_use]
     pub fn resolve_system_with(
         &self,
         system_id: &str,
         loader: Option<&dyn CatalogLoader>,
     ) -> Option<String> {
-        resolve::resolve_external(
-            &self.file,
-            Some(system_id),
-            None,
-            loader,
-            self.default_prefer,
-        )
+        self.lookup(loader).external(Some(system_id), None)
     }
 
     /// Resolves a `PUBLIC` identifier, optionally alongside the external
@@ -219,7 +240,7 @@ impl Catalog {
     ///
     /// As with [`resolve_system_with`](Self::resolve_system_with), a
     /// delegate chain longer than [`MAX_DELEGATE_DEPTH`] contributes no
-    /// match rather than recursing without bound.
+    /// match.
     #[must_use]
     pub fn resolve_public_with(
         &self,
@@ -227,13 +248,7 @@ impl Catalog {
         system_id: Option<&str>,
         loader: Option<&dyn CatalogLoader>,
     ) -> Option<String> {
-        resolve::resolve_external(
-            &self.file,
-            system_id,
-            Some(public_id),
-            loader,
-            self.default_prefer,
-        )
+        self.lookup(loader).external(system_id, Some(public_id))
     }
 
     /// Resolves a URI reference using only the entries of this catalog.
@@ -253,13 +268,13 @@ impl Catalog {
     ///
     /// As with [`resolve_system_with`](Self::resolve_system_with), a
     /// delegate chain longer than [`MAX_DELEGATE_DEPTH`] contributes no
-    /// match rather than recursing without bound.
+    /// match.
     #[must_use]
     pub fn resolve_uri_with(
         &self,
         uri: &str,
         loader: Option<&dyn CatalogLoader>,
     ) -> Option<String> {
-        resolve::resolve_uri(&self.file, uri, loader, self.default_prefer)
+        self.lookup(loader).uri(uri)
     }
 }

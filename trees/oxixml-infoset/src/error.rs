@@ -65,6 +65,9 @@ pub enum ErrorCode {
     /// *function* (rather than a cast) requires, as `fn:QName` and `fn:resolve-QName` do for
     /// the `xs:QName` production.
     Foca0002,
+    /// `XPDY0130` — a limit of the implementation is exceeded: the one a host has set for the
+    /// [memory](crate::memory) of the values.
+    Xpdy0130,
 }
 
 impl ErrorCode {
@@ -86,6 +89,7 @@ impl ErrorCode {
             Self::Fodt0001 => "FODT0001",
             Self::Fodt0002 => "FODT0002",
             Self::Foca0002 => "FOCA0002",
+            Self::Xpdy0130 => "XPDY0130",
         }
     }
 
@@ -213,6 +217,7 @@ mod tests {
         assert_eq!(ErrorCode::Fodt0001.as_str(), "FODT0001");
         assert_eq!(ErrorCode::Fodt0002.as_str(), "FODT0002");
         assert_eq!(ErrorCode::Foca0002.as_str(), "FOCA0002");
+        assert_eq!(ErrorCode::Xpdy0130.as_str(), "XPDY0130");
         assert_eq!(
             ErrorCode::Xpty0004.namespace(),
             "http://www.w3.org/2005/xqt-errors"

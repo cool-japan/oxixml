@@ -71,7 +71,7 @@ impl HostLanguage {
     /// Returns `true` when `@lang` (as opposed to `@xml:lang`) sets the current language.
     ///
     /// When both are present `@xml:lang` wins, as
-    /// [HTML+RDFa 1.1 §3.1](https://www.w3.org/TR/html-rdfa/#additional-rdfa-processing-rules)
+    /// [HTML+RDFa 1.1 §3.1](https://www.w3.org/TR/html-rdfa/#additional-rules)
     /// requires.
     #[must_use]
     pub const fn uses_plain_lang(self) -> bool {

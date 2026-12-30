@@ -1,5 +1,5 @@
 //! The accessor functions of
-//! [F&O 3.1 §5](https://www.w3.org/TR/xpath-functions-31/#func-accessors): the six functions
+//! [F&O 3.1 §2](https://www.w3.org/TR/xpath-functions-31/#accessors): the six functions
 //! that expose an XDM accessor to the query language.
 //!
 //! Every one of them is a thin, total wrapper over

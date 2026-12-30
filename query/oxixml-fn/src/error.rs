@@ -165,10 +165,10 @@ error_codes! {
     /// `FOUT1170` — the resource named by `fn:unparsed-text` or `fn:json-doc` cannot be
     /// retrieved.
     Fout1170 => "FOUT1170",
-    /// `FOUT1190` — the encoding a text resource names is not supported, or is not the one the
-    /// resource is actually in.
+    /// `FOUT1190` — the encoding named for a text resource is not supported, or the octets
+    /// cannot be decoded in it.
     Fout1190 => "FOUT1190",
-    /// `FOUT1200` — the octets of a text resource cannot be decoded in the stated encoding.
+    /// `FOUT1200` — nothing says what encoding a text resource has, and it is not UTF-8.
     Fout1200 => "FOUT1200",
     /// `FOXT0004` — the XSLT transformation `fn:transform` was asked for has been disabled.
     Foxt0004 => "FOXT0004",
@@ -375,6 +375,7 @@ impl From<XdmError> for FnError {
             XdmErrorCode::Fodt0001 => FnErrorCode::Fodt0001,
             XdmErrorCode::Fodt0002 => FnErrorCode::Fodt0002,
             XdmErrorCode::Foca0002 => FnErrorCode::Foca0002,
+            XdmErrorCode::Xpdy0130 => FnErrorCode::Xpdy0130,
             _ => FnErrorCode::Foer0000,
         };
         Self::new(code, error.message().to_owned())
@@ -383,12 +384,16 @@ impl From<XdmError> for FnError {
 
 impl From<RegexError> for FnError {
     /// Maps a regular-expression failure onto its `FORX` code; the back-tracking budget guard,
-    /// which has no specification code, is reported as `FORX0002`.
+    /// which has no specification code, is reported as `FORX0002`, and an evaluation that was
+    /// stopped with the reason for it.
     fn from(error: RegexError) -> Self {
         let code = match error.forx_code() {
             Some(ForxCode::Forx0001) => FnErrorCode::Forx0001,
             Some(ForxCode::Forx0003) => FnErrorCode::Forx0003,
             Some(ForxCode::Forx0004) => FnErrorCode::Forx0004,
+            None if error == RegexError::Interrupted => {
+                return crate::function::stopped();
+            }
             Some(ForxCode::Forx0002) | None => FnErrorCode::Forx0002,
         };
         Self::new(code, error.to_string())

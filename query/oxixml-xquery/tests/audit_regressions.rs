@@ -268,6 +268,24 @@ fn on_an_ordinary_thread<T: Send + 'static>(body: impl FnOnce() -> T + Send + 's
         .expect("the helper thread finishes")
 }
 
+/// The nodes that a constructor copies are copied without a stack frame for each level.
+#[test]
+fn a_constructor_copies_a_tree_of_any_depth() {
+    let result = on_an_ordinary_thread(|| {
+        XQuery::compile(
+            "let $text := string-join((for $i in 1 to 9000 return '<a>', 'x', \
+                                       for $i in 1 to 9000 return '</a>')) \
+             let $copy := document { <r>{ parse-xml($text) }</r> } \
+             return (count($copy//a), deep-equal($copy/r/a, parse-xml($text)/a), \
+                     string($copy))",
+            StaticQueryContext::new(),
+        )
+        .and_then(|query| query.execute_to_string(&DynamicQueryContext::new()))
+        .map_err(|error| error.to_string())
+    });
+    assert_eq!(result.as_deref(), Ok("9000 true x"));
+}
+
 /// A [`ModuleResolver`] that counts how often each namespace is asked for.
 #[derive(Debug)]
 struct CountingResolver {
@@ -436,4 +454,43 @@ fn a_declared_stack_carries_a_recursive_declared_function() {
         run(oxixml_xquery::DEFAULT_STACK_SIZE, 5_000, "9.9999e9999"),
         Err("XPDY0130".to_owned())
     );
+}
+
+/// A query that nests is refused while there is stack left, once a host has said how much there is:
+/// here the 2 MiB that `std::thread::spawn` gives a thread. A stack that is used up aborts the
+/// test run.
+#[test]
+fn a_query_that_nests_deeply_is_an_error_and_not_an_abort() {
+    const STACK: usize = 2 * 1024 * 1024;
+    for (open, close) in [
+        ("<a>", "</a>"),
+        ("<a>{", "}</a>"),
+        ("element a {", "}"),
+        ("document {", "}"),
+        ("(", ")"),
+        ("for $x in 1 return ", ""),
+    ] {
+        for levels in [10, 60, 250, 5_000] {
+            let query = format!("{}1{}", open.repeat(levels), close.repeat(levels));
+            let outcome = std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || {
+                    let _limits = oxixml_xpath::EvaluationLimits::declare(STACK);
+                    XQuery::compile_default(&query)?
+                        .execute(&DynamicQueryContext::new())
+                        .map(|items| items.len())
+                })
+                .expect("the helper thread starts")
+                .join()
+                .expect("the helper thread finishes");
+            match outcome {
+                Ok(items) => assert_eq!(items, 1),
+                Err(error) => {
+                    assert!(levels > 10, "{open}: {error}");
+                    let code = error.name().local_name();
+                    assert!(matches!(code, "XPST0003" | "XPDY0130"), "{open}: {error}");
+                }
+            }
+        }
+    }
 }

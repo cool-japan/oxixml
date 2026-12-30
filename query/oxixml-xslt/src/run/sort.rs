@@ -2,14 +2,18 @@
 //!
 //! [XSLT 3.0 §13.1](https://www.w3.org/TR/xslt-30/#xsl-sort) makes each `xsl:sort` a *sort key
 //! component*: an expression evaluated once per item with that item in focus, an order, a data
-//! type and a collation. The sort is stable unless `stable="no"` is written, which is what
-//! Rust's `sort_by` gives for free.
+//! type and a collation. The sort is stable, which only `stable="no"` would excuse it from.
 
+use super::group::Group;
 use super::{Context, Transformer};
 use crate::compile::SortKey;
 use crate::error::XsltResult;
 use crate::names::XmlText as _;
-use oxixml_infoset::{AtomicValue, Item, Sequence, compare_atomic_in_context};
+use oxixml_fn::FnError;
+use oxixml_fn::function::CallLimits;
+use oxixml_fn::sorting::try_sort_by;
+use oxixml_infoset::memory::{self, Held};
+use oxixml_infoset::{AtomicValue, Item, compare_atomic_in_context};
 use oxixml_xpath::XpathValue;
 use oxixml_xsd::TimezoneOffset;
 use std::cmp::Ordering;
@@ -41,6 +45,15 @@ enum KeyValue {
 }
 
 impl KeyValue {
+    /// What it takes, without the values that count by themselves.
+    fn bytes(&self) -> usize {
+        size_of::<Self>()
+            + match self {
+                Self::Text(text) | Self::Other(_, text) => text.len(),
+                Self::Empty | Self::Number(_) | Self::Boolean(_) => 0,
+            }
+    }
+
     /// The comparison class a value belongs to.
     ///
     /// [XSLT 3.0 §13.1.2](https://www.w3.org/TR/xslt-30/#comparing-sort-keys) compares sort key
@@ -66,7 +79,6 @@ struct KeySpec {
     textual: bool,
     /// `Some(lower_first)` when the `case-order` attribute was written, `None` when it was not.
     case_order: Option<bool>,
-    stable: bool,
     collation: std::sync::Arc<dyn oxixml_fn::Collation>,
     /// The dynamic context's [implicit
     /// timezone](https://www.w3.org/TR/xpath-functions-31/#dt-implicit-timezone), which a typed
@@ -98,12 +110,16 @@ impl Transformer {
         }
         let size = items.len();
         let mut keyed = Vec::with_capacity(size);
+        // What the keys take until the items are in order.
+        let mut held = Held::default();
         for (offset, item) in items.into_iter().enumerate() {
             let scoped = context.with_focus(item.clone(), offset + 1, size);
             let mut values = Vec::with_capacity(keys.len());
             for (key, spec) in keys.iter().zip(specs.iter()) {
                 values.push(self.key_value(key, spec, &scoped)?);
             }
+            held.add(size_of::<Keyed>() + values.iter().map(KeyValue::bytes).sum::<usize>());
+            memory::check()?;
             keyed.push(Keyed { item, keys: values });
         }
         for component in 0..keys.len() {
@@ -113,11 +129,12 @@ impl Transformer {
                 .collect();
             check_comparable_refs(&values)?;
         }
-        if specs.iter().all(|spec| spec.stable) {
-            keyed.sort_by(|left, right| compare_keys(&left.keys, &right.keys, &specs));
-        } else {
-            keyed.sort_unstable_by(|left, right| compare_keys(&left.keys, &right.keys, &specs));
-        }
+        // `stable="no"` allows another order of equal items, but does not ask for one.
+        let mut passes = 0;
+        let keyed = try_sort_by(keyed, |left, right| {
+            CallLimits::check_deadline_in_loop(&mut passes)?;
+            Ok::<_, FnError>(compare_keys(&left.keys, &right.keys, &specs))
+        })?;
         Ok(keyed.into_iter().map(|entry| entry.item).collect())
     }
 
@@ -128,10 +145,10 @@ impl Transformer {
     /// Any dynamic error a key expression raises.
     pub(crate) fn sort_groups(
         &mut self,
-        groups: Vec<(Sequence, Vec<Item>)>,
+        groups: Vec<Group>,
         keys: &[SortKey],
         context: &Context,
-    ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
+    ) -> XsltResult<Vec<Group>> {
         if keys.is_empty() {
             return Ok(groups);
         }
@@ -141,6 +158,8 @@ impl Transformer {
         }
         let size = groups.len();
         let mut keyed = Vec::with_capacity(size);
+        // What the keys take until the items are in order.
+        let mut held = Held::default();
         for (offset, (key, members)) in groups.into_iter().enumerate() {
             let mut values = Vec::with_capacity(keys.len());
             let focus = members.first().cloned();
@@ -166,9 +185,15 @@ impl Transformer {
             if let Some(error) = failure {
                 return Err(error);
             }
+            held.add(values.iter().map(KeyValue::bytes).sum());
+            memory::check()?;
             keyed.push((values, key, members));
         }
-        keyed.sort_by(|left, right| compare_keys(&left.0, &right.0, &specs));
+        let mut passes = 0;
+        let keyed = try_sort_by(keyed, |left, right| {
+            CallLimits::check_deadline_in_loop(&mut passes)?;
+            Ok::<_, FnError>(compare_keys(&left.0, &right.0, &specs))
+        })?;
         Ok(keyed
             .into_iter()
             .map(|(_, key, members)| (key, members))
@@ -265,7 +290,6 @@ impl Transformer {
                 case_order: (!explicit && !case_order_in_collation)
                     .then_some(case_order)
                     .flatten(),
-                stable: key.stable,
                 collation,
                 implicit_timezone: self.runtime.fn_context.implicit_timezone(),
             });

@@ -8,7 +8,8 @@
 
 use crate::context::FnContext;
 use crate::error::{FnError, FnErrorCode, FnResult};
-use crate::function::FunctionItem;
+use crate::function::{CallLimits, FunctionItem};
+use crate::sorting::try_sort_by;
 use oxixml_infoset::{ExpandedName, Item, Sequence, XdmArray, compare_atomic_in_context};
 use oxixml_xsd::TimezoneOffset;
 use std::cmp::Ordering;
@@ -58,7 +59,7 @@ pub fn for_each(
     require_arity(action, 1, "fn:for-each")?;
     let mut out = Sequence::empty();
     for item in sequence.iter() {
-        out.append(action.call(context, &[Sequence::singleton(item.clone())])?);
+        out.try_append(action.call(context, &[Sequence::singleton(item.clone())])?)?;
     }
     Ok(out)
 }
@@ -160,13 +161,13 @@ pub fn for_each_pair(
     require_arity(action, 2, "fn:for-each-pair")?;
     let mut out = Sequence::empty();
     for (first, second) in left.iter().zip(right.iter()) {
-        out.append(action.call(
+        out.try_append(action.call(
             context,
             &[
                 Sequence::singleton(first.clone()),
                 Sequence::singleton(second.clone()),
             ],
-        )?);
+        )?)?;
     }
     Ok(out)
 }
@@ -239,19 +240,11 @@ pub fn sort(
         keyed.push((raw.atomize()?, item.clone()));
     }
 
-    let mut failure = None;
-    keyed.sort_by(|(left, _), (right, _)| {
-        match compare_keys(left, right, collation.as_ref(), implicit_timezone) {
-            Ok(ordering) => ordering,
-            Err(error) => {
-                failure.get_or_insert(error);
-                Ordering::Equal
-            }
-        }
-    });
-    if let Some(error) = failure {
-        return Err(error);
-    }
+    let mut passes = 0;
+    let keyed = try_sort_by(keyed, |(left, _), (right, _)| {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
+        compare_keys(left, right, collation.as_ref(), implicit_timezone)
+    })?;
     Ok(Sequence::from_items(
         keyed.into_iter().map(|(_, item)| item),
     ))

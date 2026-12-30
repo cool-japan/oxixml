@@ -9,11 +9,12 @@
 //! temporary directory so the real resolver is exercised.
 //!
 //! The suite is discovered through the `OXIXML_XML_SUITES_DIR` environment
-//! variable and the test **skips silently** when it is not set.
+//! variable and the test **skips with a `SKIPPED` line** when it is not set.
 //!
 //! [jt]: https://github.com/relaxng/jing-trang
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_dom::{Document, NodeId, NodeKind, SerializeOptions, build};
@@ -65,7 +66,10 @@ struct Report {
 #[test]
 fn relax_ng_specification_test_suite() {
     let Some(path) = spectest_path() else {
-        eprintln!("skipping: OXIXML_XML_SUITES_DIR is not set or has no jing-trang suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no jing-trang suite"
+        );
         return;
     };
     let text = std::fs::read_to_string(&path).expect("the spectest suite is readable");
@@ -170,6 +174,7 @@ fn run_case(document: &Document, case: NodeId, scratch: &Path, index: usize, rep
 
     let compiled = RelaxNgBuilder::new()
         .base_uri(base_uri)
+        .resolver(Box::new(oxixml_relaxng::FileResolver))
         .compile_xml(&schema_text);
 
     report

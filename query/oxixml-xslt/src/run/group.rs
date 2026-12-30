@@ -10,9 +10,13 @@
 use super::{Context, Transformer};
 use crate::compile::Grouping;
 use crate::error::XsltResult;
+use oxixml_infoset::memory::{self, List};
 use oxixml_infoset::{AtomicValue, Item, Sequence};
 use oxixml_xsd::TimezoneOffset;
 use std::sync::Arc;
+
+/// A grouping key and the members of its group.
+pub(super) type Group = (Sequence, List<Item>);
 
 impl Transformer {
     /// Partitions `population` into `(grouping key, members)` pairs.
@@ -27,7 +31,7 @@ impl Transformer {
         composite: bool,
         collation: Option<&str>,
         context: &Context,
-    ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
+    ) -> XsltResult<Vec<Group>> {
         // XSLT 3.0 §14.6: an unrecognized collation URI on `xsl:for-each-group` is `XTDE1110`.
         let collation = match collation {
             Some(uri) => oxixml_fn::collation::Collations::new()
@@ -63,11 +67,11 @@ impl Transformer {
         composite: bool,
         collation: &Arc<dyn oxixml_fn::Collation>,
         context: &Context,
-    ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
+    ) -> XsltResult<Vec<Group>> {
         let size = population.len();
         let implicit_timezone = self.runtime.fn_context.implicit_timezone();
         let mut order: Vec<Vec<AtomicValue>> = Vec::new();
-        let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
         for (offset, item) in population.into_iter().enumerate() {
             let scoped = context.with_focus(item.clone(), offset + 1, size);
             let keys = self.evaluate(select, &scoped)?.into_sequence()?.atomize()?;
@@ -86,13 +90,14 @@ impl Transformer {
                     }
                     None => {
                         order.push(key);
-                        groups.push((keys.clone(), vec![item]));
+                        groups.push((keys.clone(), List::from(vec![item])));
                     }
                 }
                 continue;
             }
             let mut seen: Vec<Vec<AtomicValue>> = Vec::new();
             for key in keys.iter() {
+                memory::check()?;
                 let Some(atomic) = key.as_atomic() else {
                     continue;
                 };
@@ -114,7 +119,10 @@ impl Transformer {
                     }
                     None => {
                         order.push(identity);
-                        groups.push((Sequence::from(atomic.clone()), vec![item.clone()]));
+                        groups.push((
+                            Sequence::from(atomic.clone()),
+                            List::from(vec![item.clone()]),
+                        ));
                     }
                 }
             }
@@ -129,10 +137,10 @@ impl Transformer {
         composite: bool,
         collation: &Arc<dyn oxixml_fn::Collation>,
         context: &Context,
-    ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
+    ) -> XsltResult<Vec<Group>> {
         let size = population.len();
         let implicit_timezone = self.runtime.fn_context.implicit_timezone();
-        let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
+        let mut groups: Vec<Group> = Vec::new();
         let mut previous: Option<Vec<AtomicValue>> = None;
         for (offset, item) in population.into_iter().enumerate() {
             let scoped = context.with_focus(item.clone(), offset + 1, size);
@@ -163,7 +171,7 @@ impl Transformer {
                     members.push(item);
                 }
                 _ => {
-                    groups.push((key, vec![item]));
+                    groups.push((key, List::from(vec![item])));
                 }
             }
             previous = Some(identity);
@@ -177,11 +185,12 @@ impl Transformer {
         pattern: &crate::pattern::Pattern,
         context: &Context,
         starting: bool,
-    ) -> XsltResult<Vec<(Sequence, Vec<Item>)>> {
-        let mut groups: Vec<(Sequence, Vec<Item>)> = Vec::new();
-        let mut current: Vec<Item> = Vec::new();
+    ) -> XsltResult<Vec<Group>> {
+        let mut groups: Vec<Group> = Vec::new();
+        let mut current: List<Item> = List::new();
         let dynamic = self.pattern_context_for(pattern, context);
         for item in population {
+            super::check_time()?;
             // XSLT 3.0 §18.4: a pattern is evaluated with the captured substrings of
             // `fn:regex-group` empty, whatever `xsl:analyze-string` is in force around it.
             let matched = self.without_regex_groups(|_| match &item {
@@ -250,6 +259,9 @@ fn values_equal(
     // collation object the instruction resolved — which knows tailorings a URI-driven lookup
     // inside the value comparison need not.
     if is_string_like(left) && is_string_like(right) {
+        if let (Some(left), Some(right)) = (left.as_str(), right.as_str()) {
+            return collation.equal(left, right);
+        }
         return collation.equal(&left.string_value(), &right.string_value());
     }
     // Two values of unrelated types are `XPTY0004` under `eq`; `fn:deep-equal` reports them as
@@ -261,7 +273,9 @@ fn values_equal(
 /// Whether `eq` compares a value as a string, which is true of `xs:string`, `xs:anyURI`,
 /// `xs:untypedAtomic` and their restrictions, and of nothing else.
 fn is_string_like(value: &AtomicValue) -> bool {
-    oxixml_infoset::atomic_equal(value, &AtomicValue::string(value.string_value())).unwrap_or(false)
+    value.as_str().is_some()
+        || oxixml_infoset::atomic_equal(value, &AtomicValue::string(value.string_value()))
+            .unwrap_or(false)
 }
 
 impl Transformer {

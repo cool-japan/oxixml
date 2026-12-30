@@ -23,7 +23,7 @@
 //! attack on XML Encryption itself (CCS 2011) which turns *any* difference in a decryptor's
 //! observable behaviour — an error message, an error code, a timing difference, a schema
 //! validation failure downstream — into a full plaintext recovery oracle at roughly 14 queries
-//! per octet. [XML Encryption 1.1 §6.1.1](https://www.w3.org/TR/xmlenc-core1/#sec-Attacks) and
+//! per octet. [XML Encryption 1.1 §6.1.1](https://www.w3.org/TR/xmlenc-core1/#sec-edata-attacks) and
 //! §6.7 respond to it with two rules, both of which this crate follows:
 //!
 //! * **Prefer AEAD.** AES-GCM ([`crate::crypto::gcm`]) authenticates the ciphertext before any

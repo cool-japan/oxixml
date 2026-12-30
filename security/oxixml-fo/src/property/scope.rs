@@ -18,10 +18,24 @@ pub trait StyleScope {
     /// The computed values of the parent, or `None` for the root.
     fn parent(&self) -> Option<&ResolvedProperties>;
 
-    /// `from-nearest-specified-value()`: the computed value on the nearest
-    /// ancestor whose start tag specifies `property`.
-    fn nearest_specified(&self, _property: PropertyId) -> Option<&Value> {
+    /// The computed values of the nearest ancestor whose start tag specifies
+    /// `property`, itself or through a component or a shorthand.
+    ///
+    /// `from-nearest-specified-value()` takes the value of `property` from it,
+    /// and for a component such as `line-height.optimum` the font size as well,
+    /// because the computed value of a `line-height` may be a number.
+    fn specifying_ancestor(&self, _property: PropertyId) -> Option<&ResolvedProperties> {
         None
+    }
+
+    /// `from-nearest-specified-value()`: the value of `property` on that
+    /// ancestor.
+    ///
+    /// A scope that implements only this and not
+    /// [`specifying_ancestor`](Self::specifying_ancestor) leaves the font size of
+    /// the ancestor unknown; that of the parent is used instead.
+    fn nearest_specified(&self, property: PropertyId) -> Option<&Value> {
+        self.specifying_ancestor(property)?.get(property)
     }
 
     /// `label-end()` and `body-start()`: the closest ancestor `fo:list-block`.

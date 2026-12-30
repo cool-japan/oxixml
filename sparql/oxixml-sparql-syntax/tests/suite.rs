@@ -2,8 +2,8 @@
 //!
 //! The suites are discovered through the `OXIXML_TESTSUITE_DIR` environment variable, which must
 //! point at the root of a checkout of the `oxigraph` test suite (the directory containing
-//! `rdf-tests/`). When the variable is unset the tests silently succeed, so the crate stays
-//! testable without any external data.
+//! `rdf-tests/`). When the variable is unset the tests succeed and say `SKIPPED` on standard error, so
+//! the crate stays testable without any external data.
 //!
 //! Three properties are checked for every manifest entry:
 //!
@@ -15,6 +15,7 @@
 use oxixml_sparql_syntax::SparqlParser;
 use std::env::var_os;
 use std::fs::read_to_string;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// The kind of a manifest entry that this harness knows how to run.
@@ -321,10 +322,19 @@ fn manifests_of(root: &Path) -> Vec<PathBuf> {
 
 fn run_suite(sub_path: &str, label: &str) {
     let Some(root) = var_os("OXIXML_TESTSUITE_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_TESTSUITE_DIR is unset ({label})"
+        );
         return;
     };
     let root = PathBuf::from(root).join(sub_path);
     if !root.is_dir() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} is not there ({label})",
+            root.display()
+        );
         return;
     }
     let mut report = Report::default();

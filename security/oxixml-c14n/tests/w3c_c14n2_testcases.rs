@@ -3,7 +3,7 @@
 //! The suite pairs 21 input documents with 8 parameter documents and records the
 //! expected octets of every combination in a file named
 //! `out_<input>_<parameters>.xml`. This test discovers the suite through the
-//! `OXIXML_XML_SUITES_DIR` environment variable and skips silently when it is
+//! `OXIXML_XML_SUITES_DIR` environment variable and skips with a `SKIPPED` line when it is
 //! not set, so that a checkout without the suites still builds green.
 //!
 //! # Reading the parameter documents
@@ -30,6 +30,7 @@ mod common;
 
 use std::collections::BTreeMap;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use common::{apply_attribute_default, apply_tokenized_type, expand_entity_reference};
@@ -88,7 +89,10 @@ fn read(path: &Path) -> Option<String> {
 #[test]
 fn w3c_canonical_xml_2_0_test_cases() {
     let Some(directory) = suite_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xml-c14n2-testcases/files");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xml-c14n2-testcases/files"
+        );
         return;
     };
 

@@ -2,8 +2,9 @@
 //! places this workspace lets an application plug in its own resource retrieval: XInclude's
 //! [`ResourceLoader`](oxixml_xinclude::ResourceLoader), RELAX NG's
 //! [`SchemaResolver`](oxixml_relaxng::SchemaResolver), XML Schema's
-//! [`SchemaResolver`](oxixml_schema::SchemaResolver), and XSLT's
-//! [`Resolver`](oxixml_xslt::Resolver).
+//! [`SchemaResolver`](oxixml_schema::SchemaResolver), XSLT's
+//! [`Resolver`](oxixml_xslt::Resolver), and the
+//! [`DocumentResolver`](oxixml_xpath::DocumentResolver) of a Schematron schema.
 //!
 //! Every adapter here follows the same shape: consult the catalog (if one was loaded) for a
 //! rewritten URI, then read *that* — or, when there is no catalog or no matching entry, the
@@ -15,9 +16,63 @@ use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
-use oxixml_catalog::Catalog;
+use oxixml_catalog::{Catalog, CatalogLoader, UnusableCatalog};
+use oxixml_xpath::ResourceError;
 
 use crate::io_util;
+use crate::report::Warnings;
+
+/// The catalog that `--catalog` names, and what it leads to: the files of its `nextCatalog` and
+/// `delegate*` entries are read, and one that cannot be used is a warning.
+#[derive(Debug, Clone)]
+pub struct Catalogs {
+    root: Catalog,
+    warnings: Warnings,
+}
+
+impl Catalogs {
+    /// Where the catalogs say that `uri` is.
+    pub fn resolve_uri(&self, uri: &str) -> Option<String> {
+        self.root.resolve_uri_with(uri, Some(self))
+    }
+
+    /// Where the catalogs say that an external entity is.
+    pub fn resolve_entity(&self, public_id: Option<&str>, system_id: &str) -> Option<String> {
+        match public_id {
+            Some(public_id) => {
+                self.root
+                    .resolve_public_with(public_id, Some(system_id), Some(self))
+            }
+            None => self.root.resolve_system_with(system_id, Some(self)),
+        }
+    }
+}
+
+impl CatalogLoader for Catalogs {
+    fn load(&self, uri: &str) -> Option<String> {
+        let read = match uri.split_once(':') {
+            Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
+                fs::read(uri_to_path(uri, Path::new(".")))
+                    .and_then(io_util::xml_text)
+                    .map_err(|error| error.to_string())
+            }
+            _ => Err("only `file:` URIs are read".to_owned()),
+        };
+        read.inspect_err(|error| {
+            self.warnings
+                .add(format!("the catalog `{uri}` cannot be read: {error}"));
+        })
+        .ok()
+    }
+
+    fn unusable(&self, uri: &str, reason: &UnusableCatalog) {
+        // `load` has said more about one that is not there.
+        if !matches!(reason, UnusableCatalog::Unavailable) {
+            self.warnings
+                .add(format!("the catalog `{uri}` is not used: {reason}"));
+        }
+    }
+}
 
 /// Reads and parses the OASIS XML Catalog document at `path`.
 ///
@@ -25,11 +80,16 @@ use crate::io_util;
 ///
 /// A human-readable message when the file cannot be read or is not a well-formed catalog
 /// document.
-pub fn load(path: &str, stdin: &mut dyn Read) -> Result<Catalog, String> {
+pub fn load(path: &str, warnings: &Warnings, stdin: &mut dyn Read) -> Result<Catalogs, String> {
     let text = io_util::read_xml_text(path, stdin)
         .map_err(|error| format!("cannot read catalog `{path}`: {error}"))?;
     let base = io_util::file_base_uri(path).unwrap_or_else(|| "file:///catalog.xml".to_owned());
-    Catalog::parse(&text, &base).map_err(|error| format!("invalid catalog `{path}`: {error}"))
+    let root = Catalog::parse(&text, &base)
+        .map_err(|error| format!("invalid catalog `{path}`: {error}"))?;
+    Ok(Catalogs {
+        root,
+        warnings: warnings.clone(),
+    })
 }
 
 /// Undoes the percent-encoding a `file:` URI applies to a path.
@@ -77,7 +137,7 @@ pub fn uri_to_path(uri: &str, base_dir: &Path) -> PathBuf {
 ///
 /// Any [`io::Error`] the underlying read raises.
 fn read_via_catalog(
-    catalog: Option<&Catalog>,
+    catalog: Option<&Catalogs>,
     uri: &str,
     base_dir: &Path,
 ) -> io::Result<(PathBuf, Vec<u8>)> {
@@ -92,13 +152,13 @@ fn read_via_catalog(
 /// local filesystem, first offering each one to an optional catalog for rewriting.
 #[derive(Debug, Clone, Default)]
 pub struct XIncludeLoader {
-    catalog: Option<Catalog>,
+    catalog: Option<Catalogs>,
 }
 
 impl XIncludeLoader {
     /// Builds a loader, with or without a catalog.
     #[must_use]
-    pub const fn new(catalog: Option<Catalog>) -> Self {
+    pub const fn new(catalog: Option<Catalogs>) -> Self {
         Self { catalog }
     }
 }
@@ -123,13 +183,13 @@ impl oxixml_xinclude::ResourceLoader for XIncludeLoader {
 /// An [`oxixml_relaxng::SchemaResolver`] for `include`/`externalRef`, catalog-aware.
 #[derive(Debug, Clone, Default)]
 pub struct RelaxNgCatalogResolver {
-    catalog: Option<Catalog>,
+    catalog: Option<Catalogs>,
 }
 
 impl RelaxNgCatalogResolver {
     /// Builds a resolver, with or without a catalog.
     #[must_use]
-    pub const fn new(catalog: Option<Catalog>) -> Self {
+    pub const fn new(catalog: Option<Catalogs>) -> Self {
         Self { catalog }
     }
 }
@@ -150,14 +210,14 @@ impl oxixml_relaxng::SchemaResolver for RelaxNgCatalogResolver {
 /// and falling back to [`oxixml_schema::FileSystemResolver`] when the catalog has nothing to say.
 #[derive(Debug)]
 pub struct SchemaCatalogResolver {
-    catalog: Option<Catalog>,
+    catalog: Option<Catalogs>,
     fallback: oxixml_schema::FileSystemResolver,
 }
 
 impl SchemaCatalogResolver {
     /// Builds a resolver, with or without a catalog.
     #[must_use]
-    pub fn new(catalog: Option<Catalog>) -> Self {
+    pub fn new(catalog: Option<Catalogs>) -> Self {
         Self {
             catalog,
             fallback: oxixml_schema::FileSystemResolver::new(),
@@ -196,7 +256,7 @@ impl oxixml_schema::SchemaResolver for SchemaCatalogResolver {
 /// falling back to [`oxixml_xslt::FileResolver`] when the catalog has nothing to say.
 #[derive(Debug)]
 pub struct XsltCatalogResolver {
-    catalog: Option<Catalog>,
+    catalog: Option<Catalogs>,
     fallback: oxixml_xslt::FileResolver,
 }
 
@@ -206,42 +266,89 @@ impl XsltCatalogResolver {
     /// The files it serves are not confined to `directory`: the command runs with the authority
     /// of whoever typed it, and a stylesheet in `styles/fo` includes `../common/names.xsl`.
     #[must_use]
-    pub fn new(catalog: Option<Catalog>, directory: impl Into<PathBuf>) -> Self {
+    pub fn new(catalog: Option<Catalogs>, directory: impl Into<PathBuf>) -> Self {
         Self {
             catalog,
             fallback: oxixml_xslt::FileResolver::unconfined(directory),
         }
     }
 
-    fn via_catalog(&self, uri: &str) -> Option<(PathBuf, Vec<u8>)> {
-        let catalog = self.catalog.as_ref()?;
-        let rewritten = catalog.resolve_uri(uri)?;
-        let path = uri_to_path(&rewritten, Path::new("."));
-        let bytes = fs::read(&path).ok()?;
-        Some((path, bytes))
+    /// Retrieves what the catalog gives for `uri`, or `uri` itself when it gives nothing or
+    /// names a file that is not there.
+    fn retrieve<T>(
+        &self,
+        uri: &str,
+        get: impl Fn(&str) -> Result<T, ResourceError>,
+    ) -> Result<T, ResourceError> {
+        let given = self
+            .catalog
+            .as_ref()
+            .and_then(|catalog| catalog.resolve_uri(uri));
+        let Some(given) = given else {
+            return get(uri);
+        };
+        match get(&given) {
+            Err(ResourceError::NotFound) => get(uri).map_err(|_| ResourceError::Unreadable {
+                message: format!("the catalog gives `{given}` for it, which was not found"),
+            }),
+            Err(ResourceError::Refused { reason }) => {
+                get(uri).map_err(|_| ResourceError::Refused {
+                    reason: format!("the catalog gives `{given}` for it, and {reason}"),
+                })
+            }
+            outcome => outcome,
+        }
     }
 }
 
 impl oxixml_xslt::Resolver for XsltCatalogResolver {
     fn document(&self, uri: &str) -> Option<oxixml_infoset::NodeRef> {
-        if let Some((path, bytes)) = self.via_catalog(uri) {
-            let text = io_util::xml_text(bytes).ok()?;
-            let tree = oxixml_infoset::Tree::parse_str_with(
-                &text,
-                oxixml_infoset::ParseOptions::default()
-                    .document_uri(io_util::path_to_file_uri(&path)),
-            )
-            .ok()?;
-            return Some(tree.root());
-        }
-        self.fallback.document(uri)
+        self.document_result(uri).ok()
     }
 
     fn unparsed_text(&self, uri: &str, encoding: Option<&str>) -> Option<String> {
-        if let Some((_, bytes)) = self.via_catalog(uri) {
-            return io_util::plain_text(&bytes, encoding).ok();
-        }
-        self.fallback.unparsed_text(uri, encoding)
+        self.unparsed_text_result(uri, encoding).ok()
+    }
+
+    fn document_result(&self, uri: &str) -> Result<oxixml_infoset::NodeRef, ResourceError> {
+        self.retrieve(uri, |uri| self.fallback.document_result(uri))
+    }
+
+    fn stylesheet_result(&self, uri: &str) -> Result<oxixml_infoset::NodeRef, ResourceError> {
+        self.retrieve(uri, |uri| self.fallback.stylesheet_result(uri))
+    }
+
+    fn unparsed_text_result(
+        &self,
+        uri: &str,
+        encoding: Option<&str>,
+    ) -> Result<String, ResourceError> {
+        self.retrieve(uri, |uri| self.fallback.unparsed_text_result(uri, encoding))
+    }
+}
+
+/// An [`oxixml_xpath::DocumentResolver`] for the documents a Schematron schema asks for, in the
+/// `documents` attribute of a pattern or with `doc()`: catalog-aware, and read from files as
+/// [`XsltCatalogResolver`] reads them, each once.
+#[derive(Debug)]
+pub struct SchematronDocuments(XsltCatalogResolver);
+
+impl SchematronDocuments {
+    /// Builds a resolver, with or without a catalog, that takes a relative reference to be
+    /// relative to `directory`, that of the schema.
+    #[must_use]
+    pub fn new(catalog: Option<Catalogs>, directory: impl Into<PathBuf>) -> Self {
+        Self(XsltCatalogResolver::new(catalog, directory))
+    }
+}
+
+impl oxixml_xpath::DocumentResolver for SchematronDocuments {
+    fn document(&self, uri: &str) -> Option<oxixml_infoset::NodeRef> {
+        self.document_result(uri).ok()
+    }
+
+    fn document_result(&self, uri: &str) -> Result<oxixml_infoset::NodeRef, ResourceError> {
+        oxixml_xslt::Resolver::document_result(&self.0, uri)
     }
 }
 
@@ -301,7 +408,10 @@ mod tests {
                </catalog>"#,
             io_util::path_to_file_uri(&target)
         );
-        let catalog = Catalog::parse(&catalog_xml, "file:///catalog.xml").expect("valid catalog");
+        let catalog = Catalogs {
+            root: Catalog::parse(&catalog_xml, "file:///catalog.xml").expect("valid catalog"),
+            warnings: Warnings::default(),
+        };
         let loader = XIncludeLoader::new(Some(catalog));
         let bytes = loader.load("urn:example:thing", None, None).expect("reads");
         assert_eq!(bytes, b"<rewritten/>");

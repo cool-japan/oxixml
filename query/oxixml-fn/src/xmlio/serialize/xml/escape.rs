@@ -1,9 +1,10 @@
 //! Character-level output for the `xml` and `html` methods: markup escaping, CDATA sections and
 //! the URI escaping [Serialization 3.1
-//! §7.5](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_URI-ESCAPING) asks for.
+//! §7.4.12](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_ESCAPE-URI-ATTRIBUTES) asks for.
 
 use super::super::params::SerializationParameters;
 use super::html::is_uri_attribute;
+use oxixml_infoset::memory;
 use std::fmt::Write as _;
 
 /// How an attribute value is written: which of the `html` method's rules apply to it, and whether
@@ -20,7 +21,7 @@ pub(super) struct AttributeStyle<'a> {
     pub(super) element: &'a str,
     /// The attribute's name, without a prefix. The pair of the two is what recognises the
     /// URI-valued attributes of [Serialization 3.1
-    /// §7.5](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_URI-ESCAPING). Both are
+    /// §7.4.12](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_ESCAPE-URI-ATTRIBUTES). Both are
     /// empty for a value that is not an attribute at all, such as a namespace URI.
     pub(super) name: &'a str,
 }
@@ -51,12 +52,23 @@ impl<'a> AttributeStyle<'a> {
     }
 }
 
+/// Writes what a character map puts in place of one character, which can be of any length. It
+/// answers `false` where that would take more memory than the host allows, and
+/// [`serialize`](super::super::serialize) fails in the end.
+fn write_replacement(out: &mut String, replacement: &str) -> bool {
+    let allowed = memory::reserve(out.len() + replacement.len()).is_ok();
+    if allowed {
+        out.push_str(replacement);
+    }
+    allowed
+}
+
 /// Writes one text node as a CDATA section, which is what `cdata-section-elements` asks for.
 ///
 /// A CDATA section cannot carry the string `]]>`, so a text node containing it is written as
 /// several sections split around that string, `]]]]><![CDATA[>`. A character the character map
 /// replaces leaves the section as well: its replacement is markup that must reach the output
-/// unescaped, and a CDATA section would escape it (Serialization 3.1 §7.1.4). A character that
+/// unescaped, and a CDATA section would escape it (Serialization 3.1 §7.4.4). A character that
 /// has to be written as a *reference* leaves it for the same reason — a CDATA section has no way
 /// to spell one, so the section is closed around it.
 pub(super) fn write_cdata(out: &mut String, value: &str, parameters: &SerializationParameters) {
@@ -81,7 +93,9 @@ pub(super) fn write_cdata(out: &mut String, value: &str, parameters: &Serializat
                 open = false;
             }
             brackets = 0;
-            out.push_str(&replacement);
+            if !write_replacement(out, &replacement) {
+                return;
+            }
             continue;
         }
         if !open {
@@ -106,7 +120,7 @@ pub(super) fn write_cdata(out: &mut String, value: &str, parameters: &Serializat
 /// wherever it occurs, because writing it literally would either change the text on re-parsing
 /// or produce a document a reader may not be able to recover.
 ///
-/// [Serialization 3.1 §5.1.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+/// [Serialization 3.1 §5](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
 /// requires it of the C1 controls `#x7F`–`#x9F` — which include `#x85`, the NEL that XML 1.1
 /// end-of-line handling would fold into a line feed — and of `#x2028`, LINE SEPARATOR, for the
 /// same reason (QT3 `method-xml/K2-Serialization-5`, `-6`, `-9`, `-10`).
@@ -145,7 +159,9 @@ pub(super) fn escape_text(
         // A character map replaces the character with text that is *not* escaped in turn, which
         // is what makes `use-character-maps` able to inject markup.
         if let Some(replacement) = parameters.mapped(character) {
-            out.push_str(replacement);
+            if !write_replacement(out, replacement) {
+                return;
+            }
             continue;
         }
         // Inside `script` and `style` the HTML output method writes the text as it stands: the
@@ -197,7 +213,7 @@ pub(super) fn escape_attribute(
     parameters: &SerializationParameters,
     style: AttributeStyle<'_>,
 ) {
-    // Serialization 3.1 §7.5: the `html` output method percent-encodes a URI-valued attribute
+    // Serialization 3.1 §7.4.12: the `html` output method percent-encodes a URI-valued attribute
     // before any markup escaping, so that the escaping below sees ASCII alone.
     let escaped;
     let value = if style.html
@@ -213,10 +229,12 @@ pub(super) fn escape_attribute(
     let mut characters = value.chars().peekable();
     while let Some(character) = characters.next() {
         if let Some(replacement) = parameters.mapped(character) {
-            out.push_str(replacement);
+            if !write_replacement(out, replacement) {
+                return;
+            }
             continue;
         }
-        // Serialization 3.1 §7.5: inside `script` and `style` the `html` method escapes nothing —
+        // Serialization 3.1 §7.1: inside `script` and `style` the `html` method escapes nothing —
         // the rule reaches the markup nested in the content, attribute values included, because
         // that markup is script text to an HTML reader (QT3 `Serialization-html-9`, `-10`).
         if style.raw_text {
@@ -224,7 +242,7 @@ pub(super) fn escape_attribute(
             continue;
         }
         match character {
-            // Serialization 3.1 §7.3: the `html` output method leaves an `&` that is immediately
+            // Serialization 3.1 §7.2: the `html` output method leaves an `&` that is immediately
             // followed by `{` alone, because that pair opens a script's own variable reference
             // rather than a character reference (QT3 `Serialization-html-11`).
             '&' if style.html && characters.peek() == Some(&'{') => out.push('&'),

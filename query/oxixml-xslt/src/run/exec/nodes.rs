@@ -28,7 +28,7 @@ impl Transformer {
         out: &mut Emitter,
     ) -> XsltResult<Flow> {
         let text = self.evaluate_text_template(template, context)?;
-        out.text(&text, disable_escaping && self.escaping_may_be_disabled());
+        out.text(&text, disable_escaping && self.escaping_may_be_disabled())?;
         Ok(Flow::Normal)
     }
 
@@ -61,7 +61,7 @@ impl Transformer {
                 self.run_to_simple_content(content, context, &separator)?
             }
         };
-        out.text_node(&text, disable_escaping && self.escaping_may_be_disabled());
+        out.text_node(&text, disable_escaping && self.escaping_may_be_disabled())?;
         Ok(Flow::Normal)
     }
 
@@ -164,7 +164,7 @@ impl Transformer {
         };
         let (expanded, prefix) =
             resolve_computed_name(&lexical, namespace.as_deref(), prefixes, false)?;
-        out.start_element_with(expanded, prefix, inherit_namespaces);
+        out.start_element_with(expanded, prefix, inherit_namespaces)?;
         self.apply_attribute_sets(use_attribute_sets, context, out)?;
         let flow = self.run_sequence(content, context, out)?;
         out.end_element()?;
@@ -244,7 +244,7 @@ impl Transformer {
         // XSLT 3.0 §11.8 replaced the 2.0 error with a recovery: "the processor must
         // insert a space after each hyphen that is followed by another hyphen or that
         // ends the comment".
-        out.comment(&space_out_hyphens(&text));
+        out.comment(&space_out_hyphens(&text))?;
         Ok(Flow::Normal)
     }
 
@@ -326,7 +326,7 @@ impl Transformer {
         // hands a catching `xsl:catch` as `$err:value` — message-0501 reads an element
         // with a comment child back out of it, so the nodes have to be kept alongside
         // the string rather than replaced by it.
-        let (text, value) = self.message_content_or_nothing(select, content, context);
+        let (text, value) = self.message_content_or_nothing(select, content, context)?;
         let terminate = self.evaluate_avt(terminate, context);
         // XSLT 3.0 §3.7: an attribute written as an attribute value template must
         // still produce one of the values the attribute permits; anything else is
@@ -487,6 +487,10 @@ impl Transformer {
             ));
         }
         self.runtime
+            .held
+            .borrow_mut()
+            .add(resolved.len() + text.len());
+        self.runtime
             .result_documents
             .borrow_mut()
             .push((resolved, text));
@@ -526,7 +530,7 @@ impl Transformer {
                 oxixml_infoset::Sequence::empty(),
             )
         } else {
-            let (text, value) = self.message_content_or_nothing(select, content, context);
+            let (text, value) = self.message_content_or_nothing(select, content, context)?;
             self.runtime
                 .messages
                 .say(Message::new(text.clone(), true, location.cloned()));

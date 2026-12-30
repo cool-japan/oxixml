@@ -2,7 +2,7 @@
 
 mod support;
 
-use support::{TempFile, run, run_no_stdin};
+use support::{Directory, TempFile, run, run_no_stdin};
 
 const XSD_FIXTURE: &str = r#"<?xml version="1.0"?>
 <xs:schema xmlns:xs="http://www.w3.org/2001/XMLSchema">
@@ -205,6 +205,136 @@ fn schematron_happy_path_and_validation_failure() {
         run_no_stdin(&["validate", "--schematron", schema.path(), invalid.path()]);
     assert_eq!(status, 3, "{stderr}");
     assert!(stdout.contains("a root must have an item"), "{stdout}");
+}
+
+/// ISO/IEC 19757-3:2016 gives a pattern a `documents` attribute, an expression whose value names the
+/// documents the pattern applies to. They are relative to the instance, and `doc()` to the schema.
+#[test]
+fn schematron_reads_the_documents_a_schema_names() {
+    let files = Directory::new("schematron-documents");
+    let schema = files.file(
+        "rules/book.sch",
+        "<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt2'>\
+           <pattern documents='/book/chapter/@href'><rule context='chapter'>\
+             <assert test='title'>needs a title</assert>\
+             <assert test=\"@kind = doc('kinds.xml')/kinds/kind\">unknown kind</assert>\
+           </rule></pattern></schema>",
+    );
+    files.file("rules/kinds.xml", "<kinds><kind>plain</kind></kinds>");
+    let book = "<book><chapter href='ch 1.xml'/><chapter href='ch2.xml'/></book>";
+    let instance = files.file("text/book.xml", &book.replace("ch 1", "ch%201"));
+    files.file("text/ch 1.xml", "<chapter kind='plain'><title/></chapter>");
+    files.file("text/ch2.xml", "<chapter kind='plain'><title/></chapter>");
+    let arguments = ["validate", "--schematron", &schema, &instance];
+    let (status, stdout, stderr) = run_no_stdin(&arguments);
+    assert_eq!((status, stderr.as_str()), (0, ""), "{stdout}");
+
+    // The document a problem is in is the one named, not the instance.
+    files.file("text/ch2.xml", "<chapter kind='odd'/>");
+    let (status, stdout, stderr) = run_no_stdin(&arguments);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stdout.contains("/text/ch2.xml: error"), "{stdout}");
+    assert!(stdout.contains("needs a title") && stdout.contains("unknown kind"));
+    assert!(!stdout.contains("ch%201.xml"), "{stdout}");
+
+    // A document that is not there is an error of the run, not of the instance.
+    let absent = files.file("text/absent.xml", "<book><chapter href='no.xml'/></book>");
+    let (status, _, stderr) = run_no_stdin(&["validate", "--schematron", &schema, &absent]);
+    assert_eq!(status, 2);
+    assert!(stderr.contains("no.xml"), "{stderr}");
+
+    // The catalog is asked first.
+    let catalog = files.file(
+        "catalog.xml",
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>\
+           <uri name='urn:example:chapter' uri='text/ch2.xml'/></catalog>",
+    );
+    let named = files.file(
+        "text/named.xml",
+        "<book><chapter href='urn:example:chapter'/></book>",
+    );
+    let (status, stdout, stderr) = run_no_stdin(&[
+        "validate",
+        "--schematron",
+        &schema,
+        "--catalog",
+        &catalog,
+        &named,
+    ]);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stdout.contains("unknown kind"), "{stdout}");
+}
+
+/// A rule whose context has no node for a value never fires: the schema is in use, and the author is
+/// told. The instance is as valid as it is.
+#[test]
+fn schematron_warns_of_a_context_that_matches_nothing() {
+    let schema = TempFile::new(
+        "validate-sch-warning",
+        "sch",
+        "<schema xmlns='http://purl.oclc.org/dsdl/schematron'><pattern>\
+           <rule context=\"root = 'x'\"><assert test='false()'>never</assert></rule>\
+         </pattern></schema>",
+    );
+    let instance = TempFile::new("validate-sch-warned", "xml", "<root>x</root>");
+    let arguments = ["validate", "--schematron", schema.path(), instance.path()];
+    let (status, _, stderr) = run_no_stdin(&arguments);
+    assert_eq!(status, 0, "{stderr}");
+    assert!(stderr.starts_with("oxixml validate: warning: schema"));
+    assert!(stderr.contains("`root = 'x'`"), "{stderr}");
+
+    let (status, _, stderr) = run_no_stdin(&[&arguments[..], &["--quiet"]].concat());
+    assert_eq!((status, stderr.as_str()), (0, ""));
+}
+
+/// The documents of a schema are looked up in the catalogs that the one of `--catalog` leads to, as
+/// those of a stylesheet are, and what there is to warn about is told once the run is over.
+#[test]
+fn schematron_documents_are_looked_up_in_further_catalogs() {
+    let files = Directory::new("schematron-next-catalog");
+    let schema = files.file(
+        "book.sch",
+        "<schema xmlns='http://purl.oclc.org/dsdl/schematron' queryBinding='xslt2'>\
+           <pattern documents='/book/chapter/@href'><rule context='chapter'>\
+             <assert test='title'>needs a title</assert></rule>\
+             <rule context=\"b = 'x'\"><assert test='false()'>never</assert></rule></pattern></schema>",
+    );
+    files.file("chapter.xml", "<chapter/>");
+    files.file("broken.xml", "<chapter>");
+    let entries = |entries: &str| {
+        format!("<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>{entries}</catalog>")
+    };
+    files.file(
+        "next.xml",
+        &entries(
+            "<uri name='urn:chapter' uri='chapter.xml'/><uri name='urn:broken' uri='broken.xml'/>",
+        ),
+    );
+    let catalog = files.file(
+        "catalog.xml",
+        &entries("<nextCatalog catalog='absent.xml'/><nextCatalog catalog='next.xml'/>"),
+    );
+    let validate = |chapter: &str, more: &[&str]| {
+        let instance = format!("<book><chapter href='{chapter}'/></book>");
+        let instance = files.file("book.xml", &instance);
+        let arguments = ["validate", "--catalog", &catalog, "--schematron", &schema];
+        run_no_stdin(&[&arguments[..], more, &[instance.as_str()]].concat())
+    };
+    let (status, stdout, stderr) = validate("urn:chapter", &[]);
+    assert_eq!(status, 3, "{stderr}");
+    assert!(stdout.contains("needs a title"), "{stdout}");
+    let warnings: Vec<&str> = stderr.lines().collect();
+    assert_eq!(warnings.len(), 2, "{stderr}");
+    assert!(warnings[0].starts_with("oxixml validate: warning: schema"));
+    assert!(warnings[1].contains("absent.xml` cannot be read"));
+
+    let (status, _, stderr) = validate("urn:chapter", &["--quiet"]);
+    assert_eq!((status, stderr.as_str()), (3, ""));
+
+    // Why a document cannot be had is told as it is for a stylesheet.
+    let (status, _, stderr) = validate("urn:broken", &["--quiet"]);
+    assert_eq!(status, 2, "{stderr}");
+    assert!(stderr.contains("not well-formed"), "{stderr}");
 }
 
 #[test]

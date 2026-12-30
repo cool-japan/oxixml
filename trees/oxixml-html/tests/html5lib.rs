@@ -1,17 +1,19 @@
 //! The html5lib-tests tree construction conformance harness.
 //!
-//! The HTML standard's tree construction tests are distributed as `.dat` files
-//! by [html5lib-tests](https://github.com/html5lib/html5lib-tests) (the same
-//! files the web-platform-tests project mirrors under
-//! `html/syntax/parsing/resources`). They are not vendored into this
-//! workspace, so this harness **discovers the suite through environment
-//! variables and skips silently when neither names one**:
+//! The HTML standard's tree construction tests are `.dat` files that lived in
+//! [html5lib-tests](https://github.com/html5lib/html5lib-tests) until 26 June
+//! 2026 and are kept since then in `html/syntax/parsing/resources` of
+//! [web-platform-tests](https://github.com/web-platform-tests/wpt) alone. They
+//! are not vendored into this workspace, so this harness **discovers them
+//! through environment variables and skips, with a `SKIPPED` line, when neither
+//! names them**:
 //!
-//! * `OXIXML_HTML5LIB_TESTS_DIR` — a checkout of html5lib-tests, or its
-//!   `tree-construction/` subdirectory directly.
+//! * `OXIXML_HTML5LIB_TESTS_DIR` — a checkout of web-platform-tests, one of
+//!   html5lib-tests from before that date, or the directory with the `.dat`
+//!   files itself.
 //! * `OXIXML_XML_SUITES_DIR` — a directory of vendored conformance suites,
-//!   searched for an `html5lib-tests/tree-construction` subdirectory. This is
-//!   the variable the rest of this workspace's conformance harnesses share.
+//!   searched for a `wpt` or an `html5lib-tests` checkout. This is the variable
+//!   the rest of this workspace's conformance harnesses share.
 //!
 //! Run them with, for example:
 //!
@@ -29,38 +31,64 @@
 //!
 //! The harness prints a per-file pass count so that a regression is visible
 //! even when the overall assertion still passes, and prints every skipped
-//! group with the justification that permits the skip. Only the
-//! `tree-construction/` directory is walked: the sibling `encoding/` files use
-//! the same `#data` framing but assert the encoding sniffing algorithm of
+//! group with the justification that permits the skip. A file with an
+//! `#encoding` heading is none of these: the `encoding/` files of html5lib-tests
+//! use the same `#data` framing but assert the encoding sniffing algorithm of
 //! HTML § 13.2.3 rather than a document tree, and are covered by
 //! `tests/encoding_suite.rs`.
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_html::{
     Namespace, ParseOptions, StreamingParser, dump_tree, parse_document_with, parse_fragment_with,
 };
 
+/// Where the tree construction files are in a checkout of web-platform-tests.
+const WPT_RESOURCES: &str = "html/syntax/parsing/resources";
+
 /// Resolves one candidate root to the directory that actually holds the
 /// tree construction `.dat` files.
+///
+/// The `encoding/` directory of html5lib-tests holds `.dat` files too, so
+/// neither a root above it nor that directory itself may be taken for them.
 fn resolve_suite_dir(root: &Path) -> Option<PathBuf> {
-    for suffix in [
-        Path::new("tree-construction").to_path_buf(),
-        Path::new("html5lib-tests").join("tree-construction"),
-    ] {
-        let nested = root.join(suffix);
-        if nested.is_dir() {
-            return Some(nested);
-        }
-    }
-    // Being pointed straight at a directory of `.dat` files also works.
-    if root.is_dir() && !dat_files(root).is_empty() {
-        return Some(root.to_path_buf());
-    }
-    None
+    [
+        root.join(WPT_RESOURCES),
+        root.join("wpt").join(WPT_RESOURCES),
+        root.join("tree-construction"),
+        root.join("html5lib-tests").join("tree-construction"),
+        root.to_path_buf(),
+    ]
+    .into_iter()
+    .find(|dir| holds_tree_construction_files(dir))
+}
+
+/// Whether `dir` itself, not a directory below it, has `.dat` files whose
+/// blocks expect a tree.
+fn holds_tree_construction_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        path.extension().is_some_and(|extension| extension == "dat")
+            && fs::read_to_string(path)
+                .is_ok_and(|text| text.lines().any(|line| line == "#document"))
+    })
+}
+
+/// Says that the tests of this file do not run, and where they could be found.
+fn report_absent_suite() {
+    let _ = writeln!(
+        std::io::stderr(),
+        "SKIPPED: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR leads to the HTML \
+         tree construction tests, which since 26 June 2026 are in {WPT_RESOURCES} of \
+         web-platform-tests and no longer in html5lib-tests"
+    );
 }
 
 /// Locates the directory holding the `.dat` files, if the environment names
@@ -96,11 +124,15 @@ fn dat_files(dir: &Path) -> Vec<PathBuf> {
     files.into_iter().collect()
 }
 
-/// Whether `path` lives under the suite's `scripted/` directory.
+/// Whether `path` is one of the files whose trees a script produces: those of
+/// `scripted/` in html5lib-tests, `scripted_*.dat` in web-platform-tests.
 fn is_scripted(path: &Path) -> bool {
     path.parent()
         .and_then(Path::file_name)
         .is_some_and(|name| name == "scripted")
+        || path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with("scripted_"))
 }
 
 /// One `.dat` test case.
@@ -114,7 +146,8 @@ struct Case {
 
 /// Splits a `.dat` file into its test cases.
 fn parse_dat(text: &str) -> Vec<Case> {
-    const HEADINGS: [&str; 7] = [
+    const HEADINGS: [&str; 8] = [
+        "#description",
         "#data",
         "#errors",
         "#new-errors",
@@ -159,7 +192,8 @@ fn parse_dat(text: &str) -> Vec<Case> {
             if let Some(case) = current.as_mut() {
                 flush(case, &section, &mut buffer);
             }
-            if line == "#data" {
+            // A block starts with its `#description`, if it has one.
+            if line == "#description" || (line == "#data" && section != "#description") {
                 if let Some(case) = current.take() {
                     cases.push(case);
                 }
@@ -186,13 +220,21 @@ fn parse_dat(text: &str) -> Vec<Case> {
     cases
 }
 
-/// Runs one case and returns the actual dump.
-fn run_case(case: &Case) -> String {
-    // The suite's `#script-on` / `#script-off` headings mark a block as
-    // applying only when the parser's scripting flag has that value, so each
-    // block runs with the flag it declares; blocks that declare neither run
-    // with scripting disabled, the value a non-browser consumer uses.
-    let options = ParseOptions::new().with_scripting(case.scripting.unwrap_or(false));
+impl Case {
+    /// The values of the scripting flag the block applies to: the one its
+    /// `#script-on` or `#script-off` heading names, or both without one.
+    fn scripting_modes(&self) -> &'static [bool] {
+        match self.scripting {
+            None => &[false, true],
+            Some(false) => &[false],
+            Some(true) => &[true],
+        }
+    }
+}
+
+/// Runs one case with the scripting flag given and returns the actual dump.
+fn run_case(case: &Case, scripting: bool) -> String {
+    let options = ParseOptions::new().with_scripting(scripting);
     match &case.fragment_context {
         None => dump_tree(&parse_document_with(&case.data, &options)),
         Some(context) => {
@@ -235,10 +277,7 @@ struct Skip {
 #[test]
 fn tree_construction_suite() {
     let Some(dir) = suite_dir() else {
-        eprintln!(
-            "skipping: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
-             resolves to an html5lib tree construction suite"
-        );
+        report_absent_suite();
         return;
     };
 
@@ -260,8 +299,8 @@ fn tree_construction_suite() {
         );
         let cases = parse_dat(&text);
 
-        // DOCUMENTED SCOPE GAP. The suite's `scripted/` directory is the set of
-        // blocks html5lib-tests marks as requiring an implementation that
+        // DOCUMENTED SCOPE GAP. The suite's `scripted/` directory, or its
+        // `scripted_*.dat` files, are the blocks it marks as requiring an implementation that
         // *executes* scripts: every one of them is `#script-on`, and every one
         // asserts a tree only `document.write` or a DOM mutation performed by
         // the script itself can produce (HTML § 13.2.6.4 hands a `script`
@@ -270,23 +309,30 @@ fn tree_construction_suite() {
         // crate documentation; these blocks are counted as skips, never passes.
         if is_scripted(file) {
             skips.push(Skip {
-                reason: "tree-construction/scripted/: blocks whose expected tree is produced by \
+                reason: "scripted tests: blocks whose expected tree is produced by \
                          executing a script (document.write, or a script-driven DOM mutation), \
                          which needs the JavaScript engine this crate deliberately does not have",
                 cases: cases.len(),
             });
-            eprintln!("scripted/{name}: {} case(s) skipped", cases.len());
+            eprintln!("{name} (scripted): {} case(s) skipped", cases.len());
             continue;
         }
 
         let mut file_passed = 0_usize;
         for case in &cases {
             total += 1;
-            let actual = run_case(case);
-            if actual.trim_end_matches('\n') == case.document.trim_end_matches('\n') {
+            // The dump of the first mode whose tree is not the expected one.
+            let wrong = case.scripting_modes().iter().find_map(|&scripting| {
+                let actual = run_case(case, scripting);
+                (actual.trim_end_matches('\n') != case.document.trim_end_matches('\n'))
+                    .then_some(actual)
+            });
+            let Some(actual) = wrong else {
                 passed += 1;
                 file_passed += 1;
-            } else if failures.len() < 40 {
+                continue;
+            };
+            if failures.len() < 40 {
                 failures.push(format!(
                     "{name}: input {:?}{}\n--- expected ---\n{}--- actual ---\n{}",
                     case.data,
@@ -313,7 +359,7 @@ fn tree_construction_suite() {
     // tests cannot turn into a spurious failure, while a real regression in the
     // parser still trips it.
     //
-    // At the time of writing the parser passes all 1792 runnable blocks,
+    // At the time of writing the parser passes all 1967 runnable blocks,
     // including the four `<selectedcontent>` blocks of `webkit02.dat` that
     // used to be a known gap: the content they expect inside
     // `<selectedcontent>` is produced by HTML's "clone an option into a
@@ -331,6 +377,50 @@ fn tree_construction_suite() {
     );
 }
 
+/// A checkout of html5lib-tests from after 26 June 2026 has `encoding/*.dat` but no
+/// tree construction tests, and those files must not be run as if they were.
+#[test]
+fn only_files_that_expect_a_tree_are_taken_for_the_suite() -> std::io::Result<()> {
+    let root = env::temp_dir().join(format!("oxixml-html-html5lib-{}", std::process::id()));
+    let encoding = root.join("html5lib-tests").join("encoding");
+    fs::create_dir_all(&encoding)?;
+    fs::write(encoding.join("a.dat"), "#data\n<p>\n#encoding\nutf-8\n")?;
+    let without =
+        [&root, &root.join("html5lib-tests"), &encoding].map(|dir| resolve_suite_dir(dir));
+
+    let block = "#description\nwhat it is about\n#data\n<p>\n#errors\n#document\n| <p>\n";
+    let mut found = Vec::new();
+    for (checkout, directory) in [
+        ("html5lib-tests", "tree-construction"),
+        ("wpt", WPT_RESOURCES),
+    ] {
+        let tree = root.join(checkout).join(directory);
+        fs::create_dir_all(&tree)?;
+        fs::write(tree.join("b.dat"), format!("{block}\n{block}"))?;
+        for dir in [&root, &root.join(checkout), &tree] {
+            found.push((resolve_suite_dir(dir), tree.clone()));
+        }
+    }
+    fs::remove_dir_all(&root)?;
+
+    assert_eq!(without, [None, None, None]);
+    for (actual, expected) in found {
+        assert_eq!(actual, Some(expected));
+    }
+    let cases = parse_dat(&format!("{block}\n{block}"));
+    assert_eq!(cases.len(), 2);
+    for case in cases {
+        assert_eq!(
+            (case.data.as_str(), case.document.trim_end()),
+            ("<p>", "| <p>")
+        );
+    }
+    assert!(is_scripted(Path::new("resources/scripted_ark.dat")));
+    assert!(is_scripted(Path::new("tree-construction/scripted/ark.dat")));
+    assert!(!is_scripted(Path::new("resources/scriptdata01.dat")));
+    Ok(())
+}
+
 /// Every document in the suite, fed to the parser in chunks, has to produce
 /// the same tree as the same document parsed in one piece.
 ///
@@ -345,10 +435,7 @@ fn tree_construction_suite() {
 #[test]
 fn streaming_matches_one_shot_over_the_suite() {
     let Some(dir) = suite_dir() else {
-        eprintln!(
-            "skipping: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
-             resolves to an html5lib tree construction suite"
-        );
+        report_absent_suite();
         return;
     };
 
@@ -372,7 +459,7 @@ fn streaming_matches_one_shot_over_the_suite() {
         // whatever those blocks make the parser do it has to do identically
         // either way.
         for case in parse_dat(&text) {
-            let expected = run_case(&case);
+            let expected = run_case(&case, case.scripting.unwrap_or(false));
             // One byte at a time is the extreme, where every character
             // reaches tree construction in a token of its own; the others
             // land chunk boundaries on a different offset of every construct.

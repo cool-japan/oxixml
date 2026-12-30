@@ -1,6 +1,7 @@
 //! The [RDF/XML](https://www.w3.org/TR/rdf-syntax-grammar/) streaming parser.
 
 mod entities;
+mod included;
 mod internal;
 mod state;
 
@@ -18,6 +19,7 @@ use state::RdfXmlState;
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::io::{BufReader, Read};
+use std::sync::Arc;
 #[cfg(feature = "async-tokio")]
 use tokio::io::{AsyncRead, BufReader as AsyncBufReader};
 
@@ -210,7 +212,8 @@ impl RdfXmlParser {
             state: vec![RdfXmlState::Doc {
                 base_iri: self.base.clone(),
             }],
-            custom_entities: EntityRegistry::default(),
+            custom_entities: Arc::default(),
+            document_position: None,
             scopes: vec![Scope::default()],
             triple_term_depth: 0,
             in_literal_depth: 0,
@@ -594,12 +597,8 @@ impl<'a> Iterator for RdfXmlPrefixesIter<'a> {
                 },
                 {
                     let Ok(Cow::Borrowed(value)) =
-                        self.resolver.decode_namespace(value, self.decoder)
-                    else {
-                        continue;
-                    };
-                    let Cow::Borrowed(value) =
-                        self.custom_entities.namespace_name(Cow::Borrowed(value))
+                        self.custom_entities
+                            .namespace_name(self.resolver, value, self.decoder)
                     else {
                         continue;
                     };

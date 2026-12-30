@@ -2,7 +2,7 @@
 //! and normalization.
 //!
 //! Every operation performs the well-formedness checks of
-//! [DOM Level 3 Core §1.4](https://www.w3.org/TR/DOM-Level-3-Core/core.html#ID-1590626202)
+//! [DOM Level 3 Core §1.4](https://www.w3.org/TR/DOM-Level-3-Core/core.html#ID-BBACDC08)
 //! *before* touching the arena, so a rejected call leaves the tree exactly as it
 //! was.
 

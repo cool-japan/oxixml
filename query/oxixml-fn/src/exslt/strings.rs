@@ -6,6 +6,7 @@ use super::{
 };
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::registry::FunctionRegistry;
+use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{Item, NodeKind, NodeRef, Sequence, XdmNode};
 
 /// The most characters `str:padding` makes. A stylesheet asks for lines or pages of them; a
@@ -82,8 +83,11 @@ pub(super) fn register(registry: &mut FunctionRegistry) {
         Ok(string_result(
             nodes(arguments, 0, "str:concat")?
                 .iter()
-                .map(XdmNode::string_value)
-                .collect::<String>(),
+                .try_fold(TextBuffer::new(), |mut all, node| {
+                    all.push_str(&node.string_value())?;
+                    Ok::<_, FnError>(all)
+                })?
+                .into_string(),
         ))
     });
 }
@@ -128,7 +132,9 @@ fn padding(length: f64, characters: &str) -> FnResult<String> {
             format!("str:padding makes at most {LONGEST_PADDING} characters, not {length}"),
         ));
     }
-    Ok(characters.chars().cycle().take(length as usize).collect())
+    let length = length as usize;
+    memory::reserve(length)?;
+    Ok(characters.chars().cycle().take(length).collect())
 }
 
 /// [`str:align`](http://exslt.org/str/functions/align/): `input` laid over `padding`, which
@@ -229,28 +235,29 @@ fn replace(input: &str, search: &[Item], replacements: &[Item]) -> FnResult<Sequ
     pairs.sort_by_key(|(wanted, _)| std::cmp::Reverse(wanted.len()));
     let nodes = siblings(|builder| {
         let mut rest = input;
-        let mut plain = String::new();
+        let mut plain = TextBuffer::new();
         while let Some(character) = rest.chars().next() {
             let found = pairs.iter().find_map(|(wanted, replacement)| {
                 Some((rest.strip_prefix(&**wanted)?, replacement))
             });
             match found {
                 Some((after, Replacement::Text(replacement))) => {
-                    plain.push_str(replacement);
+                    plain.push_str(replacement)?;
                     rest = after;
                 }
                 Some((after, Replacement::Node(node))) => {
-                    builder.text(std::mem::take(&mut plain))?;
+                    builder.text(std::mem::take(&mut plain).into_string())?;
+                    memory::check()?;
                     copy_into(builder, node)?;
                     rest = after;
                 }
                 None => {
-                    plain.push(character);
+                    plain.push(character)?;
                     rest = &rest[character.len_utf8()..];
                 }
             }
         }
-        builder.text(plain)?;
+        builder.text(plain.into_string())?;
         Ok(())
     })?;
     Ok(nodes_result(nodes))

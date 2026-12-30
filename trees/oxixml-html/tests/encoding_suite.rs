@@ -8,11 +8,12 @@
 //! their own harness rather than being counted as tree construction blocks.
 //!
 //! Discovery matches the other html5lib harnesses: `OXIXML_HTML5LIB_TESTS_DIR`
-//! or `OXIXML_XML_SUITES_DIR`, and a silent skip when neither names a suite.
+//! or `OXIXML_XML_SUITES_DIR`, and a skip with a `SKIPPED` line when neither names a suite.
 
 use std::collections::BTreeSet;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_encoding::Encoding;
@@ -113,8 +114,9 @@ fn parse_dat(bytes: &[u8]) -> Vec<Case> {
 #[test]
 fn encoding_suite() {
     let Some(dir) = suite_dir() else {
-        eprintln!(
-            "skipping: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
              resolves to an html5lib encoding suite"
         );
         return;

@@ -4,12 +4,15 @@
 //! handled, and therefore where implied end tags, the formatting elements and
 //! the adoption agency algorithm all come into play.
 
+use std::cell::OnceCell;
+
 use oxixml_dom::NodeId;
 
 use crate::error::codes;
 use crate::ns::Namespace;
 use crate::token::{Attribute, Tag, Token};
 use crate::tokenizer::{ContentModel, SMALL_ATTRIBUTE_COUNT};
+use crate::tree::attributes::TakenNames;
 use crate::tree::foreign::{adjust_attributes, adjust_svg_tag_name};
 use crate::tree::{Action, FormatEntry, Mode, Scope, TreeBuilder};
 
@@ -232,7 +235,7 @@ impl TreeBuilder<'_> {
                 Action::Done
             }
             "form" => {
-                if self.form.is_some() && !self.has_open_template() {
+                if self.form.is_some() && !self.is_parsing_template_contents() {
                     self.error(codes::UNEXPECTED_START_TAG);
                     return Action::Done;
                 }
@@ -240,7 +243,7 @@ impl TreeBuilder<'_> {
                     self.close_p_element();
                 }
                 let form = self.insert_html_element(&tag);
-                if !self.has_open_template() {
+                if !self.is_parsing_template_contents() {
                     self.form = Some(form);
                 }
                 Action::Done
@@ -570,7 +573,7 @@ impl TreeBuilder<'_> {
                 Action::Done
             }
             "form" => {
-                if self.has_open_template() {
+                if self.is_parsing_template_contents() {
                     if !self.has_html_in_scope(Scope::Default, "form") {
                         self.error(codes::END_TAG_NOT_IN_SCOPE);
                         return Action::Done;
@@ -741,7 +744,7 @@ impl TreeBuilder<'_> {
 
     /// Copies the attributes a token carries onto an element, skipping the ones
     /// the element already has — the rule the repeated `<html>` and `<body>`
-    /// start tags follow.
+    /// start tags follow. Which ones those are goes by the names HTML gives them.
     ///
     /// Once the element has more than a few attributes, the qualified names
     /// of its attributes are kept in a set that lasts
@@ -765,16 +768,19 @@ impl TreeBuilder<'_> {
                     .collect(),
             );
         }
+        let mut renamed = self.renamed_attributes.remove(&element).unwrap_or_default();
+        let written = OnceCell::new();
         for attribute in attributes {
-            let name = crate::tree::dom::attribute_name(&attribute.name);
-            let rewritten = matches!(name, std::borrow::Cow::Owned(_));
             let taken = match &names {
-                Some(names) => names.contains(name.as_ref()),
-                None => self.document.has_attribute(element, name.as_ref()),
+                Some(names) => TakenNames::Set(names),
+                None => TakenNames::Of(&self.document, element),
             };
-            if taken {
+            let written = || {
+                written.get_or_init(|| attributes.iter().map(|other| other.name.as_str()).collect())
+            };
+            let Some(name) = renamed.name_for(&attribute.name, &taken, written) else {
                 continue;
-            }
+            };
             let value = crate::tree::dom::character_data(&attribute.value);
             let added = match &names {
                 // The set says the name is not taken, which is what
@@ -788,7 +794,7 @@ impl TreeBuilder<'_> {
                     .set_attribute(element, name.as_ref(), value.into_owned()),
             };
             if let Ok(node) = added {
-                if rewritten {
+                if name != attribute.name {
                     self.record_original(node, &attribute.name);
                 }
                 if let Some(names) = names.as_mut() {
@@ -798,6 +804,9 @@ impl TreeBuilder<'_> {
         }
         if let Some(names) = names {
             self.attribute_names.insert(element, names);
+        }
+        if !renamed.is_empty() {
+            self.renamed_attributes.insert(element, renamed);
         }
     }
 }

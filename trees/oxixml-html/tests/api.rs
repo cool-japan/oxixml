@@ -270,11 +270,37 @@ fn comments_with_double_hyphens_survive_the_round_trip() {
 }
 
 #[test]
-fn processing_instructions_are_bogus_comments_by_default() {
-    // HTML § 13.2.5.6 tag open state, U+003F: an
+fn processing_instructions_are_nodes() {
+    // HTML § 13.2.5.72 to § 13.2.5.76, in the standard since June 2026.
+    let parsed = parse_document("<body><?target some data?>");
+    let document = parsed.document();
+    let body = element(&parsed, HTML_NAMESPACE, "body");
+    let node = document.children(body).next().expect("a child");
+    let instruction = document
+        .processing_instruction(node)
+        .expect("a processing instruction");
+    assert_eq!(instruction.target(), "target");
+    assert_eq!(instruction.data(), "some data");
+    // HTML § 13.3 writes it with `?>`, so a `?` at the end of the data survives.
+    for (input, written) in [
+        ("<?a b>", "<?a b?>"),
+        ("<?a b??>", "<?a b??>"),
+        ("<?a>", "<?a ?>"),
+    ] {
+        let once = serialize(&parse_document(input));
+        assert!(once.starts_with(written), "{input}: {once}");
+        let twice = serialize(&parse_document(&once));
+        assert_eq!(once, twice, "{input}");
+    }
+}
+
+#[test]
+fn processing_instructions_are_comments_when_disabled() {
+    // HTML § 13.2.5.6 tag open state before June 2026, U+003F: an
     // `unexpected-question-mark-instead-of-tag-name` parse error reconsumed in
     // the bogus comment state.
-    let parsed = parse_document("<body><?target some data?>");
+    let options = ParseOptions::new().with_processing_instructions(false);
+    let parsed = parse_document_with("<body><?target some data?>", &options);
     let document = parsed.document();
     let body = element(&parsed, HTML_NAMESPACE, "body");
     let node = document.children(body).next().expect("a child");
@@ -285,20 +311,6 @@ fn processing_instructions_are_bogus_comments_by_default() {
             .iter()
             .any(|error| error.code() == "unexpected-question-mark-instead-of-tag-name")
     );
-}
-
-#[test]
-fn processing_instructions_become_nodes_when_enabled() {
-    let options = ParseOptions::new().with_processing_instructions(true);
-    let parsed = parse_document_with("<body><?target some data?>", &options);
-    let document = parsed.document();
-    let body = element(&parsed, HTML_NAMESPACE, "body");
-    let node = document.children(body).next().expect("a child");
-    let instruction = document
-        .processing_instruction(node)
-        .expect("a processing instruction");
-    assert_eq!(instruction.target(), "target");
-    assert_eq!(instruction.data(), "some data");
 }
 
 // ------------------------------------------------------------------ encoding

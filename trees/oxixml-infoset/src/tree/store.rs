@@ -4,6 +4,7 @@ use super::dtd::{Notation, UnparsedEntity};
 use super::position::SourcePosition;
 use crate::atomic::AtomicValue;
 use crate::error::XdmError;
+use crate::memory::Held;
 use crate::node::{DocumentOrderKey, NodeId, NodeKind, XdmStore};
 use crate::sequence::Sequence;
 use oxixml_qname::ExpandedName;
@@ -89,6 +90,8 @@ pub(crate) struct TreeStore {
     /// does not have. The map is empty for every tree built without
     /// [`ParseOptions::record_source_positions`](crate::ParseOptions::record_source_positions).
     positions: BTreeMap<usize, SourcePosition>,
+    /// What the tree counts for as the value of an expression, if it does.
+    _held: Held,
 }
 
 impl TreeStore {
@@ -98,6 +101,7 @@ impl TreeStore {
         unparsed_entities: BTreeMap<String, UnparsedEntity>,
         notations: BTreeMap<String, Notation>,
         positions: BTreeMap<usize, SourcePosition>,
+        held: Held,
     ) -> Self {
         Self {
             tree_id: next_tree_id(),
@@ -106,6 +110,7 @@ impl TreeStore {
             unparsed_entities,
             notations,
             positions,
+            _held: held,
         }
     }
 

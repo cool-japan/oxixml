@@ -1,5 +1,5 @@
 //! The functions on durations, dates and times of
-//! [F&O 3.1 §9](https://www.w3.org/TR/xpath-functions-31/#durations-dates-times).
+//! [F&O 3.1 §9](https://www.w3.org/TR/xpath-functions-31/#dates-times).
 //!
 //! * [`components`] — the component extractors, `fn:adjust-*-to-timezone`, the `fn:current-*`
 //!   functions and `fn:dateTime`.

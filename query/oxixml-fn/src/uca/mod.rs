@@ -1,6 +1,6 @@
 //! The Unicode Collation Algorithm collation URIs of
-//! [XSLT 3.0 §5.3.4](https://www.w3.org/TR/xslt-30/#uca-collation-uri), which
-//! [F&O 3.1 §5.3.5](https://www.w3.org/TR/xpath-functions-31/#uca-collations) adopts for every
+//! [XSLT 3.0 §13.4](https://www.w3.org/TR/xslt-30/#uca-collations), which
+//! [F&O 3.1 §5.3.3](https://www.w3.org/TR/xpath-functions-31/#uca-collations) adopts for every
 //! collation-sensitive function.
 //!
 //! A URI of the form
@@ -79,6 +79,7 @@ mod weights;
 
 use crate::collation::Collation;
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_unicode::case::simple_fold;
 use oxixml_unicode::norm::nfd;
 use std::cmp::Ordering;
@@ -115,8 +116,8 @@ pub enum Alternate {
 
 /// Which characters count as variable, from the least to the most inclusive.
 ///
-/// The four *reordering groups* of [UTS #35
-/// §3.6](https://www.unicode.org/reports/tr35/tr35-collation.html#Common_Settings) nest in the
+/// The four *reordering groups* of [UTS #35 Part 5, Collation
+/// Reordering](https://www.unicode.org/reports/tr35/tr35-collation.html#Script_Reordering) nest in the
 /// order `space` ⊂ `punct` ⊂ `symbol` ⊂ `currency`: currency symbols sort *after* the general
 /// symbols in the root order, so naming `symbol` leaves currency alone while naming `currency`
 /// takes both.
@@ -455,7 +456,7 @@ impl UcaCollation {
     }
 
     /// Applies the variable weighting of [UTS
-    /// #10 §3.4](https://www.unicode.org/reports/tr10/#Variable_Weighting).
+    /// #10 §4](https://www.unicode.org/reports/tr10/#Variable_Weighting).
     fn weigh(&self, elements: &[Element]) -> Vec<Weighed> {
         let mut weighed = Vec::with_capacity(elements.len());
         // An ignorable element that *follows* a variable one is ignored with it, so that the
@@ -565,6 +566,15 @@ fn optional_yes_no(uri: &str, value: &str, fallback: bool) -> FnResult<bool> {
     }
 }
 
+/// Whether the collation elements of `length` bytes of text and their weights at every level fit
+/// into the memory that the host allows. Where they do not, any answer will do: the evaluation
+/// fails at its next check.
+fn has_room_for(length: usize) -> bool {
+    /// Each character has an element, a weighed one, and a weight in the list of each level.
+    const BYTES: usize = size_of::<Element>() + size_of::<Weighed>() + size_of::<u64>();
+    memory::reserve(length.saturating_mul(BYTES)).is_ok()
+}
+
 fn unsupported(uri: &str) -> FnError {
     FnError::new(
         FnErrorCode::Foch0002,
@@ -613,6 +623,9 @@ impl Collation for UcaCollation {
     }
 
     fn compare(&self, left: &str, right: &str) -> Ordering {
+        if !has_room_for(left.len() + right.len()) {
+            return Ordering::Equal;
+        }
         let a = self.weigh(&self.elements(left));
         let b = self.weigh(&self.elements(right));
 
@@ -651,6 +664,9 @@ impl Collation for UcaCollation {
     }
 
     fn sort_key(&self, value: &str) -> Option<Vec<u8>> {
+        if !has_room_for(value.len()) {
+            return Some(Vec::new());
+        }
         // UTS #10 §7: a sort key is the levels laid end to end, each terminated by a separator
         // lower than any byte a weight can be written as, so that comparing two keys byte by byte
         // gives the same answer as comparing them level by level. The levels are built by the same

@@ -71,7 +71,7 @@ const GROUP_ABOVE_ALL: u64 = 9;
 
 /// The weight a non-variable element contributes at the fourth level under `alternate=shifted`.
 ///
-/// [UTS #10 §3.4](https://www.unicode.org/reports/tr10/#Variable_Weighting) gives it the maximum,
+/// [UTS #10 §4](https://www.unicode.org/reports/tr10/#Variable_Weighting) gives it the maximum,
 /// so that a variable character placed against an ordinary one always loses.
 pub(super) const QUATERNARY_MAX: u64 = primary(GROUP_ABOVE_ALL, 0);
 

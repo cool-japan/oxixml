@@ -158,6 +158,17 @@ pub enum FoError {
         /// The name of the system font, such as `caption`.
         font: String,
     },
+    /// A region of a page was given a border or a padding.
+    ///
+    /// The specification says that "the values of the padding and border-width
+    /// traits must be "0"" on all five regions (XSL 1.1 §6.4.14 to §6.4.18). They
+    /// are, and this is a warning.
+    RegionBorderOrPadding {
+        /// The region, such as `fo:region-body`.
+        region: FoElement,
+        /// The property as written, such as `border`.
+        property: String,
+    },
 }
 
 impl fmt::Display for FoError {
@@ -228,6 +239,12 @@ impl fmt::Display for FoError {
                 "the system font `{font}` of `{property}` is not available; \
                  initial values are used instead"
             ),
+            Self::RegionBorderOrPadding { region, property } => write!(
+                f,
+                "`{property}` has no effect on `{}`: \
+                 a region has neither border nor padding",
+                region.qualified_name()
+            ),
         }
     }
 }
@@ -235,13 +252,16 @@ impl fmt::Display for FoError {
 impl std::error::Error for FoError {}
 
 impl FoError {
-    /// Whether this only reports an approximation. Refinement went on, and the
-    /// attribute it is about has not been ignored.
+    /// Whether this is no more than a warning: refinement went on with a value
+    /// that differs from what is written, and no attribute was left out because
+    /// of it.
     #[must_use]
     pub const fn is_warning(&self) -> bool {
         matches!(
             self,
-            Self::MixedPercentages { .. } | Self::SystemFontUnavailable { .. }
+            Self::MixedPercentages { .. }
+                | Self::SystemFontUnavailable { .. }
+                | Self::RegionBorderOrPadding { .. }
         )
     }
 

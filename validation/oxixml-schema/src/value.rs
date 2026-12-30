@@ -545,7 +545,7 @@ pub fn parse_primitive(
 /// ends its account of the lexical representation with "the year 0000 is
 /// prohibited", and says the same of `date`, `gYearMonth` and `gYear`; the
 /// prohibition is a property of the year field, so it holds wherever one
-/// appears. [XML Schema 1.1 Part 2 §D.3.2](https://www.w3.org/TR/xmlschema11-2/#dt-yearFrag)
+/// appears. [XML Schema 1.1 Part 2 §D.2.2](https://www.w3.org/TR/xmlschema11-2/#rf-lexicalMappings-datetime)
 /// dropped it and gave year 0 its proleptic Gregorian meaning (1 BCE), which is
 /// the reading `oxixml_xsd` implements — so the older prohibition has to be
 /// applied here, where the version is known, rather than in the datatypes.
@@ -560,9 +560,9 @@ pub const fn year_is_in_the_value_space(year: i64, version: XsdVersion) -> bool 
 /// optional exponent, or one of `INF`, `-INF` and `NaN` — plus `+INF` from XSD
 /// 1.1 on.
 ///
-/// [XML Schema 1.0 Part 2 §3.2.4.1](https://www.w3.org/TR/xmlschema-2/#float)
+/// [XML Schema 1.0 Part 2 §3.2.4](https://www.w3.org/TR/xmlschema-2/#float)
 /// spells the special values `INF`, `-INF` and `NaN` and gives no `+INF`;
-/// [XML Schema 1.1 Part 2 §3.3.5.2](https://www.w3.org/TR/xmlschema11-2/#f-floatLexmap)
+/// [XML Schema 1.1 Part 2 §3.3.4.2](https://www.w3.org/TR/xmlschema11-2/#sec-lex-float)
 /// adds it. `msData/datatypes/float018` and `double018` are the `+INF`
 /// instances, *invalid* under 1.0 and *valid* under 1.1.
 #[must_use]

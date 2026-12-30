@@ -39,6 +39,7 @@ pub mod parser;
 mod xml;
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence, XdmArray, XdmMap};
 use parser::{Duplicates, JsonValue, StringPolicy};
 
@@ -75,7 +76,7 @@ impl JsonFunction {
     ///
     /// Only `fn:json-to-xml` does — it is the only one whose result is a tree a schema could
     /// describe. An option no function defines is ignored, which is what
-    /// [F&O 3.1 §2.1.1](https://www.w3.org/TR/xpath-functions-31/#options) prescribes for a key
+    /// [F&O 3.1 §1.5](https://www.w3.org/TR/xpath-functions-31/#options) prescribes for a key
     /// the function specification does not list, so `fn:parse-json` neither type-checks the
     /// value nor raises anything for it.
     const fn defines_validate(self) -> bool {
@@ -166,7 +167,7 @@ impl<'a> JsonOptions<'a> {
     /// Reads the option map `fn:parse-json` and friends take as their second argument.
     ///
     /// Unrecognised options are ignored, as [F&O 3.1
-    /// §2.1.1](https://www.w3.org/TR/xpath-functions-31/#options) requires; `escape` and
+    /// §1.5](https://www.w3.org/TR/xpath-functions-31/#options) requires; `escape` and
     /// `fallback` may not both be supplied.
     ///
     /// # Errors
@@ -366,37 +367,41 @@ pub fn parse_json(json: &str, options: &JsonOptions<'_>) -> FnResult<Sequence> {
             "`duplicates=retain` is only defined for fn:json-to-xml",
         ));
     }
-    let value = parser::parse(
+    let (value, _held) = parser::parse_held(
         json,
         options.duplicates,
         &options.string_policy(),
         options.max_depth,
     )?;
-    Ok(to_sequence(&value))
+    to_sequence(&value)
 }
 
 /// Converts one parsed JSON value into the XDM value the specification prescribes.
-fn to_sequence(value: &JsonValue) -> Sequence {
-    match value {
+fn to_sequence(value: &JsonValue) -> FnResult<Sequence> {
+    memory::check()?;
+    Ok(match value {
         JsonValue::Null => Sequence::empty(),
         JsonValue::Bool(flag) => Sequence::from(AtomicValue::boolean(*flag)),
         JsonValue::Number(number, _) => Sequence::from(AtomicValue::double(*number)),
         JsonValue::String(text) => Sequence::from(AtomicValue::string(text.clone())),
         JsonValue::Array(members) => Sequence::from(Item::Array(XdmArray::from_members(
-            members.iter().map(to_sequence),
+            members
+                .iter()
+                .map(to_sequence)
+                .collect::<FnResult<Vec<_>>>()?,
         ))),
         JsonValue::Object(entries) => {
             let mut map = XdmMap::new();
             for (key, member) in entries {
-                map.insert(AtomicValue::string(key.clone()), to_sequence(member));
+                map.insert(AtomicValue::string(key.clone()), to_sequence(member)?);
             }
             Sequence::from(Item::Map(map))
         }
-    }
+    })
 }
 
 /// The `json` output method's serialization of an arbitrary XDM value, as
-/// [Serialization 3.1 §4.7](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
+/// [Serialization 3.1 §9](https://www.w3.org/TR/xslt-xquery-serialization-31/#json-output)
 /// defines it.
 ///
 /// # Errors
@@ -466,7 +471,7 @@ impl JsonOutputOptions<'_> {
 /// The highest code point an encoding can write directly, for the encodings whose repertoire is
 /// decidable without a full transcoder; `None` means "Unicode, so all of them".
 ///
-/// Serialization 3.1 §10 requires a character the target encoding cannot represent to be written
+/// Serialization 3.1 §9 requires a character the target encoding cannot represent to be written
 /// as a JSON `\uXXXX` escape. Only the encodings below are treated as limited: guessing at the
 /// repertoire of an arbitrary named encoding would escape characters that need not be escaped.
 #[must_use]
@@ -489,7 +494,7 @@ pub fn escapes_non_ascii(encoding: &str) -> Option<u32> {
 pub fn serialize_json_with(value: &Sequence, options: &JsonOutputOptions) -> FnResult<String> {
     let mut out = String::new();
     match value.as_slice() {
-        // Serialization 3.1 §10: the empty sequence is the JSON `null`, not the empty string.
+        // Serialization 3.1 §9: the empty sequence is the JSON `null`, not the empty string.
         [] => return Ok("null".to_owned()),
         [item] => write_json_item(&mut out, item, options, 0)?,
         _ => {
@@ -562,7 +567,7 @@ fn write_json_item(
             ));
         }
         Item::Node(node) => {
-            // Serialization 3.1 §10: a node is serialized with the `json-node-output-method`
+            // Serialization 3.1 §9: a node is serialized with the `json-node-output-method`
             // and the resulting *lexical XML* is written as a JSON string.
             let Some(serializer) = options.node_serializer else {
                 return Err(FnError::new(
@@ -641,14 +646,17 @@ fn json_string_literal(
         // A mapped character is replaced by its string as it stands, in place of every escape
         // below: that is what makes a map able to suppress one.
         if let Some((_, replacement)) = character_map.iter().find(|(from, _)| *from == character) {
-            out.push_str(replacement);
+            // What takes too much is left out, and the evaluation fails at its next check.
+            if memory::reserve(out.len() + replacement.len()).is_ok() {
+                out.push_str(replacement);
+            }
             continue;
         }
         let code = character as u32;
         match character {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
-            // Serialization 3.1 §10 lists the solidus among the characters this method escapes.
+            // Serialization 3.1 §9 lists the solidus among the characters this method escapes.
             '/' => out.push_str("\\/"),
             _ if code < 0x20
                 || !parser::is_xml_character(character)
@@ -683,6 +691,8 @@ fn write_json_group(
                 out.push_str("  ");
             }
         }
+        // A value can hold another one any number of times.
+        memory::reserve(out.len())?;
         member(out, index)?;
     }
     if indent && count > 0 {
@@ -843,7 +853,7 @@ mod tests {
         }
     }
 
-    /// `validate` is not one of `fn:parse-json`'s options, and F&O 3.1 §2.1.1 ignores an option
+    /// `validate` is not one of `fn:parse-json`'s options, and F&O 3.1 §1.5 ignores an option
     /// the function does not define — value and all.
     #[test]
     fn parse_json_ignores_the_validate_option() -> FnResult<()> {

@@ -1,6 +1,6 @@
 //! The XSL property value expression language of
-//! [XSL 1.1 §5.9](https://www.w3.org/TR/xsl11/#d0e5060) and the core function
-//! library of [§5.10](https://www.w3.org/TR/xsl11/#d0e6262).
+//! [XSL 1.1 §5.9](https://www.w3.org/TR/xsl11/#d0e5032) and the core function
+//! library of [§5.10](https://www.w3.org/TR/xsl11/#d0e5857).
 //!
 //! Expressions are parsed into an [`Expr`] tree and evaluated against an
 //! [`EvalContext`] that supplies the *property context*: the current font size,
@@ -157,6 +157,11 @@ pub(crate) trait EvalContext {
     /// What a percentage written for this property refers to.
     fn percent_base(&self) -> PercentBase {
         PercentBase::None
+    }
+
+    /// Whether the property takes percentages and lengths in `em`.
+    fn allows_relative_lengths(&self) -> bool {
+        true
     }
 
     /// `from-parent()`.
@@ -415,6 +420,10 @@ pub(crate) fn evaluate<'a>(expr: &Expr<'a>, context: &dyn EvalContext) -> Result
     match expr {
         Expr::Numeric(value, unit) => match unit {
             None => Ok(Eval::number(*value)),
+            Some("em" | "ex") if !context.allows_relative_lengths() => Err(FoError::expression(
+                context.property_name(),
+                "a length relative to the font size is not allowed here",
+            )),
             Some("ex") if context.extensions().unit_ex => {
                 Ok(Eval::length(value * context.font_size() * EX_PER_EM))
             }
@@ -436,6 +445,10 @@ pub(crate) fn evaluate<'a>(expr: &Expr<'a>, context: &dyn EvalContext) -> Result
                 ))
             }
         },
+        Expr::Percent(_) if !context.allows_relative_lengths() => Err(FoError::expression(
+            context.property_name(),
+            "a percentage is not allowed here",
+        )),
         Expr::Percent(value) => match context.percent_reference() {
             Some(reference) => Ok(Eval::length(reference.points() * value / 100.0)),
             None => Ok(Eval::Percent(*value)),
@@ -466,6 +479,15 @@ pub(crate) fn evaluate<'a>(expr: &Expr<'a>, context: &dyn EvalContext) -> Result
                 -share,
                 context,
             )?),
+            Eval::Value(Value::Percent(value)) => Ok(Eval::Percent(-value)),
+            // What a property value function yields, as in every other operation.
+            value @ Eval::Value(Value::Length(_) | Value::Number(_) | Value::Integer(_)) => {
+                let (value, power) = numeric(&value, context)?;
+                Ok(Eval::Numeric {
+                    value: -value,
+                    power,
+                })
+            }
             other => Err(FoError::expression(
                 context.property_name(),
                 format!("cannot negate {other}"),

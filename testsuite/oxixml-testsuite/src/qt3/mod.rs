@@ -694,6 +694,17 @@ impl DocumentResolver for Documents {
         };
         decode_resource(&bytes, encoding)
     }
+
+    /// The text that `fn:parse-xml` is given may refer to a file of the suite
+    /// (`parse-xml-010`). A subset that is not in the checkout is left unread.
+    fn external_entity(
+        &self,
+        entity: &oxixml_xpath::ExternalEntity<'_>,
+    ) -> Result<Option<String>, oxixml_xpath::ResourceError> {
+        Ok(self
+            .read_fallback(&entity.location())
+            .and_then(|bytes| decode_xml_bytes(&bytes)))
+    }
 }
 
 /// Decodes the `%XX` escapes in a URI, or `None` when there are none to decode.

@@ -4,7 +4,7 @@
 //! HTML markup is not namespaced in its syntax, but the DOM it builds is: an
 //! HTML parser puts every element it creates into one of exactly three element
 //! namespaces ([`Namespace`]), and the "adjust foreign attributes" step of
-//! [HTML § 13.2.6.5](https://html.spec.whatwg.org/multipage/parsing.html#adjust-foreign-attributes)
+//! [HTML § 13.2.6.1](https://html.spec.whatwg.org/multipage/parsing.html#adjust-foreign-attributes)
 //! additionally places a fixed list of attributes into the XLink, XML and XMLNS
 //! namespaces.
 
@@ -250,7 +250,7 @@ pub(crate) fn is_special(namespace: Namespace, name: &str) -> bool {
 }
 
 /// The formatting elements of
-/// [HTML § 13.2.4.3](https://html.spec.whatwg.org/multipage/parsing.html#formatting).
+/// [HTML § 13.2.4.2](https://html.spec.whatwg.org/multipage/parsing.html#formatting).
 pub(crate) const FORMATTING_ELEMENTS: &[&str] = &[
     "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
 ];

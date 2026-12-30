@@ -3,7 +3,7 @@
 //!
 //! Suites are discovered through `OXIXML_TESTSUITE_DIR` (the root of an oxigraph testsuite
 //! checkout). When the variable is unset, or the suite directory is missing, every test in this
-//! file silently reports "skipped" and passes, so the crate builds and tests cleanly on a machine
+//! file reports `SKIPPED` on standard error and passes, so the crate builds and tests cleanly on a machine
 //! without the checkout.
 
 mod common;
@@ -18,6 +18,7 @@ use oxixml_jsonld::{
 };
 use oxixml_model::Quad;
 use oxixml_turtle::NQuadsParser;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Entries the harness does not run, with the reason.
@@ -397,7 +398,10 @@ fn assert_report(report: &Report, label: &str, threshold: f64) {
 #[test]
 fn expand_suite() -> Result<(), String> {
     let Some(dir) = api_tests_dir() else {
-        println!("expand: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: expand: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = expand_report(&dir)?;
@@ -408,7 +412,10 @@ fn expand_suite() -> Result<(), String> {
 #[test]
 fn to_rdf_suite() -> Result<(), String> {
     let Some(dir) = api_tests_dir() else {
-        println!("toRdf: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: toRdf: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = to_rdf_report(&dir, "toRdf-manifest.jsonld", TO_RDF_ALLOWLIST)?;
@@ -419,7 +426,10 @@ fn to_rdf_suite() -> Result<(), String> {
 #[test]
 fn compact_suite() -> Result<(), String> {
     let Some(dir) = api_tests_dir() else {
-        println!("compact: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: compact: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = compact_report(&dir)?;
@@ -430,7 +440,10 @@ fn compact_suite() -> Result<(), String> {
 #[test]
 fn flatten_suite() -> Result<(), String> {
     let Some(dir) = api_tests_dir() else {
-        println!("flatten: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: flatten: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = flatten_report(&dir)?;
@@ -441,7 +454,10 @@ fn flatten_suite() -> Result<(), String> {
 #[test]
 fn from_rdf_suite() -> Result<(), String> {
     let Some(dir) = api_tests_dir() else {
-        println!("fromRdf: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: fromRdf: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = from_rdf_report(&dir)?;
@@ -452,7 +468,10 @@ fn from_rdf_suite() -> Result<(), String> {
 #[test]
 fn streaming_suite() -> Result<(), String> {
     let Some(dir) = streaming_tests_dir() else {
-        println!("streaming: skipped (OXIXML_TESTSUITE_DIR unset)");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: streaming: OXIXML_TESTSUITE_DIR is unset or has no such suite"
+        );
         return Ok(());
     };
     let report = to_rdf_report(&dir, "stream-toRdf-manifest.jsonld", TO_RDF_ALLOWLIST)?;

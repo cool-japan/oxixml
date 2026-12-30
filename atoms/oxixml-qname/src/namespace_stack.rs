@@ -32,7 +32,7 @@ pub enum NamespacesVersion {
 ///
 /// This distinction matters for exactly one rule: an *unprefixed* element name inherits the
 /// in-scope default namespace, but an *unprefixed* attribute name never does — per
-/// [Namespaces in XML §5.2](https://www.w3.org/TR/xml-names/#defaulting), "the default namespace
+/// [Namespaces in XML §6.2](https://www.w3.org/TR/xml-names/#defaulting), "the default namespace
 /// does not apply to attribute names."
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NameContext {
@@ -288,7 +288,7 @@ impl NamespaceStack {
     /// The `context` controls exactly one rule: an unprefixed `qname` inherits the in-scope
     /// default namespace in [`NameContext::Element`] context, but never does in
     /// [`NameContext::Attribute`] context (per
-    /// [Namespaces in XML §5.2](https://www.w3.org/TR/xml-names/#defaulting)) — an attribute
+    /// [Namespaces in XML §6.2](https://www.w3.org/TR/xml-names/#defaulting)) — an attribute
     /// with no prefix always has *no* namespace, regardless of any `xmlns="..."` in scope.
     ///
     /// Use [`resolve_qname_ref`](Self::resolve_qname_ref) instead to avoid the allocation, at

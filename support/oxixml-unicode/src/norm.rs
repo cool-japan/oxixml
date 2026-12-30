@@ -188,15 +188,94 @@ fn compose(input: &[char]) -> Vec<char> {
     out
 }
 
-/// Decomposes `s` (canonically when `!compat`, compatibly when `compat`) and
-/// applies canonical ordering, returning the resulting characters.
-fn decompose_str(s: &str, compat: bool) -> Vec<char> {
-    let mut chars = Vec::with_capacity(s.len());
+/// One of the four normalization forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Form {
+    /// Canonical composition, see [`nfc`].
+    Nfc,
+    /// Canonical decomposition, see [`nfd`].
+    Nfd,
+    /// Compatibility composition, see [`nfkc`].
+    Nfkc,
+    /// Compatibility decomposition, see [`nfkd`].
+    Nfkd,
+}
+
+/// How many decomposed characters are put together before the text is cut where it can be.
+const PIECE: usize = 1024;
+
+/// Whether nothing that comes before `c` can combine or change places with it, so that the text
+/// can be normalized in two parts there. `c` is a character of a decomposition.
+fn starts_afresh(c: char) -> bool {
+    c.is_ascii() || (ccc(c) == 0 && !in_ranges(NFC_QC_MAYBE, c))
+}
+
+/// Normalizes `s` piece by piece, and hands each to `write`. The pieces make up the whole.
+///
+/// The compatibility decomposition of a character can have 18 characters, so a text can become
+/// much longer than it was. A caller that has a limit stops by returning an error from `write`,
+/// and no more than a few pieces are held before that. A piece does not end within a sequence of
+/// combining marks, however long that is.
+///
+/// # Errors
+///
+/// What `write` returns.
+///
+/// # Examples
+///
+/// ```
+/// use oxixml_unicode::norm::{Form, normalize_by_pieces};
+///
+/// let mut out = String::new();
+/// normalize_by_pieces("\u{FB01}n", Form::Nfkc, |piece| {
+///     if out.len() + piece.len() > 10 {
+///         return Err("too long");
+///     }
+///     out.push_str(piece);
+///     Ok(())
+/// })?;
+/// assert_eq!(out, "fin");
+/// # Ok::<(), &str>(())
+/// ```
+pub fn normalize_by_pieces<E>(
+    s: &str,
+    form: Form,
+    mut write: impl FnMut(&str) -> Result<(), E>,
+) -> Result<(), E> {
+    let compat = matches!(form, Form::Nfkc | Form::Nfkd);
+    let composed = matches!(form, Form::Nfc | Form::Nfkc);
+    let mut chars: Vec<char> = Vec::new();
+    let mut piece = String::new();
+    let mut finish = |chars: &mut [char]| {
+        canonical_order(chars);
+        piece.clear();
+        match composed {
+            true => piece.extend(compose(chars)),
+            false => piece.extend(chars.iter()),
+        }
+        write(&piece)
+    };
     for c in s.chars() {
+        let before = chars.len();
         decompose_into(c, compat, &mut chars);
+        if before >= PIECE && chars.get(before).copied().is_some_and(starts_afresh) {
+            finish(&mut chars[..before])?;
+            chars.drain(..before);
+        }
     }
-    canonical_order(&mut chars);
-    chars
+    finish(&mut chars)
+}
+
+fn normalize(s: &str, form: Form) -> String {
+    let mut out = String::with_capacity(s.len());
+    let done: Result<(), std::convert::Infallible> = normalize_by_pieces(s, form, |piece| {
+        out.push_str(piece);
+        Ok(())
+    });
+    match done {
+        Ok(()) => out,
+        Err(never) => match never {},
+    }
 }
 
 /// Returns the Canonical Decomposition (NFD) of `s`.
@@ -212,7 +291,7 @@ fn decompose_str(s: &str, compat: bool) -> Vec<char> {
 /// ```
 #[must_use]
 pub fn nfd(s: &str) -> String {
-    decompose_str(s, false).into_iter().collect()
+    normalize(s, Form::Nfd)
 }
 
 /// Returns the Compatibility Decomposition (NFKD) of `s`.
@@ -228,7 +307,7 @@ pub fn nfd(s: &str) -> String {
 /// ```
 #[must_use]
 pub fn nfkd(s: &str) -> String {
-    decompose_str(s, true).into_iter().collect()
+    normalize(s, Form::Nfkd)
 }
 
 /// Returns the Canonical Composition (NFC) of `s`.
@@ -244,7 +323,7 @@ pub fn nfkd(s: &str) -> String {
 /// ```
 #[must_use]
 pub fn nfc(s: &str) -> String {
-    compose(&decompose_str(s, false)).into_iter().collect()
+    normalize(s, Form::Nfc)
 }
 
 /// Returns the Compatibility Composition (NFKC) of `s`.
@@ -259,7 +338,7 @@ pub fn nfc(s: &str) -> String {
 /// ```
 #[must_use]
 pub fn nfkc(s: &str) -> String {
-    compose(&decompose_str(s, true)).into_iter().collect()
+    normalize(s, Form::Nfkc)
 }
 
 /// Searches the sorted `(start, end)` range table for `c`.
@@ -319,4 +398,75 @@ pub fn is_nfc(s: &str) -> bool {
         last_class = class;
     }
     true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// UAX #15 as it is written: the whole string at once.
+    fn whole(s: &str, form: Form) -> String {
+        let mut chars = Vec::new();
+        for c in s.chars() {
+            decompose_into(c, matches!(form, Form::Nfkc | Form::Nfkd), &mut chars);
+        }
+        canonical_order(&mut chars);
+        match form {
+            Form::Nfc | Form::Nfkc => compose(&chars).into_iter().collect(),
+            Form::Nfd | Form::Nfkd => chars.into_iter().collect(),
+        }
+    }
+
+    /// Whatever stands around the place where a text is cut, the pieces are those of the whole.
+    #[test]
+    fn the_pieces_make_up_the_whole() {
+        let forms = [Form::Nfc, Form::Nfd, Form::Nfkc, Form::Nfkd];
+        // Every character that combines with one before it, that has a class, or that decomposes,
+        // and a few that do none of it.
+        let interesting: Vec<char> = (0..=0x2FFFF_u32)
+            .filter_map(char::from_u32)
+            .filter(|c| {
+                *c == 'a'
+                    || *c == '\u{1100}'
+                    || ccc(*c) != 0
+                    || in_ranges(NFC_QC_MAYBE, *c)
+                    || decomposition(*c).is_some()
+            })
+            .collect();
+        assert!(interesting.len() > 5_000);
+        let mut text = String::new();
+        // A step that shares no factor with the number of characters brings each of them next to
+        // others than its neighbours.
+        for step in [1, 7919, 104_729] {
+            for index in 0..interesting.len() {
+                text.push(interesting[index * step % interesting.len()]);
+            }
+        }
+        for form in forms {
+            assert!(normalize(&text, form) == whole(&text, form), "{form:?}");
+            for lead in 0..4 {
+                let jamo = "x".repeat(PIECE - lead)
+                    + &"\u{1100}\u{1161}\u{11A8}e\u{323}\u{301}".repeat(400);
+                assert!(
+                    normalize(&jamo, form) == whole(&jamo, form),
+                    "{form:?} {lead}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn it_stops_when_it_is_told_to() {
+        let text = "\u{FDFA}".repeat(1_000_000);
+        let mut length = 0;
+        let stopped = normalize_by_pieces(&text, Form::Nfkc, |piece| {
+            length += piece.len();
+            if length > 100_000 {
+                Err(length)
+            } else {
+                Ok(())
+            }
+        });
+        assert!(stopped.is_err_and(|length| length < 120_000));
+    }
 }

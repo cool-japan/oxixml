@@ -8,6 +8,7 @@
 use super::{Context, Runtime, TemporaryOutput, Transformer};
 use crate::compile::{GlobalVariable, Referent, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
+use oxixml_infoset::memory::List;
 use oxixml_infoset::{AtomicValue, ExpandedName, Item, Sequence};
 use oxixml_xpath::{VariableResolver, XPathError, XPathResult, XpathValue};
 use std::collections::{HashMap, HashSet};
@@ -146,16 +147,17 @@ impl Globals {
 
 /// Whether `item` is a function item or holds one.
 fn holds_function(item: &Item) -> bool {
-    match item {
-        Item::Function(_) => true,
-        Item::Map(map) => map
-            .entries()
-            .any(|(_, value)| value.iter().any(holds_function)),
-        Item::Array(array) => array
-            .members()
-            .any(|value| value.iter().any(holds_function)),
-        Item::Node(_) | Item::Atomic(_) => false,
+    // Arrays and maps can be in each other to any depth.
+    let mut pending = vec![item];
+    while let Some(item) = pending.pop() {
+        match item {
+            Item::Function(_) => return true,
+            Item::Map(map) => pending.extend(map.entries().flat_map(|(_, value)| value.iter())),
+            Item::Array(array) => pending.extend(array.members().flat_map(Sequence::iter)),
+            Item::Node(_) | Item::Atomic(_) => {}
+        }
     }
+    false
 }
 
 /// The failure of a global that `error` is, if it is one; see [`Runtime::global_failure`].
@@ -460,7 +462,7 @@ impl Transformer {
 struct Isolated {
     runtime: Rc<Runtime>,
     name: ExpandedName,
-    groups: Vec<(Vec<Item>, Option<Sequence>)>,
+    groups: Vec<(List<Item>, Option<Sequence>)>,
     regex_groups: Vec<Vec<String>>,
     _temporary: TemporaryOutput,
 }

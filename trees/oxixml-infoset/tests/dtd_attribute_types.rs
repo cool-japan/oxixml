@@ -6,7 +6,7 @@
 //! attribute value by discarding any leading and trailing space characters, and by replacing
 //! sequences of space characters by a single space character" — and, for the three reference
 //! types, it decides the `is-id` and `is-idref` properties
-//! [XDM 3.1 §5.10](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id) gives the attribute node,
+//! [XDM 3.1 §5.5](https://www.w3.org/TR/xpath-datamodel-31/#dm-is-id) gives the attribute node,
 //! which is what `fn:id` and `fn:idref` search on.
 //!
 //! `xml:id` is an ID whether or not a declaration mentions it, and its value is normalized as if

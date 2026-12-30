@@ -10,14 +10,15 @@
 //! `item[not(x)]` — so it can be applied to the node being matched alone. That is decided here,
 //! from the predicate's syntax and conservatively: anything not shown to be independent of the
 //! position is treated as depending on it. Two positional forms are told apart besides, because
-//! the matcher can decide them by counting: a number written as a literal, `[1]`, and `[last()]`.
+//! the matcher can decide them by counting: a number written as a literal, `[1]`, and `[last()]`,
+//! each of them also when it is compared with `position()`.
 //!
 //! An alternative matched as its equivalent expression selects the same nodes from a tree each
 //! time it is matched against a node of the tree, unless the expression reads something else
 //! that can change ([`Reads`]) — and then what it selects can be kept for the next match.
 
-use oxixml_infoset::ExpandedName;
-use oxixml_xpath::ast::{BinaryOp, Expr, KeySpecifier};
+use oxixml_infoset::{AtomicData, ExpandedName};
+use oxixml_xpath::ast::{BinaryOp, Expr, GeneralOp, KeySpecifier, ValueOp};
 use oxixml_xpath::{CompiledXPath, FN_NAMESPACE};
 
 /// How a predicate's outcome for a node depends on where the node stands.
@@ -25,9 +26,10 @@ use oxixml_xpath::{CompiledXPath, FN_NAMESPACE};
 pub(super) enum Reading {
     /// Not at all: the predicate keeps or drops the node whatever the other nodes are.
     Alone,
-    /// The predicate is this number, written as a literal: it keeps the node at that position.
+    /// The predicate is this number, written as a literal, or compares it with `position()`: it
+    /// keeps the node at that position.
     Number(f64),
-    /// The predicate is `last()`: it keeps the last node.
+    /// The predicate is `last()`, or compares it with `position()`: it keeps the last node.
     Last,
     /// In some other way, or in a way this module cannot rule out.
     Positional,
@@ -40,22 +42,74 @@ pub(super) fn reading(
     stylesheet_function: &dyn Fn(&ExpandedName, usize) -> bool,
 ) -> Reading {
     let expression = predicate.syntax_tree();
+    if let Some(reading) = place(compared_with_position(expression).unwrap_or(expression)) {
+        reading
+    } else if !reads_position(expression, stylesheet_function) && !may_be_numeric(expression) {
+        Reading::Alone
+    } else {
+        Reading::Positional
+    }
+}
+
+/// The one position the number `expression` stands for: a literal, or `last()`.
+fn place(expression: &Expr) -> Option<Reading> {
     match expression {
         Expr::Literal(value) if value.is_numeric() => {
-            value.as_f64().map_or(Reading::Positional, Reading::Number)
+            Some(value.as_f64().map_or(Reading::Positional, Reading::Number))
         }
-        Expr::FunctionCall { name, arguments }
-            if arguments.is_empty()
-                && name.namespace() == Some(FN_NAMESPACE)
-                && name.local_name() == "last" =>
-        {
-            Reading::Last
-        }
-        _ if !reads_position(expression, stylesheet_function) && !may_be_numeric(expression) => {
-            Reading::Alone
-        }
-        _ => Reading::Positional,
+        _ if is_call(expression, "last") => Some(Reading::Last),
+        _ => None,
     }
+}
+
+/// `E` where `expression` is `position() = E` or `position() eq E`, in either order. The predicate
+/// `[E]` means the same when `E` is a number: the value of a predicate that is one is compared
+/// with the position ([XPath 3.1 §3.3.3](https://www.w3.org/TR/xpath-31/#id-predicate)).
+fn compared_with_position(expression: &Expr) -> Option<&Expr> {
+    let (Expr::General {
+        op: GeneralOp::Equal,
+        left,
+        right,
+    }
+    | Expr::Value {
+        op: ValueOp::Equal,
+        left,
+        right,
+    }) = expression
+    else {
+        return None;
+    };
+    let other = if is_call(left, "position") {
+        right
+    } else if is_call(right, "position") {
+        left
+    } else {
+        return None;
+    };
+    (place(other).is_some() && !is_rounded(other)).then_some(other.as_ref())
+}
+
+/// Whether `expression` is an `xs:decimal` between two integers whose nearest `xs:double` is one of
+/// them. `position()` is compared with the decimal, which it never equals.
+fn is_rounded(expression: &Expr) -> bool {
+    let Expr::Literal(value) = expression else {
+        return false;
+    };
+    let is_decimal = matches!(
+        value.data(),
+        AtomicData::Decimal(_) | AtomicData::BigDecimal { .. }
+    );
+    is_decimal
+        && value.as_f64().is_some_and(|number| number.fract() == 0.0)
+        && value.to_string().contains('.')
+}
+
+/// Whether `expression` calls the standard function `name` without arguments.
+fn is_call(expression: &Expr, name: &str) -> bool {
+    matches!(expression, Expr::FunctionCall { name: called, arguments }
+        if arguments.is_empty()
+            && called.namespace() == Some(FN_NAMESPACE)
+            && called.local_name() == name)
 }
 
 /// The namespaces whose functions this processor provides, none of which reads the focus but
@@ -635,6 +689,29 @@ mod tests {
         assert_eq!(read("last()"), Reading::Last);
         assert_eq!(read("last() - 1"), Reading::Positional);
         assert_eq!(read("-2"), Reading::Positional);
+        assert_eq!(read("position() = 1"), Reading::Number(1.0));
+        assert_eq!(read("(2) = position()"), Reading::Number(2.0));
+        assert_eq!(read("position() eq 1.5"), Reading::Number(1.5));
+        assert_eq!(read("position() = last()"), Reading::Last);
+        assert_eq!(read("last() eq position()"), Reading::Last);
+        assert_eq!(read("position() = 1.000"), Reading::Number(1.0));
+        assert_eq!(
+            read("position() = 1.00000000000000001e0"),
+            Reading::Number(1.0)
+        );
+        for other in [
+            "position() = '1'",
+            "position() = 1.00000000000000001",
+            "0.99999999999999999999999999999999999999999 eq position()",
+            "position() != 1",
+            "position() is 1",
+            "position() = (1, 2)",
+            "position() = @n",
+            "position() = position()",
+            "last() = 1",
+        ] {
+            assert_eq!(read(other), Reading::Positional, "{other}");
+        }
     }
 
     #[test]

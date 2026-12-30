@@ -14,7 +14,7 @@
 //! | `p521` | no key: the curve is a documented gap |
 //! | anything else, ECDSA over P-256 and P-384 included | core valid |
 //!
-//! [XML Signature §4.4.2]: https://www.w3.org/TR/xmldsig-core1/#sec-HMAC
+//! [XML Signature §4.4.2]: https://www.w3.org/TR/xmldsig-core1/#sec-SignatureMethod
 
 use std::fs;
 use std::path::{Path, PathBuf};

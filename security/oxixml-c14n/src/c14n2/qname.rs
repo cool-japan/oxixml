@@ -10,7 +10,7 @@
 //! and get rewritten along with everything else.
 //!
 //! The XPath scan is the one specified in
-//! [§2.5.3](https://www.w3.org/TR/xml-c14n2/#sec-Namespace-Processing-Algorithm):
+//! [§2.5.3](https://www.w3.org/TR/xml-c14n2/#sec-Namespace-Algorithm):
 //! ignore single colons inside quoted strings, ignore the `::` of an axis
 //! specifier, and for every remaining colon walk backwards over white space and
 //! then over `NCName` characters to collect the prefix.

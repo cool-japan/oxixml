@@ -1610,7 +1610,7 @@ mod tests {
         );
     }
     /// Regression test for the `duTimeFrag` production
-    /// ([XSD 1.1 Part 2 §D.3](https://www.w3.org/TR/xmlschema11-2/#duration-lexical-space)
+    /// ([XSD 1.1 Part 2 §3.3.6.2](https://www.w3.org/TR/xmlschema11-2/#duration-lexical-space)
     /// production [13]): `'T'` must be followed by at least one of the hour, minute or second
     /// components. A dangling `T` used to be silently swallowed, so `P1YT` parsed as `P1Y` and
     /// the XSD validator accepted malformed `xsd:duration` literals.

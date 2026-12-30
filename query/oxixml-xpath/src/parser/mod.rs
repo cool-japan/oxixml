@@ -34,6 +34,7 @@ use crate::parser::operators::{Level, Operator};
 use crate::parser::typing::CastTarget;
 use crate::types::{ItemType, Occurrence, SequenceType, SingleType};
 use crate::version::XPathVersion;
+use oxixml_infoset::memory::{self, Held};
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName};
 
 /// The namespace of the `xmlns` attributes, which no name may be in.
@@ -136,6 +137,8 @@ pub(crate) struct Parsed {
     /// the order of their first use: some only where
     /// [`StaticContext::allows_undeclared_variables`].
     pub(crate) undeclared: Vec<ExpandedName>,
+    /// What the expression takes.
+    pub(crate) held: Held,
 }
 
 /// The expression `tokens` make up. An `XPST0081` gets the names of all the prefixes that are not
@@ -147,6 +150,9 @@ fn parse_tokens(
     context: &StaticContext,
     derived: bool,
 ) -> XPathResult<Parsed> {
+    // A token makes for a node of the tree at most, in a list that doubles as it grows.
+    let nodes = tokens.len().saturating_mul(size_of::<Expr>());
+    memory::reserve(nodes.saturating_mul(2))?;
     let mut parser = Parser::new(tokens, end, version, context);
     parser.derived = derived;
     let error = match parser.parse_whole() {
@@ -155,6 +161,7 @@ fn parse_tokens(
             return parsed.map(|expression| Parsed {
                 expression,
                 undeclared: parser.undeclared,
+                held: Held::new(nodes.saturating_add(end)),
             });
         }
     };
@@ -346,7 +353,8 @@ impl<'a> Parser<'a> {
     ///
     /// # Errors
     ///
-    /// `XPST0003` once the ceiling is reached.
+    /// `XPST0003` once the ceiling is reached, and `XPDY0130` when a host that has declared its
+    /// stack has already used most of it.
     pub(crate) fn enter_nesting(&mut self) -> XPathResult<()> {
         if self.depth >= MAX_NESTING_DEPTH {
             return Err(XPathError::syntax(
@@ -354,6 +362,7 @@ impl<'a> Parser<'a> {
                 format!("the expression nests more than {MAX_NESTING_DEPTH} levels deep"),
             ));
         }
+        crate::EvaluationLimits::check_stack()?;
         self.depth += 1;
         Ok(())
     }

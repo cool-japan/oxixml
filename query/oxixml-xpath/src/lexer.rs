@@ -22,6 +22,7 @@
 //!   [`crate::StaticContext::with_xquery_host_language`].
 
 use crate::error::{XPathError, XPathResult};
+use oxixml_infoset::memory;
 
 /// One lexical token together with the byte offset it starts at.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -241,7 +242,7 @@ pub(crate) fn tokenize_with_references(
     source: &str,
     references: bool,
 ) -> XPathResult<Vec<Spanned>> {
-    let mut lexer = Lexer::new(source);
+    let mut lexer = Lexer::new(source)?;
     lexer.xquery_lexis = references;
     lexer.run()
 }
@@ -254,7 +255,7 @@ pub(crate) fn tokenize_with_references(
 ///
 /// As [`tokenize_with_references`], and for each of those.
 pub(crate) fn tokenize_xpath10(source: &str) -> XPathResult<Vec<Spanned>> {
-    let mut lexer = Lexer::new(source);
+    let mut lexer = Lexer::new(source)?;
     lexer.xpath10_lexis = true;
     lexer.run()
 }
@@ -272,15 +273,17 @@ struct Lexer<'a> {
 }
 
 impl<'a> Lexer<'a> {
-    fn new(source: &'a str) -> Self {
-        let mut chars = Vec::new();
-        let mut offsets = Vec::new();
+    fn new(source: &'a str) -> XPathResult<Self> {
+        // The characters and where each of them is.
+        memory::reserve(source.len().saturating_mul(size_of::<(usize, usize)>()))?;
+        let mut chars = Vec::with_capacity(source.len());
+        let mut offsets = Vec::with_capacity(source.len() + 1);
         for (offset, character) in source.char_indices() {
             chars.push(character);
             offsets.push(offset);
         }
         offsets.push(source.len());
-        Self {
+        Ok(Self {
             source,
             chars,
             offsets,
@@ -288,7 +291,7 @@ impl<'a> Lexer<'a> {
             tokens: Vec::new(),
             xquery_lexis: false,
             xpath10_lexis: false,
-        }
+        })
     }
 
     fn peek(&self) -> Option<char> {
@@ -312,6 +315,9 @@ impl<'a> Lexer<'a> {
 
     fn run(mut self) -> XPathResult<Vec<Spanned>> {
         loop {
+            if self.tokens.len() == self.tokens.capacity() {
+                memory::reserve(self.tokens.len().saturating_mul(2 * size_of::<Spanned>()))?;
+            }
             self.skip_ignorable()?;
             let offset = self.offset();
             let Some(character) = self.peek() else {

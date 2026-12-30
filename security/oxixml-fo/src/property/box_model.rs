@@ -8,8 +8,7 @@ use crate::property::datatype::{
     Conditionality, Length, LengthConditional, LengthRange, Linear, Measure, Space,
 };
 use crate::property::id::PropertyId;
-use crate::property::layout::{BORDER_WIDTH_AND_STYLE, BOX_PROPERTIES, no_border};
-use crate::property::parse::border_width_keyword;
+use crate::property::layout::{BORDER_WIDTH_AND_STYLE, BOX_PROPERTIES, PropertySet, no_border};
 use crate::property::resolve::SpecifiedSet;
 use crate::property::scope::StyleScope;
 use crate::property::spec::{Compound, PercentBase};
@@ -152,12 +151,13 @@ pub(crate) fn apply_box_model(
     warnings: &mut Vec<FoError>,
 ) {
     if specified.any_of(&BOX_PROPERTIES) {
-        // The border widths must be lengths before the corresponding pass runs:
-        // the `start-indent` formula of §5.3.2 adds them.
-        border_width_keywords(computed);
         apply_corresponding(mode, specified, computed);
         // Only now: a style may have arrived from the other spelling.
         zero_unstyled_borders(computed);
+        if element.is_region() {
+            // Before the indents, of which these are a part.
+            zero_region_traits(element, mode, specified, computed, warnings);
+        }
         apply_indents(scope, element, mode, specified, computed, warnings);
     }
     apply_dimensions(mode, specified, computed);
@@ -423,22 +423,6 @@ fn apply_dimensions(
 
 // ------------------------------------------------------------ trait mappings
 
-/// §7.8.9: the border width keywords become lengths.
-fn border_width_keywords(computed: &mut ResolvedProperties) {
-    for (width, _) in BORDER_WIDTH_AND_STYLE {
-        if let Some(keyword) = computed.get(width).and_then(Value::as_keyword)
-            && let Some(length) = border_width_keyword(keyword)
-        {
-            let value = if width.compound() == Compound::LengthConditional {
-                Value::LengthConditional(LengthConditional::new(Measure::Length(length)))
-            } else {
-                Value::Length(length)
-            };
-            computed.set(width, value);
-        }
-    }
-}
-
 /// §5.1.2: a border width whose style is `none` is zero.
 fn zero_unstyled_borders(computed: &mut ResolvedProperties) {
     for (width, style) in BORDER_WIDTH_AND_STYLE {
@@ -450,6 +434,57 @@ fn zero_unstyled_borders(computed: &mut ResolvedProperties) {
             computed.set_slot(width, Slot::Static(no_border(width)));
         }
     }
+}
+
+/// Whether a border width or a padding is zero, whatever a percentage in it
+/// refers to.
+fn is_zero(property: PropertyId, value: &Value) -> bool {
+    linear_of(property, value)
+        .is_none_or(|linear| linear.length == Length::ZERO && linear.percent == 0.0)
+}
+
+/// §6.4.14 to §6.4.18: "The values of the padding and border-width traits must
+/// be "0"." Each attribute that says otherwise is reported.
+fn zero_region_traits(
+    region: FoElement,
+    mode: WritingMode,
+    specified: &SpecifiedSet<'_>,
+    computed: &mut ResolvedProperties,
+    warnings: &mut Vec<FoError>,
+) {
+    let [_, styles, widths, paddings, _] = &FAMILIES;
+    // What an attribute has to be for to give one of the edges a width.
+    let mut causes = PropertySet::EMPTY;
+    for (family, styles) in [(widths, Some(styles)), (paddings, None)] {
+        let pairs = family.pairs(mode);
+        for (index, (relative, absolute)) in pairs.into_iter().enumerate() {
+            let mut found = false;
+            for property in [relative, absolute] {
+                found |= computed
+                    .get(property)
+                    .is_some_and(|value| !is_zero(property, value));
+                if computed.slot(property).is_some() {
+                    // Zero for the paddings, too.
+                    computed.set_slot(property, Slot::Static(no_border(property)));
+                }
+            }
+            if found {
+                causes.insert(relative);
+                causes.insert(absolute);
+                if let Some(styles) = styles {
+                    let (relative, absolute) = styles.pairs(mode)[index];
+                    causes.insert(relative);
+                    causes.insert(absolute);
+                }
+            }
+        }
+    }
+    warnings.extend(specified.written_for(&causes).into_iter().map(|property| {
+        FoError::RegionBorderOrPadding {
+            region,
+            property: property.to_string(),
+        }
+    }));
 }
 
 pub(crate) fn apply_trait_mappings(

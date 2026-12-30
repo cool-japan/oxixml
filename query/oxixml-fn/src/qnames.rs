@@ -1,5 +1,5 @@
 //! The `xs:QName` functions of
-//! [F&O 3.1 §11](https://www.w3.org/TR/xpath-functions-31/#QName-funcs): construction
+//! [F&O 3.1 §10](https://www.w3.org/TR/xpath-functions-31/#QName-funcs): construction
 //! (`fn:resolve-QName`, `fn:QName`), decomposition (`fn:prefix-from-QName`,
 //! `fn:local-name-from-QName`, `fn:namespace-uri-from-QName`) and namespace lookup
 //! (`fn:namespace-uri-for-prefix`, `fn:in-scope-prefixes`).

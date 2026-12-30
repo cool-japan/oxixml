@@ -13,14 +13,14 @@
 //!    [§2](https://relaxng.org/spec-20011203.html#data-model) — from XML, or from
 //!    the compact syntax through the translation of the RNC specification;
 //! 2. it is checked against the **full syntax** of
-//!    [§3](https://relaxng.org/spec-20011203.html#syntax);
+//!    [§3](https://relaxng.org/spec-20011203.html#full-syntax);
 //! 3. the twenty-one **simplification rules** of
 //!    [§4](https://relaxng.org/spec-20011203.html#simplification) are applied,
 //!    including `include`/`externalRef` expansion, `combine`, grammar flattening
 //!    and the `notAllowed`/`empty` propagation, producing the **simple syntax** of
 //!    [§5](https://relaxng.org/spec-20011203.html#simple-syntax);
 //! 4. the **restrictions** of
-//!    [§7](https://relaxng.org/spec-20011203.html#restrictions) are verified —
+//!    [§7](https://relaxng.org/spec-20011203.html#restriction) are verified —
 //!    prohibited paths, string sequences, duplicate attributes and the interleave
 //!    rules;
 //! 5. the result is compiled into a hash-consed pattern arena.
@@ -115,9 +115,9 @@ pub struct RelaxNg {
 impl RelaxNg {
     /// Compiles a schema written in the XML syntax.
     ///
-    /// The schema has no base URI, so `include` and `externalRef` can only be
-    /// used with absolute `file:` URIs. Use [`RelaxNg::from_file`] or
-    /// [`RelaxNgBuilder`] when relative references have to resolve.
+    /// Nothing the schema refers to is read, so `include` and `externalRef`
+    /// are errors. Use [`RelaxNg::from_file`] for a schema in a file, or
+    /// [`RelaxNgBuilder`] with a resolver that says what may be read.
     ///
     /// # Errors
     ///
@@ -178,7 +178,9 @@ impl RelaxNg {
         let text = std::fs::read_to_string(path)
             .map_err(|error| syntax(format!("cannot read `{}`: {error}", path.display())))?;
         let absolute = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let builder = RelaxNgBuilder::new().base_uri(resolver::path_to_file_uri(&absolute));
+        let builder = RelaxNgBuilder::new()
+            .base_uri(resolver::path_to_file_uri(&absolute))
+            .resolver(Box::new(FileResolver));
         if path.extension().is_some_and(|extension| extension == "rnc") {
             builder.compile_compact(&text)
         } else {
@@ -358,13 +360,15 @@ impl Default for RelaxNgBuilder {
 }
 
 impl RelaxNgBuilder {
-    /// Creates a builder with no base URI that reads `include` and `externalRef`
-    /// targets from the filesystem.
+    /// Creates a builder with no base URI and no way to read the targets of
+    /// `include` and `externalRef`: a base URI says what an `href` is relative
+    /// to, and only a [`resolver`](Self::resolver) says that it may be read.
+    /// [`FileResolver`] reads any local file.
     #[must_use]
     pub fn new() -> Self {
         Self {
             base_uri: None,
-            resolver: Box::new(FileResolver),
+            resolver: Box::new(NoResolver),
         }
     }
 

@@ -1,6 +1,6 @@
 //! Retrieving the resources that `include` and `externalRef` point at.
 //!
-//! [§4.5](https://relaxng.org/spec-20011203.html#IDA4ZR) leaves the retrieval
+//! [§4.5](https://relaxng.org/spec-20011203.html#href) leaves the retrieval
 //! mechanism to the implementation, and §8 explicitly allows a conforming
 //! validator to document what it can and cannot fetch. This crate ships a
 //! filesystem resolver — which covers `file:` URIs and plain paths — and lets an
@@ -55,8 +55,8 @@ pub trait SchemaResolver {
 
 /// A resolver that refuses everything.
 ///
-/// This is the default for schemas given as a string with no base URI: without
-/// one, a relative `href` cannot be made absolute anyway.
+/// This is the default for schemas given as a string, with or without a base
+/// URI: whoever wrote the schema chose its addresses.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct NoResolver;
 
@@ -68,7 +68,8 @@ impl SchemaResolver for NoResolver {
     }
 }
 
-/// A resolver that reads `file:` URIs from the local filesystem.
+/// A resolver that reads `file:` URIs from the local filesystem, wherever they
+/// point.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct FileResolver;
 

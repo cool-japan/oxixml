@@ -2,7 +2,7 @@
 //!
 //! This is a direct transcription of [RDFa Core 1.1 §7.5
 //! *Sequence*](https://www.w3.org/TR/rdfa-core/#s_sequence), with the extensions of
-//! [HTML+RDFa 1.1 §3](https://www.w3.org/TR/html-rdfa/#extensions-to-rdfa-core-1-1) applied when
+//! [HTML+RDFa 1.1 §3](https://www.w3.org/TR/html-rdfa/#extensions-to-rdfa-core-1.1) applied when
 //! the host language is one of the HTML serializations. The fourteen numbered steps of the
 //! specification appear as `// Step N` comments in [`Processor::process_element`], in order.
 //!
@@ -85,7 +85,7 @@ enum Incomplete {
     List(List),
 }
 
-/// The evaluation context of [RDFa Core 1.1 §7.2](https://www.w3.org/TR/rdfa-core/#s_model).
+/// The evaluation context of [RDFa Core 1.1 §7.2](https://www.w3.org/TR/rdfa-core/#evaluation-context).
 #[derive(Debug, Clone)]
 struct EvalContext {
     base: Iri<String>,

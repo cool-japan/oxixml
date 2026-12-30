@@ -13,6 +13,7 @@ use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::names::XmlText as _;
 use crate::run::functions;
+use oxixml_infoset::memory::{self, Held};
 use oxixml_infoset::{ExpandedName, XdmNode};
 use oxixml_qname::XML_NAMESPACE;
 use oxixml_xpath::{
@@ -128,13 +129,13 @@ impl Avt {
 #[derive(Debug)]
 pub struct StaticEnv {
     namespaces: Namespaces,
-    default_element_namespace: Option<String>,
-    default_collation: Option<String>,
+    default_element_namespace: Option<Arc<str>>,
+    default_collation: Option<Arc<str>>,
     version: XsltVersion,
     /// Whether the outermost element of the module says `version="1.0"`, see
     /// [`StaticEnv::set_module_version`].
     module_is_xslt10: bool,
-    base_uri: Option<String>,
+    base_uri: Option<Arc<str>>,
     /// The URI of the module the environment belongs to, which `xml:base` does not change.
     module: Option<Arc<str>>,
     /// The mode `default-mode` puts in force, `None` for the unnamed mode.
@@ -536,6 +537,8 @@ impl StaticEnv {
             changed = true;
         }
         if changed {
+            // The table was copied. As in `shared_context`, being over the limit is told later.
+            let _ = self.count(self.settings_size());
             self.invalidate();
         }
     }
@@ -572,24 +575,24 @@ impl StaticEnv {
 
     /// Sets `xpath-default-namespace`.
     pub(crate) fn set_default_element_namespace(&mut self, uri: Option<String>) {
-        if self.default_element_namespace != uri {
-            self.default_element_namespace = uri;
+        if self.default_element_namespace.as_deref() != uri.as_deref() {
+            self.default_element_namespace = uri.map(Arc::from);
             self.invalidate();
         }
     }
 
     /// Sets `default-collation`.
     pub(crate) fn set_default_collation(&mut self, uri: Option<String>) {
-        if self.default_collation != uri {
-            self.default_collation = uri;
+        if self.default_collation.as_deref() != uri.as_deref() {
+            self.default_collation = uri.map(Arc::from);
             self.invalidate();
         }
     }
 
     /// Sets the static base URI, which `xml:base` and the module's own location supply.
     pub(crate) fn set_base_uri(&mut self, uri: Option<String>) {
-        if self.base_uri != uri {
-            self.base_uri = uri;
+        if self.base_uri.as_deref() != uri.as_deref() {
+            self.base_uri = uri.map(Arc::from);
             self.invalidate();
         }
     }
@@ -603,6 +606,31 @@ impl StaticEnv {
     /// Where `element`, an element of this module, is written.
     pub(crate) fn locate(&self, element: &oxixml_infoset::NodeRef) -> Option<Location> {
         Location::new(self.module.clone(), element.source_position())
+    }
+
+    /// Counts `bytes` that the compiled stylesheet takes, or that it takes to compile it.
+    ///
+    /// # Errors
+    ///
+    /// The code for a limit, when the host does not allow for them.
+    pub(crate) fn count(&self, bytes: usize) -> XsltResult<()> {
+        self.contexts.borrow_mut().held.add(bytes);
+        Ok(memory::check()?)
+    }
+
+    /// What was counted, for the compiled stylesheet to keep.
+    pub(crate) fn take_held(&self) -> Held {
+        std::mem::take(&mut self.contexts.borrow_mut().held)
+    }
+
+    /// What the settings take that every context has a copy of.
+    fn settings_size(&self) -> usize {
+        self.base_uri.as_ref().map_or(0, |uri| uri.len())
+            + self
+                .namespaces
+                .iter()
+                .map(|(prefix, uri)| prefix.len() + uri.len() + size_of::<(String, String)>())
+                .sum::<usize>()
     }
 
     fn invalidate(&mut self) {
@@ -636,6 +664,10 @@ impl StaticEnv {
         if let Some(context) = self.contexts.borrow().get(&key) {
             return context;
         }
+        // The key and the context have the bindings, and the tables of the prefixes. What is over
+        // the limit is told when something is counted the next time.
+        let size = size_of::<StaticContext>() + 3 * self.settings_size();
+        let _ = self.count(size);
         let built = self.build_context(None);
         self.contexts.borrow_mut().insert(key, Arc::clone(&built));
         built
@@ -714,13 +746,13 @@ impl StaticEnv {
             context = context.with_namespace(prefix.clone(), uri.clone());
         }
         if let Some(uri) = &self.default_element_namespace {
-            context = context.with_default_element_namespace(uri.clone());
+            context = context.with_default_element_namespace(uri.as_ref());
         }
         if let Some(collation) = &self.default_collation {
-            context = context.with_default_collation(collation.clone());
+            context = context.with_default_collation(collation.as_ref());
         }
         if let Some(base) = &self.base_uri {
-            context = context.with_base_uri(base.clone());
+            context = context.with_base_uri(base.as_ref());
         }
         Arc::new(context)
     }
@@ -825,7 +857,9 @@ impl StaticEnv {
     ///
     /// `XTSE0350`, `XTSE0370` or any static error an embedded expression raises.
     pub(crate) fn compile_avt(&self, text: &str) -> XsltResult<Avt> {
+        self.count(2 * text.len())?;
         let pieces = avt::parse(text)?;
+        self.count(pieces.len() * size_of::<AvtPart>())?;
         if avt::is_constant(&pieces) {
             return Ok(Avt::literal(avt::literal_text(&pieces)));
         }

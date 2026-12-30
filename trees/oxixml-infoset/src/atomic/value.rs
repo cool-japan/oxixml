@@ -3,6 +3,7 @@
 use super::bignum::{BigDecimal, BigInteger};
 use super::binary::{encode_base64, encode_hex};
 use super::qname_value::QNameValue;
+use super::text::{Octets, Text};
 use super::types::AtomicType;
 use oxixml_xsd::{
     Boolean, Date, DateTime, DayTimeDuration, Decimal, Double, Duration, Float, GDay, GMonth,
@@ -36,7 +37,7 @@ use std::hash::{Hash, Hasher};
 pub enum AtomicData {
     /// The value space shared by `xs:string` and everything derived from it, plus `xs:anyURI`
     /// and `xs:untypedAtomic`: a sequence of Unicode characters.
-    Text(String),
+    Text(Text),
     /// `xs:boolean`.
     Boolean(Boolean),
     /// `xs:decimal`, but *not* its `xs:integer` restriction (which uses
@@ -88,7 +89,7 @@ pub enum AtomicData {
     GDay(GDay),
     /// `xs:hexBinary` and `xs:base64Binary`: a sequence of octets. The two types differ only in
     /// their lexical mapping, never in their value space.
-    Binary(Vec<u8>),
+    Binary(Octets),
     /// `xs:QName` and `xs:NOTATION`.
     QName(QNameValue),
 }
@@ -348,6 +349,13 @@ impl Hash for AtomicData {
 pub struct AtomicValue {
     atomic_type: AtomicType,
     data: AtomicData,
+    /// Few values have any, and the others are to stay small.
+    carried: Option<Box<Carried>>,
+}
+
+/// What goes along with a value and is no part of it.
+#[derive(Debug, Clone, Default)]
+struct Carried {
     language: Option<String>,
     collation: Option<String>,
 }
@@ -374,8 +382,7 @@ impl AtomicValue {
         Ok(Self {
             atomic_type,
             data,
-            language: None,
-            collation: None,
+            carried: None,
         })
     }
 
@@ -384,25 +391,33 @@ impl AtomicValue {
         Self {
             atomic_type,
             data,
-            language: None,
-            collation: None,
+            carried: None,
         }
     }
 
     /// An `xs:string` value.
     pub fn string(value: impl Into<String>) -> Self {
-        Self::new_unchecked(AtomicType::String, AtomicData::Text(value.into()))
+        Self::new_unchecked(
+            AtomicType::String,
+            AtomicData::Text(Text::from(value.into())),
+        )
     }
 
     /// An `xs:untypedAtomic` value — the type every unvalidated node atomizes to.
     pub fn untyped_atomic(value: impl Into<String>) -> Self {
-        Self::new_unchecked(AtomicType::UntypedAtomic, AtomicData::Text(value.into()))
+        Self::new_unchecked(
+            AtomicType::UntypedAtomic,
+            AtomicData::Text(Text::from(value.into())),
+        )
     }
 
     /// An `xs:anyURI` value. The lexical form is *not* validated; use
     /// [`AtomicValue::parse`] for that.
     pub fn any_uri(value: impl Into<String>) -> Self {
-        Self::new_unchecked(AtomicType::AnyUri, AtomicData::Text(value.into()))
+        Self::new_unchecked(
+            AtomicType::AnyUri,
+            AtomicData::Text(Text::from(value.into())),
+        )
     }
 
     /// An `xs:boolean` value.
@@ -452,13 +467,19 @@ impl AtomicValue {
     /// An `xs:hexBinary` value.
     #[must_use]
     pub fn hex_binary(value: impl Into<Vec<u8>>) -> Self {
-        Self::new_unchecked(AtomicType::HexBinary, AtomicData::Binary(value.into()))
+        Self::new_unchecked(
+            AtomicType::HexBinary,
+            AtomicData::Binary(Octets::from(value.into())),
+        )
     }
 
     /// An `xs:base64Binary` value.
     #[must_use]
     pub fn base64_binary(value: impl Into<Vec<u8>>) -> Self {
-        Self::new_unchecked(AtomicType::Base64Binary, AtomicData::Binary(value.into()))
+        Self::new_unchecked(
+            AtomicType::Base64Binary,
+            AtomicData::Binary(Octets::from(value.into())),
+        )
     }
 
     /// An `xs:QName` value.
@@ -554,27 +575,27 @@ impl AtomicValue {
     /// Attaches the language (`xml:lang`) in force where this value was produced.
     #[must_use]
     pub fn with_language(mut self, language: impl Into<String>) -> Self {
-        self.language = Some(language.into());
+        self.carried.get_or_insert_default().language = Some(language.into());
         self
     }
 
     /// Attaches the collation URI under which this value should be compared.
     #[must_use]
     pub fn with_collation(mut self, collation: impl Into<String>) -> Self {
-        self.collation = Some(collation.into());
+        self.carried.get_or_insert_default().collation = Some(collation.into());
         self
     }
 
     /// The carried language, if any.
     #[must_use]
     pub fn language(&self) -> Option<&str> {
-        self.language.as_deref()
+        self.carried.as_ref()?.language.as_deref()
     }
 
     /// The carried collation URI, if any.
     #[must_use]
     pub fn collation(&self) -> Option<&str> {
-        self.collation.as_deref()
+        self.carried.as_ref()?.collation.as_deref()
     }
 
     /// Whether this value belongs to the numeric tower.
@@ -640,7 +661,7 @@ impl AtomicValue {
     #[must_use]
     pub fn string_value(&self) -> String {
         match &self.data {
-            AtomicData::Text(value) => value.clone(),
+            AtomicData::Text(value) => value.as_str().to_owned(),
             AtomicData::Boolean(value) => value.to_string(),
             AtomicData::Decimal(value) => value.to_string(),
             AtomicData::Integer(value) => value.to_string(),
@@ -695,7 +716,7 @@ impl fmt::Display for AtomicValue {
 }
 
 /// The `xs:double` → `xs:string` mapping of
-/// [XPath 3.1 §19.1.3](https://www.w3.org/TR/xpath-functions-31/#casting-to-string).
+/// [F&O 3.1 §19.1.1](https://www.w3.org/TR/xpath-functions-31/#casting-to-string).
 ///
 /// This is *not* the XSD canonical representation, which always uses exponential notation:
 /// XPath prescribes decimal notation when the absolute value lies in `[1e-6, 1e6)`, with no
@@ -946,14 +967,14 @@ mod tests {
     #[test]
     fn nominal_types_cover_every_payload_shape() {
         assert_eq!(
-            AtomicData::Text(String::new()).nominal_type(),
+            AtomicData::Text("".into()).nominal_type(),
             AtomicType::String
         );
         assert_eq!(
-            AtomicData::Binary(Vec::new()).nominal_type(),
+            AtomicData::Binary(Vec::new().into()).nominal_type(),
             AtomicType::HexBinary
         );
         assert!(AtomicData::Integer(Integer::from(1_i64)).is_numeric());
-        assert!(!AtomicData::Text(String::new()).is_numeric());
+        assert!(!AtomicData::Text("".into()).is_numeric());
     }
 }

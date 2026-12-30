@@ -102,7 +102,7 @@
 //! `fn:parse-ietf-date`, `fn:random-number-generator` — plus the UCA collations.
 //!
 //! Set `OXIXML_XML_SUITES_DIR` to a directory holding the suite to run it; the conformance tests
-//! skip silently when it is unset.
+//! skip with a `SKIPPED` line when it is unset.
 //!
 //! # What this engine cannot check
 //!
@@ -145,6 +145,11 @@ pub use error::{XPathError, XPathErrorCode, XPathResult};
 pub use eval::operators::MAX_RANGE;
 pub use eval::{CallGuard, DEFAULT_MAX_CALL_DEPTH, DEFAULT_STACK_SIZE, EvaluationLimits};
 pub use function::XpathFunction;
+/// Re-export of [`oxixml_fn::Cancellation`], which [`EvaluationLimits::declare_cancellation`]
+/// takes.
+pub use oxixml_fn::Cancellation;
+/// What [`DocumentResolver::external_entity`] is asked for.
+pub use oxixml_infoset::ExternalEntity;
 pub use resource::ResourceError;
 pub use types::{ItemType, KindTest, NameTest, Occurrence, SequenceType, SingleType};
 pub use value::{XpathItem, XpathValue, atomic_string_value, atomic_string_value_10};

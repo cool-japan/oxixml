@@ -20,7 +20,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-schema = "0.1.4"
+oxixml-schema = "0.2.0"
 ```
 
 ## Example
@@ -76,8 +76,8 @@ there is no comparably complete Pure-Rust XSD 1.0/1.1 engine.
 
 Gated against the [W3C XML Schema Test Suite](https://www.w3.org/XML/2004/xml-schema-test-suite/)
 via `tests/xsts.rs` whenever `OXIXML_XML_SUITES_DIR` is set, in two full passes (XSD 1.0 and XSD
-1.1). Measured for 0.1.4: **99.9%** of 39,309 XSD 1.0 assertions (39,271 passed) and **99.9%** of
-41,463 assertions across the whole XSD 1.1 pass (41,434 passed) — **99.9%** (2,269 of 2,272)
+1.1). Last measured: **99.7%** of 39,131 XSD 1.0 assertions (39,007 passed) and **99.6%** of
+41,427 assertions across the whole XSD 1.1 pass (41,275 passed) — **99.1%** (2,247 of 2,267)
 over the 1.1-only Saxonica/IBM/Oracle contributions specifically, where the 1.1-only machinery
 lives. Documented gaps are listed in the crate's rustdoc.
 

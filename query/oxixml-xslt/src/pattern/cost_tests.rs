@@ -198,7 +198,7 @@ fn a_whole_tree_selection_is_evaluated_once_per_tree() {
 /// `(/list/item | x)[1]` matched against the first item and the list element of a list of `n`
 /// items: the alternative is evaluated over the whole tree once, from the one node that stands
 /// for every node without an `x` child — not from each of the `n + 2` nodes, which read the `n`
-/// items each time. So is `[last()]`. Where every item has an `x` child, what `/list/item` selects
+/// items each time. So are `[last()]` and each of the two compared with `position()`. Where every item has an `x` child, what `/list/item` selects
 /// is still read twice only: from the root, and once for all the items.
 #[test]
 fn a_whole_tree_selection_is_evaluated_from_the_nodes_its_steps_start_from() {
@@ -216,6 +216,8 @@ fn a_whole_tree_selection_is_evaluated_from_the_nodes_its_steps_start_from() {
     for (pattern, expected) in [
         ("(/list/item | x)[1]", "10"),
         ("(/list/item | x)[last()]", "00"),
+        ("(/list/item | x)[position() = 1]", "10"),
+        ("(/list/item | x)[last() eq position()]", "00"),
     ] {
         let stylesheet = applied(pattern);
         let (output, at_200) = counting(Counted::Start, &stylesheet, &list(200, "<item/>"));

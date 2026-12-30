@@ -7,16 +7,16 @@
 //! * `xml` — the full element/attribute/namespace/comment/processing-instruction serialization,
 //!   with optional indentation and an optional XML declaration and document type declaration;
 //! * `text` — the concatenated string values of the items;
-//! * `adaptive` — the diagnostic method of Serialization 3.1 §11, which renders atomic values,
+//! * `adaptive` — the diagnostic method of Serialization 3.1 §10, which renders atomic values,
 //!   maps and arrays in the XPath 3.1 constructor syntax and nodes as XML;
-//! * `json` — the JSON output method of Serialization 3.1 §4.7, which writes a map, an array or
+//! * `json` — the JSON output method of Serialization 3.1 §9, which writes a map, an array or
 //!   a single atomic value as JSON text;
 //! * `html` — HTML output, which differs from `xml` in that no XML declaration is written, an
 //!   element the HTML vocabulary knows to be empty is written with a start tag alone, every other
 //!   element keeps an explicit end tag rather than being self-closed, a boolean attribute is
 //!   minimized, a processing instruction is closed by `>`, `script` and `style` content is not
 //!   escaped, and a URI-valued attribute is percent-encoded;
-//! * `xhtml` — XML output with the three concessions Serialization 3.1 §8 makes to HTML readers:
+//! * `xhtml` — XML output with the three concessions Serialization 3.1 §6 makes to HTML readers:
 //!   an element of the XHTML vocabulary whose content model is empty is minimized to `<br />`,
 //!   every other empty element is written `<div></div>` rather than self-closed, and the
 //!   vocabularies HTML 5 embeds without a prefix — XHTML, SVG and MathML — are written under a
@@ -62,6 +62,7 @@ pub use params::{
 };
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use oxixml_infoset::memory;
 use oxixml_infoset::{Item, NodeKind, NodeRef, Sequence, XdmNode};
 
 /// [`fn:serialize`](https://www.w3.org/TR/xpath-functions-31/#func-serialize).
@@ -97,9 +98,11 @@ pub fn serialize(sequence: &Sequence, parameters: &SerializationParameters) -> F
     let normalization = normalization_form(parameters)?;
     check_declaration_parameters(parameters)?;
     let mut out = write(sequence, parameters)?;
+    // The last text may have been given up.
+    memory::check()?;
     check_output_characters(&out, parameters)?;
     if let Some(form) = normalization {
-        out = crate::strings::normalize_unicode(&out, form);
+        out = crate::strings::normalize_within_memory(&out, form)?;
     }
     if parameters.byte_order_mark() {
         // The result is a `String`, so the mark is the character U+FEFF the encoder would write
@@ -111,7 +114,7 @@ pub fn serialize(sequence: &Sequence, parameters: &SerializationParameters) -> F
 
 /// `SERE0006` — the result would hold a character the XML version being written cannot spell.
 ///
-/// [Serialization 3.1 §5.1.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+/// [Serialization 3.1 §5.1.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_VERSION)
 /// gives the `xml` method no way to write a C0 control other than tab, line feed and carriage
 /// return when `version` is `1.0`: XML 1.0 excludes them from its `Char` production, so neither
 /// the character nor a reference to it is well formed. XML 1.1 admits them as references, which
@@ -170,7 +173,7 @@ fn normalization_form(
 /// `SEPM0009` — the parameters ask for an XML declaration to carry something while also asking
 /// for the declaration to be omitted.
 ///
-/// [Serialization 3.1 §5.1.1](https://www.w3.org/TR/xslt-xquery-serialization-31/#xml-output)
+/// [Serialization 3.1 §5.1.6](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_OMIT-XML-DECLARATION)
 /// makes both spellings an error: `standalone` other than `omit`, and a `doctype-system` under a
 /// `version` other than `1.0`, each need a declaration that `omit-xml-declaration="yes"` would
 /// suppress (QT3 `Serialization-031`, `-032`).
@@ -211,7 +214,7 @@ fn write(sequence: &Sequence, parameters: &SerializationParameters) -> FnResult<
         OutputMethod::Text => serialize_text(sequence, parameters),
         OutputMethod::Adaptive => adaptive::serialize_adaptive(sequence, parameters),
         OutputMethod::Json => {
-            // Serialization 3.1 §10: a node inside the value is serialized with the
+            // Serialization 3.1 §9: a node inside the value is serialized with the
             // `json-node-output-method` and its lexical form written as a JSON string.
             //
             // §5.1 fixes `omit-xml-declaration` to `yes` for that nested serialization whatever
@@ -277,6 +280,7 @@ fn serialize_text(sequence: &Sequence, parameters: &SerializationParameters) -> 
             }
         }
         previous_atomic = atomic;
+        memory::reserve(out.len())?;
         out.push_str(&item.string_value()?);
     }
     Ok(out)
@@ -313,6 +317,8 @@ fn flatten_arrays(
     // An array may hold arrays, and the value is the caller's, so the flattening runs out of the
     // same budget the writers do rather than out of stack.
     let _guard = DepthGuard::enter(parameters.max_depth())?;
+    // An array can hold another one any number of times.
+    memory::reserve((out.len() + sequence.len()).saturating_mul(size_of::<Item>()))?;
     for item in sequence.iter() {
         match item {
             Item::Array(array) => {
@@ -500,7 +506,7 @@ mod tests {
         Ok(())
     }
 
-    /// Serialization 3.1 §5.1.1: `doctype-system`, or a `standalone` other than `omit`, needs a
+    /// Serialization 3.1 §5: `doctype-system`, or a `standalone` other than `omit`, needs a
     /// well-formed document — exactly one element, and no character data of its own (QT3
     /// `Serialization-026`, `-028`).
     #[test]
@@ -558,7 +564,7 @@ mod tests {
         Ok(())
     }
 
-    /// Serialization 3.1 §5.1.1: an *asked-for* `omit-xml-declaration="yes"` may not be combined
+    /// Serialization 3.1 §5.1.6: an *asked-for* `omit-xml-declaration="yes"` may not be combined
     /// with a `standalone` other than `omit`, nor with a `doctype-system` past XML 1.0 — the
     /// declaration each of those needs is the one being omitted (QT3 `Serialization-031`, `-032`).
     /// The omission has to be the caller's own: `fn:serialize` omits the declaration by default,
@@ -609,7 +615,7 @@ mod tests {
         Ok(())
     }
 
-    /// Serialization 3.1 §5.1: a node nested inside a JSON value is serialized with
+    /// Serialization 3.1 §9: a node nested inside a JSON value is serialized with
     /// `omit-xml-declaration="yes"` whatever the outer parameter set says — its text goes inside
     /// a JSON string, where a declaration would be neither legal nor meaningful (QT3
     /// `method-json/Serialization-json-51`, `-64`, `-29`).

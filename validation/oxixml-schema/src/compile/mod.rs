@@ -27,7 +27,7 @@ use crate::parse::{
     NodePath, attr, attr_token, child_elements, derivation_set, node_path, parse_document,
     resolve_qname, xsd_name,
 };
-use crate::resolver::{FileSystemResolver, SchemaResolver};
+use crate::resolver::{FileSystemResolver, NullResolver, SchemaResolver};
 use crate::schema::Schema;
 use crate::{builtins, simple};
 
@@ -120,7 +120,9 @@ pub(crate) struct DocInfo {
 #[derive(Debug)]
 pub struct SchemaSet {
     version: XsdVersion,
-    resolver: Box<dyn SchemaResolver>,
+    /// What the host has installed. Without one, only a document read by
+    /// [`add_file`](Self::add_file) has its references followed.
+    resolver: Option<Box<dyn SchemaResolver>>,
     docs: Vec<DocInfo>,
     seen: HashSet<String>,
     /// The text of every schema document taken in so far, paired with the
@@ -180,13 +182,16 @@ impl SchemaSet {
     /// nest a handful of links deep, so the ceiling is out of their way.
     pub const MAX_DEFINITION_CHAIN: usize = Self::MAX_DEPTH / 2;
 
-    /// A new, empty set targeting XML Schema 1.0 and resolving
-    /// `schemaLocation`s against the file system.
+    /// A new, empty set targeting XML Schema 1.0.
+    ///
+    /// Without [`with_resolver`](Self::with_resolver) the `schemaLocation`s of
+    /// a document given as text are ignored, as those that lead nowhere are:
+    /// the text chooses them, and nothing has said that it may read files.
     #[must_use]
     pub fn new() -> Self {
         Self {
             version: XsdVersion::V1_0,
-            resolver: Box::new(FileSystemResolver::new()),
+            resolver: None,
             docs: Vec::new(),
             seen: HashSet::new(),
             contents: HashSet::new(),
@@ -202,10 +207,11 @@ impl SchemaSet {
         self
     }
 
-    /// Installs a custom resolver for `schemaLocation`s.
+    /// Installs the resolver of every `schemaLocation`, whichever way the
+    /// document that carries it is added.
     #[must_use]
     pub fn with_resolver(mut self, resolver: Box<dyn SchemaResolver>) -> Self {
-        self.resolver = resolver;
+        self.resolver = Some(resolver);
         self
     }
 
@@ -219,7 +225,8 @@ impl SchemaSet {
     /// from — which becomes the base for the `schemaLocation`s inside it.
     ///
     /// References the document makes are followed immediately through the
-    /// resolver.
+    /// resolver of the set, and ignored where it has none: the URI is a name,
+    /// not a permission to read what lies beside it.
     ///
     /// # Errors
     ///
@@ -227,6 +234,17 @@ impl SchemaSet {
     /// through [`SchemaError::location`], at the line and column where the
     /// parser found the problem — or its document element is not `xs:schema`.
     pub fn add_document(&mut self, uri: Option<&str>, text: &str) -> Result<(), SchemaError> {
+        self.add(uri, text, &mut NullResolver)
+    }
+
+    /// Adds a document whose references are followed through the resolver of
+    /// the set, or else through `fallback`.
+    fn add(
+        &mut self,
+        uri: Option<&str>,
+        text: &str,
+        fallback: &mut dyn SchemaResolver,
+    ) -> Result<(), SchemaError> {
         let uri = match uri {
             Some(uri) => uri.to_owned(),
             None => {
@@ -235,12 +253,29 @@ impl SchemaSet {
             }
         };
         if let Some(index) = self.push_document(uri, text, None, false)? {
-            self.load_references(index)?;
+            self.load_references(index, fallback)?;
         }
         Ok(())
     }
 
+    /// Adds the document that the resolver of the set finds at `location`, if
+    /// it finds one.
+    pub(crate) fn add_location(&mut self, location: &str, base: &str) -> Result<(), SchemaError> {
+        let found = match &mut self.resolver {
+            Some(resolver) => resolver.resolve(location, Some(base))?,
+            None => None,
+        };
+        match found {
+            Some(found) => self.add_document(Some(&found.uri), &found.text),
+            None => Ok(()),
+        }
+    }
+
     /// Adds a schema document read from the file system.
+    ///
+    /// The references it makes are followed through the resolver of the set.
+    /// Without one they are read from the file system as well, wherever they
+    /// point.
     ///
     /// # Errors
     ///
@@ -262,7 +297,11 @@ impl SchemaSet {
                 format!("cannot read `{}`: {reason}", path.display()),
             )
         })?;
-        self.add_document(Some(&path.to_string_lossy()), &text)
+        self.add(
+            Some(&path.to_string_lossy()),
+            &text,
+            &mut FileSystemResolver::new(),
+        )
     }
 
     /// Whether any schema document has been added.
@@ -447,7 +486,11 @@ impl SchemaSet {
         Ok(Some(self.docs.len() - 1))
     }
 
-    fn load_references(&mut self, index: usize) -> Result<(), SchemaError> {
+    fn load_references(
+        &mut self,
+        index: usize,
+        fallback: &mut dyn SchemaResolver,
+    ) -> Result<(), SchemaError> {
         let mut queue = vec![index];
         while let Some(current) = queue.pop() {
             let info = self.docs[current].clone();
@@ -490,7 +533,11 @@ impl SchemaSet {
                 } else {
                     Some(info.uri.as_str())
                 };
-                let Some(resolved) = self.resolver.resolve(&location, base).map_err(locate)? else {
+                let resolved = match &mut self.resolver {
+                    Some(resolver) => resolver.resolve(&location, base),
+                    None => fallback.resolve(&location, base),
+                };
+                let Some(resolved) = resolved.map_err(locate)? else {
                     continue;
                 };
                 if !importing {

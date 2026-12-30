@@ -9,6 +9,8 @@
 
 use std::rc::Rc;
 
+use crate::RegexError;
+use crate::interrupt::{Kept, Watch};
 use crate::program::{Inst, Program};
 
 /// Captured slot positions: index `2*g` / `2*g+1` are the start/end of group
@@ -31,6 +33,10 @@ struct Thread {
 ///   implements the whole-string anchoring of the XSD dialect.
 ///
 /// Returns the winning capture slots, or `None` if there is no match.
+///
+/// # Errors
+///
+/// [`RegexError::Interrupted`] when the host asked for it.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     program: &Program,
@@ -40,7 +46,7 @@ pub(crate) fn run(
     full: bool,
     ci: bool,
     multiline: bool,
-) -> Option<Captures> {
+) -> Result<Option<Captures>, RegexError> {
     let n = program.insts.len();
     let slots = 2 * (program.group_count + 1);
     let len = chars.len();
@@ -50,6 +56,7 @@ pub(crate) fn run(
     let mut seen: Vec<usize> = vec![usize::MAX; n];
     let init: Rc<Captures> = Rc::new(vec![None; slots]);
     let mut matched: Option<Rc<Captures>> = None;
+    let mut kept = Kept::new(size_of::<Captures>() + slots * size_of::<Option<usize>>());
 
     add_thread(
         &mut clist,
@@ -61,10 +68,14 @@ pub(crate) fn run(
         Rc::clone(&init),
         chars,
         multiline,
-    );
+        &mut kept,
+        0,
+    )?;
 
     let mut sp = start;
+    let mut watch = Watch::new();
     loop {
+        watch.step(clist.len() + 1)?;
         let next_gen = sp + 2;
         let mut i = 0;
         while i < clist.len() {
@@ -82,7 +93,9 @@ pub(crate) fn run(
                         thread.caps,
                         chars,
                         multiline,
-                    );
+                        &mut kept,
+                        clist.len(),
+                    )?;
                 }
                 Inst::Match if !full || sp == len => {
                     matched = Some(thread.caps.clone());
@@ -107,7 +120,9 @@ pub(crate) fn run(
                 Rc::clone(&init),
                 chars,
                 multiline,
-            );
+                &mut kept,
+                0,
+            )?;
         }
 
         if sp >= len {
@@ -119,12 +134,19 @@ pub(crate) fn run(
         }
     }
 
-    matched.map(|rc| (*rc).clone())
+    Ok(matched.map(|rc| (*rc).clone()))
 }
 
 /// Adds a thread and its epsilon closure to `list`, de-duplicating by program
 /// counter within the generation `generation`. Uses an explicit work stack so
 /// deep jump/split chains cannot overflow the native stack.
+///
+/// Every thread has capture slots of its own at worst, the `others` that are in no list here
+/// too.
+///
+/// # Errors
+///
+/// [`RegexError::Interrupted`] when the host does not allow for them.
 #[allow(clippy::too_many_arguments)]
 fn add_thread(
     list: &mut Vec<Thread>,
@@ -136,7 +158,9 @@ fn add_thread(
     caps: Rc<Captures>,
     chars: &[char],
     multiline: bool,
-) {
+    kept: &mut Kept,
+    others: usize,
+) -> Result<(), RegexError> {
     let mut stack: Vec<(usize, Rc<Captures>)> = vec![(pc, caps)];
     while let Some((pc, caps)) = stack.pop() {
         if seen[pc] == generation {
@@ -152,6 +176,7 @@ fn add_thread(
                 stack.push((*a, caps));
             }
             Inst::Save(slot) => {
+                kept.ask(others + list.len() + stack.len() + 1)?;
                 let mut updated = (*caps).clone();
                 if let Some(cell) = updated.get_mut(*slot) {
                     *cell = Some(sp);
@@ -171,6 +196,7 @@ fn add_thread(
             Inst::Char(_) | Inst::Match => list.push(Thread { pc, caps }),
         }
     }
+    Ok(())
 }
 
 /// Whether position `sp` is at the start of the string, or of a line under

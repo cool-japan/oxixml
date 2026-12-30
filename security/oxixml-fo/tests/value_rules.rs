@@ -884,3 +884,267 @@ fn later_pairs_win() {
     assert_eq!(properties.len(), 2);
     assert_eq!(properties.value(P::Color), &Value::Integer(3));
 }
+
+// ------------------------------------------------------------ change bars
+
+/// §7.30.3 and §7.30.6: "Relative lengths (i.e., percentage values and lengths
+/// with units of "em") are not permitted for the value of this property."
+#[test]
+fn the_offset_and_the_width_of_a_change_bar_are_not_relative() {
+    for name in ["change-bar-offset", "change-bar-width"] {
+        for relative in [
+            "1em",
+            "50%",
+            "3pt + 0.5em",
+            "2 * 1em",
+            "4pt - 1%",
+            "max(1pt, 1em)",
+        ] {
+            let message = rejected(FoElement::ChangeBarBegin, name, relative);
+            assert!(message.contains("is not allowed here"), "{name}: {message}");
+        }
+        assert_eq!(
+            single(FoElement::ChangeBarBegin, name, "3pt + 1mm * 0"),
+            length(3.0)
+        );
+        // The computed value of a font size is an absolute length.
+        let absolute = value(
+            &[
+                (FoElement::Block, &[("font-size", "9pt")]),
+                (
+                    FoElement::ChangeBarBegin,
+                    &[(name, "from-parent(font-size)")],
+                ),
+            ],
+            PropertyKey::parse(name).expect("a property").id,
+        );
+        assert_eq!(absolute, length(9.0));
+    }
+}
+
+/// §7.30.6 has the keywords of a `<border-width>`, for which §7.8.9 sets "a User
+/// Agent dependent length": the same for a change bar and for a border.
+#[test]
+fn the_width_of_a_change_bar_is_a_length() {
+    let initial = value(&[(FoElement::ChangeBarBegin, &[])], P::ChangeBarWidth);
+    assert_eq!(initial, length(1.0));
+    for keyword in ["thin", "medium", "thick"] {
+        let border = [("border-top-style", "solid"), ("border-top-width", keyword)];
+        let border = value(&[(FoElement::Block, &border)], P::BorderTopWidth);
+        assert!(border.as_length().is_some(), "{border:?}");
+        let list = [("change-bar-width", keyword)];
+        assert_eq!(
+            value(&[(FoElement::ChangeBarBegin, &list)], P::ChangeBarWidth),
+            border
+        );
+    }
+}
+
+/// §7.8.31: a `<padding-width>` is a length or a percentage and has none of the
+/// keywords of a border.
+#[test]
+fn a_padding_has_no_keywords() {
+    for name in ["padding-before", "padding-end.length", "padding-top"] {
+        rejected(FoElement::Block, name, "medium");
+    }
+    // Nor are the keywords of these a width.
+    assert_eq!(
+        single(FoElement::Block, "speech-rate", "medium"),
+        Value::keyword("medium")
+    );
+}
+
+// ----------------------------------------------------------------- regions
+
+/// §6.4.14: "The values of the padding and border-width traits must be "0"."
+/// §5.3.2 then makes the margin equal to the indent.
+#[test]
+fn a_region_has_neither_border_nor_padding() {
+    const EDGES: [P; 16] = [
+        P::PaddingBefore,
+        P::PaddingAfter,
+        P::PaddingStart,
+        P::PaddingEnd,
+        P::PaddingTop,
+        P::PaddingBottom,
+        P::PaddingLeft,
+        P::PaddingRight,
+        P::BorderBeforeWidth,
+        P::BorderAfterWidth,
+        P::BorderStartWidth,
+        P::BorderEndWidth,
+        P::BorderTopWidth,
+        P::BorderBottomWidth,
+        P::BorderLeftWidth,
+        P::BorderRightWidth,
+    ];
+    let list = [
+        ("padding", "10pt 5%"),
+        ("border", "5pt solid red"),
+        ("border-top-width", "0pt"),
+        ("background-color", "blue"),
+    ];
+    for region in [
+        FoElement::RegionBody,
+        FoElement::RegionBefore,
+        FoElement::RegionAfter,
+        FoElement::RegionStart,
+        FoElement::RegionEnd,
+    ] {
+        let (properties, errors) = refine(&[(region, &list)]);
+        for edge in EDGES {
+            let width = match properties.value(edge) {
+                Value::LengthConditional(width) => Some(width.length),
+                width => width.as_measure(),
+            };
+            assert_eq!(width, Some(Measure::ZERO), "{}", edge.name());
+        }
+        let expected = ["border", "padding"].map(|property| FoError::RegionBorderOrPadding {
+            region,
+            property: property.to_owned(),
+        });
+        assert_eq!(errors, expected);
+        assert!(errors.iter().all(FoError::is_warning));
+    }
+
+    // An indent of 20pt is a margin of 20pt, and the other way round.
+    let body = |list| refine(&[(FoElement::RegionBody, list)]).0;
+    let indented = body(&[("start-indent", "20pt"), ("padding-left", "3pt")]);
+    assert_eq!(*indented.value(P::MarginLeft), length(20.0));
+    assert_eq!(*indented.value(P::MarginRight), length(0.0));
+    let margin = body(&[("margin-left", "7pt"), ("border-left", "1pt solid")]);
+    assert_eq!(*margin.value(P::StartIndent), length(7.0));
+
+    // Nothing to report where there is no width.
+    for none in [
+        ("padding", "0pt"),
+        ("border", "3pt none"),
+        ("border-color", "red"),
+    ] {
+        let (_, errors) = refine(&[(FoElement::RegionBody, &[none])]);
+        assert_eq!(errors, [], "{none:?}");
+    }
+}
+
+// ------------------------------------------ functions in parts of a shorthand
+
+/// §5.10.4 gives a function the type of the property it names, and §7.31.3 and
+/// §7.31.1 tell the parts of these shorthands apart by their type.
+#[test]
+fn a_property_value_function_may_be_a_part_of_a_shorthand() {
+    let parent: Attributes<'_> = &[
+        ("border-top-width", "3pt"),
+        ("border-top-style", "dashed"),
+        ("border-top-color", "red"),
+        ("color", "blue"),
+        ("background-image", "url(a.png)"),
+        ("background-repeat", "no-repeat"),
+        ("background-attachment", "fixed"),
+        ("background-position-horizontal", "4pt"),
+        ("background-position-vertical", "6pt"),
+    ];
+    let child = |name: &str, text: &str, property| {
+        value(
+            &[
+                (FoElement::Block, parent),
+                (FoElement::Block, &[(name, text)]),
+            ],
+            property,
+        )
+        .to_string()
+    };
+    for shorthand in ["border", "border-left"] {
+        for (text, expected) in [
+            (
+                "1pt solid from-parent(border-top-color)",
+                ["1pt", "solid", "#ff0000"],
+            ),
+            (
+                "from-parent(color) from-parent( 'border-top-style' ) 1pt",
+                ["1pt", "dashed", "#0000ff"],
+            ),
+            (
+                "solid from-parent(border-top-width) green",
+                ["3pt", "solid", "#008000"],
+            ),
+            (
+                "solid from-parent(border-top-width) * 2 + 1pt red",
+                ["7pt", "solid", "#ff0000"],
+            ),
+            (
+                "inherited-property-value(font-size) solid red",
+                ["12pt", "solid", "#ff0000"],
+            ),
+        ] {
+            let edge = [P::BorderLeftWidth, P::BorderLeftStyle, P::BorderLeftColor];
+            assert_eq!(
+                edge.map(|id| child(shorthand, text, id)),
+                expected,
+                "{text}"
+            );
+        }
+    }
+
+    let background = |text| {
+        [
+            P::BackgroundColor,
+            P::BackgroundImage,
+            P::BackgroundRepeat,
+            P::BackgroundAttachment,
+            P::BackgroundPositionHorizontal,
+            P::BackgroundPositionVertical,
+        ]
+        .map(|id| child("background", text, id))
+    };
+    let image = child("background", "url(a.png)", P::BackgroundImage);
+    assert_eq!(
+        background("from-parent(color)"),
+        ["#0000ff", "none", "repeat", "scroll", "0%", "0%"]
+    );
+    assert_eq!(
+        background(
+            "from-parent(background-repeat) from-parent(background-image) \
+             from-parent(background-attachment) 1pt \
+             from-parent(background-position-vertical)"
+        ),
+        ["transparent", &image, "no-repeat", "fixed", "1pt", "6pt"]
+    );
+
+    // Two of a kind, a value of another type, and a function that does not say
+    // which of the parts it is.
+    for wrong in [
+        "red from-parent(color)",
+        "1pt from-parent(text-align)",
+        "1pt solid from-parent()",
+        "1pt solid from-parent(border-top)",
+    ] {
+        rejected(FoElement::Block, "border", wrong);
+    }
+}
+
+/// §5.9.5: the operand of the unary minus is an expression, so a property value function may be one.
+#[test]
+fn the_value_of_a_property_value_function_can_be_negated() {
+    let parent: Attributes<'_> = &[
+        ("font-size", "10pt"),
+        ("text-indent", "3pt"),
+        ("start-indent", "5%"),
+        ("widows", "2"),
+    ];
+    for (name, text, expected) in [
+        ("text-indent", "-from-parent(text-indent)", "-3pt"),
+        ("text-indent", "1pt + -from-parent(font-size)", "-9pt"),
+        ("text-indent", "-from-parent(start-indent)", "-5%"),
+        ("z-index", "-inherited-property-value(widows)", "-2"),
+    ] {
+        let found = value(
+            &[
+                (FoElement::Block, parent),
+                (FoElement::BlockContainer, &[(name, text)]),
+            ],
+            PropertyKey::parse(name).expect("a property").id,
+        );
+        assert_eq!(found.to_string(), expected, "{name}={text:?}");
+    }
+    rejected(FoElement::Block, "text-indent", "-from-parent(color)");
+}

@@ -14,6 +14,7 @@ use crate::error::{XPathError, XPathErrorCode, XPathResult};
 use crate::types::SequenceType;
 use crate::value::{XpathItem, XpathValue};
 use oxixml_fn::FunctionItem;
+use oxixml_infoset::memory::Fixed;
 use oxixml_infoset::{AtomicData, ExpandedName, FunctionBody, XdmArray, XdmFunction, XdmMap};
 use std::any::Any;
 use std::fmt;
@@ -76,6 +77,12 @@ enum Kind {
 /// ```
 #[derive(Clone)]
 pub struct XpathFunction {
+    /// Boxed, so that the items of a sequence, which seldom are functions, stay small.
+    inner: Box<Inner>,
+}
+
+#[derive(Clone)]
+struct Inner {
     name: Option<ExpandedName>,
     arity: usize,
     kind: Kind,
@@ -93,6 +100,8 @@ pub struct XpathFunction {
     /// into a sequence twice yields the *same* [`XdmFunction`], so identity survives the round
     /// trip through the data model.
     xdm: OnceLock<XdmFunction>,
+    /// What a function takes that is made, besides the values it holds.
+    _held: Fixed<256>,
 }
 
 /// The [`FunctionBody`] adapter that lets an [`XpathFunction`] live inside an
@@ -105,11 +114,11 @@ struct XpathFunctionBody(XpathFunction);
 
 impl FunctionBody for XpathFunctionBody {
     fn function_name(&self) -> Option<ExpandedName> {
-        self.0.name.clone()
+        self.0.inner.name.clone()
     }
 
     fn arity(&self) -> usize {
-        self.0.arity
+        self.0.inner.arity
     }
 
     fn as_any(&self) -> &(dyn Any + Send + Sync) {
@@ -118,6 +127,19 @@ impl FunctionBody for XpathFunctionBody {
 }
 
 impl XpathFunction {
+    fn make(name: Option<ExpandedName>, arity: usize, kind: Kind) -> Self {
+        Self {
+            inner: Box::new(Inner {
+                name,
+                arity,
+                kind,
+                signature: None,
+                xdm: OnceLock::new(),
+                _held: Fixed::new(),
+            }),
+        }
+    }
+
     /// Builds a function implemented by a Rust closure.
     pub fn native(
         name: Option<ExpandedName>,
@@ -127,26 +149,20 @@ impl XpathFunction {
         + Sync
         + 'static,
     ) -> Self {
-        Self {
-            name,
-            arity,
-            kind: Kind::Native(Arc::new(implementation)),
-            signature: None,
-            xdm: OnceLock::new(),
-        }
+        Self::make(name, arity, Kind::Native(Arc::new(implementation)))
     }
 
     /// Declares this function's signature, as an inline function expression does.
     #[must_use]
     pub fn with_signature(mut self, parameters: Vec<SequenceType>, result: SequenceType) -> Self {
-        self.signature = Some(Arc::new(FunctionSignature { parameters, result }));
+        self.inner.signature = Some(Arc::new(FunctionSignature { parameters, result }));
         self
     }
 
     /// The signature this function declares, if any.
     #[must_use]
     pub fn signature(&self) -> Option<&FunctionSignature> {
-        self.signature.as_deref()
+        self.inner.signature.as_deref()
     }
 
     /// Gives this function the name `name`, discarding any it had.
@@ -160,57 +176,43 @@ impl XpathFunction {
     /// (`fn:deep-equal`, `is`) still distinguishes the wrapper from what it wraps.
     #[must_use]
     pub fn with_name(mut self, name: Option<ExpandedName>) -> Self {
-        self.name = name;
-        self.xdm = OnceLock::new();
+        self.inner.name = name;
+        self.inner.xdm = OnceLock::new();
         self
     }
 
     /// Wraps a function item from the [`oxixml_fn`] library.
     #[must_use]
     pub fn from_library(function: FunctionItem) -> Self {
-        Self {
-            name: function.name().cloned(),
-            arity: function.arity(),
-            kind: Kind::Library(function),
-            signature: None,
-            xdm: OnceLock::new(),
-        }
+        Self::make(
+            function.name().cloned(),
+            function.arity(),
+            Kind::Library(function),
+        )
     }
 
     /// Wraps a map as the arity-one function XDM defines it to be.
     #[must_use]
     pub fn from_map(map: XdmMap) -> Self {
-        Self {
-            name: None,
-            arity: 1,
-            kind: Kind::Map(map),
-            signature: None,
-            xdm: OnceLock::new(),
-        }
+        Self::make(None, 1, Kind::Map(map))
     }
 
     /// Wraps an array as the arity-one function XDM defines it to be.
     #[must_use]
     pub fn from_array(array: XdmArray) -> Self {
-        Self {
-            name: None,
-            arity: 1,
-            kind: Kind::Array(array),
-            signature: None,
-            xdm: OnceLock::new(),
-        }
+        Self::make(None, 1, Kind::Array(array))
     }
 
     /// `fn:function-name`: the function's name, or `None` when it is anonymous.
     #[must_use]
     pub const fn name(&self) -> Option<&ExpandedName> {
-        self.name.as_ref()
+        self.inner.name.as_ref()
     }
 
     /// `fn:function-arity`: the number of arguments the function accepts.
     #[must_use]
     pub const fn arity(&self) -> usize {
-        self.arity
+        self.inner.arity
     }
 
     /// Whether this function is the very same function item as `other`.
@@ -219,12 +221,14 @@ impl XpathFunction {
     /// functions and by name and arity for library functions.
     #[must_use]
     pub fn is_same_function(&self, other: &Self) -> bool {
-        if self.arity != other.arity {
+        if self.inner.arity != other.inner.arity {
             return false;
         }
-        match (&self.kind, &other.kind) {
+        match (&self.inner.kind, &other.inner.kind) {
             (Kind::Native(left), Kind::Native(right)) => Arc::ptr_eq(left, right),
-            (Kind::Library(_), Kind::Library(_)) => self.name.is_some() && self.name == other.name,
+            (Kind::Library(_), Kind::Library(_)) => {
+                self.inner.name.is_some() && self.inner.name == other.inner.name
+            }
             (Kind::Map(left), Kind::Map(right)) => left == right,
             (Kind::Array(left), Kind::Array(right)) => left == right,
             _ => false,
@@ -249,15 +253,15 @@ impl XpathFunction {
         // call itself takes a level of the shared budget.
         let _guard = crate::eval::CallGuard::enter()?;
         let _call = crate::context::DynamicCall::enter();
-        if arguments.len() != self.arity {
+        if arguments.len() != self.inner.arity {
             return Err(XPathError::type_error(format!(
                 "{} expects {} argument(s) but was given {}",
                 self.describe(),
-                self.arity,
+                self.inner.arity,
                 arguments.len()
             )));
         }
-        match &self.kind {
+        match &self.inner.kind {
             Kind::Native(implementation) => implementation(context, arguments),
             Kind::Library(function) => {
                 let mut converted = Vec::with_capacity(arguments.len());
@@ -325,11 +329,11 @@ impl XpathFunction {
     ///
     /// [`XPathErrorCode::Xpty0004`] when `bound.len()` is not this function's arity.
     pub fn partially_apply(&self, bound: Vec<Option<XpathValue>>) -> XPathResult<Self> {
-        if bound.len() != self.arity {
+        if bound.len() != self.inner.arity {
             return Err(XPathError::type_error(format!(
                 "{} expects {} argument(s) but the partial application supplies {}",
                 self.describe(),
-                self.arity,
+                self.inner.arity,
                 bound.len()
             )));
         }
@@ -363,17 +367,13 @@ impl XpathFunction {
     /// it) yields the same item, which is what XDM's reference identity requires.
     #[must_use]
     pub fn to_xdm(&self) -> XdmFunction {
-        if let Some(existing) = self.xdm.get() {
+        if let Some(existing) = self.inner.xdm.get() {
             return existing.clone();
         }
-        let candidate = XdmFunction::new(Arc::new(XpathFunctionBody(Self {
-            name: self.name.clone(),
-            arity: self.arity,
-            kind: self.kind.clone(),
-            signature: self.signature.clone(),
-            xdm: OnceLock::new(),
-        })));
-        self.xdm.get_or_init(|| candidate).clone()
+        let mut copy = self.clone();
+        copy.inner.xdm = OnceLock::new();
+        let candidate = XdmFunction::new(Arc::new(XpathFunctionBody(copy)));
+        self.inner.xdm.get_or_init(|| candidate).clone()
     }
 
     /// Recovers the function item from a data-model handle this engine created.
@@ -392,11 +392,11 @@ impl XpathFunction {
     /// anonymous function — used in diagnostics.
     #[must_use]
     pub fn describe(&self) -> String {
-        match (&self.name, &self.kind) {
-            (Some(name), _) => format!("{name}#{}", self.arity),
+        match (&self.inner.name, &self.inner.kind) {
+            (Some(name), _) => format!("{name}#{}", self.inner.arity),
             (None, Kind::Map(map)) => format!("a map of {} entries", map.len()),
             (None, Kind::Array(array)) => format!("an array of {} members", array.len()),
-            (None, _) => format!("an anonymous function of arity {}", self.arity),
+            (None, _) => format!("an anonymous function of arity {}", self.inner.arity),
         }
     }
 }
@@ -425,8 +425,8 @@ fn require_single_atomic(
 impl fmt::Debug for XpathFunction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("XpathFunction")
-            .field("name", &self.name)
-            .field("arity", &self.arity)
+            .field("name", &self.inner.name)
+            .field("arity", &self.inner.arity)
             .finish_non_exhaustive()
     }
 }

@@ -46,6 +46,7 @@ use oxixml_testsuite::{
     c14n, env, json_ld, qt3, rdf_canon, rdf_tests, rdfa, relaxng, schematron, sparql, xmlconf,
     xmldsig, xslt30, xsts,
 };
+use std::io::Write as _;
 
 /// Prints every report (so `--nocapture` shows the pass rate) and asserts the two harness-health
 /// invariants common to every suite-driven test: the suite was found, and running it was not a
@@ -73,7 +74,7 @@ fn assert_ran(reports: &[SuiteReport]) {
 /// check every test below opens with.
 fn skip_unless_set(var: &str) -> bool {
     if std::env::var_os(var).is_none() {
-        eprintln!("skipping: {var} is not set");
+        let _ = writeln!(std::io::stderr(), "SKIPPED: {var} is not set");
         return true;
     }
     false
@@ -239,8 +240,9 @@ fn all_suites_prints_the_full_conformance_table() {
     if std::env::var_os(env::XML_SUITES_DIR_VAR).is_none()
         && std::env::var_os(env::TESTSUITE_DIR_VAR).is_none()
     {
-        eprintln!(
-            "skipping: neither {} nor {} is set",
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: neither {} nor {} is set",
             env::XML_SUITES_DIR_VAR,
             env::TESTSUITE_DIR_VAR
         );

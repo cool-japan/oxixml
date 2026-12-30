@@ -8,10 +8,11 @@
 //! malformed have to be rejected by both.
 //!
 //! The suite is discovered through the `OXIXML_XML_SUITES_DIR` environment
-//! variable and the test **skips silently** when it is not set.
+//! variable and the test **skips with a `SKIPPED` line** when it is not set.
 //!
 //! [jt]: https://github.com/relaxng/jing-trang
 
+use std::io::Write as _;
 use std::path::PathBuf;
 
 use oxixml_dom::{Document, NodeId, NodeKind, SerializeOptions, build};
@@ -31,7 +32,10 @@ fn compacttest_path() -> Option<PathBuf> {
 #[test]
 fn relax_ng_compact_syntax_test_suite() {
     let Some(path) = compacttest_path() else {
-        eprintln!("skipping: OXIXML_XML_SUITES_DIR is not set or has no jing-trang suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no jing-trang suite"
+        );
         return;
     };
     let text = std::fs::read_to_string(&path).expect("the compact suite is readable");

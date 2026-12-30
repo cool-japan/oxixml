@@ -18,7 +18,7 @@ use std::hash::{Hash, Hasher};
 /// that call sites which resolved a name from a prefixed `QName` — or that constructed one, as an
 /// XQuery computed element/attribute constructor does — can recover the spelling that was
 /// actually used, e.g. to implement `fn:name()` or `fn:prefix-from-QName()` per
-/// [XDM 3.1 §5.4](https://www.w3.org/TR/xpath-datamodel-31/#QName). The prefix is a pure
+/// [XDM 3.1 §3.3.3](https://www.w3.org/TR/xpath-datamodel-31/#qnames-and-notations). The prefix is a pure
 /// annotation: it is invisible to [`PartialEq`], [`Eq`], and [`std::hash::Hash`], which — exactly
 /// as before this annotation existed — still compare and hash only `(namespace, local_name)`.
 ///

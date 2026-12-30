@@ -265,7 +265,8 @@ impl<R> NsReader<R> {
 
     /// Normalizes a namespace name so that two spellings differing only by
     /// character references or by references to entities declared in the internal
-    /// subset compare equal, as section 2.3 of Namespaces in XML requires.
+    /// subset compare equal, as section 2.3 of Namespaces in XML requires. Only a
+    /// name bound [as written](NamespaceResolver::is_as_written) has any left.
     ///
     /// The name is decoded by [`NamespaceResolver::decode_namespace`] — with the
     /// reader's decoder, unless the document's encoding cannot spell the name
@@ -281,11 +282,13 @@ impl<R> NsReader<R> {
         else {
             return Cow::Borrowed(uri);
         };
-        let unescaped =
-            match crate::escape::unescape_with(&text, |name| self.reader.declared_entity(name)) {
-                Ok(Cow::Owned(unescaped)) => Some(unescaped),
-                Ok(Cow::Borrowed(_)) | Err(_) => None,
-            };
+        let unescaped = if self.ns_resolver.is_as_written(namespace) {
+            crate::escape::unescape_with(&text, |name| self.reader.declared_entity(name))
+                .ok()
+                .map(Cow::into_owned)
+        } else {
+            None
+        };
         match (unescaped, text) {
             (Some(unescaped), _) => Cow::Owned(unescaped.into_bytes()),
             // The bytes are already the UTF-8 text.
@@ -430,13 +433,19 @@ impl<R> NsReader<R> {
         let resolver = &mut entity.ns_resolver;
         resolver.set_max_declarations_per_element(outer.max_declarations_per_element());
         for (prefix, namespace) in outer.bindings() {
+            let add = if outer.is_as_written(namespace) {
+                NamespaceResolver::add_as_written
+            } else {
+                NamespaceResolver::add
+            };
             let namespace = outer.decode_namespace(namespace, decoder)?;
             let namespace = Namespace(namespace.as_bytes());
             match prefix {
-                PrefixDeclaration::Default => resolver.add(prefix, namespace)?,
+                PrefixDeclaration::Default => add(resolver, prefix, namespace)?,
                 PrefixDeclaration::Named(prefix) => {
                     let prefix = decoder.decode(prefix)?;
-                    resolver.add(PrefixDeclaration::Named(prefix.as_bytes()), namespace)?;
+                    let prefix = PrefixDeclaration::Named(prefix.as_bytes());
+                    add(resolver, prefix, namespace)?;
                 }
             }
         }
@@ -457,17 +466,22 @@ impl<R> NsReader<R> {
                 continue;
             };
             for (prefix, namespace) in outer.defaults_of(QName(&written)) {
+                let add_default = if outer.is_as_written(namespace) {
+                    NamespaceResolver::add_default_as_written
+                } else {
+                    NamespaceResolver::add_default
+                };
                 let namespace = outer.decode_namespace(namespace, decoder)?;
                 let namespace = Namespace(namespace.as_bytes());
                 let element = QName(name.as_bytes());
                 match prefix {
                     PrefixDeclaration::Default => {
-                        resolver.add_default(element, prefix, namespace)?;
+                        add_default(resolver, element, prefix, namespace)?;
                     }
                     PrefixDeclaration::Named(prefix) => {
                         let prefix = decoder.decode(prefix)?;
                         let prefix = PrefixDeclaration::Named(prefix.as_bytes());
-                        resolver.add_default(element, prefix, namespace)?;
+                        add_default(resolver, element, prefix, namespace)?;
                     }
                 }
             }

@@ -4,6 +4,7 @@
 use crate::atomic::{AtomicData, AtomicValue};
 use crate::error::{ErrorCode, XdmError};
 use crate::item::Item;
+use crate::memory::List;
 use crate::node::NodeRef;
 use std::slice::Iter;
 
@@ -11,7 +12,7 @@ use std::slice::Iter;
 ///
 /// # The XDM sequence axioms
 ///
-/// [XDM 3.1 §2.6](https://www.w3.org/TR/xpath-datamodel-31/#dt-sequence) fixes three properties
+/// [XDM 3.1 §2.5](https://www.w3.org/TR/xpath-datamodel-31/#sequences) fixes three properties
 /// that this type enforces structurally rather than by convention:
 ///
 /// * **Sequences never nest.** [`Item`] has no `Sequence` variant, so there is no way to build
@@ -51,20 +52,28 @@ use std::slice::Iter;
 /// ```
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Sequence {
-    items: Vec<Item>,
+    items: List<Item>,
+}
+
+impl Drop for Sequence {
+    fn drop(&mut self) {
+        self.items.changing(crate::item::release);
+    }
 }
 
 impl Sequence {
     /// The empty sequence.
     #[must_use]
     pub const fn empty() -> Self {
-        Self { items: Vec::new() }
+        Self { items: List::new() }
     }
 
     /// A sequence of exactly one item.
     #[must_use]
     pub fn singleton(item: Item) -> Self {
-        Self { items: vec![item] }
+        Self {
+            items: List::from(vec![item]),
+        }
     }
 
     /// Builds a sequence from items, in order.
@@ -78,11 +87,11 @@ impl Sequence {
     ///
     /// This is what a comma expression does, and it is why nested sequences cannot arise.
     pub fn from_sequences(sequences: impl IntoIterator<Item = Self>) -> Self {
-        let mut items = Vec::new();
+        let mut all = Self::empty();
         for sequence in sequences {
-            items.extend(sequence.items);
+            all.append(sequence);
         }
-        Self { items }
+        all
     }
 
     /// Appends `item` to the end of the sequence.
@@ -91,8 +100,23 @@ impl Sequence {
     }
 
     /// Appends every item of `other` to the end of this sequence.
-    pub fn append(&mut self, other: Self) {
-        self.items.extend(other.items);
+    pub fn append(&mut self, mut other: Self) {
+        self.items.append(std::mem::take(&mut other.items));
+    }
+
+    /// [`append`](Self::append) for a sequence that may become any size.
+    ///
+    /// # Errors
+    ///
+    /// [`ErrorCode::Xpdy0130`](crate::ErrorCode::Xpdy0130) when that would take more
+    /// [memory](crate::memory) than is allowed.
+    pub fn try_append(&mut self, other: Self) -> Result<(), XdmError> {
+        // The buffer of `other` is taken over where there is none.
+        if !self.items.is_empty() {
+            self.items.make_room(other.len())?;
+        }
+        self.append(other);
+        Ok(())
     }
 
     /// Returns the concatenation of `self` and `other`.
@@ -153,14 +177,14 @@ impl Sequence {
 
     /// Consumes the sequence, yielding its items.
     #[must_use]
-    pub fn into_items(self) -> Vec<Item> {
-        self.items
+    pub fn into_items(mut self) -> Vec<Item> {
+        self.items.take()
     }
 
     /// Recovers the single item of a singleton sequence.
     #[must_use]
     pub fn into_singleton(self) -> Option<Item> {
-        let mut items = self.items;
+        let mut items = self.into_items();
         match items.len() {
             1 => items.pop(),
             _ => None,
@@ -174,9 +198,16 @@ impl Sequence {
     /// Whatever [`Item::atomize`] raises — [`ErrorCode::Foty0013`] for a map, or
     /// [`ErrorCode::Foty0012`] for a node with no typed value.
     pub fn atomize(&self) -> Result<Self, XdmError> {
-        let mut out = Vec::with_capacity(self.items.len());
-        for item in &self.items {
-            out.extend(item.atomize()?.items);
+        if let [item] = self.as_slice() {
+            return item.atomize();
+        }
+        let mut out = List::from(Vec::with_capacity(self.items.len()));
+        for item in self.items.iter() {
+            crate::memory::check()?;
+            match item {
+                Item::Atomic(_) => out.push(item.clone()),
+                _ => out.append(std::mem::take(&mut item.atomize()?.items)),
+            }
         }
         Ok(Self { items: out })
     }
@@ -329,10 +360,10 @@ impl FromIterator<NodeRef> for Sequence {
 
 impl IntoIterator for Sequence {
     type Item = Item;
-    type IntoIter = std::vec::IntoIter<Item>;
+    type IntoIter = crate::memory::IntoIter<Item>;
 
-    fn into_iter(self) -> Self::IntoIter {
-        self.items.into_iter()
+    fn into_iter(mut self) -> Self::IntoIter {
+        std::mem::take(&mut self.items).into_iter()
     }
 }
 

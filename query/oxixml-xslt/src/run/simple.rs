@@ -1,6 +1,7 @@
 //! Constructing simple content: a sequence reduced to one string.
 
 use crate::error::XsltResult;
+use oxixml_infoset::memory::TextBuffer;
 use oxixml_infoset::{AtomicValue, Item, NodeKind, XdmNode};
 use oxixml_xpath::{CompiledXPath, XpathItem, XpathValue};
 
@@ -27,28 +28,32 @@ pub(super) fn simple_content<'a, I: SimpleContentItem + 'a>(
     items: impl Iterator<Item = &'a I>,
     separator: &str,
 ) -> XsltResult<String> {
-    let mut parts: Vec<String> = Vec::new();
+    let mut out = TextBuffer::new();
+    let mut any = false;
     let mut previous_was_text = false;
     for item in items {
-        let text_value = item.text_node_value();
-        match text_value {
-            Some(text) => {
-                if text.is_empty() {
-                    continue;
-                }
-                match parts.last_mut() {
-                    Some(last) if previous_was_text => last.push_str(&text),
-                    _ => parts.push(text),
-                }
-                previous_was_text = true;
+        if let Some(text) = item.text_node_value() {
+            if text.is_empty() {
+                continue;
             }
-            None => {
-                parts.extend(item.atomized_strings()?);
-                previous_was_text = false;
+            if any && !previous_was_text {
+                out.push_str(separator)?;
             }
+            out.push_str(&text)?;
+            any = true;
+            previous_was_text = true;
+            continue;
         }
+        previous_was_text = false;
+        item.atomized_strings(&mut |text| {
+            if any {
+                out.push_str(separator)?;
+            }
+            any = true;
+            Ok(out.push_str(text)?)
+        })?;
     }
-    Ok(parts.join(separator))
+    Ok(out.into_string())
 }
 
 /// The string the value of `compiled` reduces to under the simple-content rule, its numbers
@@ -87,7 +92,7 @@ pub(super) trait SimpleContentItem {
     /// The string value of this item when it is a text node, and nothing otherwise.
     fn text_node_value(&self) -> Option<String>;
 
-    /// The strings this item contributes once the sequence has been atomized — one per atomic
+    /// Hands on the strings this item contributes once the sequence has been atomized — one per atomic
     /// value, which is *not* always one per item: an array atomizes to the atomized values of
     /// all its members, so `array{1, 2, 3}` contributes three strings and is joined with the
     /// separator like any other three values (the suite's `arrays-303`, `cvt-041`).
@@ -98,8 +103,9 @@ pub(super) trait SimpleContentItem {
     ///
     /// # Errors
     ///
-    /// Whatever atomizing the item raises — `FOTY0013` for a map or a function item.
-    fn atomized_strings(&self) -> XsltResult<Vec<String>>;
+    /// Whatever atomizing the item raises — `FOTY0013` for a map or a function item — and what
+    /// `each` does.
+    fn atomized_strings(&self, each: &mut dyn FnMut(&str) -> XsltResult<()>) -> XsltResult<()>;
 }
 
 impl SimpleContentItem for Item {
@@ -108,12 +114,14 @@ impl SimpleContentItem for Item {
             .and_then(|node| (node.node_kind() == NodeKind::Text).then(|| node.string_value()))
     }
 
-    fn atomized_strings(&self) -> XsltResult<Vec<String>> {
-        let mut strings = Vec::new();
-        for atomic in self.atomize()? {
-            strings.push(atomic.string_value()?);
+    fn atomized_strings(&self, each: &mut dyn FnMut(&str) -> XsltResult<()>) -> XsltResult<()> {
+        if let Some(text) = self.as_atomic().and_then(AtomicValue::as_str) {
+            return each(text);
         }
-        Ok(strings)
+        for atomic in self.atomize()? {
+            each(&atomic.string_value()?)?;
+        }
+        Ok(())
     }
 }
 
@@ -123,11 +131,13 @@ impl SimpleContentItem for XpathItem {
             .and_then(|node| (node.node_kind() == NodeKind::Text).then(|| node.string_value()))
     }
 
-    fn atomized_strings(&self) -> XsltResult<Vec<String>> {
-        Ok(self
-            .atomize()?
-            .into_iter()
-            .map(|atomic| atomic.string_value())
-            .collect())
+    fn atomized_strings(&self, each: &mut dyn FnMut(&str) -> XsltResult<()>) -> XsltResult<()> {
+        if let Some(text) = self.as_atomic().and_then(AtomicValue::as_str) {
+            return each(text);
+        }
+        for atomic in self.atomize()? {
+            each(&atomic.string_value())?;
+        }
+        Ok(())
     }
 }

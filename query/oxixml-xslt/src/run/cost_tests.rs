@@ -1,4 +1,4 @@
-//! What the global variables in scope cost an expression, counted rather than timed.
+//! What the variables in scope cost an expression, counted rather than timed.
 //!
 //! Every expression is evaluated with the global variables in scope, and a global's value is an
 //! ordinary sequence: a stylesheet that reads a file into one holds tens of thousands of items in
@@ -21,6 +21,14 @@ use crate::{Parameters, Stylesheet};
 thread_local! {
     /// How many items have been bound into a context holding the globals on this thread.
     static ITEMS_BOUND: Cell<usize> = const { Cell::new(0) };
+
+    /// How many local variables have been bound into the context of an expression on this thread.
+    static LOCALS_BOUND: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Records that a local variable was bound into the context of an expression.
+pub(super) fn note_local_bound() {
+    LOCALS_BOUND.with(|bound| bound.set(bound.get().saturating_add(1)));
 }
 
 /// Records that `count` items were bound into a context holding the globals.
@@ -84,4 +92,40 @@ fn a_large_global_is_bound_once_and_not_per_expression() {
         "300 function calls bound {often} items against {once} for one call, so the globals \
          are being bound again per expression"
     );
+}
+
+/// Local variables are bound for the expressions that refer to them and for no others: a sequence
+/// constructor with n variables, each computed from the one before it, binds n of them and not
+/// n(n + 1)/2. The value is that of the innermost binding in scope, whatever is not in the way.
+#[test]
+fn an_expression_binds_the_local_variables_it_refers_to() {
+    const VARIABLES: usize = 300;
+    let mut body = String::from(r#"<xsl:variable name="v0" select="1"/>"#);
+    for number in 1..VARIABLES {
+        let previous = number - 1;
+        body.push_str(&format!(
+            r#"<xsl:variable name="v{number}" select="$v{previous} + 1"/>"#
+        ));
+    }
+    let last = VARIABLES - 1;
+    let stylesheet = format!(
+        r#"<xsl:stylesheet version="3.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+          <xsl:output method="text"/>
+          <xsl:variable name="v0" select="'global'"/>
+          <xsl:variable name="g" select="'global'"/>
+          <xsl:template match="/">{body}<xsl:value-of
+            select="$v{last}, $v0, $g, for $v1 in 7 return $v1, (function($x) {{ $x + $v2 }})(1)"
+          /><xsl:variable name="v0" select="'inner'"/><xsl:value-of select="' ', $v0"/></xsl:template>
+        </xsl:stylesheet>"#
+    );
+    let compiled = Stylesheet::compile_str(&stylesheet).expect("the stylesheet compiles");
+    let tree = Tree::parse_str("<doc/>").expect("the source parses");
+    LOCALS_BOUND.with(|bound| bound.set(0));
+    let output = compiled
+        .transform_with(&tree.root(), &Parameters::new())
+        .expect("the transformation runs")
+        .into_string();
+    assert_eq!(output, format!("{VARIABLES} 1 global 7 4  inner"));
+    // One for each `$v{previous}`, three in the first `xsl:value-of` and one in the second.
+    assert_eq!(LOCALS_BOUND.with(Cell::get), VARIABLES - 1 + 3 + 1);
 }

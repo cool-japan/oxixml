@@ -7,6 +7,7 @@ use crate::eval;
 use crate::parser;
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
+use oxixml_infoset::memory::Held;
 use oxixml_infoset::{ExpandedName, NodeRef, Sequence};
 use std::sync::Arc;
 
@@ -84,6 +85,7 @@ impl XPath {
             static_context,
             expression: parsed.expression,
             undeclared: parsed.undeclared.into(),
+            _held: parsed.held,
         })
     }
 
@@ -123,6 +125,7 @@ impl XPath {
             static_context,
             expression: parsed.expression,
             undeclared: parsed.undeclared.into(),
+            _held: parsed.held,
         })
     }
 
@@ -176,6 +179,9 @@ pub struct CompiledXPath {
     static_context: Arc<StaticContext>,
     expression: Expr,
     undeclared: Arc<[ExpandedName]>,
+    /// What the expression takes, which counts for as long as it exists: an evaluation can
+    /// compile what it has computed.
+    _held: Held,
 }
 
 impl CompiledXPath {
@@ -310,7 +316,10 @@ impl CompiledXPath {
     pub fn evaluate_value_in(&self, context: &DynamicContext) -> XPathResult<XpathValue> {
         let context = context.clone().with_version(self.version);
         let _origin = eval::StackOrigin::mark();
-        eval::evaluate(&self.expression, &context)
+        let value = eval::evaluate(&self.expression, &context)?;
+        // The last function may have made do with what fitted into the limit.
+        oxixml_infoset::memory::check()?;
+        Ok(value)
     }
 
     /// `fn:string` of the result, with `context_item` in focus.

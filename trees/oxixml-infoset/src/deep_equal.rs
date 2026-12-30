@@ -1,10 +1,9 @@
 //! [`deep_equal`] — the `fn:deep-equal` relation of
-//! [XPath and XQuery Functions and Operators 3.1 §15.3.1](https://www.w3.org/TR/xpath-functions-31/#func-deep-equal).
+//! [XPath and XQuery Functions and Operators 3.1 §14.2.3](https://www.w3.org/TR/xpath-functions-31/#func-deep-equal).
 
 use crate::atomic::{AtomicValue, atomic_equal_with_collation, compare_strings};
 use crate::error::{ErrorCode, XdmError};
 use crate::item::Item;
-use crate::map::XdmMap;
 use crate::node::{NodeKind, NodeRef, XdmNode};
 use crate::sequence::Sequence;
 use std::cmp::Ordering;
@@ -81,15 +80,7 @@ pub fn deep_equal_with_collation(
     right: &Sequence,
     collation: Option<&str>,
 ) -> Result<bool, XdmError> {
-    if left.len() != right.len() {
-        return Ok(false);
-    }
-    for (a, b) in left.iter().zip(right.iter()) {
-        if !deep_equal_items(a, b, collation)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
+    Comparison::new(collation).run(|comparison| Ok(comparison.sequences(left, right)))
 }
 
 /// `fn:deep-equal` on two single items.
@@ -102,28 +93,133 @@ pub fn deep_equal_items(
     right: &Item,
     collation: Option<&str>,
 ) -> Result<bool, XdmError> {
-    match (left, right) {
-        (Item::Atomic(a), Item::Atomic(b)) => Ok(deep_equal_atomic(a, b, collation)),
-        (Item::Node(a), Item::Node(b)) => deep_equal_nodes(a, b, collation),
-        (Item::Array(a), Item::Array(b)) => {
-            if a.len() != b.len() {
-                return Ok(false);
+    Comparison::new(collation).run(|comparison| comparison.items(left, right))
+}
+
+/// A comparison in progress. Trees, arrays and maps can be nested as deep as their maker likes, so
+/// what is being compared is kept here and not on the stack.
+struct Comparison<'a> {
+    collation: Option<&'a str>,
+    open: Vec<Pairs<'a>>,
+}
+
+/// Values that are compared one with one.
+enum Pairs<'a> {
+    Items(std::iter::Zip<std::slice::Iter<'a, Item>, std::slice::Iter<'a, Item>>),
+    Sequences(std::vec::IntoIter<(&'a Sequence, &'a Sequence)>),
+    Nodes(std::iter::Zip<std::vec::IntoIter<NodeRef>, std::vec::IntoIter<NodeRef>>),
+}
+
+impl<'a> Comparison<'a> {
+    fn new(collation: Option<&'a str>) -> Self {
+        Self {
+            collation,
+            open: Vec::new(),
+        }
+    }
+
+    /// Makes the comparison `start` and those it leads to. Every method that compares answers
+    /// `false` when the values differ, and otherwise leaves what they hold in [`Self::open`].
+    fn run(
+        mut self,
+        start: impl FnOnce(&mut Self) -> Result<bool, XdmError>,
+    ) -> Result<bool, XdmError> {
+        if !start(&mut self)? {
+            return Ok(false);
+        }
+        while let Some(pairs) = self.open.last_mut() {
+            let equal = match pairs {
+                Pairs::Items(pairs) => pairs.next().map(|(a, b)| self.items(a, b)),
+                Pairs::Sequences(pairs) => pairs.next().map(|(a, b)| Ok(self.sequences(a, b))),
+                Pairs::Nodes(pairs) => pairs.next().map(|(a, b)| self.nodes(&a, &b)),
+            };
+            match equal {
+                Some(Ok(true)) => {}
+                Some(other) => return other,
+                None => drop(self.open.pop()),
             }
-            for (x, y) in a.members().zip(b.members()) {
-                if !deep_equal_with_collation(x, y, collation)? {
+        }
+        Ok(true)
+    }
+
+    fn sequences(&mut self, left: &'a Sequence, right: &'a Sequence) -> bool {
+        if left.len() != right.len() {
+            return false;
+        }
+        let pairs = left.as_slice().iter().zip(right.as_slice());
+        self.open.push(Pairs::Items(pairs));
+        true
+    }
+
+    fn items(&mut self, left: &'a Item, right: &'a Item) -> Result<bool, XdmError> {
+        match (left, right) {
+            (Item::Atomic(a), Item::Atomic(b)) => Ok(deep_equal_atomic(a, b, self.collation)),
+            (Item::Node(a), Item::Node(b)) => self.nodes(a, b),
+            (Item::Array(a), Item::Array(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                let members: Vec<_> = a.members().zip(b.members()).collect();
+                self.open.push(Pairs::Sequences(members.into_iter()));
+                Ok(true)
+            }
+            (Item::Map(a), Item::Map(b)) => {
+                if a.len() != b.len() {
+                    return Ok(false);
+                }
+                let values: Option<Vec<_>> = a
+                    .entries()
+                    .map(|(key, value)| Some((value, b.get(key)?)))
+                    .collect();
+                let Some(values) = values else {
+                    return Ok(false);
+                };
+                self.open.push(Pairs::Sequences(values.into_iter()));
+                Ok(true)
+            }
+            // F&O 3.1 §14.1.4: a function item that is neither a map nor an array has no
+            // equality to test, so `fn:deep-equal` raises rather than answering `false`.
+            (Item::Function(_), _) | (_, Item::Function(_)) => Err(XdmError::new(
+                ErrorCode::Foty0015,
+                "fn:deep-equal cannot compare a function item",
+            )),
+            _ => Ok(false),
+        }
+    }
+
+    fn nodes(&mut self, left: &NodeRef, right: &NodeRef) -> Result<bool, XdmError> {
+        let kind = left.node_kind();
+        if kind != right.node_kind() {
+            return Ok(false);
+        }
+        match kind {
+            NodeKind::Document => {}
+            NodeKind::Element => {
+                if left.node_name() != right.node_name()
+                    || left.nilled() != right.nilled()
+                    || !deep_equal_attributes(left, right, self.collation)?
+                {
                     return Ok(false);
                 }
             }
-            Ok(true)
+            NodeKind::Attribute => {
+                return Ok(left.node_name() == right.node_name()
+                    && same_typed_value(left, right, self.collation)?);
+            }
+            NodeKind::ProcessingInstruction | NodeKind::Namespace => {
+                return Ok(left.node_name() == right.node_name()
+                    && same_string(&left.string_value(), &right.string_value(), self.collation)?);
+            }
+            NodeKind::Text | NodeKind::Comment => {
+                return same_string(&left.string_value(), &right.string_value(), self.collation);
+            }
         }
-        (Item::Map(a), Item::Map(b)) => deep_equal_maps(a, b, collation),
-        // F&O 3.1 §14.1.4: a function item that is neither a map nor an array has no
-        // equality to test, so `fn:deep-equal` raises rather than answering `false`.
-        (Item::Function(_), _) | (_, Item::Function(_)) => Err(XdmError::new(
-            ErrorCode::Foty0015,
-            "fn:deep-equal cannot compare a function item",
-        )),
-        _ => Ok(false),
+        let (left, right) = (content(left), content(right));
+        if left.len() != right.len() {
+            return Ok(false);
+        }
+        self.open.push(Pairs::Nodes(left.into_iter().zip(right)));
+        Ok(true)
     }
 }
 
@@ -136,25 +232,6 @@ fn deep_equal_atomic(left: &AtomicValue, right: &AtomicValue, collation: Option<
     atomic_equal_with_collation(left, right, collation).unwrap_or(false)
 }
 
-fn deep_equal_maps(
-    left: &XdmMap,
-    right: &XdmMap,
-    collation: Option<&str>,
-) -> Result<bool, XdmError> {
-    if left.len() != right.len() {
-        return Ok(false);
-    }
-    for (key, value) in left.entries() {
-        let Some(other) = right.get(key) else {
-            return Ok(false);
-        };
-        if !deep_equal_with_collation(value, other, collation)? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Whether a child participates in an element's or document's content comparison: comments and
 /// processing instructions are skipped, per the specification.
 fn is_significant_child(node: &NodeRef) -> bool {
@@ -164,42 +241,20 @@ fn is_significant_child(node: &NodeRef) -> bool {
     )
 }
 
-fn deep_equal_nodes(
+/// The children that take part in the comparison.
+fn content(node: &NodeRef) -> Vec<NodeRef> {
+    let mut children = node.children();
+    children.retain(is_significant_child);
+    children
+}
+
+/// Compares the typed values of two attributes, which hold nothing but atomic values.
+fn same_typed_value(
     left: &NodeRef,
     right: &NodeRef,
     collation: Option<&str>,
 ) -> Result<bool, XdmError> {
-    let kind = left.node_kind();
-    if kind != right.node_kind() {
-        return Ok(false);
-    }
-    match kind {
-        NodeKind::Document => deep_equal_content(left, right, collation),
-        NodeKind::Element => {
-            if left.node_name() != right.node_name() || left.nilled() != right.nilled() {
-                return Ok(false);
-            }
-            if !deep_equal_attributes(left, right, collation)? {
-                return Ok(false);
-            }
-            deep_equal_content(left, right, collation)
-        }
-        NodeKind::Attribute => {
-            if left.node_name() != right.node_name() {
-                return Ok(false);
-            }
-            deep_equal_with_collation(&left.typed_value()?, &right.typed_value()?, collation)
-        }
-        NodeKind::ProcessingInstruction | NodeKind::Namespace => {
-            if left.node_name() != right.node_name() {
-                return Ok(false);
-            }
-            same_string(&left.string_value(), &right.string_value(), collation)
-        }
-        NodeKind::Text | NodeKind::Comment => {
-            same_string(&left.string_value(), &right.string_value(), collation)
-        }
-    }
+    deep_equal_with_collation(&left.typed_value()?, &right.typed_value()?, collation)
 }
 
 /// Compares two string values under `collation`, which is what the specification's
@@ -226,37 +281,7 @@ fn deep_equal_attributes(
         else {
             return Ok(false);
         };
-        if !deep_equal_with_collation(
-            &attribute.typed_value()?,
-            &counterpart.typed_value()?,
-            collation,
-        )? {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-fn deep_equal_content(
-    left: &NodeRef,
-    right: &NodeRef,
-    collation: Option<&str>,
-) -> Result<bool, XdmError> {
-    let left_children: Vec<NodeRef> = left
-        .children()
-        .into_iter()
-        .filter(is_significant_child)
-        .collect();
-    let right_children: Vec<NodeRef> = right
-        .children()
-        .into_iter()
-        .filter(is_significant_child)
-        .collect();
-    if left_children.len() != right_children.len() {
-        return Ok(false);
-    }
-    for (a, b) in left_children.iter().zip(right_children.iter()) {
-        if !deep_equal_nodes(a, b, collation)? {
+        if !same_typed_value(attribute, counterpart, collation)? {
             return Ok(false);
         }
     }

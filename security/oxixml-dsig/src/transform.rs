@@ -93,7 +93,7 @@ impl<'a> Data<'a> {
     /// requires.
     ///
     /// The node-set is canonicalized *as it stands*, comments included if it
-    /// still has any. [§4.4.3.3](https://www.w3.org/TR/xmldsig-core1/#sec-ReferenceProcessingModel)
+    /// still has any. [§4.4.3.3](https://www.w3.org/TR/xmldsig-core1/#sec-Same-Document)
     /// is explicit about this: "when [XML-C14N] is passed a node-set, it
     /// processes the node-set as is: with or without comments. Only when it is
     /// called with an octet stream does it invoke its own XPath expressions".
@@ -340,7 +340,7 @@ fn xpath_filter<'a>(
 }
 
 /// The XPath Filter 2.0 transform —
-/// [XPath Filter 2.0 §3.4](https://www.w3.org/TR/xmldsig-filter2/#sec-ProcessingModel).
+/// [XPath Filter 2.0 §3.4](https://www.w3.org/TR/xmldsig-filter2/#sec-ProcModel).
 ///
 /// A filter node-set `F` starts as the whole input document; each `<XPath>` is
 /// evaluated against the root node, *subtree-expanded*, and combined into `F`
@@ -459,7 +459,7 @@ pub(crate) fn subtree_members(document: &Document, root: NodeId) -> BTreeSet<Nod
 /// The node-set of a subtree, in the XPath data model.
 ///
 /// `with_comments` implements the last step of
-/// [§4.4.3.3](https://www.w3.org/TR/xmldsig-core1/#sec-ReferenceProcessingModel):
+/// [§4.4.3.3](https://www.w3.org/TR/xmldsig-core1/#sec-Same-Document):
 /// "if the URI has no fragment identifier or the fragment identifier is a
 /// shortname XPointer, then delete all comment nodes".
 pub(crate) fn subtree_node_set(document: &Document, root: NodeId, with_comments: bool) -> NodeSet {

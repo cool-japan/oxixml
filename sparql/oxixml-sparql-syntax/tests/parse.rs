@@ -267,6 +267,40 @@ fn escapes_and_comments() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+/// SPARQL 1.2 §19.2: numeric escapes may be used in IRIs and in strings, not in local names, and
+/// nothing is said of any other place. The strings are those of its table of examples.
+#[test]
+fn numeric_escapes_stand_for_a_character_in_iris_and_strings_only() {
+    let parse = |query: &str| oxixml_sparql_syntax::SparqlParser::new().parse_query(query);
+    for (escaped, plain) in [
+        (r"abc\u005Cdef", r"abc\def"),
+        (r"abc\u005Ctuv", r"abc\tuv"),
+        (r"\u005CA", r"\A"),
+        (r"\\u005C", r"\u005C"),
+        (r"\u005C\u005C", r"\\"),
+        (r"\\\u005C", r"\\"),
+        (r"\\\\", r"\\"),
+        (r"\u005Cn", r"\n"),
+        (r"a\u0022\u000A\U0001F47E", "a\"\n\u{1F47E}"),
+    ] {
+        let query = format!("SELECT * {{ VALUES ?v {{ \"{escaped}\" }} }}");
+        let sse = parse(&query).expect(escaped).to_sse();
+        let literal = oxixml_sparql_syntax::term::Literal::new_simple_literal(plain);
+        assert!(sse.contains(&literal.to_string()), "{escaped}: {sse}");
+    }
+    let iri = parse(r"ASK { <http://e/\u0061\U00000062> ?p ?o }").expect("escapes in an IRI");
+    assert!(iri.to_sse().contains("<http://e/ab>"), "{iri}");
+    for query in [
+        r"\u0041\u0053\u004B\u0020\u007B\u007D",
+        r"PREFIX n: <http://e/> ASK { ?s n:a\u0062c ?o }",
+        r"PREFIX n\u0073: <http://e/> ASK {}",
+        r"ASK { ?a\u0062c ?p ?o }",
+        r#"ASK { ?s ?p "\uD83C\uDCA1" }"#,
+    ] {
+        assert!(parse(query).is_err(), "{query}");
+    }
+}
+
 #[cfg(feature = "sparql-12")]
 mod sparql_12 {
     use super::{q, u};
@@ -330,19 +364,6 @@ mod sparql_12 {
         let query = q("SELECT * WHERE { ?s ?p \"hello\"@en--ltr }");
         assert!(query.to_string().contains("@en--ltr"), "{query}");
         assert_eq!(q(&query.to_string()), query);
-    }
-
-    #[test]
-    fn codepoint_escapes_are_expanded_before_tokenizing() {
-        // The whole query written with codepoint escapes.
-        let query = q("\\u0041\\u0053\\u004B\\u0020\\u007B\\u007D");
-        assert_eq!(query.to_sse(), "(ask (bgp))");
-        // `\\u0041` decodes to the invalid string escape `\\A`.
-        assert!(
-            super::SparqlParser::new()
-                .parse_query("SELECT * WHERE { ?s ?p \"\\\\u0041\" }")
-                .is_err()
-        );
     }
 
     #[test]

@@ -127,7 +127,7 @@ struct ElementPointer<'a> {
 }
 
 /// Parses `element()` scheme data per
-/// [XPointer element() Scheme §3](https://www.w3.org/TR/xptr-element/#scheme):
+/// [XPointer element() Scheme §3](https://www.w3.org/TR/xptr-element/#model):
 ///
 /// ```text
 /// SchemeData    ::= NCName ChildSequence? | ChildSequence

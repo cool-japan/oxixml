@@ -34,6 +34,7 @@
 //! [xsts]: https://www.w3.org/XML/2004/xml-schema-test-suite/
 
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
@@ -397,8 +398,11 @@ fn run_group(doc: &Document, set_path: &Path, group: NodeId, run: Run) -> GroupR
                 // the `schemaTest` does not list. `validate_document_at`
                 // supplies the base URI those locations resolve against, which
                 // is the instance's own path.
-                let assessment =
-                    schema.validate_document_at(&document, &instance.to_string_lossy());
+                let assessment = schema.validate_document_at(
+                    &document,
+                    &instance.to_string_lossy(),
+                    Box::new(oxixml_schema::FileSystemResolver::new()),
+                );
                 (
                     assessment.valid,
                     assessment
@@ -533,8 +537,9 @@ fn run_stripe(path: &Path, offset: usize, stride: usize, run: Run) -> (Tally, Ve
 #[test]
 fn w3c_xml_schema_test_suite() {
     let Some(root) = suites_root() else {
-        eprintln!(
-            "skipping: set OXIXML_XML_SUITES_DIR to the directory holding the W3C `xsdtests` suite"
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: set OXIXML_XML_SUITES_DIR to the directory holding the W3C `xsdtests` suite"
         );
         return;
     };

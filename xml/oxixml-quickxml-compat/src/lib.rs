@@ -12,7 +12,7 @@
 //!
 //! ```toml
 //! [dependencies]
-//! quick_xml = { package = "oxixml-quickxml-compat", version = "0.1.4" }
+//! quick_xml = { package = "oxixml-quickxml-compat", version = "0.2.0" }
 //! ```
 //!
 //! Every module path, type name and public method signature below mirrors the

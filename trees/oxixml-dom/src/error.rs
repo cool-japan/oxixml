@@ -260,7 +260,7 @@ impl fmt::Display for NotFound {
 /// The precise reason a `NAMESPACE_ERR` was raised.
 ///
 /// The constraints are those of
-/// [Namespaces in XML 1.0 §3](https://www.w3.org/TR/xml-names/#ns-qualnames) as
+/// [Namespaces in XML 1.0 §4](https://www.w3.org/TR/xml-names/#ns-qualnames) as
 /// restated by
 /// [DOM Level 3 Core §1.3.3](https://www.w3.org/TR/DOM-Level-3-Core/core.html#Namespaces-Considerations).
 #[derive(Debug, Clone, PartialEq, Eq)]

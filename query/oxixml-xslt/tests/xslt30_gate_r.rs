@@ -10,6 +10,7 @@
 
 use oxixml_infoset::{Tree, XdmNode};
 use oxixml_xslt::{MemoryResolver, Parameters, StaticOptions, Stylesheet, XsltError};
+use std::io::Write as _;
 use std::sync::Arc;
 
 /// Compiles `xsl` and runs it over `source`, returning the serialized result.
@@ -615,6 +616,10 @@ fn a_large_place_marker_keeps_its_digit_family_and_grouping() -> Result<(), Xslt
 #[test]
 fn the_function_inventories_report_no_missing_function() {
     let Ok(suites_dir) = std::env::var("OXIXML_XML_SUITES_DIR") else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset (xslt30-test)"
+        );
         return;
     };
     let base = std::path::Path::new(&suites_dir).join("xslt30-test/tests/decl/function");

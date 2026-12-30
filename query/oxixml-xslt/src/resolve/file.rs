@@ -1,11 +1,8 @@
 //! [`FileResolver`] — documents, stylesheet modules and texts read from one directory.
 
-use super::Resolver;
+use super::{EntitiesOfHost, Resolver};
 use oxixml_encoding::{Encoding, sniff_xml_encoding};
-use oxixml_infoset::{
-    DEFAULT_MAX_ENTITY_BYTES, ExternalEntity, ExternalEntityError, ExternalEntityResolver, NodeRef,
-    ParseOptions, Tree,
-};
+use oxixml_infoset::{DEFAULT_MAX_ENTITY_BYTES, ExternalEntity, NodeRef, ParseOptions, Tree};
 use oxixml_xpath::ResourceError;
 use std::collections::HashMap;
 use std::io::Read as _;
@@ -94,6 +91,9 @@ impl FileResolver {
     /// Reads the external entities a document or stylesheet module refers to, and the external
     /// subset of its document type declaration, under the same confinement.
     ///
+    /// The same goes for a text the library parses itself, the argument of `parse-xml()` for
+    /// instance: see [`Resolver::external_entity`].
+    ///
     /// Without it, a reference to an external entity makes the document one that is not
     /// well-formed, and an external subset is not read. Parameter entities count as entities here.
     /// A system identifier is relative to the document or entity that declares it
@@ -176,7 +176,7 @@ impl FileResolver {
         match self.external_entities {
             false => Tree::parse_str_with(&text, options),
             true => {
-                let mut entities = Entities { files: self };
+                let mut entities = EntitiesOfHost(self);
                 Tree::parse_str_with_resolver(&text, options, &mut entities)
             }
         }
@@ -210,25 +210,19 @@ impl Resolver for FileResolver {
         let bytes = std::fs::read(&located.path).map_err(|error| unreadable(&error))?;
         plain_text(&bytes, encoding)
     }
-}
 
-/// The external entities of one document, read through the resolver that read the document.
-struct Entities<'a> {
-    files: &'a FileResolver,
-}
-
-impl ExternalEntityResolver for Entities<'_> {
-    fn resolve(
-        &mut self,
+    /// Reads the entity, under the confinement of everything else, if
+    /// [`with_external_entities`](Self::with_external_entities) has said so.
+    fn external_entity(
+        &self,
         entity: &ExternalEntity<'_>,
-    ) -> Result<Option<String>, ExternalEntityError> {
-        let failed = |error: ResourceError| ExternalEntityError::Io {
-            system_id: entity.system_id.to_owned(),
-            source: std::io::Error::other(error),
-        };
+    ) -> Result<Option<String>, ResourceError> {
+        if !self.external_entities {
+            return Ok(None);
+        }
         // A declaration in the external subset, or in a parameter entity, is relative to that.
         let uri = super::resolve_uri(entity.system_id, entity.base_uri);
-        let located = self.files.locate(&uri).map_err(failed)?;
+        let located = self.locate(&uri)?;
         // No more is read than it takes to see that the entity is too large.
         let mut bytes = Vec::new();
         std::fs::File::open(&located.path)
@@ -236,14 +230,16 @@ impl ExternalEntityResolver for Entities<'_> {
                 let most = u64::try_from(DEFAULT_MAX_ENTITY_BYTES).unwrap_or(u64::MAX);
                 file.take(most.saturating_add(1)).read_to_end(&mut bytes)
             })
-            .map_err(|error| failed(unreadable(&error)))?;
+            .map_err(|error| unreadable(&error))?;
         if bytes.len() > DEFAULT_MAX_ENTITY_BYTES {
-            return Err(ExternalEntityError::TooLarge {
-                system_id: entity.system_id.to_owned(),
-                limit: DEFAULT_MAX_ENTITY_BYTES,
+            return Err(ResourceError::Unreadable {
+                message: format!(
+                    "it is larger than the {DEFAULT_MAX_ENTITY_BYTES}-byte limit on an external \
+                     entity"
+                ),
             });
         }
-        xml_text(&bytes).map(Some).map_err(failed)
+        xml_text(&bytes).map(Some)
     }
 }
 
@@ -290,8 +286,7 @@ fn plain_text(bytes: &[u8], encoding: Option<&str>) -> Result<String, ResourceEr
     };
     let content = bytes.get(skipped..).unwrap_or_default();
     decode(content, encoding).ok_or(match (marked, requested) {
-        // `FOUT1190` is also for an encoding that cannot be determined: nothing named one, and
-        // UTF-8 it is not.
+        // Nothing named an encoding, and UTF-8 it is not.
         (None, None) => ResourceError::UnknownEncoding,
         _ => ResourceError::InvalidOctets,
     })

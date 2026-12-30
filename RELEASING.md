@@ -18,8 +18,10 @@ dependency must already be live on crates.io before the depending crate can be p
 ## Pre-flight gates
 
 Run all of these green before starting. `OXIXML_XML_SUITES_DIR` / `OXIXML_TESTSUITE_DIR` point at
-the externally provisioned conformance corpora and are only needed for the `#[ignore]`d heavy
-tests.
+the externally provisioned conformance corpora. Without them the conformance tests, and not only the
+`#[ignore]`d heavy ones, pass without having tested anything; each says so with a line that begins with
+`SKIPPED:` on standard error (`cargo test … 2>&1 | grep SKIPPED:`; `cargo nextest` hides it). `TODO.md`
+names the cases that fail when the variables are set.
 
 ```bash
 cargo check --workspace --all-features
@@ -144,7 +146,7 @@ cargo publish --dry-run --workspace
 ```
 
 Cargo 1.90 and later package and verify all 45 crates this way, each against the packages of its
-siblings, whether or not those are on crates.io. For 0.1.4 all 45 passed on 30 December 2026.
+siblings, whether or not those are on crates.io. For 0.2.0 all 45 passed on 30 December 2026.
 
 One crate at a time:
 

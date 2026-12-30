@@ -1,10 +1,11 @@
 //! The functions on nodes of
-//! [F&O 3.1 §14](https://www.w3.org/TR/xpath-functions-31/#nodes): naming (`fn:name`,
+//! [F&O 3.1 §13](https://www.w3.org/TR/xpath-functions-31/#node-functions): naming (`fn:name`,
 //! `fn:local-name`, `fn:namespace-uri`), navigation (`fn:root`, `fn:has-children`), language
 //! matching (`fn:lang`), the ID functions (`fn:id`, `fn:idref`, `fn:element-with-id`) and
 //! `fn:generate-id`.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
+use crate::function::CallLimits;
 use oxixml_infoset::{
     Annotation, Axis, ExpandedName, NodeKind, NodeRef, TreeBuilder, XdmError, XdmNode, axis_nodes,
     descendant_or_self, is_ancestor_of, sort_document_order,
@@ -176,8 +177,8 @@ pub fn xml_lang(node: &NodeRef) -> Option<String> {
 /// ```
 #[must_use]
 pub fn generate_id(node: &NodeRef) -> String {
-    let key = node.document_order_key();
-    format!("d{}n{}", key.tree, key.position)
+    // The tree is identified by its place in document order, and a node of it by its own number.
+    format!("d{}n{}", node.document_order_key().tree, node.id().0)
 }
 
 /// [`fn:path`](https://www.w3.org/TR/xpath-functions-31/#func-path): a path expression that
@@ -305,17 +306,17 @@ fn sibling_position(node: &NodeRef) -> usize {
 /// `sequence` that are not ancestors of any other node in it, in document order.
 #[must_use]
 pub fn innermost(nodes: &[NodeRef]) -> Vec<NodeRef> {
-    let mut kept: Vec<NodeRef> = nodes
-        .iter()
-        .filter(|candidate| {
-            !nodes
-                .iter()
-                .any(|other| other != *candidate && is_ancestor_of(candidate, other))
-        })
-        .cloned()
-        .collect();
-    sort_document_order(&mut kept);
-    kept.dedup();
+    let mut sorted = nodes.to_vec();
+    sort_document_order(&mut sorted);
+    sorted.dedup();
+    // What is below a node comes right after it.
+    let mut kept: Vec<NodeRef> = Vec::with_capacity(sorted.len());
+    for node in sorted {
+        if kept.last().is_some_and(|last| is_ancestor_of(last, &node)) {
+            kept.pop();
+        }
+        kept.push(node);
+    }
     kept
 }
 
@@ -323,17 +324,15 @@ pub fn innermost(nodes: &[NodeRef]) -> Vec<NodeRef> {
 /// `sequence` that have no ancestor in it, in document order.
 #[must_use]
 pub fn outermost(nodes: &[NodeRef]) -> Vec<NodeRef> {
-    let mut kept: Vec<NodeRef> = nodes
-        .iter()
-        .filter(|candidate| {
-            !nodes
-                .iter()
-                .any(|other| other != *candidate && is_ancestor_of(other, candidate))
-        })
-        .cloned()
-        .collect();
-    sort_document_order(&mut kept);
-    kept.dedup();
+    let mut sorted = nodes.to_vec();
+    sort_document_order(&mut sorted);
+    sorted.dedup();
+    let mut kept: Vec<NodeRef> = Vec::new();
+    for node in sorted {
+        if !kept.last().is_some_and(|last| is_ancestor_of(last, &node)) {
+            kept.push(node);
+        }
+    }
     kept
 }
 
@@ -535,7 +534,7 @@ pub fn copy_of(node: &NodeRef) -> FnResult<NodeRef> {
     if let Some(error) = standalone_copy_unsupported(node, false) {
         return Err(error);
     }
-    let mut builder = TreeBuilder::new();
+    let mut builder = TreeBuilder::new().counted();
     if node.node_kind() == NodeKind::Document {
         // The copy *is* a document node standing for the same document, so it carries the
         // document's own properties — see `carry_declarations`.
@@ -607,7 +606,7 @@ pub fn snapshot(node: &NodeRef) -> FnResult<NodeRef> {
     let attached = matches!(node.node_kind(), NodeKind::Attribute | NodeKind::Namespace);
     let descents =
         element_ancestors + usize::from(!attached && node.node_kind() != NodeKind::Document);
-    let mut builder = TreeBuilder::new();
+    let mut builder = TreeBuilder::new().counted();
     // A snapshot keeps the path back to the root, so its root stands for the root of the tree
     // `node` was taken from — and carries that document node's own properties with it.
     builder.carry_declarations(node)?;
@@ -686,72 +685,94 @@ fn standalone_copy_unsupported(node: &NodeRef, carries_ancestor: bool) -> Option
     })
 }
 
-/// Writes a deep copy of `node` — attributes, in-scope namespaces (`xml` aside, which every
-/// tree has implicitly) and children, recursively — into whatever `builder` currently has open.
-fn copy_subtree(builder: &mut TreeBuilder, node: &NodeRef) -> Result<(), XdmError> {
-    match node.node_kind() {
-        NodeKind::Document => {
-            for child in node.children() {
-                copy_subtree(builder, &child)?;
+/// Goes through `node` and everything below it in document order, without recursion: `enter` is
+/// called for every node, and `leave` for each one once those below it are through.
+///
+/// # Errors
+///
+/// Those of `enter` and `leave`, and `XPDY0130` when the time of the evaluation is up.
+pub(crate) fn traverse<E: From<FnError>>(
+    node: &NodeRef,
+    mut enter: impl FnMut(&NodeRef) -> Result<(), E>,
+    mut leave: impl FnMut(&NodeRef) -> Result<(), E>,
+) -> Result<(), E> {
+    enter(node)?;
+    let mut open = vec![(node.clone(), node.children().into_iter())];
+    let mut passes = 0;
+    while let Some((node, children)) = open.last_mut() {
+        CallLimits::check_deadline_in_loop(&mut passes)?;
+        match children.next() {
+            Some(child) => {
+                enter(&child)?;
+                let children = child.children().into_iter();
+                open.push((child, children));
+            }
+            None => {
+                leave(node)?;
+                open.pop();
             }
         }
-        NodeKind::Element => {
-            open_element_shell(builder, node)?;
-            for child in node.children() {
-                copy_subtree(builder, &child)?;
-            }
-            builder.end_element()?;
-        }
-        NodeKind::Text => {
-            builder.text(node.string_value())?;
-        }
-        NodeKind::Comment => {
-            builder.comment(node.string_value())?;
-        }
-        NodeKind::ProcessingInstruction => {
-            builder.processing_instruction(pi_target(node), node.string_value())?;
-        }
-        // Neither kind can be a document's or an element's child, and both are written by
-        // `open_element_shell` as part of the element that owns them. The only way either can
-        // reach here is as the copied node itself: `copy_of` rejects that outright and
-        // `snapshot` picks the copy back out of the parent element it just wrote.
-        NodeKind::Attribute | NodeKind::Namespace => {}
     }
     Ok(())
+}
+
+/// Writes a deep copy of `node` — attributes, in-scope namespaces (`xml` aside, which every
+/// tree has implicitly) and children, recursively — into whatever `builder` currently has open.
+fn copy_subtree(builder: &mut TreeBuilder, node: &NodeRef) -> FnResult<()> {
+    let builder = std::cell::RefCell::new(builder);
+    traverse(
+        node,
+        |node| {
+            let builder = &mut *builder.borrow_mut();
+            match node.node_kind() {
+                NodeKind::Element => open_element_shell(builder, node)?,
+                NodeKind::Text => {
+                    builder.text(node.string_value())?;
+                }
+                NodeKind::Comment => {
+                    builder.comment(node.string_value())?;
+                }
+                NodeKind::ProcessingInstruction => {
+                    builder.processing_instruction(pi_target(node), node.string_value())?;
+                }
+                // Neither an attribute nor a namespace can be a document's or an element's
+                // child, and both are written by `open_element_shell` as part of the element
+                // that owns them. The only way either can reach here is as the copied node
+                // itself: `copy_of` rejects that outright and `snapshot` picks the copy back out
+                // of the parent element it just wrote.
+                NodeKind::Document | NodeKind::Attribute | NodeKind::Namespace => {}
+            }
+            Ok(())
+        },
+        |node| {
+            if node.node_kind() == NodeKind::Element {
+                builder.borrow_mut().end_element()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Writes the root-to-`node` path `chain` describes (outermost first, `node` itself last) into
 /// `builder`: every ancestor element is opened with its own attributes and namespaces but only
 /// the next step of the path as a child, and the last element of `chain` gets its full subtree.
-fn copy_ancestor_chain(builder: &mut TreeBuilder, chain: &[NodeRef]) -> Result<(), XdmError> {
-    let [here, rest @ ..] = chain else {
+fn copy_ancestor_chain(builder: &mut TreeBuilder, chain: &[NodeRef]) -> FnResult<()> {
+    let Some((last, ancestors)) = chain.split_last() else {
         return Ok(());
     };
-    match here.node_kind() {
-        // A document node has no parent, so it can only ever be `chain`'s first entry — either
-        // with more of the path still ahead (the ordinary case) or, when `node` itself is the
-        // document being snapshotted, as the sole entry: `rest` is empty and there is no
-        // "shell" to open, only the document's own children to copy in full.
-        NodeKind::Document if rest.is_empty() => {
-            for child in here.children() {
-                copy_subtree(builder, &child)?;
-            }
-        }
-        NodeKind::Document => copy_ancestor_chain(builder, rest)?,
-        NodeKind::Element => {
-            open_element_shell(builder, here)?;
-            if rest.is_empty() {
-                for child in here.children() {
-                    copy_subtree(builder, &child)?;
-                }
-            } else {
-                copy_ancestor_chain(builder, rest)?;
-            }
-            builder.end_element()?;
-        }
-        // Only a document node or an element node can have children, so every other kind can
-        // only be the last (and first) element of the chain — `node` itself, with no ancestors.
-        _ => copy_subtree(builder, here)?,
+    // A document node has no parent, so it can only be the first entry, and there is no shell
+    // to open for it.
+    let elements = || {
+        ancestors
+            .iter()
+            .filter(|node| node.node_kind() == NodeKind::Element)
+    };
+    for element in elements() {
+        open_element_shell(builder, element)?;
+    }
+    copy_subtree(builder, last)?;
+    for _ in elements() {
+        builder.end_element()?;
     }
     Ok(())
 }
@@ -1181,6 +1202,28 @@ mod tests {
         assert_eq!(innermost(&[b.clone(), c.clone()]), vec![c]);
         assert_eq!(outermost(&[a.clone(), b]), vec![a]);
         assert!(innermost(&[]).is_empty());
+
+        // Attributes come after their element and before its children; the order and the
+        // repetitions of the argument do not matter.
+        let tree = Tree::parse_str("<a x='1' y='2'><b><c/></b><d/></a>")?;
+        let a = tree.document_element().ok_or("no root")?;
+        let (x, y) = (a.attributes()[0].clone(), a.attributes()[1].clone());
+        let (b, d) = (a.children()[0].clone(), a.children()[1].clone());
+        let c = b.children()[0].clone();
+        let mixed = [&d, &c, &a, &y, &x, &b, &c].map(Clone::clone);
+        assert_eq!(innermost(&mixed), [&x, &y, &c, &d].map(Clone::clone));
+        assert_eq!(outermost(&mixed), [a]);
+        assert_eq!(outermost(&[d.clone(), c.clone(), b.clone()]), [b, d]);
+
+        // Each node is compared with the one before it, not with every other one.
+        let many = format!("<a>{}</a>", "<b/>".repeat(50_000));
+        let all = Tree::parse_str(&many)?
+            .document_element()
+            .ok_or("no root")?;
+        let mut nodes = all.children();
+        nodes.push(all.clone());
+        assert_eq!(innermost(&nodes).len(), 50_000);
+        assert_eq!(outermost(&nodes), [all]);
         Ok(())
     }
 

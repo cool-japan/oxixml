@@ -22,6 +22,7 @@ mod support;
 use oxixml_infoset::{ExpandedName, NodeKind, NodeRef, Sequence, Tree, XdmNode};
 use oxixml_xslt::{FileResolver, Parameters, StaticOptions, Stylesheet};
 use std::collections::BTreeMap;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use support::{Outcome, Tally, canonical, child_elements, find_child, suite_dir, text_of};
@@ -222,16 +223,23 @@ fn xslt30_test_suite() {
 
 fn run_suite() {
     let Some(root) = suite_dir("xslt30-test") else {
-        eprintln!("OXIXML_XML_SUITES_DIR is unset or has no xslt30-test; skipping");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no xslt30-test"
+        );
         return;
     };
     let catalog = root.join("catalog.xml");
     let Ok(text) = std::fs::read_to_string(&catalog) else {
-        eprintln!("no catalog at {}; skipping", catalog.display());
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: no catalog at {}",
+            catalog.display()
+        );
         return;
     };
     let Ok(tree) = Tree::parse_str(&text) else {
-        eprintln!("the catalog does not parse; skipping");
+        let _ = writeln!(std::io::stderr(), "SKIPPED: the catalog does not parse");
         return;
     };
     let Some(catalog_element) = tree.document_element() else {

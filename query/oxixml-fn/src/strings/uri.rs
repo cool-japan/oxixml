@@ -1,5 +1,5 @@
 //! The URI functions of
-//! [F&O 3.1 §6](https://www.w3.org/TR/xpath-functions-31/#uri-functions): `fn:resolve-uri`,
+//! [F&O 3.1 §6](https://www.w3.org/TR/xpath-functions-31/#anyURI-functions): `fn:resolve-uri`,
 //! `fn:encode-for-uri`, `fn:iri-to-uri` and `fn:escape-html-uri`.
 //!
 //! The three escaping functions differ only in which characters they leave alone, so they are

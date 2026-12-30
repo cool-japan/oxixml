@@ -1,6 +1,6 @@
 //! What a processing instruction's `[content]` property holds.
 //!
-//! [XML Infoset §2.6](https://www.w3.org/TR/xml-infoset/#infoitem.pi) defines it as "a string
+//! [XML Infoset §2.4](https://www.w3.org/TR/xml-infoset/#infoitem.pi) defines it as "a string
 //! representing the content of the processing instruction, excluding the target and any white
 //! space immediately following it" — the whole `S` run of
 //! [XML 1.0 §2.6](https://www.w3.org/TR/xml/#sec-pi), not just its first character. XDM 3.1 §6.5

@@ -8,6 +8,7 @@
 //! otherwise it is executed by the back-tracking interpreter.
 
 use crate::charclass::ClassExpr;
+use std::rc::Rc;
 
 /// A node of the parsed regular expression.
 #[derive(Debug, Clone)]
@@ -18,7 +19,7 @@ pub(crate) enum Ast {
     Literal(char),
     /// A character class (also the resolved form of `.` and of shorthand and
     /// property escapes).
-    Class(ClassExpr),
+    Class(Rc<ClassExpr>),
     /// The `^` anchor (XPath dialect only).
     AnchorStart,
     /// The `$` anchor (XPath dialect only).

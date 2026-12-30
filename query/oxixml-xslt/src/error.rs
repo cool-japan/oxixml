@@ -22,6 +22,17 @@ use std::fmt;
 /// The namespace every XSLT and XPath error code lives in.
 pub const ERROR_NAMESPACE: &str = "http://www.w3.org/2005/xqt-errors";
 
+/// The stylesheet uses a construct that this processor does not implement.
+pub(crate) const NOT_IMPLEMENTED: &str = "OXIXML0001";
+/// The transformation has taken as many steps as it may.
+pub(crate) const STEP_LIMIT: &str = "OXIXML0002";
+/// The trees or the values of the transformation are larger than they may be.
+pub(crate) const TREE_LIMIT: &str = "OXIXML0003";
+/// The caller has cancelled the transformation.
+pub(crate) const CANCELLED: &str = "OXIXML0004";
+/// The stylesheet nests more deeply than the stack allows.
+pub(crate) const NESTING_LIMIT: &str = "OXIXML0005";
+
 /// Whether a failure was detected while compiling the stylesheet or while running it.
 ///
 /// # Examples
@@ -164,6 +175,30 @@ impl XsltError {
     #[must_use]
     pub fn is(&self, code: &str) -> bool {
         self.code.as_deref() == Some(code)
+    }
+
+    /// Whether the error is one of this implementation, which says nothing about the stylesheet:
+    /// what it asks for is missing here, or it takes more than it may.
+    pub(crate) fn is_limit(&self) -> bool {
+        self.namespace() == Some(ERROR_NAMESPACE)
+            && self.code().is_some_and(|code| {
+                [
+                    NOT_IMPLEMENTED,
+                    STEP_LIMIT,
+                    TREE_LIMIT,
+                    CANCELLED,
+                    NESTING_LIMIT,
+                ]
+                .contains(&code)
+            })
+    }
+
+    /// Reports the error as `reason`, at the place where it was met.
+    pub(crate) fn because_of(mut self, reason: Self) -> Self {
+        self.code = reason.code;
+        self.namespace = reason.namespace;
+        self.message = reason.message;
+        self
     }
 
     /// Re-labels the error as static.

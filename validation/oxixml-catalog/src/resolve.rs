@@ -10,11 +10,9 @@
 
 use std::collections::{HashSet, VecDeque};
 
-use oxixml_iri::Iri;
-
+use crate::loaded::{Loaded, UnusableCatalog};
 use crate::model::{CatalogFile, Entry, Prefer};
 use crate::normalize::{normalize_public_id, normalize_uri_ref, unwrap_publicid};
-use crate::parser::parse_document;
 
 /// The greatest number of `delegatePublic`/`delegateSystem`/`delegateURI` restarts catalog
 /// resolution will follow before giving up and reporting no match.
@@ -22,12 +20,16 @@ use crate::parser::parse_document;
 /// The `visited` loop-detector stops a delegate chain from re-entering a catalog URI it has
 /// already seen, but it does nothing to bound the depth of a chain that only ever delegates to
 /// *new* URIs — for instance a misbehaving [`CatalogLoader`] that answers every request with a
-/// catalog delegating to yet another, never-before-seen URI. Without this cap that shape of
-/// input recurses the native call stack without bound; this is the same "legal, non-repeating
+/// catalog delegating to yet another, never-before-seen URI. This is the same "legal, non-repeating
 /// chain of distinct resources" hazard that `oxixml-xinclude`'s `XIncludeOptions::max_depth`
 /// guards against, for the same reason (their concrete limits differ, chosen independently for
 /// each format).
 pub const MAX_DELEGATE_DEPTH: usize = 256;
+
+/// The greatest number of catalogs one lookup comes across, the one it starts in included.
+///
+/// `nextCatalog` entries can lead on to new catalogs without end, as `delegate*` entries can.
+pub const MAX_CATALOGS: usize = 10_000;
 
 /// Fetches the text of a catalog document referenced by a `nextCatalog` or
 /// `delegate*` entry's (already-absolutized) `catalog`/`uriStartString`
@@ -46,7 +48,19 @@ pub trait CatalogLoader {
     /// A `None` return is not an error: per OASIS XML Catalogs 1.1 §9
     /// ("Errors"), an unreachable catalog simply contributes no matches, and
     /// resolution continues with whatever catalog entries remain.
+    ///
+    /// A [`Catalog`](crate::Catalog) remembers the text it is given, or rather what it says, and
+    /// does not ask for that URI again. After a `None` it does, at every lookup that comes across
+    /// the entry.
     fn load(&self, uri: &str) -> Option<String>;
+
+    /// Is told that a lookup goes on without the catalog at `uri`, and why.
+    ///
+    /// It is called at every lookup that meets such a catalog. The default implementation does
+    /// nothing.
+    fn unusable(&self, uri: &str, reason: &UnusableCatalog) {
+        let _ = (uri, reason);
+    }
 }
 
 /// The result of scanning a single [`CatalogFile`] for a match: either a
@@ -71,19 +85,6 @@ enum Outcome {
 enum Pending<'a> {
     Root(&'a CatalogFile),
     Unloaded(String),
-}
-
-/// Loads and parses the catalog document at `uri`, or returns `None` if it is
-/// unavailable or malformed — either of which simply means "no matches from
-/// this catalog" (OASIS XML Catalogs 1.1 §9).
-fn load_catalog(
-    uri: &str,
-    loader: Option<&dyn CatalogLoader>,
-    default_prefer: Prefer,
-) -> Option<CatalogFile> {
-    let text = loader?.load(uri)?;
-    let base = Iri::parse(uri.to_owned()).ok()?;
-    parse_document(&text, base, default_prefer).ok()
 }
 
 /// Returns the (already-absolutized) `catalog` targets of every `nextCatalog`
@@ -268,139 +269,114 @@ fn scan_external(
     }
 }
 
-/// Drives the catalog-list traversal of OASIS XML Catalogs 1.1 §7: examines
-/// each pending file in turn (a match in an earlier file always wins over a
-/// later one); on no match, `nextCatalog` entries extend the list; on a
-/// `Delegate` outcome, resolution restarts from scratch with *only* the
-/// delegate list. `visited` provides loop detection across the whole call —
-/// shared by both the top-level list and every delegate sub-list, so a
-/// catalog already examined (by URI) is never re-entered. `visited` alone
-/// cannot bound the depth of a chain that only ever delegates to *new* URIs,
-/// which is what `depth` and [`MAX_DELEGATE_DEPTH`] are for: once it is
-/// reached, the chain is abandoned exactly as OASIS XML Catalogs 1.1 §9
-/// already treats an unreachable or malformed catalog — contributing no
-/// match, not an error — since delegation this deep is indistinguishable in
-/// practice from a misbehaving [`CatalogLoader`] that never terminates.
-fn drive<'a>(
-    mut queue: VecDeque<Pending<'a>>,
-    scan: impl Fn(&CatalogFile) -> Option<Outcome> + Copy,
-    loader: Option<&dyn CatalogLoader>,
-    default_prefer: Prefer,
-    visited: &mut HashSet<String>,
-    depth: usize,
-) -> Option<String> {
-    while let Some(pending) = queue.pop_front() {
-        let loaded_owner;
-        let file: &CatalogFile = match &pending {
-            Pending::Root(f) => f,
-            Pending::Unloaded(uri) => match load_catalog(uri, loader, default_prefer) {
-                Some(f) => {
-                    loaded_owner = f;
-                    &loaded_owner
-                }
-                // Unreachable or malformed: contributes no match; move on to
-                // whatever else remains in the queue.
-                None => continue,
-            },
-        };
-        match scan(file) {
-            Some(Outcome::Found(uri)) => return Some(uri),
-            Some(Outcome::Delegate(catalog_uris)) => {
-                if depth >= MAX_DELEGATE_DEPTH {
-                    return None;
-                }
-                let mut sub_queue = VecDeque::new();
-                for uri in catalog_uris {
-                    if visited.insert(uri.clone()) {
-                        sub_queue.push_back(Pending::Unloaded(uri));
+/// One lookup, and what it may consult besides the root catalog.
+pub(crate) struct Lookup<'a> {
+    pub(crate) root: &'a CatalogFile,
+    pub(crate) loaded: &'a Loaded,
+    pub(crate) loader: Option<&'a dyn CatalogLoader>,
+    pub(crate) default_prefer: Prefer,
+}
+
+impl Lookup<'_> {
+    /// Drives the catalog-list traversal of OASIS XML Catalogs 1.1 §7: examines
+    /// each pending file in turn (a match in an earlier file always wins over a
+    /// later one); on no match, `nextCatalog` entries extend the list; on a
+    /// delegation, resolution restarts from scratch with *only* the delegate
+    /// list. `visited` provides loop detection across the whole call — shared by
+    /// both the top-level list and every delegate list, so a catalog already
+    /// examined (by URI) is never re-entered. It cannot bound a chain that only
+    /// ever leads to *new* URIs, which is what [`MAX_DELEGATE_DEPTH`] and
+    /// [`MAX_CATALOGS`] are for. What cannot be used contributes no match, which
+    /// is what §9 has for an unreachable or malformed catalog, and the loader is
+    /// told about it.
+    fn drive(&self, scan: impl Fn(&CatalogFile) -> Option<Outcome>) -> Option<String> {
+        let mut visited = HashSet::from([self.root.uri.clone()]);
+        let mut queue = VecDeque::from([Pending::Root(self.root)]);
+        let mut delegations = 0;
+        while let Some(pending) = queue.pop_front() {
+            let loaded;
+            let file = match pending {
+                Pending::Root(file) => file,
+                Pending::Unloaded(uri) => {
+                    // Without a loader these entries are not followed at all.
+                    let loader = self.loader?;
+                    match self.loaded.get(&uri, loader, self.default_prefer) {
+                        Ok(file) => {
+                            loaded = file;
+                            &*loaded
+                        }
+                        Err(reason) => {
+                            loader.unusable(&uri, &reason);
+                            continue;
+                        }
                     }
                 }
-                return drive(sub_queue, scan, loader, default_prefer, visited, depth + 1);
-            }
-            None => {
-                for uri in next_catalogs(file) {
-                    if visited.insert(uri.to_owned()) {
-                        queue.push_back(Pending::Unloaded(uri.to_owned()));
+            };
+            let more = match scan(file) {
+                Some(Outcome::Found(uri)) => return Some(uri),
+                Some(Outcome::Delegate(uris)) => {
+                    queue.clear();
+                    if delegations == MAX_DELEGATE_DEPTH {
+                        self.refuse(uris.first(), &UnusableCatalog::TooManyDelegations);
+                        return None;
                     }
+                    delegations += 1;
+                    uris
                 }
+                None => next_catalogs(file).map(str::to_owned).collect(),
+            };
+            for uri in more {
+                if visited.contains(&uri) {
+                    continue;
+                }
+                if visited.len() >= MAX_CATALOGS {
+                    self.refuse(Some(&uri), &UnusableCatalog::TooManyCatalogs);
+                    break;
+                }
+                visited.insert(uri.clone());
+                queue.push_back(Pending::Unloaded(uri));
             }
         }
+        None
     }
-    None
-}
 
-/// Resolves an external identifier (`system_id` and/or `public_id`) against
-/// `root`, following `nextCatalog`/`delegate*` entries through `loader`.
-pub(crate) fn resolve_external(
-    root: &CatalogFile,
-    system_id: Option<&str>,
-    public_id: Option<&str>,
-    loader: Option<&dyn CatalogLoader>,
-    default_prefer: Prefer,
-) -> Option<String> {
-    // §6.4 "URN 'unwrapping'": a system identifier written as an RFC 3151
-    // `urn:publicid:` URN *is* a public identifier, so it is unwrapped and
-    // resolved through the public path (§7.1.1 step 1). The URN itself is then
-    // no longer a system identifier, which also lifts the `prefer="system"`
-    // suppression of `public` entries.
-    let unwrapped = system_id.and_then(unwrap_publicid);
-    let (system_id, public_id) = match &unwrapped {
-        Some(from_urn) => (None, public_id.or(Some(from_urn.as_str()))),
-        None => (system_id, public_id),
-    };
-    let system_norm = system_id.map(normalize_uri_ref);
-    let public_norm = public_id.map(normalize_public_id);
-    let mut visited = HashSet::new();
-    visited.insert(root.uri.clone());
-    let mut queue = VecDeque::new();
-    queue.push_back(Pending::Root(root));
-    drive(
-        queue,
-        |file| scan_external(file, system_norm.as_deref(), public_norm.as_deref()),
-        loader,
-        default_prefer,
-        &mut visited,
-        0,
-    )
-}
-
-/// Resolves a URI reference against `root`, following `nextCatalog`/`delegateURI`
-/// entries through `loader`.
-pub(crate) fn resolve_uri(
-    root: &CatalogFile,
-    uri: &str,
-    loader: Option<&dyn CatalogLoader>,
-    default_prefer: Prefer,
-) -> Option<String> {
-    // §6.4/§7.2.1 step 1: a URI reference written as an RFC 3151
-    // `urn:publicid:` URN is unwrapped into a public identifier and resolved
-    // through the `public`/`delegatePublic` path instead.
-    if let Some(public_id) = unwrap_publicid(uri) {
-        let public_norm = normalize_public_id(&public_id);
-        let mut visited = HashSet::new();
-        visited.insert(root.uri.clone());
-        let mut queue = VecDeque::new();
-        queue.push_back(Pending::Root(root));
-        return drive(
-            queue,
-            |file| scan_external(file, None, Some(public_norm.as_str())),
-            loader,
-            default_prefer,
-            &mut visited,
-            0,
-        );
+    fn refuse(&self, uri: Option<&String>, reason: &UnusableCatalog) {
+        if let (Some(loader), Some(uri)) = (self.loader, uri) {
+            loader.unusable(uri, reason);
+        }
     }
-    let target = normalize_uri_ref(uri);
-    let mut visited = HashSet::new();
-    visited.insert(root.uri.clone());
-    let mut queue = VecDeque::new();
-    queue.push_back(Pending::Root(root));
-    drive(
-        queue,
-        |file| scan_uri(file, &target),
-        loader,
-        default_prefer,
-        &mut visited,
-        0,
-    )
+
+    /// Resolves an external identifier (`system_id` and/or `public_id`).
+    pub(crate) fn external(
+        &self,
+        system_id: Option<&str>,
+        public_id: Option<&str>,
+    ) -> Option<String> {
+        // §6.4 "URN 'unwrapping'": a system identifier written as an RFC 3151
+        // `urn:publicid:` URN *is* a public identifier, so it is unwrapped and
+        // resolved through the public path (§7.1.1 step 1). The URN itself is then
+        // no longer a system identifier, which also lifts the `prefer="system"`
+        // suppression of `public` entries.
+        let unwrapped = system_id.and_then(unwrap_publicid);
+        let (system_id, public_id) = match &unwrapped {
+            Some(from_urn) => (None, public_id.or(Some(from_urn.as_str()))),
+            None => (system_id, public_id),
+        };
+        let system_norm = system_id.map(normalize_uri_ref);
+        let public_norm = public_id.map(normalize_public_id);
+        self.drive(|file| scan_external(file, system_norm.as_deref(), public_norm.as_deref()))
+    }
+
+    /// Resolves a URI reference.
+    pub(crate) fn uri(&self, uri: &str) -> Option<String> {
+        // §6.4/§7.2.1 step 1: a URI reference written as an RFC 3151
+        // `urn:publicid:` URN is unwrapped into a public identifier and resolved
+        // through the `public`/`delegatePublic` path instead.
+        if let Some(public_id) = unwrap_publicid(uri) {
+            let public_norm = normalize_public_id(&public_id);
+            return self.drive(|file| scan_external(file, None, Some(public_norm.as_str())));
+        }
+        let target = normalize_uri_ref(uri);
+        self.drive(|file| scan_uri(file, &target))
+    }
 }

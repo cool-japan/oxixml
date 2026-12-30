@@ -12,6 +12,7 @@ mod json;
 
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use json::Json;
@@ -22,10 +23,11 @@ fn tokenize(input: &str) -> Vec<Token> {
     tokenize_with(input, ContentModel::Data, None)
 }
 
-/// Tokenizes `input` with this crate's opt-in `<?…?>` extension enabled.
-fn tokenize_pi(input: &str) -> Vec<Token> {
+/// Tokenizes `input` as the HTML standard did before June 2026, without
+/// processing instructions.
+fn tokenize_without_pi(input: &str) -> Vec<Token> {
     let mut tokenizer = Tokenizer::new(input);
-    tokenizer.set_processing_instructions(true);
+    tokenizer.set_processing_instructions(false);
     let mut out = Vec::new();
     loop {
         match tokenizer.next_token() {
@@ -207,17 +209,86 @@ fn numeric_character_references() {
     assert_eq!(tokenize("&#xD800;"), [Token::Characters("\u{fffd}".into())]);
 }
 
+/// HTML § 13.2.5.72 to § 13.2.5.76. The inputs are those of the html5lib cases of
+/// September 2026 and one for each parse error.
 #[test]
 fn processing_instructions() {
-    // By default `<?` is the HTML standard's bogus comment: tag open state,
-    // U+003F is an `unexpected-question-mark-instead-of-tag-name` parse error
-    // that is reconsumed in the bogus comment state.
+    let pi = |target: &str, data: &str| {
+        Token::ProcessingInstruction(oxixml_html::ProcessingInstruction {
+            target: target.into(),
+            data: data.into(),
+        })
+    };
+    let comment = |data: &str| Token::Comment(data.into());
+    for (input, expected, error) in [
+        ("<?namespace>", vec![pi("namespace", "")], None),
+        ("<?foo bar?>", vec![pi("foo", "bar")], None),
+        ("<?foo bar??>", vec![pi("foo", "bar?")], None),
+        ("<?foo \t\n bar ? >", vec![pi("foo", "bar ? ")], None),
+        ("<?foo?bar>", vec![pi("foo", "?bar")], None),
+        ("<?_a-1 b>", vec![pi("_a-1", "b")], None),
+        ("<?xmlns a>", vec![pi("xmlns", "a")], None),
+        // One the input ends in is dropped, in each of the five states.
+        ("<?", vec![], Some("eof-in-processing-instruction")),
+        ("<?a", vec![], Some("eof-in-processing-instruction")),
+        ("<?a ", vec![], Some("eof-in-processing-instruction")),
+        ("<?a a", vec![], Some("eof-in-processing-instruction")),
+        ("<?Z Z?", vec![], Some("eof-in-processing-instruction")),
+        // A reserved or invalid target makes a comment: the `?` and what was
+        // read of the target become its data, and the bogus comment state takes
+        // the rest.
+        (
+            "<?xml version?>",
+            vec![comment("?xml version?")],
+            Some("disallowed-processing-instruction-target"),
+        ),
+        (
+            "<?XML-StyleSheet>",
+            vec![comment("?XML-StyleSheet")],
+            Some("disallowed-processing-instruction-target"),
+        ),
+        (
+            "<?1abc>",
+            vec![comment("?1abc")],
+            Some("invalid-first-character-of-processing-instruction-target"),
+        ),
+        (
+            "<?>",
+            vec![comment("?")],
+            Some("invalid-first-character-of-processing-instruction-target"),
+        ),
+        (
+            "<?a:b c>",
+            vec![comment("?a:b c")],
+            Some("invalid-processing-instruction-target"),
+        ),
+    ] {
+        let mut tokenizer = Tokenizer::new(input);
+        let mut tokens = Vec::new();
+        loop {
+            match tokenizer.next_token() {
+                Token::Eof => break,
+                token => tokens.push(token),
+            }
+        }
+        assert_eq!(tokens, expected, "{input}");
+        let codes: Vec<&str> = tokenizer.errors().iter().map(|e| e.code()).collect();
+        assert_eq!(codes, Vec::from_iter(error), "{input}");
+    }
+}
+
+/// The tag open state before June 2026: U+003F is an
+/// `unexpected-question-mark-instead-of-tag-name` parse error that is reconsumed
+/// in the bogus comment state.
+#[test]
+fn processing_instructions_can_be_turned_off() {
     assert_eq!(
-        tokenize("<?target data?>"),
+        tokenize_without_pi("<?target data?>"),
         [Token::Comment("?target data?".into())]
     );
-    assert_eq!(tokenize("<?"), [Token::Comment("?".into())]);
+    assert_eq!(tokenize_without_pi("<?"), [Token::Comment("?".into())]);
     let mut tokenizer = Tokenizer::new("<?x>");
+    tokenizer.set_processing_instructions(false);
     while tokenizer.next_token() != Token::Eof {}
     assert!(
         tokenizer
@@ -225,28 +296,6 @@ fn processing_instructions() {
             .iter()
             .any(|error| error.code() == "unexpected-question-mark-instead-of-tag-name")
     );
-
-    // With this crate's opt-in extension the same input is a processing
-    // instruction.
-    assert_eq!(
-        tokenize_pi("<?target data?>"),
-        [Token::ProcessingInstruction(
-            oxixml_html::ProcessingInstruction {
-                target: "target".into(),
-                data: "data".into(),
-            }
-        )]
-    );
-    // A reserved target falls back to a bogus comment, as does an invalid one:
-    // the `?` and everything consumed as the target become comment data, and
-    // the bogus comment state takes the rest.
-    assert_eq!(
-        tokenize_pi("<?xml version?>"),
-        [Token::Comment("?xml version?".into())]
-    );
-    assert_eq!(tokenize_pi("<?1abc>"), [Token::Comment("?1abc".into())]);
-    // End of file inside a processing instruction drops it entirely.
-    assert_eq!(tokenize_pi("<?target"), []);
 }
 
 #[test]
@@ -508,8 +557,9 @@ struct Skip {
 #[test]
 fn html5lib_tokenizer_suite() {
     let Some(dir) = tokenizer_suite_dir() else {
-        eprintln!(
-            "skipping: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: neither OXIXML_HTML5LIB_TESTS_DIR nor OXIXML_XML_SUITES_DIR \
              resolves to an html5lib tokenizer suite"
         );
         return;
@@ -636,8 +686,8 @@ fn html5lib_tokenizer_suite() {
         dir.display()
     );
 
-    // Threshold set just under the rate achieved when this harness was wired to
-    // the vendored html5lib-tests checkout: 7032/7032 of the runnable cases
+    // Threshold set just under the rate achieved with
+    // the html5lib-tests checkout: 7046/7046 of the runnable cases
     // (every `.test` file except the documented `xmlViolation.test` gap), in
     // all six initial states the suite's README defines. It is expressed as a
     // ratio so that new upstream cases cannot turn into a spurious failure,

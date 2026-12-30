@@ -13,10 +13,11 @@
 //!   [Canonical XML §2.4](https://www.w3.org/TR/xml-c14n#DocSubsets) promises
 //!   for a canonical form that is itself well-formed.
 //!
-//! The suite is discovered through `OXIXML_XML_SUITES_DIR` and skipped silently
+//! The suite is discovered through `OXIXML_XML_SUITES_DIR` and skipped with a `SKIPPED` line
 //! when that is not set.
 
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_c14n::{CanonicalizationAlgorithm, NodeSet};
@@ -69,7 +70,10 @@ fn signed_info(document: &Document) -> Option<(NodeId, CanonicalizationAlgorithm
 #[test]
 fn signed_info_canonicalizes_and_is_stable() {
     let Some(directory) = interop_directory() else {
-        eprintln!("SKIP: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set or has no xmldsig-core1-interop"
+        );
         return;
     };
 

@@ -1,7 +1,7 @@
 //! The insertion modes that run once the body is done, and the two frameset
 //! modes: "after body", "in frameset", "after frameset", "after after body" and
 //! "after after frameset"
-//! ([HTML § 13.2.6.4.19](https://html.spec.whatwg.org/multipage/parsing.html#the-after-body-insertion-mode)
+//! ([HTML § 13.2.6.4.17](https://html.spec.whatwg.org/multipage/parsing.html#parsing-main-afterbody)
 //! and following).
 
 use super::split_whitespace_prefix;

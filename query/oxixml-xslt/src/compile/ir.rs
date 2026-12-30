@@ -12,6 +12,7 @@ use crate::output::OutputProperties;
 use crate::pattern::Pattern;
 use crate::typing::RequiredType;
 use oxixml_infoset::ExpandedName;
+use oxixml_infoset::memory::Held;
 use oxixml_xpath::{CompiledXPath, SequenceType};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -159,7 +160,6 @@ pub(crate) struct SortKey {
     /// (§5.4.4), so the nearest `[xsl:]default-collation` ancestor settles it here rather than
     /// the stylesheet-wide one the runtime carries.
     pub(crate) default_collation: Option<String>,
-    pub(crate) stable: bool,
     /// Whether the `xsl:sort` is processed with XSLT 1.0 behavior: of a sort key value of several
     /// items the first one counts (XSLT 3.0 §13.1.2).
     pub(crate) xslt10_behavior: bool,
@@ -721,7 +721,7 @@ pub(crate) struct SpaceControl {
 }
 
 /// The name test of an `xsl:strip-space` or `xsl:preserve-space` token.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum SpaceTest {
     /// `*`.
     Any,
@@ -812,6 +812,8 @@ pub(crate) struct ErrorCode {
 /// Everything a compiled stylesheet holds.
 #[derive(Debug, Default)]
 pub(crate) struct StylesheetIr {
+    /// What it takes, for a stylesheet that a transformation has computed.
+    pub(crate) held: Held,
     pub(crate) version: XsltVersion,
     pub(crate) templates: Vec<Template>,
     pub(crate) named_templates: HashMap<ExpandedName, usize>,
@@ -851,6 +853,9 @@ pub(crate) struct StylesheetIr {
     /// The host's extension functions, from
     /// [`StaticOptions::with_functions`](crate::StaticOptions::with_functions).
     pub(crate) host_functions: Option<Arc<oxixml_fn::FunctionRegistry>>,
+    /// Whether the host accepts parts of a stylesheet that say `version="1.0"`, which holds for a
+    /// stylesheet that `fn:transform` compiles as well.
+    pub(crate) backwards_compatibility: bool,
 }
 
 /// The key a mode is looked up under.

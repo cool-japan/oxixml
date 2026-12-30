@@ -12,7 +12,7 @@ the XML 1.0/1.1 grammars, not the UCD.
 
 ```toml
 [dependencies]
-oxixml-unicode = "0.1.4"
+oxixml-unicode = "0.2.0"
 ```
 
 ## Usage

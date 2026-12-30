@@ -15,7 +15,7 @@ handles instead of reference-counted nodes.
 
 ```toml
 [dependencies]
-oxixml-dom = "0.1.4"
+oxixml-dom = "0.2.0"
 ```
 
 ## Usage
@@ -42,8 +42,8 @@ for the full round-trip example.
 
 `tests/xmlts_roundtrip.rs` round-trips every *valid* document of the W3C XML Conformance Test
 Suite through the tree (parse → serialize → re-parse → structural equality, then a further
-byte-identical re-serialization). Measured for 0.1.4: **385 documents round-trip**; 3 more are
-skipped for using a non-UTF-8 encoding and 6 for needing an external-DTD retrieval that a
+byte-identical re-serialization). As of this release: **383 documents round-trip**; 3 more are
+skipped for using a non-UTF-8 encoding and 8 for needing an external-DTD retrieval that a
 non-validating processor is not required to perform.
 
 ## License

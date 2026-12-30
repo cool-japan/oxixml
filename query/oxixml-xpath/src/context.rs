@@ -20,7 +20,7 @@ use crate::version::XPathVersion;
 use oxixml_fn::{
     CODEPOINT_COLLATION, Collation, FN_NAMESPACE, FnContext, FunctionRegistry, builtins,
 };
-use oxixml_infoset::{ExpandedName, Item, NodeRef, XSD_NAMESPACE};
+use oxixml_infoset::{ExpandedName, ExternalEntity, Item, NodeRef, XSD_NAMESPACE};
 use oxixml_qname::XML_NAMESPACE;
 use oxixml_xsd::{DateTime, TimezoneOffset};
 use std::collections::BTreeMap;
@@ -132,8 +132,8 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
     /// | code | condition |
     /// |---|---|
     /// | `FOUT1170` | the resource cannot be retrieved at all |
-    /// | `FOUT1190` | the encoding is not supported, or is not the resource's |
-    /// | `FOUT1200` | the octets are not valid in the encoding |
+    /// | `FOUT1190` | the encoding asked for is not supported, or is not the resource's |
+    /// | `FOUT1200` | none was asked for, none can be inferred, and it is not UTF-8 |
     ///
     /// The default implementation delegates to [`DocumentResolver::unparsed_text`] and reports
     /// [`TextRetrievalError::Unretrievable`], which is exactly the old behaviour; a resolver
@@ -150,13 +150,10 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
     /// The text `fn:json-doc(uri)` parses, which is *not* retrieved the way
     /// [`DocumentResolver::unparsed_text_result`] retrieves a text resource.
     ///
-    /// The two differ in what an undecodable resource means. `fn:unparsed-text($href)` with no
-    /// `$encoding` has nothing that identifies an encoding, so failing to decode it is
-    /// "the encoding could not be determined", `FOUT1190` — which is why the catalogue's
-    /// `fn-unparsed-text-045` accepts that code for an ISO-8859-1 resource. A JSON resource has
-    /// no such ambiguity: [RFC 7159 §8.1](https://www.rfc-editor.org/rfc/rfc7159#section-8.1)
+    /// The two differ in what an undecodable resource means. The function has no `$encoding`, and
+    /// [RFC 7159 §8.1](https://www.rfc-editor.org/rfc/rfc7159#section-8.1)
     /// *fixes* the encoding at UTF-8 unless a byte-order mark says otherwise, so octets that do
-    /// not decode are invalid octets, `FOUT1200`. The JSON side of the QT3 suite grades it that
+    /// not decode are `FOUT1200` whatever the resolver makes of them. The JSON side of the QT3 suite grades it that
     /// way too: every `misc-JsonTestSuite/i_string_*` case offers `FOUT1200` and never
     /// `FOUT1190`.
     ///
@@ -167,6 +164,32 @@ pub trait DocumentResolver: fmt::Debug + Send + Sync {
             Err(TextRetrievalError::UnsupportedEncoding) => Err(TextRetrievalError::InvalidOctets),
             other => other,
         }
+    }
+
+    /// The text of an external entity that a text given to `fn:parse-xml` refers to, or of the
+    /// external subset of its document type declaration.
+    ///
+    /// [F&O 3.1 §14.7.1](https://www.w3.org/TR/xpath-functions-31/#func-parse-xml) leaves it to
+    /// the implementation whether these are read, and this one reads none by itself. The text may
+    /// come from anywhere, and it chooses the address: the default implementation declines
+    /// everything. [`ExternalEntity::location`] is that address, resolved against the static base
+    /// URI of the call.
+    ///
+    /// `Ok(None)` declines. The external subset and a parameter entity are then left out, and a
+    /// reference to a general entity makes the text an error, `FODC0006`.
+    ///
+    /// The entities of a document that [`document_result`](Self::document_result) retrieves are
+    /// not asked for here: the resolver parses it.
+    ///
+    /// # Errors
+    ///
+    /// The reason there is no text, which is part of the message of the `FODC0006`.
+    fn external_entity(
+        &self,
+        entity: &ExternalEntity<'_>,
+    ) -> Result<Option<String>, ResourceError> {
+        let _ = entity;
+        Ok(None)
     }
 }
 
@@ -214,12 +237,12 @@ pub trait VariableResolver: fmt::Debug + Send + Sync {
 pub enum TextRetrievalError {
     /// `FOUT1170` — nothing could be retrieved from the URI.
     Unretrievable,
-    /// `FOUT1190` — the encoding is not one this processor supports, or is not the encoding
-    /// the resource is actually in.
+    /// `FOUT1190` — the encoding asked for is not one this processor supports, or the octets
+    /// cannot be decoded in it.
     UnsupportedEncoding,
     /// `FOUT1170` — the resolver will not serve the URI.
     Refused,
-    /// `FOUT1200` — the octets retrieved are not a valid encoding of characters.
+    /// `FOUT1200` — no encoding was asked for, none can be inferred, and the octets are not UTF-8.
     InvalidOctets,
 }
 
@@ -333,7 +356,7 @@ impl StaticContext {
     /// Declares that the XSLT function library is in scope alongside F&O's.
     ///
     /// The two libraries overlap, and they did not arrive together.
-    /// [XSLT 1.0 §12](https://www.w3.org/TR/xslt-19991116#add-func) already defines
+    /// [XSLT 1.0 §12](https://www.w3.org/TR/1999/REC-xslt-19991116#add-func) already defines
     /// `format-number` and `generate-id`; F&O only added them to *XPath* in 3.0. An XSLT 1.0
     /// stylesheet compiles its expressions as XPath 1.0, so without this flag
     /// `format-number($x, '0.00', 'my-format')` in such a stylesheet is rejected as
@@ -1337,6 +1360,8 @@ impl DynamicContext {
     /// raises.
     pub fn resolve_variable(&self, name: &ExpandedName) -> XPathResult<XpathValue> {
         if let Some(value) = self.variable(name) {
+            // The copy has a buffer of its own.
+            oxixml_infoset::memory::reserve(value.buffer_bytes())?;
             return Ok(value.clone());
         }
         let resolved = match &self.variables {

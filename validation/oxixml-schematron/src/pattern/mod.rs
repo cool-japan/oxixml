@@ -483,17 +483,16 @@ pub(crate) fn standalone_selecting_expression(source: &str) -> String {
             schema.clone().with_undeclared_variables(),
         )
     };
-    let whole = compile(&schema).or_else(|error| {
-        if error.unbound_prefixes().is_empty() {
-            return Err(error);
-        }
-        for prefix in error.unbound_prefixes() {
-            schema = schema
-                .clone()
-                .with_namespace(prefix, format!("urn:x-prefix:{prefix}"));
-        }
-        compile(&schema)
-    });
+    let mut whole = compile(&schema);
+    if let Err(error) = &whole
+        && !error.unbound_prefixes().is_empty()
+    {
+        let prefixes = error.unbound_prefixes().iter();
+        schema = schema.with_namespaces(
+            prefixes.map(|prefix| (prefix.as_str(), format!("urn:x-prefix:{prefix}"))),
+        );
+        whole = compile(&schema);
+    }
     let Ok(whole) = whole else {
         return syntax::split_alternatives(source).map_or_else(
             || source.trim().to_owned(),

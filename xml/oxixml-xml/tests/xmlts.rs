@@ -9,7 +9,7 @@
 //! `<xmlts*>/xmlconf/xmlconf.xml`.
 //!
 //! When the variable is unset, or when the expected layout is missing, the test
-//! silently succeeds — the suite is an optional, externally provisioned asset.
+//! succeeds with a `SKIPPED` line — the suite is an optional, externally provisioned asset.
 //!
 //! The catalog is parsed with this crate's own [`Reader`], including the manual
 //! resolution of the `SYSTEM` general entities declared in the internal DTD
@@ -72,6 +72,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_xml::XmlVersion;
@@ -411,7 +412,10 @@ fn skip_reason(case: &TestCase, bytes: Option<&[u8]>) -> Option<SkipReason> {
 #[test]
 fn w3c_xml_conformance_suite() -> Result<(), String> {
     let Some(catalog) = find_catalog() else {
-        eprintln!("SKIP: {SUITES_DIR_ENV} is unset or does not contain an `xmlts*` distribution");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {SUITES_DIR_ENV} is unset or does not contain an `xmlts*` distribution"
+        );
         return Ok(());
     };
     let root = catalog.parent().unwrap_or(Path::new(".")).to_path_buf();

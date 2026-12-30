@@ -7,11 +7,12 @@ use crate::function::XdmFunction;
 use crate::map::XdmMap;
 use crate::node::{NodeRef, XdmNode};
 use crate::sequence::Sequence;
+use std::cell::RefCell;
 use std::fmt;
 
 /// One member of an XDM [`Sequence`].
 ///
-/// [XDM 3.1 §2.8](https://www.w3.org/TR/xpath-datamodel-31/#dt-item) defines an item as a node,
+/// [XDM 3.1 §2.1](https://www.w3.org/TR/xpath-datamodel-31/#dt-item) defines an item as a node,
 /// an atomic value, or a function item. Maps and arrays are the two function items the data
 /// model itself defines, so they get their own variants; every *other* function item — an
 /// inline function, a named function reference, a partial application — is held opaquely by
@@ -152,11 +153,12 @@ impl Item {
             Self::Node(node) => node.typed_value(),
             Self::Atomic(value) => Ok(Sequence::singleton(Self::Atomic(value.clone()))),
             Self::Array(array) => {
-                let mut out = Vec::new();
-                for member in array.members() {
-                    out.extend(member.atomize()?);
+                let mut out = Sequence::empty();
+                for item in array.innermost() {
+                    crate::memory::check()?;
+                    out.append(item.atomize()?);
                 }
-                Ok(Sequence::from_items(out))
+                Ok(out)
             }
             Self::Map(_) => Err(XdmError::new(
                 ErrorCode::Foty0013,
@@ -166,6 +168,56 @@ impl Item {
                 ErrorCode::Foty0013,
                 "a function item cannot be atomized",
             )),
+        }
+    }
+}
+
+/// Lets go of the items of a sequence.
+///
+/// Arrays and maps hold sequences, which can hold arrays and maps in their turn: a fold wraps a
+/// value a hundred thousand times without a call that is that deep. What a sequence holds is
+/// therefore not dropped within the drop of another one but after it, so that this takes no more
+/// stack for a deep value than for a flat one.
+pub(crate) fn release(items: &mut Vec<Item>) {
+    let nests = |item: &Item| matches!(item, Item::Array(_) | Item::Map(_) | Item::Function(_));
+    if !items.iter().any(nests) {
+        return;
+    }
+    thread_local! {
+        /// The items that wait for their turn, while there is a drop to wait for.
+        static WAITING: RefCell<Option<Vec<Vec<Item>>>> = const { RefCell::new(None) };
+    }
+    /// Ends the waiting, even when a drop panics.
+    struct Turn;
+    impl Drop for Turn {
+        fn drop(&mut self) {
+            let rest = WAITING.with(|waiting| waiting.borrow_mut().take());
+            drop(rest);
+        }
+    }
+
+    // `Err` means that the thread is ending, and what is left is dropped as it comes.
+    let first = WAITING.try_with(|waiting| match &mut *waiting.borrow_mut() {
+        Some(waiting) => {
+            waiting.push(std::mem::take(items));
+            false
+        }
+        none => {
+            *none = Some(Vec::new());
+            true
+        }
+    });
+    if first != Ok(true) {
+        return;
+    }
+    let _turn = Turn;
+    let mut current = std::mem::take(items);
+    loop {
+        drop(current);
+        let next = WAITING.with(|waiting| waiting.borrow_mut().as_mut().and_then(Vec::pop));
+        match next {
+            Some(items) => current = items,
+            None => return,
         }
     }
 }

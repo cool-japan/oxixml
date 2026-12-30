@@ -2,7 +2,7 @@
 //!
 //! # Why the data model needs one at all
 //!
-//! [XDM 3.1 §2.8.2](https://www.w3.org/TR/xpath-datamodel-31/#function-items) makes a *function
+//! [XDM 3.1 §2.8.1](https://www.w3.org/TR/xpath-datamodel-31/#function-items) makes a *function
 //! item* one of the three kinds of item a sequence can hold, and maps and arrays are defined as
 //! function items with extra structure. Everything a function item **is** — a closure over an
 //! expression tree, a partial application, a reference to a library function — belongs to an

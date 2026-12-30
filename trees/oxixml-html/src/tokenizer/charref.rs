@@ -1,7 +1,7 @@
 //! The character reference states
-//! ([HTML § 13.2.5.72](https://html.spec.whatwg.org/multipage/parsing.html#character-reference-state)
+//! ([HTML § 13.2.5.77](https://html.spec.whatwg.org/multipage/parsing.html#character-reference-state)
 //! through
-//! [§ 13.2.5.80](https://html.spec.whatwg.org/multipage/parsing.html#numeric-character-reference-end-state)).
+//! [§ 13.2.5.84](https://html.spec.whatwg.org/multipage/parsing.html#numeric-character-reference-end-state)).
 
 use super::{State, Tokenizer};
 use crate::entities;

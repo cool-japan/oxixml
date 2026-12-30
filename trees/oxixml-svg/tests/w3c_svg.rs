@@ -7,7 +7,7 @@
 //! then `OXIXML_XML_SUITES_DIR` (pointing at a directory that holds a
 //! `svg11-testsuite/` subdirectory, alongside this workspace's other vendored
 //! W3C suites). When neither resolves to a real `svg/*.svg` corpus, every
-//! test in this file prints `skipping: ...` and returns without failing —
+//! test in this file prints `SKIPPED: ...` to standard error and returns without failing —
 //! the corpus is an externally provisioned asset, not vendored in-tree.
 //!
 //! # What is checked, per file
@@ -28,6 +28,7 @@
 
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write as _;
 use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
@@ -325,8 +326,9 @@ fn element_shape(doc: &Document) -> Vec<(String, usize)> {
 #[test]
 fn w3c_svg11_corpus_parses_round_trips_and_lints_cleanly() {
     let Some(root) = suite_root() else {
-        eprintln!(
-            "skipping: neither {SUITE_DIR_ENV} nor {XML_SUITES_DIR_ENV} points at the \
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: neither {SUITE_DIR_ENV} nor {XML_SUITES_DIR_ENV} points at the \
              svg11-testsuite corpus (a directory containing svg/*.svg)"
         );
         return;
@@ -334,7 +336,11 @@ fn w3c_svg11_corpus_parses_round_trips_and_lints_cleanly() {
     let svg_dir = root.join("svg");
     let files = collect_svg_files(&svg_dir);
     if files.is_empty() {
-        eprintln!("skipping: {} has no *.svg files", svg_dir.display());
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: {} has no *.svg files",
+            svg_dir.display()
+        );
         return;
     }
 

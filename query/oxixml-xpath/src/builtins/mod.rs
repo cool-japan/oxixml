@@ -37,6 +37,7 @@ use crate::types::{ItemType, KindTest, Occurrence, SequenceType};
 use crate::value::{XpathItem, XpathValue};
 use crate::version::XPathVersion;
 use oxixml_fn::{FN_NAMESPACE, nodes};
+use oxixml_infoset::memory::TextBuffer;
 use oxixml_infoset::{AtomicType, AtomicValue, ExpandedName, XSD_NAMESPACE, XdmNode};
 
 /// Whether a function of this name and arity is in scope, for the parser's `XPST0017` check.
@@ -601,6 +602,7 @@ fn fn_supports(local: &str, arity: usize) -> bool {
             | ("unparsed-text-lines", 1 | 2)
             | ("unparsed-text-available", 1 | 2)
             | ("json-doc", 1 | 2)
+            | ("parse-xml", 1)
             | ("format-number", 2 | 3)
             | ("uri-collection", 0 | 1)
             | ("environment-variable", 1)
@@ -708,7 +710,8 @@ fn call_fn(
         | "unparsed-text"
         | "unparsed-text-lines"
         | "unparsed-text-available"
-        | "json-doc" => resources::call(context, local, arguments),
+        | "json-doc"
+        | "parse-xml" => resources::call(context, local, arguments),
         // The set of environment variables is implementation-dependent, and this engine's is
         // empty: a query has no business reading the host process's environment.
         "environment-variable" | "available-environment-variables" => Ok(XpathValue::empty()),
@@ -738,13 +741,16 @@ fn id_family(
 }
 
 fn concat(arguments: &[XpathValue]) -> XPathResult<XpathValue> {
-    let mut out = String::new();
+    let mut out = TextBuffer::new();
     for argument in arguments {
         if let Some(value) = argument.atomize_at_most_one("an argument of fn:concat")? {
-            out.push_str(&value.string_value());
+            match value.as_str() {
+                Some(text) => out.push_str(text)?,
+                None => out.push_str(&value.string_value())?,
+            }
         }
     }
-    Ok(string(out))
+    Ok(string(out.into_string()))
 }
 
 // --- small conversion helpers ------------------------------------------------------------

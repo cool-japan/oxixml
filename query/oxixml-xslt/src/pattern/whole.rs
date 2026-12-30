@@ -172,7 +172,7 @@ fn at_position<'a>(
     wanted: f64,
 ) -> Option<&'a NodeRef> {
     let whole = wanted >= 1.0 && wanted.fract() == 0.0 && wanted <= u32::MAX.into();
-    let index = whole.then_some(wanted as usize - 1)?;
+    let index = whole.then(|| wanted as usize - 1)?;
     // The node of `others` at `offset` stands at `offset` plus the constant nodes before it,
     // which grows with the offset.
     let offset = others

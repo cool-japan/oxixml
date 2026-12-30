@@ -1,7 +1,7 @@
 //! Serializing a subtree so it can be encrypted, and re-parsing it after decryption.
 //!
 //! This is the part of XML Encryption that is not cryptography at all, and it is where
-//! implementations usually go wrong. [XMLEnc §4.5.3.1](https://www.w3.org/TR/xmlenc-core1/#sec-Default-Namespace)
+//! implementations usually go wrong. [XMLEnc §4.5.3.1](https://www.w3.org/TR/xmlenc-core1/#sec-Default-Namespace-Considerations)
 //! spells out the failure: an element serialized out of its document loses the namespace
 //! context it was sitting in, and when the plaintext is parsed back inside that context the
 //! *same octets* mean something different.
@@ -38,7 +38,7 @@
 //!
 //! # `xml:base`, `xml:lang`, `xml:space`
 //!
-//! [XMLEnc §4.5.3.2](https://www.w3.org/TR/xmlenc-core1/#sec-XML-Attribute) notes that the same
+//! [XMLEnc §4.5.3.2](https://www.w3.org/TR/xmlenc-core1/#sec-XML-Attribute-Considerations) notes that the same
 //! problem exists for the `xml:` attributes, but that it *cannot* be solved the same way: an
 //! empty `xml:base` or `xml:space` is undefined rather than a reset, so there is nothing to
 //! emit. The specification's advice is to make fragments not depend on inherited `xml:`

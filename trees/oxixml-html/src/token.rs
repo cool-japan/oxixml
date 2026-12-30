@@ -82,7 +82,7 @@ pub struct Doctype {
 
 /// A `<?target data?>` processing instruction token.
 ///
-/// The HTML tokenizer grew processing instruction states in 2025; before that
+/// The HTML standard has processing instructions since June 2026; before that
 /// `<?…>` was a bogus comment. A target that is an ASCII case-insensitive match
 /// for `xml` or `xml-stylesheet` is still a comment, as are targets containing
 /// characters outside `[A-Za-z0-9_-]`.

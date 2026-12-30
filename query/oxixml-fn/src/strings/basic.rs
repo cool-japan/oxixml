@@ -1,14 +1,15 @@
 //! The string construction and inspection functions of
-//! [F&O 3.1 §5.2–§5.4](https://www.w3.org/TR/xpath-functions-31/#string-functions): assembly
+//! [F&O 3.1 §5](https://www.w3.org/TR/xpath-functions-31/#string-functions): assembly
 //! (`fn:concat`, `fn:string-join`), decomposition (`fn:substring`, `fn:string-length`),
 //! normalization (`fn:normalize-space`, `fn:normalize-unicode`), case conversion and
 //! `fn:translate`, plus the code point conversions of §5.2.
 
 use crate::error::{FnError, FnErrorCode, FnResult};
 use crate::numeric::round::round_f64_half_up;
-use oxixml_infoset::{Item, Sequence};
+use oxixml_infoset::memory::TextBuffer;
+use oxixml_infoset::{AtomicValue, Item, Sequence};
 use oxixml_unicode::case::{full_lowercase, full_uppercase};
-use oxixml_unicode::norm::{is_nfc, nfc, nfd, nfkc, nfkd};
+use oxixml_unicode::norm::{Form, is_nfc, nfc, nfd, nfkc, nfkd, normalize_by_pieces};
 use oxixml_unicode::xml::XmlVersion;
 
 /// [`fn:codepoints-to-string`](https://www.w3.org/TR/xpath-functions-31/#func-codepoints-to-string).
@@ -33,7 +34,7 @@ pub fn codepoints_to_string(codepoints: &[i64]) -> FnResult<String> {
 
 /// [`codepoints_to_string`] against the `Char` production of a given version of XML.
 ///
-/// [XDM 3.1 §2](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as
+/// [XDM 3.1 §2.1](https://www.w3.org/TR/xpath-datamodel-31/#terminology) defines a *character* as
 /// an instance of the `Char` production of whichever version of XML the implementation supports,
 /// so which code points this admits is a property of the processor rather than of the call:
 /// `8` is `FOCH0001` under XML 1.0 and a backspace under XML 1.1, and `0` is `FOCH0001` under
@@ -113,12 +114,12 @@ pub fn string_to_codepoints(value: &str) -> Vec<i64> {
 /// # Ok::<(), oxixml_fn::FnError>(())
 /// ```
 pub fn concat(arguments: &[Sequence]) -> FnResult<String> {
-    let mut out = String::new();
+    let mut out = TextBuffer::new();
     for argument in arguments {
         let atomized = argument.atomize()?;
         match atomized.as_slice() {
             [] => {}
-            [item] => out.push_str(&item.string_value()?),
+            [item] => push_item(&mut out, item)?,
             _ => {
                 return Err(FnError::new(
                     FnErrorCode::Xpty0004,
@@ -127,7 +128,16 @@ pub fn concat(arguments: &[Sequence]) -> FnResult<String> {
             }
         }
     }
-    Ok(out)
+    Ok(out.into_string())
+}
+
+/// Appends the string value of `item`, of which a copy is made only where there is none.
+fn push_item(out: &mut TextBuffer, item: &Item) -> FnResult<()> {
+    match item.as_atomic().and_then(AtomicValue::as_str) {
+        Some(text) => out.push_str(text)?,
+        None => out.push_str(&item.string_value()?)?,
+    }
+    Ok(())
 }
 
 /// [`fn:string-join`](https://www.w3.org/TR/xpath-functions-31/#func-string-join).
@@ -154,14 +164,14 @@ pub fn concat(arguments: &[Sequence]) -> FnResult<String> {
 /// ```
 pub fn string_join(sequence: &Sequence, separator: &str) -> FnResult<String> {
     let atomized = sequence.atomize()?;
-    let mut out = String::new();
+    let mut out = TextBuffer::new();
     for (index, item) in atomized.iter().enumerate() {
         if index > 0 {
-            out.push_str(separator);
+            out.push_str(separator)?;
         }
-        out.push_str(&item.string_value()?);
+        push_item(&mut out, item)?;
     }
-    Ok(out)
+    Ok(out.into_string())
 }
 
 /// [`fn:substring`](https://www.w3.org/TR/xpath-functions-31/#func-substring), the three-argument
@@ -315,6 +325,26 @@ pub fn normalize_unicode(value: &str, form: NormalizationForm) -> String {
         NormalizationForm::Nfkc => nfkc(value),
         NormalizationForm::Nfkd => nfkd(value),
     }
+}
+
+/// [`normalize_unicode`] for an evaluation: the compatibility forms can make a string many times
+/// longer.
+///
+/// # Errors
+///
+/// [`FnErrorCode::Xpdy0130`] when the result would take more memory than the host allows.
+pub(crate) fn normalize_within_memory(value: &str, form: NormalizationForm) -> FnResult<String> {
+    let form = match form {
+        NormalizationForm::None => return Ok(value.to_owned()),
+        NormalizationForm::Nfc if is_nfc(value) => return Ok(value.to_owned()),
+        NormalizationForm::Nfc => Form::Nfc,
+        NormalizationForm::Nfd => Form::Nfd,
+        NormalizationForm::Nfkc => Form::Nfkc,
+        NormalizationForm::Nfkd => Form::Nfkd,
+    };
+    let mut out = TextBuffer::new();
+    normalize_by_pieces(value, form, |piece| out.push_str(piece))?;
+    Ok(out.into_string())
 }
 
 /// [`fn:upper-case`](https://www.w3.org/TR/xpath-functions-31/#func-upper-case).

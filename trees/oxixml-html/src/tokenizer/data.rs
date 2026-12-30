@@ -2,7 +2,7 @@
 //! open / tag name states that leave them
 //! ([HTML § 13.2.5.1](https://html.spec.whatwg.org/multipage/parsing.html#data-state)
 //! through
-//! [§ 13.2.5.20](https://html.spec.whatwg.org/multipage/parsing.html#script-data-end-tag-name-state)).
+//! [§ 13.2.5.17](https://html.spec.whatwg.org/multipage/parsing.html#script-data-end-tag-name-state)).
 
 use super::{State, TagKind, Tokenizer};
 use crate::error::codes;
@@ -176,7 +176,7 @@ impl Tokenizer<'_> {
                 self.state = State::ProcessingInstructionOpen;
             }
             Some('?') => {
-                // Tag open state, U+003F: "This is an
+                // The tag open state as it was before June 2026: "This is an
                 // unexpected-question-mark-instead-of-tag-name parse error.
                 // Create a comment token whose data is the empty string.
                 // Reconsume in the bogus comment state."

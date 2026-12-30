@@ -2,6 +2,8 @@
 //! constructs: the answers must be those of the straightforward algorithms, whichever side of
 //! the parser's small-count threshold (32) an input falls on.
 
+use std::collections::HashSet;
+
 use oxixml_dom::NodeId;
 use oxixml_html::{HTML_NAMESPACE, ParseOutput, dump_tree, parse_document};
 
@@ -60,39 +62,76 @@ fn first_of_each(pairs: &[(String, String)]) -> Vec<(String, String)> {
     kept
 }
 
+/// The attributes of an element by the names HTML gives them.
+fn html_attributes(parsed: &ParseOutput, element: NodeId) -> Vec<(String, String)> {
+    attributes(parsed, element)
+        .into_iter()
+        .zip(parsed.document().attributes(element))
+        .map(|((name, value), node)| {
+            let name = parsed.original_html(node).map_or(name, str::to_owned);
+            (name, value)
+        })
+        .collect()
+}
+
+/// HTML § 13.2.5.33 drops an attribute only when "there is already an attribute on the token with the
+/// exact same name", so what XML does not allow in a name loses none, on either side of the
+/// threshold.
 #[test]
-fn names_that_collide_once_rewritten_keep_the_first_on_both_sides_of_the_threshold() {
+fn attributes_whose_names_meet_once_rewritten_are_all_kept() {
     for count in COUNTS {
-        // `a<i` is not an XML name and becomes `a_i`, which the later `a_i` then repeats.
+        // `a<i` and `a"i` are not XML names and become `a_i`, which is the name of another one.
         let mut source = String::from("<p");
         let mut given = Vec::new();
+        let mut names = Vec::new();
         for i in 0..count {
-            source.push_str(&format!(" a<{i}=x{i} a_{i}=y{i}"));
-            given.push((format!("a_{i}"), format!("x{i}")));
-            given.push((format!("a_{i}"), format!("y{i}")));
+            source.push_str(&format!(" a<{i}=x{i} a_{i}=y{i} a\"{i}=z{i}"));
+            for (sign, value) in [('<', 'x'), ('_', 'y'), ('"', 'z')] {
+                given.push((format!("a{sign}{i}"), format!("{value}{i}")));
+            }
+            // The one that is an XML name keeps it.
+            names.extend([format!("a_{i}_2"), format!("a_{i}"), format!("a_{i}_3")]);
         }
         source.push('>');
         let parsed = parse_document(&source);
         let p = element(&parsed, "p");
-        assert_eq!(
-            attributes(&parsed, p),
-            first_of_each(&given),
-            "{count} pairs"
-        );
+        assert_eq!(html_attributes(&parsed, p), given, "{count} times three");
+        let found = attributes(&parsed, p).into_iter().map(|(name, _)| name);
+        assert_eq!(found.collect::<Vec<_>>(), names, "{count} times three");
         let rewritten = parsed
             .errors()
             .iter()
             .filter(|error| error.code() == oxixml_html::error::codes::UNREPRESENTABLE_NAME)
             .count();
-        assert_eq!(rewritten, count, "{count} pairs");
-        // The source spelling of every rewritten name is still found.
-        let document = parsed.document();
-        for (index, attribute) in document.attributes(p).enumerate() {
-            assert_eq!(
-                parsed.original_html(attribute),
-                Some(format!("a<{index}").as_str())
-            );
-        }
+        assert_eq!(rewritten, 2 * count, "{count} times three");
+    }
+}
+
+/// The names an attribute gets in place of a taken one are tried once each, however many attributes
+/// want the same one.
+#[test]
+fn many_attributes_with_one_name_in_xml_are_named_in_linear_time() {
+    let signs = ['<', '"', '!', '#', '$', '%', '&', '(', ')', '*'];
+    let count = 20_000;
+    let given: Vec<String> = (0..count)
+        .map(|mut i: usize| {
+            let mut name = String::from("a");
+            for _ in 0..5 {
+                name.push(signs[i % signs.len()]);
+                i /= signs.len();
+            }
+            name
+        })
+        .collect();
+    // In one tag, and in one tag each.
+    let tag = format!("<body {}>", given.join(" "));
+    let tags: String = given.iter().map(|name| format!("<body {name}>")).collect();
+    for source in [tag, tags] {
+        let parsed = parse_document(&source);
+        let body = element(&parsed, "body");
+        let found = html_attributes(&parsed, body);
+        assert_eq!(found.len(), count);
+        assert!(found.iter().map(|(name, _)| name).eq(&given));
     }
 }
 
@@ -119,7 +158,9 @@ fn repeated_html_and_body_tags_add_only_missing_attributes_on_both_sides_of_the_
         let second: String = (0..2 * count)
             .map(|i| format!(" n{i}=second a<{i}=r"))
             .collect();
-        let third: String = (0..2 * count).map(|i| format!(" a_{i}=third")).collect();
+        let third: String = (0..2 * count)
+            .map(|i| format!(" a_{i}=third a<{i}=third"))
+            .collect();
         let source = format!(
             "<html{first}><body{first}><html{second}><body{second}><html{third}><body{third}>"
         );
@@ -130,14 +171,21 @@ fn repeated_html_and_body_tags_add_only_missing_attributes_on_both_sides_of_the_
         }
         for i in 0..2 * count {
             expected.push((format!("n{i}"), "second".to_owned()));
-            expected.push((format!("a_{i}"), "r".to_owned()));
+            expected.push((format!("a<{i}"), "r".to_owned()));
         }
         for i in 0..2 * count {
             expected.push((format!("a_{i}"), "third".to_owned()));
         }
         let expected = first_of_each(&expected);
-        assert_eq!(attributes(&parsed, element(&parsed, "html")), expected);
-        assert_eq!(attributes(&parsed, element(&parsed, "body")), expected);
+        for name in ["html", "body"] {
+            let element = element(&parsed, name);
+            assert_eq!(html_attributes(&parsed, element), expected, "{name}");
+            let names: HashSet<String> = attributes(&parsed, element)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            assert_eq!(names.len(), expected.len(), "{name}");
+        }
     }
 }
 

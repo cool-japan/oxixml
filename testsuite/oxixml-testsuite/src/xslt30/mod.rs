@@ -1380,7 +1380,7 @@ fn unsupported_dependency(dependencies: &NodeRef) -> Option<String> {
 ///
 /// All three the `xslt30-test` catalogue writes are answered yes. `oxixml_xsd` implements the
 /// proleptic Gregorian calendar of [XSD 1.1 Part 2
-/// §D.3.2](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping), whose `yearFrag` is
+/// §3.3.7.2](https://www.w3.org/TR/xmlschema11-2/#dateTime-lexical-mapping), whose `yearFrag` is
 /// four digits *minimum* with no upper bound and admits both `0000` and a leading minus sign, and
 /// no layer above it narrows that: year zero, negative years and years above 9999 alike parse,
 /// compare and serialize. The only ceiling is the width of the internal timeline, which reports

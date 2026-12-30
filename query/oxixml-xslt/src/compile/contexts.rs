@@ -8,6 +8,7 @@
 use crate::compile::FunctionSignature;
 use crate::run::functions;
 use oxixml_fn::FunctionRegistry;
+use oxixml_infoset::memory::Held;
 use oxixml_xpath::{HostSignatures, StaticContext};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
@@ -21,15 +22,17 @@ pub(crate) struct Contexts {
     libraries: Vec<Library>,
     contexts: HashMap<ContextKey, Arc<StaticContext>>,
     prefixes: HashMap<Namespaces, Arc<Vec<(String, String)>>>,
+    /// What the compiled stylesheet takes, beside its expressions, which count by themselves.
+    pub(super) held: Held,
 }
 
 /// Everything about an environment that its static context depends on.
 #[derive(Debug, PartialEq, Eq, Hash)]
 pub(super) struct ContextKey {
     pub(super) namespaces: Namespaces,
-    pub(super) default_element_namespace: Option<String>,
-    pub(super) default_collation: Option<String>,
-    pub(super) base_uri: Option<String>,
+    pub(super) default_element_namespace: Option<Arc<str>>,
+    pub(super) default_collation: Option<Arc<str>>,
+    pub(super) base_uri: Option<Arc<str>>,
     pub(super) xslt10_behavior: bool,
     pub(super) module_is_xslt10: bool,
     /// The [`Library::index`] of the library.

@@ -2,7 +2,7 @@
 //!
 //! The suite is not vendored: point `OXIXML_XML_SUITES_DIR` at a checkout whose
 //! root holds the `xmlts*` directory (the date suffix is discovered, never
-//! hard-coded) and these tests run; leave it unset and they skip silently.
+//! hard-coded) and these tests run; leave it unset and they skip with a `SKIPPED` line.
 //!
 //! Only the `valid` and `invalid` test types are exercised here — they are the
 //! ones that turn on a *validating* processor. The `not-wf` and `error` types
@@ -11,6 +11,7 @@
 #![allow(clippy::print_stdout, reason = "the harness reports its own tally")]
 
 use std::collections::BTreeSet;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use oxixml_dtd::{DocumentValidator, ExpansionLimits, FilesystemResolver};
@@ -390,7 +391,10 @@ fn entity_targets_resolves_system_declarations_relative_to_the_declaring_directo
 #[test]
 fn w3c_xml_conformance_valid_and_invalid_cases() {
     let Some(root) = xmlconf_root() else {
-        eprintln!("OXIXML_XML_SUITES_DIR is not set; skipping the W3C conformance suite");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is not set (W3C conformance suite)"
+        );
         return;
     };
     let known: BTreeSet<&str> = KNOWN_DIVERGENCES.iter().map(|(id, _)| *id).collect();

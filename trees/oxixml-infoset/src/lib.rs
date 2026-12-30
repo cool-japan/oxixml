@@ -98,6 +98,7 @@ mod error;
 mod function;
 mod item;
 mod map;
+pub mod memory;
 mod node;
 mod order;
 mod sequence;
@@ -106,7 +107,7 @@ mod tree;
 pub use array::XdmArray;
 pub use atomic::{
     AtomicData, AtomicType, AtomicValue, BigDecimal, BigInteger, CODEPOINT_COLLATION,
-    HTML_ASCII_CASE_INSENSITIVE_COLLATION, QNameValue, XSD_NAMESPACE, atomic_equal,
+    HTML_ASCII_CASE_INSENSITIVE_COLLATION, Octets, QNameValue, Text, XSD_NAMESPACE, atomic_equal,
     atomic_equal_in_context, atomic_equal_with_collation, compare_atomic,
     compare_atomic_in_context, compare_atomic_with_collation, compare_strings, same_key,
     same_key_hash,
@@ -134,7 +135,7 @@ pub use sequence::Sequence;
 /// `use oxixml_infoset::external::ExternalEntityResolver;` name the same trait.
 pub use tree::external;
 pub use tree::{
-    Annotation, DEFAULT_MAX_ENTITY_BYTES, EXTERNAL_SUBSET_NAME, ExternalEntity,
+    Annotation, DEFAULT_MAX_DEPTH, DEFAULT_MAX_ENTITY_BYTES, EXTERNAL_SUBSET_NAME, ExternalEntity,
     ExternalEntityError, ExternalEntityResolver, FileEntityResolver, Notation, ParseOptions,
     SourcePosition, Tree, TreeBuilder, UnparsedEntity, next_tree_id,
 };

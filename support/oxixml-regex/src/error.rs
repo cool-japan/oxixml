@@ -11,6 +11,7 @@
 //! | [`RegexError::MatchesEmptyString`] | `FORX0003` | the pattern matches a zero-length string |
 //! | [`RegexError::InvalidReplacement`] | `FORX0004` | the replacement string is invalid |
 //! | [`RegexError::BudgetExceeded`] | — | the back-tracking budget was exhausted |
+//! | [`RegexError::Interrupted`] | — | the host stopped the evaluation |
 //!
 //! [`RegexError::BudgetExceeded`] has no `FORX` counterpart: it is an
 //! implementation safety valve that stops pathological back-tracking (for
@@ -91,11 +92,16 @@ pub enum RegexError {
     /// consumed the entire step budget without terminating. This protects
     /// against catastrophic back-tracking; it has no `FORX` code.
     BudgetExceeded,
+    /// The host stopped the evaluation, or did not allow for the memory that it or the pattern
+    /// takes; see [`interrupt_when`](crate::interrupt_when) and
+    /// [`limit_memory`](crate::limit_memory). It has no `FORX` code.
+    Interrupted,
 }
 
 impl RegexError {
     /// Returns the W3C `FORX` error code this error maps onto, or `None` for
-    /// [`RegexError::BudgetExceeded`], which is implementation-specific.
+    /// [`RegexError::BudgetExceeded`] and [`RegexError::Interrupted`], which are
+    /// implementation-specific.
     ///
     /// # Examples
     ///
@@ -112,7 +118,7 @@ impl RegexError {
             RegexError::InvalidPattern(_) => Some(ForxCode::Forx0002),
             RegexError::MatchesEmptyString => Some(ForxCode::Forx0003),
             RegexError::InvalidReplacement(_) => Some(ForxCode::Forx0004),
-            RegexError::BudgetExceeded => None,
+            RegexError::BudgetExceeded | RegexError::Interrupted => None,
         }
     }
 }
@@ -132,6 +138,9 @@ impl fmt::Display for RegexError {
             }
             RegexError::BudgetExceeded => {
                 f.write_str("regular-expression back-tracking budget exceeded")
+            }
+            RegexError::Interrupted => {
+                f.write_str("the evaluation of the regular expression was stopped")
             }
         }
     }

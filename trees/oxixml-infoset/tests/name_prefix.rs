@@ -1,6 +1,6 @@
 //! The prefix a name was *written* with has to survive into the node.
 //!
-//! [XDM 3.1 §5.4](https://www.w3.org/TR/xpath-datamodel-31/#dm-node-name) makes a node's name a
+//! [XDM 3.1 §3.3.3](https://www.w3.org/TR/xpath-datamodel-31/#qnames-and-notations) makes a node's name a
 //! *triple* — prefix, namespace name, local name — and keeps the prefix so that `fn:name`,
 //! `fn:node-name` and `fn:prefix-from-QName` can report the spelling the document used, even
 //! though the prefix takes no part in equality. These tests pin that end of the contract for

@@ -14,12 +14,12 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.1.4** (2026-12-30; 0.1.3 released 2026-12-08) — every
+> **Status:** **0.2.0** (2026-12-30; 0.1.4 released 2026-12-30) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
-> separate effort. 458,457 lines of Rust across 1,288 files in 46 crates; 10,861 tests and 947
-> doc-tests passing with `--all-features` (8,132 and 866 with default features), 0 failures.
-> 0.1.4 breaks compatibility with 0.1.3 deliberately: some calls now give the answer their
+> separate effort. 466,511 lines of Rust across 1,309 files in 46 crates; 10,983 tests and 975
+> doc-tests passing with `--all-features` (8,254 and 894 with default features), 0 failures.
+> 0.2.0 breaks compatibility with 0.1.4 deliberately: some calls now give the answer their
 > specification requires, some inputs, stylesheets and schemas that were accepted are now
 > rejected, and a few public types changed — [`CHANGELOG.md`](CHANGELOG.md) lists each change under
 > Breaking, with what a program has to change. See [`TODO.md`](TODO.md) for
@@ -29,7 +29,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
 
 ```toml
 [dependencies]
-oxixml = "0.1.4"
+oxixml = "0.2.0"
 ```
 
 The crates need Rust 1.88 or later.
@@ -59,10 +59,10 @@ parsing, the data model, and validation primitives.
 ## Conformance
 
 Every engine is gated on its W3C test suite. The five largest, measured from one binary built
-once and driven repeatedly, on the 0.1.4 tree and the editions the suites had on 28 December 2026:
+once and driven repeatedly, on the 0.2.0 tree and the editions the suites had on 28 December 2026:
 
 ```text
-XSLT 3.0    xslt30-test        7377 / 7448 adjudicated passed,  71 failed,  7153 skipped
+XSLT 3.0    xslt30-test        7380 / 7451 adjudicated passed,  71 failed,  7150 skipped
                                99.0% of adjudicated cases, over the whole 14601-case catalogue
 XPath 3.1   QT3/FOTS          21731 / 21731 passed,   0 failed, 10090 skipped   100.0%
 XQuery 3.1  QT3/FOTS          29744 / 29744 passed,   0 failed,  2077 skipped   100.0%
@@ -92,12 +92,11 @@ N-Triples · N-Quads · RDF/XML · RDFC-1.0 · JSON-LD 1.1 · SPARQL 1.0/1.1/1.2
 html5lib-tests · RDFa 1.1 · Canonical XML 2.0 · XMLDSig interop · xmlconf DTD validation. Two sit
 just under 100% and say why: W3C XML conformance detects 984 of 988 not-well-formed cases (four
 documented allowlist entries), and ISO Schematron is 307/307 with 38 suite-defective fixtures
-documented and skipped. The `rdf-tests` of December 2026 have two newer RDF/XML cases on the canonical
-form of XML literals and four SPARQL cases that do not pass, and the html5lib tokenizer tests after June
-2026 have 28 on a new syntax for processing instructions; [`TODO.md`](TODO.md) names them.
+documented and skipped. The `rdf-tests` of December 2026 have two RDF/XML cases, and two more for RDF 1.2, on
+the namespace declarations of XML literals that do not pass; [`TODO.md`](TODO.md) names them and says why.
 
 Every suite is discovered from `OXIXML_XML_SUITES_DIR` / `OXIXML_TESTSUITE_DIR` and is skipped
-silently when unset, so the corpora are never vendored into this repository.
+with a `SKIPPED` line on standard error when unset, so the corpora are never vendored into this repository.
 
 ## License
 

@@ -139,7 +139,7 @@ pub(crate) fn available_in(
     version.at_least(introduced)
 }
 
-/// The `fn:`-namespace functions [XSLT 1.0 §12](https://www.w3.org/TR/xslt-19991116#add-func)
+/// The `fn:`-namespace functions [XSLT 1.0 §12](https://www.w3.org/TR/1999/REC-xslt-19991116#add-func)
 /// supplies that F&O did not add to XPath until 3.0.
 const XSLT_10_LIBRARY: &[&str] = &["format-number", "generate-id"];
 

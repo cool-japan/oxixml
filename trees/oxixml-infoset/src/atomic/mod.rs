@@ -8,6 +8,7 @@ mod lexical;
 mod numeric_key;
 mod parse;
 mod qname_value;
+mod text;
 mod types;
 mod value;
 
@@ -20,5 +21,6 @@ pub use compare::{
     same_key_hash,
 };
 pub use qname_value::QNameValue;
+pub use text::{Octets, Text};
 pub use types::{AtomicType, XSD_NAMESPACE};
 pub use value::{AtomicData, AtomicValue};

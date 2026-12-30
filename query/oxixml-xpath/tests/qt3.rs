@@ -2,7 +2,7 @@
 //!
 //! The suite is discovered through the `OXIXML_XML_SUITES_DIR` environment variable, which must
 //! name a directory containing a `qt3tests` (or `qt3*`) subdirectory with a `catalog.xml`. When
-//! the variable is unset, or the suite is not there, every test in this file **skips silently**,
+//! the variable is unset, or the suite is not there, every test in this file **skips with a `SKIPPED` line**,
 //! so the crate builds and tests cleanly without the suite.
 //!
 //! # What is run, and what is not
@@ -29,6 +29,7 @@ use oxixml_xpath::{DocumentResolver, StaticContext, XPath, XPathError, XPathVers
 use std::collections::BTreeMap;
 use std::env;
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -662,7 +663,10 @@ fn report(label: &str, tally: &Tally) {
 #[test]
 fn qt3_operator_and_production_tests() {
     let Some(root) = qt3_root() else {
-        eprintln!("OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory; skipping");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory"
+        );
         return;
     };
     let tally = run_suite(&root, Some(&["op/", "prod/"]));
@@ -684,7 +688,10 @@ fn qt3_operator_and_production_tests() {
 #[test]
 fn qt3_function_tests() {
     let Some(root) = qt3_root() else {
-        eprintln!("OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory; skipping");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory"
+        );
         return;
     };
     let tally = run_suite(&root, Some(&["fn/", "math/", "map/", "array/"]));
@@ -706,7 +713,10 @@ fn qt3_function_tests() {
 #[test]
 fn qt3_whole_suite_is_reported() {
     let Some(root) = qt3_root() else {
-        eprintln!("OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory; skipping");
+        let _ = writeln!(
+            std::io::stderr(),
+            "SKIPPED: OXIXML_XML_SUITES_DIR is unset or has no qt3tests directory"
+        );
         return;
     };
     let tally = run_suite(&root, None);

@@ -4,10 +4,11 @@
 //! `NormalizationTest.txt` (Part 0, 1, and 2) generated from the same UCD
 //! version the crate's tables were built from. The full file can be run by
 //! pointing the `OXIXML_UCD_NORMTEST` environment variable at a local copy of
-//! `NormalizationTest.txt`; the test is skipped silently when the variable is
-//! unset.
+//! `NormalizationTest.txt`; the test says `SKIPPED` on standard error when
+//! the variable is unset.
 
 use oxixml_unicode::norm::{nfc, nfd, nfkc, nfkd};
+use std::io::Write as _;
 
 // Embedded fixture: `NORMALIZATION_CASES: &[(&str, &str, &str, &str, &str)]`.
 include!("ucd/normalization_cases.rs");
@@ -62,7 +63,13 @@ fn decode_column(field: &str) -> Option<String> {
 fn full_file_conformance_when_env_set() {
     let path = match std::env::var_os("OXIXML_UCD_NORMTEST") {
         Some(p) => p,
-        None => return, // skipped silently
+        None => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "SKIPPED: OXIXML_UCD_NORMTEST is unset (NormalizationTest.txt)"
+            );
+            return;
+        }
     };
     let text = std::fs::read_to_string(&path)
         .expect("OXIXML_UCD_NORMTEST must point at a readable NormalizationTest.txt");

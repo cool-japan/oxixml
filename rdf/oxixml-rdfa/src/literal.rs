@@ -7,7 +7,7 @@
 //! in-scope namespace declarations to be reproduced on each serialized top-level element.
 //! [HTML+RDFa 1.1 §3.4](https://www.w3.org/TR/html-rdfa/#invalid-xmlliteral-values) restates that
 //! requirement and extends it to the prefixes declared with `@prefix`, and
-//! [§3.1](https://www.w3.org/TR/html-rdfa/#additional-rdfa-processing-rules) adds the parallel
+//! [§3.1](https://www.w3.org/TR/html-rdfa/#additional-rules) adds the parallel
 //! `rdf:HTML` literal, serialized with the HTML rules instead.
 
 use std::collections::BTreeMap;

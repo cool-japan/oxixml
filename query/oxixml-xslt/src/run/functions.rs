@@ -178,6 +178,8 @@ pub(crate) struct CompilationEnvironment {
     pub(crate) resolver: Option<std::sync::Arc<dyn crate::resolve::Resolver>>,
     /// The host's extension functions, which a static expression may call too.
     pub(crate) host_functions: Option<std::sync::Arc<FunctionRegistry>>,
+    /// Whether the host accepts parts of a stylesheet that say `version="1.0"`.
+    pub(crate) backwards_compatibility: bool,
 }
 
 /// Publishes the compilation's own environment until the returned guard is dropped.
@@ -444,7 +446,9 @@ fn snapshot_with_ancestors(node: &NodeRef) -> FnResult<NodeRef> {
             .node_name()
             .unwrap_or_else(|| ExpandedName::new(None::<&str>, "element"));
         let prefix = name.prefix().map(str::to_owned);
-        builder.start_element(name, prefix);
+        builder
+            .start_element(name, prefix)
+            .map_err(convert_to_fn_error)?;
         for binding in ancestor.namespaces() {
             let prefix = binding.node_name().map(|n| n.local_name().to_owned());
             if prefix.as_deref() == Some("xml") {
@@ -517,11 +521,11 @@ fn parentless_copy(node: &NodeRef) -> Option<FnResult<NodeRef>> {
         return None;
     }
     let mut builder = crate::tree::ResultBuilder::for_sequence();
-    match node.node_kind() {
+    let copied = match node.node_kind() {
         NodeKind::Attribute => {
             let name = node.node_name()?;
             let prefix = name.prefix().map(str::to_owned);
-            builder.detached_attribute(name, prefix, node.string_value());
+            builder.detached_attribute(name, prefix, node.string_value())
         }
         NodeKind::Namespace => builder.detached_namespace(
             node.node_name()
@@ -531,8 +535,12 @@ fn parentless_copy(node: &NodeRef) -> Option<FnResult<NodeRef>> {
         ),
         NodeKind::Text => builder.text(&node.string_value(), false),
         _ => return None,
-    }
-    Some(materialize_one(builder))
+    };
+    Some(
+        copied
+            .map_err(convert_to_fn_error)
+            .and_then(|()| materialize_one(builder)),
+    )
 }
 
 /// The single node a builder holding exactly one top-level node produced.
@@ -903,7 +911,10 @@ fn register_document(registry: &mut FunctionRegistry) {
                         format!("the document `{reference}` could not be retrieved: {error}"),
                     )
                 })?;
-                let node = runtime.stripper.apply(&uri, node);
+                let node = runtime
+                    .stripper
+                    .apply(&uri, node)
+                    .map_err(convert_to_fn_error)?;
                 if !found.contains(&node) {
                     found.push(node);
                 }

@@ -16,10 +16,13 @@
 //! * `sparql-12` — [SPARQL 1.2](https://www.w3.org/TR/sparql12-query/) / SPARQL-star: triple terms
 //!   (`<<( ?s ?p ?o )>>`), reified triples (`<< ?s ?p ?o ~ ?r >>`), reifiers and annotation blocks
 //!   (`{| … |}`), the `VERSION` declaration, directional language-tagged strings (`"x"@en--ltr`),
-//!   the `TRIPLE`/`SUBJECT`/`PREDICATE`/`OBJECT`/`isTRIPLE`/`LANGDIR`/`STRLANGDIR`/`hasLANG`/
-//!   `hasLANGDIR` built-ins, and the generalised
-//!   [codepoint escapes](https://www.w3.org/TR/sparql12-query/#codepointEscape) of §19.2. It turns
-//!   [`oxixml_model`]'s `rdf-12` feature on.
+//!   and the `TRIPLE`/`SUBJECT`/`PREDICATE`/`OBJECT`/`isTRIPLE`/`LANGDIR`/`STRLANGDIR`/`hasLANG`/
+//!   `hasLANGDIR` built-ins. It turns [`oxixml_model`]'s `rdf-12` feature on.
+//!
+//! `\uXXXX` and `\UXXXXXXXX` stand for a character in an IRI and in a string, and nowhere else, as
+//! [SPARQL 1.2 §19.2](https://www.w3.org/TR/sparql12-query/#sec-escapes) has it.
+//! [SPARQL 1.1 §19.2](https://www.w3.org/TR/sparql11-query/#codepointEscape) allowed them anywhere,
+//! which this parser does not, with the feature or without.
 //!
 //! # Relation to `spargebra`'s printed form
 //!

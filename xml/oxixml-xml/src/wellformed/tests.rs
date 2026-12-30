@@ -520,6 +520,100 @@ fn the_replacement_text_of_an_entity_is_read_once_however_often_it_is_referred_t
     );
 }
 
+/// The same for a reference in an attribute value (XML 1.0 §3.1, WFC: No `<` in Attribute Values,
+/// and §4.1, WFC: No Recursion, apply to the replacement text, whose check comes out the same each
+/// time). An entity that refers to nothing has nothing to read.
+#[test]
+fn an_entity_in_attribute_values_is_followed_once_however_often_it_is_referred_to() {
+    use std::sync::atomic::Ordering;
+
+    let xml = format!(
+        "<!DOCTYPE r [<!ENTITY e 'text'><!ENTITY f '&e;&e;'><!ENTITY g '&f;&e;'>]><r a='{0}' b='{0}'/>",
+        "&e;&f;&g;".repeat(100)
+    );
+    let mut checker = super::WellFormed::default();
+    assert!(check_with(&mut checker, &xml).is_ok());
+    assert_eq!(checker.budget.texts_read.load(Ordering::Relaxed), 2);
+    // `e` takes one expansion of 4 bytes, `f` 3 of 6 + 2 * 4, and `g` 1 + 3 + 1 of 6 + 14 + 4.
+    assert_eq!(
+        checker.budget.totals(),
+        (200 * (1 + 3 + 5), 200 * (4 + 14 + 24))
+    );
+
+    // The two entities of each level are read once, and once more where the limit is passed.
+    let mut bomb = String::from("<!DOCTYPE r [<!ENTITY l0 'lol'>");
+    for level in 1..=9 {
+        let inner = format!("&l{};", level - 1).repeat(10);
+        bomb.push_str(&format!("<!ENTITY l{level} '{inner}'>"));
+    }
+    bomb.push_str("]><r a='&l9;'/>");
+    let mut checker = super::WellFormed::default();
+    assert!(matches!(
+        check_with(&mut checker, &bomb),
+        Err(Error::NotWellFormed(
+            WellFormedError::EntityExpansionLimit { .. }
+        ))
+    ));
+    assert!(checker.budget.texts_read.load(Ordering::Relaxed) <= 18);
+}
+
+/// What is known of an entity never hides an error of a later reference to it.
+#[test]
+fn a_followed_entity_of_attribute_values_is_held_to_the_limits_where_it_is_referred_to() {
+    let declared = "<!DOCTYPE r [<!ENTITY c 'x'><!ENTITY b '&c;'><!ENTITY a '&b;'>]>";
+    let outcome = |value: &str, depth: usize, expansions: usize| {
+        let document = format!("{declared}<r v='{value}'/>");
+        let mut reader = Reader::from_str(&document);
+        reader.config_mut().check_well_formedness = true;
+        reader.config_mut().max_entity_depth = depth;
+        reader.config_mut().max_entity_expansions = expansions;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => return None,
+                Ok(_) => {}
+                Err(Error::NotWellFormed(WellFormedError::EntityExpansionLimit {
+                    entity,
+                    limit,
+                })) => return Some((entity, limit)),
+                Err(error) => panic!("{error}"),
+            }
+        }
+    };
+    let deep = "limit on the nesting depth of entities";
+    let many = "limit on the number of entity expansions";
+    assert_eq!(outcome("&b;&b;", 2, 4), None);
+    assert_eq!(outcome("&b;&a;", 2, 100), Some(("c".to_owned(), deep)));
+    assert_eq!(outcome("&b;&a;&a;", 3, 8), None);
+    assert_eq!(outcome("&b;&b;", 3, 3), Some(("c".to_owned(), many)));
+    assert_eq!(outcome("&b;&b;", 3, 2), Some(("b".to_owned(), many)));
+}
+
+/// The entities open in an attribute value count for the depth of the entity whose content holds
+/// the value: what is known of `e` is 3 levels, `e`, `b` and `c`, and one more is `f`.
+#[test]
+fn the_depth_of_a_checked_entity_counts_the_entities_of_its_attribute_values() {
+    let declared = "<!DOCTYPE r [<!ENTITY c 'x'><!ENTITY b '&c;'>\
+                    <!ENTITY e '<i v=\"&#38;b;\"/>'><!ENTITY f '&e;'>]>";
+    let outcome = |content: &str, depth: usize| {
+        let document = format!("{declared}<r>{content}</r>");
+        let mut reader = Reader::from_str(&document);
+        reader.config_mut().check_well_formedness = true;
+        reader.config_mut().max_entity_depth = depth;
+        loop {
+            match reader.read_event() {
+                Ok(Event::Eof) => return Ok(()),
+                Ok(_) => {}
+                Err(error) => return Err(error.to_string()),
+            }
+        }
+    };
+    assert_eq!(outcome("&e;&e;", 3), Ok(()));
+    assert_eq!(outcome("&e;&f;", 4), Ok(()));
+    let alone = outcome("&f;", 3).expect_err("four entities are open at once");
+    assert!(alone.contains("nesting depth"), "{alone}");
+    assert_eq!(outcome("&e;&f;", 3), Err(alone));
+}
+
 #[test]
 fn a_reference_to_a_checked_entity_that_passes_a_limit_is_reported_where_it_passes_it() {
     let chain = "<!DOCTYPE r [<!ENTITY e3 'x'><!ENTITY e2 '&e3;'><!ENTITY e1 '&e2;'>]>";

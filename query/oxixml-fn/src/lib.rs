@@ -122,6 +122,7 @@
 pub mod accessors;
 pub mod arrays;
 pub mod boolean;
+mod cancel;
 pub mod collation;
 pub mod context;
 pub mod datetime;
@@ -139,10 +140,12 @@ pub mod qnames;
 pub mod registry;
 pub mod sequences;
 pub mod signature;
+pub mod sorting;
 pub mod strings;
 pub mod uca;
 pub mod xmlio;
 
+pub use cancel::Cancellation;
 pub use collation::{
     CASEBLIND_COLLATION, CASELESS_COLLATION, CODEPOINT_COLLATION, CaseblindCollation,
     CaselessCollation, CodepointCollation, Collation, Collations,

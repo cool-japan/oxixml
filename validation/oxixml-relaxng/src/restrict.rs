@@ -1,4 +1,4 @@
-//! The restrictions of [§7](https://relaxng.org/spec-20011203.html#restrictions),
+//! The restrictions of [§7](https://relaxng.org/spec-20011203.html#restriction),
 //! checked on the simple form.
 //!
 //! * §7.1 — the *prohibited paths*, expressed here as a set of inherited context
