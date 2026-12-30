@@ -21,7 +21,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xpath = "0.2.0"
+oxixml-xpath = "0.2.1"
 ```
 
 ## Example

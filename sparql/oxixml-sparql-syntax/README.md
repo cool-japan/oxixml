@@ -21,9 +21,9 @@ reused from `oxixml-model`, exactly like `spargebra` reuses `oxrdf`.
 
 ```toml
 [dependencies]
-oxixml-sparql-syntax = "0.2.0"
+oxixml-sparql-syntax = "0.2.1"
 # or, for SPARQL 1.2 / SPARQL-star:
-# oxixml-sparql-syntax = { version = "0.2.0", features = ["sparql-12"] }
+# oxixml-sparql-syntax = { version = "0.2.1", features = ["sparql-12"] }
 ```
 
 ## Usage

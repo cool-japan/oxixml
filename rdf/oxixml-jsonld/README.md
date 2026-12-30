@@ -19,7 +19,7 @@ refused.
 ## Install
 
 ```sh
-cargo add oxixml-jsonld@0.2.0
+cargo add oxixml-jsonld@0.2.1
 ```
 
 ## Example

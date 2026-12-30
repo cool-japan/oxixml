@@ -31,7 +31,7 @@ slice; `QueryResultsSerializer` writes the same back out.
 
 ```toml
 [dependencies]
-oxixml-sparql-results = "0.2.0"
+oxixml-sparql-results = "0.2.1"
 ```
 
 ## Usage

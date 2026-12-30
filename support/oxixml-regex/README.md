@@ -19,7 +19,7 @@ A `Regex` can be built in either of two dialects a conforming XML stack must imp
 
 ```toml
 [dependencies]
-oxixml-regex = "0.2.0"
+oxixml-regex = "0.2.1"
 ```
 
 ## Usage

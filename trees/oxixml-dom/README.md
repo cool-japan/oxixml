@@ -15,7 +15,7 @@ handles instead of reference-counted nodes.
 
 ```toml
 [dependencies]
-oxixml-dom = "0.2.0"
+oxixml-dom = "0.2.1"
 ```
 
 ## Usage

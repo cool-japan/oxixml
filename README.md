@@ -14,7 +14,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.2.0** (2026-12-30; 0.1.4 released 2026-12-30) — every
+> **Status:** **0.2.1** (in development; 0.2.0 released 2026-12-30) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
 > separate effort. 466,511 lines of Rust across 1,309 files in 46 crates; 10,983 tests and 975
@@ -29,7 +29,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
 
 ```toml
 [dependencies]
-oxixml = "0.2.0"
+oxixml = "0.2.1"
 ```
 
 The crates need Rust 1.88 or later.
