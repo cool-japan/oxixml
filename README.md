@@ -56,6 +56,27 @@ Execution engines (SPARQL query execution, SHACL validation, FO→PDF rendering,
 stay in their host projects (`oxirs-arq`, `oxirs-shacl`, `fop`, `oxirs`) and depend on OxiXML for
 parsing, the data model, and validation primitives.
 
+## Command line
+
+`cargo install oxixml-cli` installs `oxixml`, one program with ten subcommands: `fmt`, `lint`, `validate`,
+`transform`, `query`, `canon`, `convert`, `hdt`, `sparql` and `svg`.
+[`examples/oxixml-10way.sh`](examples/oxixml-10way.sh) uses all ten in one audit of one document, most of
+them in parallel through named pipes. Without arguments it tests itself; with a document and schemas
+(`oxixml-10way.sh doc.xml -s a.xsd -s rules.sch`) it audits those. From its report:
+
+```text
+xpath_3_1        : bundle|3|6
+xml_c14n11_sha   : 16810c0a7b274ed87c1ee565... (with comments)
+xml_excc14n_sha  : ddeb76fd052eb846d27ccc45... (without comments)
+rdfc10_direct    : 78c5efc03ed660d372afdd1f...
+rdfc10_via_hdt   : 78c5efc03ed660d372afdd1f...
+rdfc10_proof     : MATCH (blank-node isomorphic)
+```
+
+The last line says that the RDF made from the document is still the same graph after Turtle, JSON-LD,
+N-Triples and HDT. The [README of the command](tools/oxixml-cli/README.md#recipes) has shorter recipes: a diff
+that sees changes of content and not of layout, the same for RDF graphs in different formats, and XML for `jq`.
+
 ## Conformance
 
 Every engine is gated on its W3C test suite. The five largest, measured from one binary built

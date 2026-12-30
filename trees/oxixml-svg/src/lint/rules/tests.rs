@@ -156,6 +156,176 @@ fn attribute_not_applicable_does_not_fire_for_cx_on_a_circle() {
     assert!(!codes.contains(&codes::ATTRIBUTE_NOT_APPLICABLE));
 }
 
+/// Lints `svg` and asserts what `oxixml svg` prints as
+/// `0 error(s), 0 warning(s), 0 info(s)`: no finding of any severity.
+fn assert_no_findings(svg: &str) {
+    let doc =
+        parse_str(svg).unwrap_or_else(|e| panic!("fixture {svg:?} is not well-formed XML: {e}"));
+    let findings: Vec<String> = Linter::new()
+        .lint(&doc)
+        .iter()
+        .map(|d| format!("{:?}: {} [{}]", d.severity(), d.message(), d.code()))
+        .collect();
+    assert!(findings.is_empty(), "{svg}\n{findings:#?}");
+}
+
+#[test]
+fn inherited_paint_attributes_on_the_containers_are_clean() {
+    let paint = r##"fill="none" fill-opacity="0.85" fill-rule="evenodd" stroke="#94a3b8"
+        stroke-width="2" stroke-opacity="0.9" stroke-miterlimit="4" stroke-linejoin="round"
+        stroke-linecap="round" stroke-dashoffset="1.5" stroke-dasharray="6 3"
+        paint-order="stroke" clip-rule="evenodd" shape-rendering="crispEdges"
+        color="navy" color-interpolation="sRGB" pointer-events="none" visibility="visible"
+        marker-start="none" marker-mid="none" marker-end="none" image-rendering="auto"
+        cursor="pointer" color-interpolation-filters="sRGB""##;
+    for container in [
+        "g", "defs", "symbol", "a", "switch", "marker", "pattern", "mask", "clipPath", "svg",
+    ] {
+        assert_no_findings(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {paint}>
+                 <{container} {paint}><rect width="1" height="1"/></{container}>
+               </svg>"##
+        ));
+    }
+}
+
+#[test]
+fn inherited_text_attributes_on_the_containers_are_clean() {
+    let text = r##"font-family="Arial, sans-serif" font-size="16" font-weight="700"
+        font-style="normal" font-variant="small-caps" font-stretch="condensed"
+        font-size-adjust="0.5" text-anchor="middle" dominant-baseline="middle"
+        letter-spacing="0.5px" word-spacing="2px" text-rendering="geometricPrecision"
+        direction="ltr" writing-mode="lr-tb" white-space="pre""##;
+    for container in [
+        "g", "defs", "symbol", "a", "switch", "marker", "pattern", "mask", "clipPath", "svg",
+    ] {
+        assert_no_findings(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" {text}>
+                 <{container} {text}><text>a</text></{container}>
+               </svg>"##
+        ));
+    }
+}
+
+#[test]
+fn a_use_element_hands_its_paint_to_what_it_shows() {
+    assert_no_findings(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">
+             <symbol id="s"><rect width="1" height="1"/><text>a</text></symbol>
+             <use href="#s" fill="red" stroke="blue" stroke-width="2" font-family="serif"/>
+           </svg>"##,
+    );
+}
+
+#[test]
+fn an_attribute_that_is_not_inherited_still_does_not_apply_to_a_container() {
+    for attr in [
+        r##"stop-color="red""##,
+        r##"flood-opacity="1""##,
+        r##"lighting-color="red""##,
+        r##"text-decoration="underline""##,
+        r##"baseline-shift="super""##,
+        r##"cx="1""##,
+        r##"d="M0 0""##,
+        r##"pathLength="1""##,
+    ] {
+        let codes = lint_codes(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><g {attr}/></svg>"##
+        ));
+        assert_eq!(codes, [codes::ATTRIBUTE_NOT_APPLICABLE], "{attr}");
+    }
+}
+
+#[test]
+fn an_inherited_attribute_does_not_apply_where_nothing_can_use_it() {
+    for element in [
+        r##"<linearGradient stroke="red"/>"##,
+        r##"<radialGradient font-size="1"/>"##,
+        r##"<filter fill="red"/>"##,
+        r##"<image text-anchor="end"/>"##,
+        r##"<rect width="1" height="1" font-family="serif"/>"##,
+        r##"<title fill="red">a</title>"##,
+    ] {
+        let codes = lint_codes(&format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg">{element}</svg>"##
+        ));
+        assert_eq!(codes, [codes::ATTRIBUTE_NOT_APPLICABLE], "{element}");
+    }
+}
+
+#[test]
+fn positions_of_text_and_tspan_are_clean_as_lists() {
+    assert_no_findings(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">
+             <text x="320 332 344" y="42" dx="0 1 2" dy="0">SVG
+               <tspan x="10,20,30" y="5%, 6%" dx="1px 2px" dy="-1 +1 .5">1.1</tspan>
+             </text>
+             <text x="1em , 2em" y="1 2,3" dx="0,1,2" dy="0 1">a</text>
+           </svg>"##,
+    );
+}
+
+#[test]
+fn a_malformed_list_of_positions_is_reported() {
+    for value in ["", "1,,2", "1 2,", "10 abc", "1;2"] {
+        for attr in ["x", "y", "dx", "dy"] {
+            for text in [
+                format!(r##"<text {attr}="{value}">a</text>"##),
+                format!(r##"<text><tspan {attr}="{value}">a</tspan></text>"##),
+            ] {
+                let codes = lint_codes(&format!(
+                    r##"<svg xmlns="http://www.w3.org/2000/svg">{text}</svg>"##
+                ));
+                assert_eq!(codes, [codes::INVALID_ATTRIBUTE_VALUE], "{text}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_list_is_still_invalid_where_one_length_is_expected() {
+    let codes = lint_codes(
+        r##"<svg xmlns="http://www.w3.org/2000/svg"><rect x="1 2" width="1" height="1"/></svg>"##,
+    );
+    assert_eq!(codes, [codes::INVALID_ATTRIBUTE_VALUE]);
+}
+
+#[test]
+fn to_on_a_set_element_is_clean() {
+    assert_no_findings(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">
+             <circle r="4">
+               <set attributeName="visibility" to="visible" begin="0.5s" dur="1s" fill="freeze"/>
+             </circle>
+           </svg>"##,
+    );
+    let codes = lint_codes(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">
+             <circle r="4"><set attributeName="r" from="1" to="2"/></circle>
+           </svg>"##,
+    );
+    assert_eq!(
+        codes,
+        [codes::ATTRIBUTE_NOT_APPLICABLE],
+        "`from` on `set` has no meaning"
+    );
+}
+
+#[test]
+fn path_length_on_every_shape_is_clean() {
+    assert_no_findings(
+        r##"<svg xmlns="http://www.w3.org/2000/svg">
+             <path d="M0 0 L10 10" pathLength="100"/>
+             <rect width="1" height="1" pathLength="320"/>
+             <circle r="24" pathLength="150"/>
+             <ellipse rx="22" ry="14" pathLength="1"/>
+             <line x2="10" y2="10" pathLength="10"/>
+             <polyline points="0,0 1,1" pathLength="2"/>
+             <polygon points="0,0 1,1 2,0" pathLength="3"/>
+           </svg>"##,
+    );
+}
+
 // ---- INVALID_ATTRIBUTE_VALUE ----
 
 #[test]

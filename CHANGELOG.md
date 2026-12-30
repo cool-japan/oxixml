@@ -5,6 +5,44 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ## 0.2.1 - Unreleased
 
+### Added
+
+- `examples/oxixml-10way.sh`: all ten subcommands of `oxixml` in one audit of one document, in parallel through
+  named pipes, with a proof that its RDF is the same graph after Turtle, JSON-LD, N-Triples and HDT. The README
+  of `oxixml-cli` has recipes for comparing XML documents and RDF graphs by content, and for `jq`.
+- `oxixml-dom`: `SerializeOptions::with_reindent`, with which the indentation takes the place of the white
+  space that lays a document out already, and `SerializeOptions::with_verbatim_element`, for elements in which
+  white space is not layout. `oxixml-svg`: `SvgDocument::to_xml_pretty`.
+
+### Fixed
+
+- `oxixml fmt`, `oxixml svg --pretty`: a document that was laid out already kept its line breaks, and mixed two
+  indentations. It gets the new layout now, and formatting it again changes nothing. Text stays as it is:
+  mixed content, an element that holds white space alone, and the content of an element with
+  `xml:space="preserve"`.
+- `oxixml-dom`: `SerializeOptions::pretty` and `with_indent` put line breaks into the elements within mixed
+  content, although their documentation said that they do not, and into the content of an element with
+  `xml:space="preserve"`.
+- `oxixml-svg`: `SvgBuilder::to_string_pretty` and `svg --pretty` put line breaks between the `tspan` elements of
+  a `text`, which show as spaces. The content of `text`, `title`, `desc` and `foreignObject` stays as it is.
+- `oxixml-svg`, `oxixml svg`: the linter reported valid SVG. On the 525 files of the W3C SVG 1.1 test suite
+  `attribute-not-applicable` falls from 10,490 to 40, `invalid-attribute-value` from 225 to 164.
+  `attribute_applies` gives the new answers too.
+  - Inherited presentation attributes (`fill`, `stroke-width`, `font-family`, `text-anchor`, `clip-rule`,
+    `marker-end` and the others) apply to the elements that hand them on to their content: `svg`, `g`,
+    `defs`, `symbol`, `a`, `switch`, `marker`, `pattern`, `mask`, `clipPath`, `use`, `foreignObject` and the
+    elements of SVG fonts. `dominant-baseline` is among them, as SVG 2 has it. An attribute whose property is
+    not inherited, such as `stop-color`, still does not apply there.
+  - `x` and `y` apply to `text`, `tspan`, `tref`, `altGlyph`, `glyphRef` and `cursor`. On the text elements
+    `x`, `y`, `dx` and `dy` are lists of lengths, as in `x="320 332 344"`; a list was an
+    `invalid-attribute-value`.
+  - `to` applies to `set`, and `pathLength` to every shape, as in SVG 2.
+  - Found in the same table by comparing it with the attribute indexes of SVG 1.1 and SVG 2: `color` applies to
+    `tspan`, `textPath`, `stop` and the filter primitives that take a color, `color-interpolation-filters` to
+    `filter`, `cursor` and `pointer-events` to `tspan` and `textPath`, `font-family` and the other
+    descriptors to `font-face`, `dx`, `dy`, `rotate`, `textLength` and `lengthAdjust` to `tref`,
+    `attributeName` and `attributeType` to `animateColor`, `preserveAspectRatio` to `feImage`.
+
 ## 0.2.0 - 2026-12-30
 
 ### Breaking

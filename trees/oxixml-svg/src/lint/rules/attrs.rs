@@ -22,7 +22,7 @@ use crate::values::clock::{ClockDuration, RepeatCount, parse_repeat_dur, parse_t
 use crate::values::color::Color;
 use crate::values::iri::{FuncIri, local_reference};
 use crate::values::length::{Length, parse_dash_array, parse_number_optional_number};
-use crate::values::lex::parse_number;
+use crate::values::lex::{Cursor, parse_number};
 use crate::values::paint::{Paint, parse_opacity};
 use crate::values::path::PathData;
 use crate::values::points::parse_points_strict;
@@ -259,7 +259,9 @@ enum ValueCheck {
 /// catalog's own headline example of the "one name, two attributes"
 /// pattern — see [`crate::names::attrs`]'s module documentation), `offset`
 /// (a gradient `stop`'s position vs. a transfer function's additive
-/// constant), and the enumerated-keyword `operator` (`feComposite` vs.
+/// constant), `x`, `y`, `dx` and `dy` (a list with a value per character on
+/// the text elements vs. one length everywhere else), and the
+/// enumerated-keyword `operator` (`feComposite` vs.
 /// `feMorphology`), `type` (`animateTransform` vs. `feColorMatrix` vs. the
 /// `feFunc*` transfer functions vs. `feTurbulence`, each with a different
 /// keyword set) and `mode` (`feBlend` only).
@@ -303,6 +305,9 @@ fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck
             PreserveAspectRatio::parse(value).map(|_| ()),
             "preserveAspectRatio",
         ),
+        AttrId::X | AttrId::Y | AttrId::Dx | AttrId::Dy if takes_position_lists(host) => {
+            validate_length_list(attr, value)
+        }
         AttrId::X
         | AttrId::Y
         | AttrId::Cx
@@ -622,6 +627,58 @@ fn validate_length(attr: AttrId, value: &str) -> ValueCheck {
             code: codes::INVALID_ATTRIBUTE_VALUE,
             message: format!("invalid `{}` value: {error}", attr.as_str()),
         },
+    }
+}
+
+/// True for the text elements on which `x`, `y`, `dx` and `dy` are lists, a
+/// value for each character in turn (SVG 1.1 §10.4 to §10.6 and §10.14, SVG 2
+/// §11.2.1).
+///
+/// `textPath` is among them for `dx` and `dy`, which
+/// [`attribute_applies`] permits there; `glyphRef` is not: its position is
+/// one number.
+fn takes_position_lists(host: ElementId) -> bool {
+    matches!(
+        host,
+        ElementId::Text
+            | ElementId::Tspan
+            | ElementId::TextPath
+            | ElementId::Tref
+            | ElementId::AltGlyph
+    )
+}
+
+/// Validates a `<list-of-coordinates>` or `<list-of-lengths>`: one or more
+/// lengths with white space, a comma, or both between them (SVG 1.1 §4.2).
+///
+/// [`crate::values::length::parse_length_list`] reads such a value more
+/// leniently, as the typed document model needs it: it takes an empty list,
+/// a comma after the last value and a sign as the only separator (`1-2`).
+/// The specifications have none of the three and browsers drop the attribute,
+/// so they are reported here.
+fn validate_length_list(attr: AttrId, value: &str) -> ValueCheck {
+    from_value_error(check_length_list(value), attr.as_str())
+}
+
+/// The grammar behind [`validate_length_list`].
+fn check_length_list(value: &str) -> Result<(), ValueError> {
+    let mut cursor = Cursor::new(value);
+    cursor.skip_wsp();
+    if cursor.is_at_end() {
+        return Err(ValueError::Empty);
+    }
+    loop {
+        Length::scan(&mut cursor)?;
+        let end = cursor.pos();
+        cursor.skip_wsp();
+        if cursor.is_at_end() {
+            return Ok(());
+        }
+        if cursor.eat(',') {
+            cursor.skip_wsp();
+        } else if cursor.pos() == end {
+            return Err(ValueError::TrailingData { offset: end });
+        }
     }
 }
 
@@ -1311,6 +1368,67 @@ mod tests {
         // `NON_NEGATIVE_LENGTH_ATTRS`, so calling it directly for `x` (not
         // a member) must not apply the rule even for a negative value.
         assert_eq!(validate_length(AttrId::X, "-1"), ValueCheck::Valid);
+    }
+
+    #[test]
+    fn positions_of_text_are_lists_of_lengths() {
+        for host in [
+            ElementId::Text,
+            ElementId::Tspan,
+            ElementId::Tref,
+            ElementId::AltGlyph,
+        ] {
+            for attr in [AttrId::X, AttrId::Y, AttrId::Dx, AttrId::Dy] {
+                for value in [
+                    "320",
+                    "320 332 344",
+                    "0,1,2",
+                    "0, 1 ,2",
+                    " 10px 2em,5% ",
+                    "-1 +2 .5",
+                ] {
+                    assert_eq!(
+                        validate_attr_value(attr, host, value),
+                        ValueCheck::Valid,
+                        "{host:?} {attr:?} {value:?}"
+                    );
+                }
+                for value in [
+                    "", " ", "1,,2", ",1", "1,", "1 , ", "1-2", "1 x", "1;2", "1 2bogus",
+                ] {
+                    assert!(
+                        matches!(
+                            validate_attr_value(attr, host, value),
+                            ValueCheck::Invalid {
+                                code: codes::INVALID_ATTRIBUTE_VALUE,
+                                ..
+                            }
+                        ),
+                        "{host:?} {attr:?} {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_position_elsewhere_stays_a_single_length() {
+        for (attr, host) in [
+            (AttrId::X, ElementId::Rect),
+            (AttrId::Y, ElementId::Svg),
+            (AttrId::X, ElementId::Use),
+            (AttrId::Dx, ElementId::FeOffset),
+            (AttrId::X, ElementId::GlyphRef),
+        ] {
+            assert_eq!(validate_attr_value(attr, host, "1"), ValueCheck::Valid);
+            assert!(
+                matches!(
+                    validate_attr_value(attr, host, "1 2"),
+                    ValueCheck::Invalid { .. }
+                ),
+                "{host:?} {attr:?}"
+            );
+        }
     }
 
     #[test]

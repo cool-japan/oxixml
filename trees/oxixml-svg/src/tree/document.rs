@@ -287,6 +287,17 @@ impl SvgDocument {
         self.document.to_xml()
     }
 
+    /// Serializes the document back to XML text with two spaces of indentation
+    /// for each level.
+    ///
+    /// The indentation takes the place of the white space that lays the
+    /// document out already. The content of `text`, `title`, `desc` and
+    /// `foreignObject` stays as it is, because white space in it shows.
+    #[must_use]
+    pub fn to_xml_pretty(&self) -> String {
+        self.to_xml_with(&pretty_options())
+    }
+
     /// Serializes the document back to XML text using explicit `options`.
     #[must_use]
     pub fn to_xml_with(&self, options: &SerializeOptions) -> String {
@@ -294,9 +305,39 @@ impl SvgDocument {
     }
 }
 
+/// The options of [`SvgDocument::to_xml_pretty`] and of
+/// [`SvgBuilder::to_string_pretty`](crate::SvgBuilder::to_string_pretty).
+pub(crate) fn pretty_options() -> SerializeOptions {
+    ["text", "title", "desc", "foreignObject"].into_iter().fold(
+        SerializeOptions::pretty().with_reindent(true),
+        |options, name| options.with_verbatim_element(Some(SVG_NAMESPACE), name),
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn to_xml_pretty_lays_out_a_drawing_and_leaves_its_text_alone() {
+        let laid_out = "\
+<svg xmlns=\"http://www.w3.org/2000/svg\">
+  <g>
+    <rect/>
+    <text><tspan>a</tspan><tspan>b</tspan> <tspan>c</tspan></text>
+    <foreignObject><p xmlns=\"http://www.w3.org/1999/xhtml\"><b>d</b><i>e</i></p></foreignObject>
+  </g>
+</svg>";
+        let on_one_line = laid_out.replace('\n', "").replace("  ", "");
+        for source in [
+            on_one_line,
+            laid_out.replace("  ", "\t"),
+            laid_out.to_owned(),
+        ] {
+            let document = SvgDocument::parse_str(&source).expect("valid SVG document");
+            assert_eq!(document.to_xml_pretty(), laid_out, "{source}");
+        }
+    }
 
     #[test]
     fn parse_str_accepts_a_plain_svg_root() {

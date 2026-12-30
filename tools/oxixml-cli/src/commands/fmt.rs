@@ -35,6 +35,10 @@ OPTIONS:
     --quiet, --verbose  Control informational output on stderr.
     -h, --help          Print this help and exit.
 
+The indentation takes the place of the white space that lays the document out already. Text stays
+as it is: that of an element without child elements, that of mixed content, and all white space in
+an element with xml:space=\"preserve\".
+
 The document is read in the encoding it declares and written in UTF-8, --in-place included, and
 its XML declaration is changed to say so.
 
@@ -169,6 +173,7 @@ fn execute(
     } else {
         SerializeOptions::new()
             .with_indent(Some(&spaces))
+            .with_reindent(true)
             .with_xml_declaration(declaration)
     };
 

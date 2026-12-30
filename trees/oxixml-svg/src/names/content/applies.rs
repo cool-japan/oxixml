@@ -20,6 +20,18 @@ use crate::names::elements::ElementId;
 /// geometry and filter/animation attributes use the exact per-element
 /// tables in catalog §2.4/§2.8/§2.9.
 ///
+/// # Inherited presentation attributes
+///
+/// The "Applies to" column names the elements that *use* a property. An
+/// inherited property also has an effect on an element that does not use it
+/// but hands it on to content that does: `<g fill="none" stroke="black">`
+/// and `<svg font-family="serif">` are the ordinary way to style a group.
+/// SVG 2 (§6.6) therefore lets presentation attributes stand on any element,
+/// and SVG 1.1's attribute index lists them on the containers. So every
+/// inherited presentation attribute applies to the elements that use it
+/// *and* to those that hand it on (see `hands_properties_on`). An attribute
+/// whose property is not inherited applies to the elements that use it only.
+///
 /// # The `fill` name collision
 ///
 /// [`AttrId::Fill`] is one variant covering two unrelated attributes (see
@@ -68,16 +80,12 @@ pub fn attribute_applies(element: ElementId, attr: AttrId) -> bool {
             is_conditional_processing_target(element)
         }
 
-        // ---- 2.3 Presentation properties ----
+        // ---- 2.3 Presentation properties that are not inherited ----
         A::AlignmentBaseline | A::BaselineShift => {
             matches!(element, E::Tspan | E::Tref | E::AltGlyph | E::TextPath)
         }
         A::Clip | A::Overflow => is_viewport_establishing(element),
         A::ClipPath
-        | A::Color
-        | A::ColorInterpolation
-        | A::ColorRendering
-        | A::Cursor
         | A::Filter
         | A::Mask
         | A::Opacity
@@ -87,99 +95,159 @@ pub fn attribute_applies(element: ElementId, attr: AttrId) -> bool {
         | A::TransformOrigin
         | A::TransformBox
         | A::Display => element.is_container() || element.is_graphics(),
-        A::ClipRule => element.is_shape(),
-        A::ColorInterpolationFilters => element.is_filter_primitive(),
-        A::ColorProfile => matches!(element, E::Image),
-        A::Direction
-        | A::DominantBaseline
-        | A::Font
-        | A::FontFamily
-        | A::FontSize
-        | A::FontSizeAdjust
-        | A::FontStretch
-        | A::FontStyle
-        | A::FontVariant
-        | A::FontWeight
-        | A::FontKerning
-        | A::GlyphOrientationHorizontal
-        | A::GlyphOrientationVertical
-        | A::Kerning
-        | A::LetterSpacing
-        | A::TextAnchor
-        | A::TextDecoration
-        | A::TextRendering
-        | A::UnicodeBidi
-        | A::WordSpacing
-        | A::WritingMode
-        | A::TextOverflow
-        | A::WhiteSpace => element.is_text_content(),
+        A::TextDecoration | A::UnicodeBidi | A::TextOverflow => element.is_text_content(),
         A::EnableBackground => element.is_container(),
+        A::FloodColor | A::FloodOpacity => matches!(element, E::FeFlood | E::FeDropShadow),
+        A::LightingColor => matches!(element, E::FeDiffuseLighting | E::FeSpecularLighting),
+        A::VectorEffect => element.is_graphics(),
+        A::StopColor | A::StopOpacity => matches!(element, E::Stop),
+        A::MaskType => matches!(element, E::Mask),
+        A::D => matches!(element, E::Path | E::Glyph | E::MissingGlyph),
+
+        // ---- 2.3 Presentation properties that are inherited ----
+        // Each arm names the elements that use the property and adds those
+        // that hand it on (see this function's documentation).
+        //
+        // `currentColor` can stand in `fill`, `stroke`, `stop-color`,
+        // `flood-color` and `lighting-color`, so `color` applies wherever one
+        // of those does.
+        A::Color => {
+            element.is_container()
+                || element.is_graphics()
+                || element.is_text_content()
+                || matches!(
+                    element,
+                    E::Stop
+                        | E::FeFlood
+                        | E::FeDropShadow
+                        | E::FeDiffuseLighting
+                        | E::FeSpecularLighting
+                )
+        }
+        // SVG 1.1 also names `animateColor` here, SVG 2 `animate`: the color
+        // space the animation interpolates in.
+        A::ColorInterpolation | A::ColorRendering => {
+            element.is_container()
+                || element.is_graphics()
+                || element.is_text_content()
+                || matches!(element, E::Animate | E::AnimateColor)
+        }
+        // SVG 2 counts `tspan` and `textPath` among the graphics elements.
+        A::Cursor => element.is_container() || element.is_graphics() || element.is_text_content(),
+        A::PointerEvents | A::Visibility => {
+            element.is_graphics() || element.is_text_content() || hands_properties_on(element)
+        }
+        A::ClipRule => element.is_graphics() || hands_properties_on(element),
+        // On `filter` it sets the color space of all of its primitives.
+        A::ColorInterpolationFilters => {
+            element.is_filter_primitive()
+                || matches!(element, E::Filter)
+                || hands_properties_on(element)
+        }
+        A::ColorProfile => matches!(element, E::Image) || hands_properties_on(element),
+        A::ImageRendering => {
+            matches!(element, E::Image | E::FeImage) || hands_properties_on(element)
+        }
+        A::ShapeRendering => element.is_shape() || hands_properties_on(element),
+        A::Marker | A::MarkerStart | A::MarkerMid | A::MarkerEnd => {
+            matches!(element, E::Path | E::Line | E::Polyline | E::Polygon)
+                || hands_properties_on(element)
+        }
         // `fill` additionally applies wherever the animation-timing
         // freeze/remove reading is meaningful (see the name-collision note
         // on this function and on `AttrId::Fill`).
-        A::Fill => element.is_shape() || element.is_text_content() || element.is_animation(),
-        A::FillOpacity | A::FillRule | A::PaintOrder => {
-            element.is_shape() || element.is_text_content()
+        A::Fill => {
+            element.is_shape()
+                || element.is_text_content()
+                || element.is_animation()
+                || hands_properties_on(element)
         }
-        A::FloodColor | A::FloodOpacity => matches!(element, E::FeFlood | E::FeDropShadow),
-        A::ImageRendering => matches!(element, E::Image | E::FeImage),
-        A::LightingColor => matches!(element, E::FeDiffuseLighting | E::FeSpecularLighting),
-        A::Marker | A::MarkerStart | A::MarkerMid | A::MarkerEnd => {
-            matches!(element, E::Path | E::Line | E::Polyline | E::Polygon)
-        }
-        A::PointerEvents | A::VectorEffect => element.is_graphics(),
-        A::ShapeRendering => element.is_shape(),
-        A::StopColor | A::StopOpacity => matches!(element, E::Stop),
-        A::Stroke
+        A::FillOpacity
+        | A::FillRule
+        | A::PaintOrder
+        | A::Stroke
         | A::StrokeDasharray
         | A::StrokeDashoffset
         | A::StrokeLinecap
         | A::StrokeLinejoin
         | A::StrokeMiterlimit
         | A::StrokeOpacity
-        | A::StrokeWidth => element.is_shape() || element.is_text_content(),
-        A::Visibility => element.is_graphics() || element.is_text_content(),
-        A::MaskType => matches!(element, E::Mask),
-        A::D => matches!(element, E::Path | E::Glyph | E::MissingGlyph),
+        | A::StrokeWidth => {
+            element.is_shape() || element.is_text_content() || hands_properties_on(element)
+        }
+        // On `font-face` these are descriptors of the same name (SVG 1.1
+        // §20.8.3).
+        A::FontFamily
+        | A::FontSize
+        | A::FontStretch
+        | A::FontStyle
+        | A::FontVariant
+        | A::FontWeight => {
+            element.is_text_content()
+                || matches!(element, E::FontFace)
+                || hands_properties_on(element)
+        }
+        // `dominant-baseline` is inherited since SVG 2 (§11.10.2.5); SVG 1.1's
+        // property index still says "no".
+        A::Direction
+        | A::DominantBaseline
+        | A::Font
+        | A::FontSizeAdjust
+        | A::FontKerning
+        | A::GlyphOrientationHorizontal
+        | A::GlyphOrientationVertical
+        | A::Kerning
+        | A::LetterSpacing
+        | A::TextAnchor
+        | A::TextRendering
+        | A::WordSpacing
+        | A::WritingMode
+        | A::WhiteSpace => element.is_text_content() || hands_properties_on(element),
 
         // ---- 2.4 Geometry ----
-        A::X | A::Y | A::Width | A::Height => {
-            matches!(
-                element,
-                E::Rect
-                    | E::Svg
-                    | E::Use
-                    | E::Image
-                    | E::ForeignObject
-                    | E::Mask
-                    | E::Filter
-                    | E::Symbol
-                    | E::Pattern
-            ) || element.is_filter_primitive()
+        A::Width | A::Height => has_a_box(element),
+        // Besides the elements with a box: the text elements that place
+        // their glyphs, and `cursor` with its hot spot.
+        A::X | A::Y => {
+            has_a_box(element)
+                || matches!(
+                    element,
+                    E::Text | E::Tspan | E::Tref | E::AltGlyph | E::GlyphRef | E::Cursor
+                )
         }
         A::R => matches!(element, E::Circle | E::RadialGradient),
         A::Rx | A::Ry => matches!(element, E::Rect | E::Ellipse),
         A::Cx | A::Cy => matches!(element, E::Circle | E::Ellipse | E::RadialGradient),
         A::X1 | A::Y1 | A::X2 | A::Y2 => matches!(element, E::Line | E::LinearGradient),
         A::Points => matches!(element, E::Polyline | E::Polygon),
-        A::PathLength => matches!(element, E::Path),
+        // SVG 1.1 has it on `path` only, SVG 2 on every shape.
+        A::PathLength => element.is_shape(),
         A::Dx | A::Dy => {
+            element.is_text_content() || matches!(element, E::FeOffset | E::FeDropShadow)
+        }
+        A::Rotate => matches!(
+            element,
+            E::Text | E::Tspan | E::Tref | E::AltGlyph | E::AnimateMotion
+        ),
+        A::TextLength | A::LengthAdjust => {
             matches!(
                 element,
-                E::Text | E::Tspan | E::TextPath | E::AltGlyph | E::FeOffset | E::FeDropShadow
+                E::Text | E::Tspan | E::TextPath | E::Tref | E::AltGlyph
             )
-        }
-        A::Rotate => matches!(element, E::Text | E::Tspan | E::AltGlyph | E::AnimateMotion),
-        A::TextLength | A::LengthAdjust => {
-            matches!(element, E::Text | E::Tspan | E::TextPath | E::AltGlyph)
         }
         A::Fr | A::Fx | A::Fy => matches!(element, E::RadialGradient),
 
         // ---- 2.6 Viewport ----
-        A::ViewBox | A::PreserveAspectRatio => {
+        A::ViewBox => {
             matches!(
                 element,
                 E::Svg | E::Symbol | E::Marker | E::Pattern | E::View | E::Image
+            )
+        }
+        A::PreserveAspectRatio => {
+            matches!(
+                element,
+                E::Svg | E::Symbol | E::Marker | E::Pattern | E::View | E::Image | E::FeImage
             )
         }
         A::ZoomAndPan => matches!(element, E::Svg | E::View),
@@ -284,19 +352,25 @@ pub fn attribute_applies(element: ElementId, attr: AttrId) -> bool {
 
         // ---- 2.9 Animation ----
         // Target group: attributeName/attributeType are meaningful on
-        // animate/set/animateTransform (catalog: "attributeType not
-        // applicable to animateMotion" — attributeName is grouped with it
-        // under the same three-element Target list).
+        // animate/animateColor/set/animateTransform (catalog: "attributeType
+        // not applicable to animateMotion" — attributeName is grouped with it
+        // under the same Target list).
         A::AttributeName | A::AttributeType => {
-            matches!(element, E::Animate | E::Set | E::AnimateTransform)
+            matches!(
+                element,
+                E::Animate | E::AnimateColor | E::Set | E::AnimateTransform
+            )
         }
         // Value group: animate, animateColor, animateMotion,
         // animateTransform — `set` deliberately excluded (it sets one
-        // discrete value; it does not interpolate `from`/`to`/`by`/
-        // `values`/`calcMode`/`keyTimes`/`keySplines`).
-        A::From | A::To | A::By | A::CalcMode | A::KeyTimes | A::KeySplines => {
+        // discrete value; it does not interpolate `from`/`by`/`values`/
+        // `calcMode`/`keyTimes`/`keySplines`).
+        A::From | A::By | A::CalcMode | A::KeyTimes | A::KeySplines => {
             is_value_group_animation(element)
         }
+        // `to` is the end of an interpolation in the value group and the one
+        // value that `set` sets (SVG 1.1 §19.2.13).
+        A::To => is_value_group_animation(element) || matches!(element, E::Set),
         // Timing group minus `begin`: the five timed-duration animation
         // elements; `discard` has `begin` but none of the rest.
         A::Dur | A::End | A::Min | A::Max | A::Restart | A::RepeatCount | A::RepeatDur => {
@@ -327,6 +401,60 @@ pub fn attribute_applies(element: ElementId, attr: AttrId) -> bool {
         // ---- root-element attributes ----
         A::BaseProfile | A::Version => matches!(element, E::Svg),
     }
+}
+
+/// True for the elements that hand an inherited property on to content that
+/// uses it. An inherited presentation attribute has an effect there although
+/// the element itself does nothing with the property.
+///
+/// These are the container elements as SVG 1.1 (§1.6: `a`, `defs`, `glyph`,
+/// `g`, `marker`, `mask`, `missing-glyph`, `pattern`, `svg`, `switch`,
+/// `symbol`) and SVG 2 (§5.2, which adds `clipPath`) define them, and three
+/// elements neither definition names: `use`, whose shadow tree inherits from
+/// it (SVG 2 §5.5.3), `font`, whose property values every glyph drawn from it
+/// carries (SVG 1.1 §20.4), and `foreignObject`, whose content inherits from
+/// it like any other child.
+///
+/// Narrower than [`ElementId::is_container`]: a gradient, a `filter` or an
+/// `feMerge` has children, but none that paints a shape or sets text.
+fn hands_properties_on(id: ElementId) -> bool {
+    use ElementId as E;
+    matches!(
+        id,
+        E::A | E::ClipPath
+            | E::Defs
+            | E::Font
+            | E::ForeignObject
+            | E::G
+            | E::Glyph
+            | E::Marker
+            | E::Mask
+            | E::MissingGlyph
+            | E::Pattern
+            | E::Svg
+            | E::Switch
+            | E::Symbol
+            | E::Use
+    )
+}
+
+/// True for the elements that a box given by `x`, `y`, `width` and `height`
+/// places: `rect`, `svg`, `use`, `image`, `foreignObject`, `mask`, `filter`,
+/// `symbol`, `pattern` and the filter primitives.
+fn has_a_box(id: ElementId) -> bool {
+    use ElementId as E;
+    matches!(
+        id,
+        E::Rect
+            | E::Svg
+            | E::Use
+            | E::Image
+            | E::ForeignObject
+            | E::Mask
+            | E::Filter
+            | E::Symbol
+            | E::Pattern
+    ) || id.is_filter_primitive()
 }
 
 /// The catalog's own §2.2 element list for `requiredFeatures`/
@@ -443,6 +571,7 @@ mod tests {
     use super::*;
     use crate::names::attrs::AttrId as A;
     use crate::names::elements::ElementId as E;
+    use crate::style::property::PropertyId;
 
     #[test]
     fn circle_geometry_attributes() {
@@ -476,8 +605,8 @@ mod tests {
         assert!(attribute_applies(E::Animate, A::Fill));
         assert!(attribute_applies(E::Text, A::Fill));
         assert!(
-            !attribute_applies(E::Svg, A::Fill),
-            "svg itself is neither a shape nor text content"
+            !attribute_applies(E::LinearGradient, A::Fill),
+            "a gradient neither paints with `fill` nor has content that does"
         );
     }
 
@@ -510,11 +639,186 @@ mod tests {
     }
 
     #[test]
-    fn stroke_width_applies_to_shapes_and_text_not_containers() {
+    fn stroke_width_applies_to_shapes_text_and_the_containers_that_hand_it_on() {
         assert!(attribute_applies(E::Rect, A::StrokeWidth));
         assert!(attribute_applies(E::Text, A::StrokeWidth));
-        assert!(!attribute_applies(E::G, A::StrokeWidth));
-        assert!(!attribute_applies(E::Svg, A::StrokeWidth));
+        assert!(attribute_applies(E::G, A::StrokeWidth));
+        assert!(attribute_applies(E::Svg, A::StrokeWidth));
+        assert!(!attribute_applies(E::Image, A::StrokeWidth));
+        assert!(!attribute_applies(E::RadialGradient, A::StrokeWidth));
+    }
+
+    /// The elements that SVG 1.1 or SVG 2 calls containers, and `use`.
+    const CONTAINERS: &[ElementId] = &[
+        E::A,
+        E::ClipPath,
+        E::Defs,
+        E::G,
+        E::Glyph,
+        E::Marker,
+        E::Mask,
+        E::MissingGlyph,
+        E::Pattern,
+        E::Svg,
+        E::Switch,
+        E::Symbol,
+        E::Use,
+    ];
+
+    /// The names of the presentation attributes whose property is inherited:
+    /// every one that the property table calls inherited, without `d`, which
+    /// that table lists as inherited although SVG 2 says otherwise, and with
+    /// `dominant-baseline`, which SVG 2 made inherited.
+    fn inherited_attributes() -> Vec<AttrId> {
+        PropertyId::ALL
+            .iter()
+            .filter(|property| {
+                (property.inherited() && **property != PropertyId::D)
+                    || **property == PropertyId::DominantBaseline
+            })
+            .filter_map(|property| AttrId::from_name(property.as_str()))
+            .collect()
+    }
+
+    #[test]
+    fn inherited_presentation_attributes_apply_to_every_container() {
+        let inherited = inherited_attributes();
+        assert!(inherited.len() > 40, "only {} found", inherited.len());
+        for &attr in &inherited {
+            for &element in CONTAINERS {
+                assert!(
+                    attribute_applies(element, attr),
+                    "`{}` is inherited, so it applies to `<{}>`",
+                    attr.as_str(),
+                    element.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn properties_that_are_not_inherited_do_not_apply_to_a_plain_container() {
+        for attr in [
+            A::AlignmentBaseline,
+            A::BaselineShift,
+            A::FloodColor,
+            A::FloodOpacity,
+            A::LightingColor,
+            A::StopColor,
+            A::StopOpacity,
+            A::TextDecoration,
+            A::TextOverflow,
+            A::UnicodeBidi,
+        ] {
+            assert!(!inherited_attributes().contains(&attr), "{attr:?}");
+            for element in [E::G, E::Svg, E::Defs, E::Symbol, E::Use] {
+                assert!(!attribute_applies(element, attr), "{element:?} {attr:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn paint_and_text_attributes_do_not_apply_where_nothing_can_use_them() {
+        for attr in [
+            A::FillOpacity,
+            A::Stroke,
+            A::StrokeDasharray,
+            A::FontFamily,
+            A::TextAnchor,
+            A::LetterSpacing,
+            A::DominantBaseline,
+            A::MarkerStart,
+        ] {
+            for element in [
+                E::LinearGradient,
+                E::Stop,
+                E::Filter,
+                E::FeBlend,
+                E::Image,
+                E::Animate,
+                E::Title,
+                E::Script,
+            ] {
+                assert!(!attribute_applies(element, attr), "{element:?} {attr:?}");
+            }
+        }
+        assert!(!attribute_applies(E::Rect, A::FontFamily));
+        assert!(!attribute_applies(E::Circle, A::TextAnchor));
+    }
+
+    #[test]
+    fn color_applies_wherever_currentcolor_can_be_used() {
+        for element in [
+            E::Rect,
+            E::Tspan,
+            E::TextPath,
+            E::Stop,
+            E::LinearGradient,
+            E::FeFlood,
+            E::FeDropShadow,
+            E::FeDiffuseLighting,
+            E::FeSpecularLighting,
+        ] {
+            assert!(attribute_applies(element, A::Color), "{element:?}");
+        }
+        assert!(!attribute_applies(E::FeOffset, A::Color));
+        assert!(!attribute_applies(E::Title, A::Color));
+    }
+
+    #[test]
+    fn color_interpolation_filters_applies_to_the_filter_itself() {
+        assert!(attribute_applies(E::Filter, A::ColorInterpolationFilters));
+        assert!(attribute_applies(E::FeBlend, A::ColorInterpolationFilters));
+        assert!(!attribute_applies(E::Rect, A::ColorInterpolationFilters));
+    }
+
+    #[test]
+    fn font_descriptors_apply_to_font_face() {
+        assert!(attribute_applies(E::FontFace, A::FontFamily));
+        assert!(attribute_applies(E::FontFace, A::FontWeight));
+        assert!(!attribute_applies(E::FontFace, A::LetterSpacing));
+    }
+
+    #[test]
+    fn position_attributes_apply_to_the_text_elements() {
+        for element in [E::Text, E::Tspan, E::Tref, E::AltGlyph, E::GlyphRef] {
+            for attr in [A::X, A::Y, A::Dx, A::Dy] {
+                assert!(attribute_applies(element, attr), "{element:?} {attr:?}");
+            }
+            assert!(!attribute_applies(element, A::Width), "{element:?}");
+            assert!(!attribute_applies(element, A::Height), "{element:?}");
+        }
+        for attr in [A::Rotate, A::TextLength, A::LengthAdjust] {
+            assert!(attribute_applies(E::Tref, attr), "{attr:?}");
+        }
+        assert!(!attribute_applies(E::TextPath, A::X));
+        assert!(!attribute_applies(E::G, A::X));
+        assert!(!attribute_applies(E::Circle, A::Y));
+    }
+
+    #[test]
+    fn path_length_applies_to_every_shape() {
+        for element in [
+            E::Path,
+            E::Rect,
+            E::Circle,
+            E::Ellipse,
+            E::Line,
+            E::Polyline,
+            E::Polygon,
+        ] {
+            assert!(attribute_applies(element, A::PathLength), "{element:?}");
+        }
+        for element in [E::Text, E::Image, E::Use, E::G, E::TextPath] {
+            assert!(!attribute_applies(element, A::PathLength), "{element:?}");
+        }
+    }
+
+    #[test]
+    fn preserve_aspect_ratio_applies_to_fe_image_too() {
+        assert!(attribute_applies(E::FeImage, A::PreserveAspectRatio));
+        assert!(!attribute_applies(E::FeImage, A::ViewBox));
+        assert!(!attribute_applies(E::FeTile, A::PreserveAspectRatio));
     }
 
     #[test]
@@ -619,6 +923,7 @@ mod tests {
         assert!(attribute_applies(E::Animate, A::AttributeName));
         assert!(attribute_applies(E::Set, A::AttributeName));
         assert!(attribute_applies(E::AnimateTransform, A::AttributeName));
+        assert!(attribute_applies(E::AnimateColor, A::AttributeName));
         assert!(!attribute_applies(E::AnimateMotion, A::AttributeType));
 
         assert!(attribute_applies(E::Animate, A::From));
@@ -627,6 +932,13 @@ mod tests {
             !attribute_applies(E::Set, A::From),
             "set does not interpolate"
         );
+        assert!(
+            attribute_applies(E::Set, A::To),
+            "`to` is the value that `set` sets"
+        );
+        for attr in [A::By, A::Values, A::CalcMode, A::KeyTimes, A::KeySplines] {
+            assert!(!attribute_applies(E::Set, attr), "{attr:?}");
+        }
 
         assert!(attribute_applies(E::Animate, A::Dur));
         assert!(attribute_applies(E::Set, A::Dur));

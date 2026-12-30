@@ -612,9 +612,12 @@ impl SvgBuilder {
 
     /// Serializes this builder's document with two-space pretty-printed
     /// indentation and no XML declaration.
+    ///
+    /// As in [`SvgDocument::to_xml_pretty`](crate::SvgDocument::to_xml_pretty),
+    /// the content of `text`, `title`, `desc` and `foreignObject` stays as it is.
     #[must_use]
     pub fn to_string_pretty(&self) -> String {
-        self.to_string_with(&SerializeOptions::pretty())
+        self.to_string_with(&crate::tree::document::pretty_options())
     }
 }
 

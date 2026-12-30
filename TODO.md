@@ -468,6 +468,45 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] RDF 1.1 syntax only. TriX predates RDF 1.2 and no published draft gives it a triple term or a
   base direction, so the serializer refuses both. A syntax of our own is a decision for the owner.
 
+### R8 — valid SVG that the linter of `oxixml-svg` still reports
+
+Counted with `oxixml svg` on the 525 files of the W3C SVG 1.1 (Second Edition) test suite, after the first
+round of 0.2.1 (see `CHANGELOG.md`). Apart from the few files that test the handling of errors the suite is
+valid, so a finding on it that is not about a deprecated name is most likely a mistake of the linter.
+
+- [ ] `unknown-attribute` (2,399): the event attributes (`onclick`, `onload`, `onmouseover`, …), the attributes
+  of SVG fonts (`unicode`, `glyph-name`, `horiz-adv-x`, `unicode-range`, `units-per-em`, …), `xml:id`, and
+  `media` and `title` of `style` are not among the 216 names of `AttrId`.
+- [ ] `content-model-violation` (559): `font-face` is a child of `svg`, `defs`, `g` and `symbol` in SVG 1.1
+  (§5.1.2, §5.2.2, §5.3.2, §5.5), not of `font` alone.
+- [ ] `invalid-attribute-value` for `begin` and `end` (119): `begin="a.begin + 1s"`. White space may stand on
+  both sides of the sign (SVG 1.1 §19.2.8). `parse_timing_list` refuses it, so the typed model does too.
+- [ ] `invalid-attribute-value` for colors: the system colors of CSS 2, `MenuText` or `Window` (SVG 1.1 §4.2).
+- [ ] `invalid-attribute-value`, not in the suite: the keywords of `font-size` (`large`, `smaller`), those of
+  `refX` and `refY` in SVG 2 (`left`, `center`, `bottom`), and `calc()` in `width` and the like.
+- [ ] `invalid-attribute-value` for `transform` (9): `translate(50 50)rotate(45)`, as programs that shorten SVG
+  write it. `TransformList::parse` refuses it, so the typed model loses the transform. The grammar of SVG 1.1
+  (§7.6) and that of CSS Transforms (§7.2) ask for a separator; `coords-transformattr-01-f` of the suite calls
+  the form valid, and browsers read it.
+- [ ] `attribute-not-applicable` for `stop-color` and `stop-opacity` on `g` and on gradients (20 of the 40 that are
+  left): a `stop` below takes the value with `inherit`.
+- [ ] `character-data-not-allowed` (7) and `content-model-violation` (1): `a` inside `text` takes text and
+  `tspan`, since it takes what its parent takes (SVG 2 §16.2).
+- [ ] `additive` and `accumulate` apply to `animateColor` (SVG 1.1 §19.2.10); a unit test says the opposite.
+- [ ] `marker-start` and its siblings apply to every shape in SVG 2 (§13.7.2), in SVG 1.1 not to `rect`,
+  `circle` and `ellipse`; the table follows SVG 1.1 here.
+- [ ] `PropertyId::inherited` says that `dominant-baseline` is not inherited, as SVG 1.1 has it. It is since
+  SVG 2 (§11.10.2.5), and the linter lets it stand on a container. The cascade should follow.
+
+### R9 — the command `oxixml`, found while writing its recipes
+
+- [ ] `canon` leaves out attributes that the DTD of the document gives a default: `<!ATTLIST a b CDATA "x">` and
+  `<a/>` have to become `<a b="x"></a>` (Canonical XML 1.0 §1.1; `xmllint --c14n` does so, and `query` sees the
+  attribute). `oxixml-c14n` leaves this to its caller, as its documentation says, and the command does not do it.
+  Tokenized attribute types are not normalized either. The hash of such a document is not that of other tools.
+- [ ] `svg` ends with 0 when it has warnings only, and a misspelled attribute or an invalid value is a warning. A
+  hook or a program that has to refuse such a file needs an option for it, such as `--deny-warnings`.
+
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·
 XSD 1.1 full assertion coverage · XMLDSig XSLT transform + certificate-revocation checking

@@ -5,7 +5,7 @@ use std::fmt;
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 
-use oxixml_dom::{NodeKind, SerializeOptions};
+use oxixml_dom::NodeKind;
 use oxixml_svg::error::ValueError;
 use oxixml_svg::lint::diagnostic::Severity;
 use oxixml_svg::lint::rules::Linter;
@@ -122,10 +122,10 @@ pub fn run(
     };
 
     if parsed.has("pretty") {
-        return serialize_and_exit(&document, &SerializeOptions::pretty(), stdout, stderr);
+        return write_and_exit(document.to_xml_pretty(), stdout, stderr);
     }
     if parsed.has("min") {
-        return serialize_and_exit(&document, &SerializeOptions::new(), stdout, stderr);
+        return write_and_exit(document.to_xml(), stdout, stderr);
     }
     if parsed.has("stats") {
         let report_text = collect_stats(&document);
@@ -141,15 +141,8 @@ pub fn run(
     execute_lint(&document, globals.verbosity.is_quiet(), stdout)
 }
 
-/// Serializes `document` with `options` to stdout and reports the outcome — the shared tail of
-/// `--pretty` and `--min`, which differ only in which [`SerializeOptions`] they use.
-fn serialize_and_exit(
-    document: &SvgDocument,
-    options: &SerializeOptions,
-    stdout: &mut dyn Write,
-    stderr: &mut dyn Write,
-) -> u8 {
-    let mut text = document.to_xml_with(options);
+/// Writes `text` to stdout and reports the outcome — the shared tail of `--pretty` and `--min`.
+fn write_and_exit(mut text: String, stdout: &mut dyn Write, stderr: &mut dyn Write) -> u8 {
     if !text.ends_with('\n') {
         text.push('\n');
     }

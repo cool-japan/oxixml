@@ -54,6 +54,38 @@ assert_eq!(String::from_utf8(stdout).expect("utf8 output"), "<a>\n  <b/>\n</a>\n
 | `sparql` | Parse a SPARQL query and print its algebra (SSE) | `oxixml-sparql-syntax` |
 | `svg` | SVG-aware lint, statistics, and pretty/minified re-serialization | `oxixml-svg` |
 
+## Recipes
+
+Did the content of an XML document change, or only its layout? `canon` settles the order of attributes, quotes,
+CDATA, character references, the encoding and comments, and `fmt` after it the indentation:
+
+```sh
+norm() { oxixml canon --algorithm exc-c14n "$1" | oxixml fmt --indent 2 -; }
+diff -u <(norm old.xml) <(norm new.xml)
+```
+
+White space alone between two elements counts as layout here, and white space in text as content. Another
+prefix for the same namespace still shows, because canonical XML keeps prefixes.
+
+Are two files the same RDF graph, whatever their formats and the names of their blank nodes?
+
+```sh
+diff <(oxixml canon --algorithm rdfc10 old.ttl) <(oxixml canon --algorithm rdfc10 new.jsonld)
+```
+
+Literals count as they are written: `1.5` is an `xsd:decimal` in Turtle and an `xsd:double` in JSON-LD.
+
+XML for `jq`, with `serialize` of XPath 3.1:
+
+```sh
+oxixml query --version 3.1 --xpath 'serialize(
+  array { //item ! map { "id": string(@id), "count": xs:integer(@n) } },
+  map { "method": "json" })' doc.xml | jq -c '.[] | select(.count > 5)'
+```
+
+[`examples/oxixml-10way.sh`](../../examples/oxixml-10way.sh) in the repository uses all ten subcommands in one
+audit of one document, in parallel through named pipes.
+
 ## Cargo features
 
 | Feature | Default | What it enables |

@@ -22,6 +22,19 @@ fn happy_path_pretty_prints_from_a_file() {
 }
 
 #[test]
+fn a_document_that_is_laid_out_already_gets_the_new_indentation() {
+    let source = b"<a>\n        <b>\n        <c/>\n    </b>\n\n<d>one <e/></d></a>";
+    let expected = "<a>\n  <b>\n    <c/>\n  </b>\n  <d>one <e/></d>\n</a>\n";
+    let (status, stdout, stderr) = run(&["fmt", "-"], source);
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, expected);
+    // Formatting it once more changes nothing.
+    let (status, stdout, stderr) = run(&["fmt", "-"], expected.as_bytes());
+    assert_eq!(status, 0, "{stderr}");
+    assert_eq!(stdout, expected);
+}
+
+#[test]
 fn stdin_input_is_read_when_the_path_is_a_dash() {
     let (status, stdout, stderr) = run(&["fmt", "-"], b"<a><b/></a>");
     assert_eq!(status, 0, "{stderr}");
