@@ -91,6 +91,7 @@ mod exit;
 mod global;
 mod io_util;
 mod report;
+mod result_documents;
 mod well_formed;
 
 use std::io::{Read, Write};

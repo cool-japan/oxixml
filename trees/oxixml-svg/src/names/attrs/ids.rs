@@ -1,21 +1,21 @@
-//! The [`AttrId`] enum: every SVG attribute name, its exact spec spelling,
-//! and case-sensitive name lookup.
-
-use std::fmt;
+//! The [`AttrId`] enum: every SVG attribute name. The look-up by name and
+//! the exact spelling are in `lookup`.
 
 /// One SVG attribute name, spanning the union of the SVG 1.1 Second
-/// Edition and SVG 2 attribute vocabularies (216 names total): core,XML
+/// Edition and SVG 2 attribute vocabularies (399 names total): core, XML
 /// global, conditional-processing, presentation (property-mirroring),
 /// geometry, viewport, `href`/`xlink:*`, gradient/pattern, marker,
-/// filter (common and per-primitive), animation, and a handful of
-/// element-specific attributes (`a`'s `target`/`download`/`rel`/
-/// `hreflang`, `textPath`'s `startOffset`/`method`/`spacing`/`side`,
-/// `use`/`image`/`script`'s `crossorigin`).
+/// filter (common and per-primitive), animation, SVG fonts and font
+/// descriptors, event attributes, and a handful of element-specific
+/// attributes (`a`'s `target`/`download`/`rel`/`hreflang`, `textPath`'s
+/// `startOffset`/`method`/`spacing`/`side`, `use`/`image`/`script`'s
+/// `crossorigin`, `style`'s `media`/`title`).
 ///
 /// See the [module documentation](crate::names::attrs) for the "one authored name, one
-/// variant" invariant this enum holds to, and for the small number of
+/// variant" invariant this enum holds to, for the small number of
 /// variants sourced from this crate's mission brief rather than the
-/// specification catalog directly.
+/// specification catalog directly, and for the source of the event
+/// attributes.
 ///
 /// Marked `#[non_exhaustive]` for the same forward-compatibility reason as
 /// [`crate::names::elements::ElementId`]: matches from outside this crate
@@ -672,681 +672,435 @@ pub enum AttrId {
     /// document was authored against (mission-sourced, see
     /// [`Self::BaseProfile`]). Deprecated in SVG 2.
     Version,
-}
 
-impl AttrId {
-    /// Every [`AttrId`] variant, in the same order as this module's
-    /// declaration (grouped by the specification catalog's own section
-    /// order: core, conditional processing, presentation, geometry,
-    /// viewport, href/xlink, gradient/pattern, marker, filter, animation,
-    /// and the small element-specific tails).
-    #[rustfmt::skip]
-    pub const ALL: &'static [AttrId] = &[
-        Self::Id, Self::Class, Self::Style, Self::Lang, Self::XmlLang, Self::XmlSpace,
-        Self::XmlBase, Self::Tabindex, Self::Autofocus, Self::Slot, Self::Role,
+    // The variants from here on are newer than 0.2.0. They stand at the end,
+    // not in their groups, so that the others keep their numbers.
 
-        Self::RequiredFeatures, Self::RequiredExtensions, Self::SystemLanguage,
+    // ---- another core attribute ----
+    /// `xml:id` — an identifier by its `ID` type alone, without a DTD
+    /// (xml:id 1.0). It names the element like [`Self::Id`].
+    XmlId,
 
-        Self::AlignmentBaseline, Self::BaselineShift, Self::Clip, Self::ClipPath,
-        Self::ClipRule, Self::Color, Self::ColorInterpolation,
-        Self::ColorInterpolationFilters, Self::ColorProfile, Self::ColorRendering,
-        Self::Cursor, Self::Direction, Self::Display, Self::DominantBaseline,
-        Self::EnableBackground, Self::Fill, Self::FillOpacity, Self::FillRule,
-        Self::Filter, Self::FloodColor, Self::FloodOpacity, Self::Font,
-        Self::FontFamily, Self::FontSize, Self::FontSizeAdjust, Self::FontStretch,
-        Self::FontStyle, Self::FontVariant, Self::FontWeight, Self::FontKerning,
-        Self::GlyphOrientationHorizontal, Self::GlyphOrientationVertical,
-        Self::ImageRendering, Self::Kerning, Self::LetterSpacing, Self::LightingColor,
-        Self::Marker, Self::MarkerEnd, Self::MarkerMid, Self::MarkerStart, Self::Mask,
-        Self::Opacity, Self::Overflow, Self::PointerEvents, Self::ShapeRendering,
-        Self::StopColor, Self::StopOpacity, Self::Stroke, Self::StrokeDasharray,
-        Self::StrokeDashoffset, Self::StrokeLinecap, Self::StrokeLinejoin,
-        Self::StrokeMiterlimit, Self::StrokeOpacity, Self::StrokeWidth,
-        Self::TextAnchor, Self::TextDecoration, Self::TextRendering,
-        Self::UnicodeBidi, Self::Visibility, Self::WordSpacing, Self::WritingMode,
+    // ---- SVG fonts (SVG 1.1 chapter 20 and §10.14.2) ----
+    /// `horiz-origin-x` — the x coordinate of a `font`'s origin for
+    /// horizontal text.
+    HorizOriginX,
+    /// `horiz-origin-y` — the y coordinate of a `font`'s origin for
+    /// horizontal text.
+    HorizOriginY,
+    /// `horiz-adv-x` — the horizontal advance of a glyph, or the default of a `font`.
+    HorizAdvX,
+    /// `vert-origin-x` — the x coordinate of a glyph's origin for vertical
+    /// text.
+    VertOriginX,
+    /// `vert-origin-y` — the y coordinate of a glyph's origin for vertical
+    /// text.
+    VertOriginY,
+    /// `vert-adv-y` — the vertical advance of a glyph, or the default of a `font`.
+    VertAdvY,
+    /// `unicode` — the characters that a `glyph` draws.
+    Unicode,
+    /// `glyph-name` — the names of a `glyph`.
+    GlyphName,
+    /// `orientation` — whether a `glyph` is for horizontal
+    /// (`h`) or vertical (`v`) text.
+    Orientation,
+    /// `arabic-form` — the Arabic form a `glyph` represents.
+    ArabicForm,
+    /// `u1` — the possible first characters of a kerning pair.
+    U1,
+    /// `g1` — the possible first glyph names of a kerning pair.
+    G1,
+    /// `u2` — the possible second characters of a kerning pair.
+    U2,
+    /// `g2` — the possible second glyph names of a kerning pair.
+    G2,
+    /// `k` — the amount by which a kerning pair moves together.
+    K,
+    /// `glyphRef` — the reference of an `altGlyph` or `glyphRef` to a glyph
+    /// in another font format.
+    GlyphRef,
+    /// `format` — the font format that `glyphRef` refers to.
+    Format,
 
-        Self::PaintOrder, Self::VectorEffect, Self::Transform, Self::TransformOrigin,
-        Self::TransformBox, Self::TextOverflow, Self::WhiteSpace, Self::MaskType,
-        Self::Isolation, Self::MixBlendMode, Self::D,
+    // ---- Font descriptors of `font-face` (SVG 1.1 §20.8.3 to §20.8.6) ----
+    /// `unicode-range` — the characters a font covers.
+    UnicodeRange,
+    /// `units-per-em` — the number of units on the em square.
+    UnitsPerEm,
+    /// `panose-1` — the ten numbers of the Panose-1 classification.
+    Panose1,
+    /// `stemv` — the width of the vertical stems.
+    Stemv,
+    /// `stemh` — the width of the horizontal stems.
+    Stemh,
+    /// `cap-height` — the height of the capital letters.
+    CapHeight,
+    /// `x-height` — the height of the small letters.
+    XHeight,
+    /// `accent-height` — the distance from the origin to the top of the
+    /// accents.
+    AccentHeight,
+    /// `ascent` — the largest height without accents.
+    Ascent,
+    /// `descent` — the largest depth without accents.
+    Descent,
+    /// `widths` — the advance widths of the glyphs.
+    Widths,
+    /// `bbox` — the box that holds every glyph.
+    Bbox,
+    /// `ideographic` — the ideographic baseline for horizontal text.
+    Ideographic,
+    /// `alphabetic` — the alphabetic baseline for horizontal text.
+    Alphabetic,
+    /// `mathematical` — the mathematical baseline for horizontal text.
+    Mathematical,
+    /// `hanging` — the hanging baseline for horizontal text.
+    Hanging,
+    /// `v-ideographic` — the ideographic baseline for vertical text.
+    VIdeographic,
+    /// `v-alphabetic` — the alphabetic baseline for vertical text.
+    VAlphabetic,
+    /// `v-mathematical` — the mathematical baseline for vertical text.
+    VMathematical,
+    /// `v-hanging` — the hanging baseline for vertical text.
+    VHanging,
+    /// `underline-position` — where an underline goes.
+    UnderlinePosition,
+    /// `underline-thickness` — how thick an underline is.
+    UnderlineThickness,
+    /// `strikethrough-position` — where a line through the text goes.
+    StrikethroughPosition,
+    /// `strikethrough-thickness` — how thick a line through the text is.
+    StrikethroughThickness,
+    /// `overline-position` — where an overline goes.
+    OverlinePosition,
+    /// `overline-thickness` — how thick an overline is.
+    OverlineThickness,
+    /// `string` — the font formats a `font-face-format` announces.
+    String,
+    /// `name` — the name of a local font (`font-face-name`) or of a color
+    /// profile (`color-profile`).
+    Name,
 
-        Self::X, Self::Y, Self::Width, Self::Height, Self::R, Self::Rx, Self::Ry,
-        Self::Cx, Self::Cy, Self::X1, Self::Y1, Self::X2, Self::Y2, Self::Points,
-        Self::PathLength, Self::Dx, Self::Dy, Self::Rotate, Self::TextLength,
-        Self::LengthAdjust, Self::Fr, Self::Fx, Self::Fy,
+    // ---- color-profile (SVG 1.1 §12.3.3) ----
+    /// `local` — the identifier of a color profile on the user's system.
+    Local,
+    /// `rendering-intent` — the rendering intent of a color profile.
+    RenderingIntent,
 
-        Self::ViewBox, Self::PreserveAspectRatio, Self::ZoomAndPan,
+    // ---- style (SVG 2 §6.2) ----
+    /// `media` — the media a `style` element's sheet is for.
+    Media,
+    /// `title` — the name of a `style` element's sheet.
+    Title,
 
-        Self::Href, Self::XlinkHref, Self::XlinkShow, Self::XlinkActuate,
-        Self::XlinkType, Self::XlinkTitle, Self::XlinkArcrole, Self::XlinkRole,
+    // ---- `a` (SVG 2 §16.2), beside `target` and its neighbours above ----
+    /// `ping` — the URLs told when a hyperlink is followed.
+    Ping,
+    /// `referrerpolicy` — the referrer sent when a hyperlink is followed.
+    Referrerpolicy,
 
-        Self::GradientUnits, Self::GradientTransform, Self::SpreadMethod, Self::Offset,
-        Self::PatternUnits, Self::PatternContentUnits, Self::PatternTransform,
+    // ---- `svg` (SVG Animations 2) ----
+    /// `playbackorder` — whether the time line may be played backwards.
+    Playbackorder,
+    /// `timelinebegin` — when the time line starts.
+    Timelinebegin,
 
-        Self::MarkerUnits, Self::MarkerWidth, Self::MarkerHeight, Self::RefX,
-        Self::RefY, Self::Orient,
+    // ---- SVG 1.1 only, on elements that SVG 2 keeps ----
+    /// `externalResourcesRequired` — whether an element may be drawn before
+    /// its resources are there. Removed in SVG 2.
+    ExternalResourcesRequired,
+    /// `contentScriptType` — the default scripting language of the document (`svg`).
+    /// Removed in SVG 2.
+    ContentScriptType,
+    /// `contentStyleType` — the default style sheet language of the document (`svg`).
+    /// Removed in SVG 2.
+    ContentStyleType,
+    /// `filterRes` — the resolution of a `filter`'s intermediate images.
+    /// Removed by Filter Effects 1.
+    FilterRes,
+    /// `viewTarget` — the elements a `view` points out. Removed in SVG 2.
+    ViewTarget,
 
-        Self::In, Self::In2, Self::Result, Self::StdDeviation, Self::FilterUnits,
-        Self::PrimitiveUnits, Self::Mode, Self::Type, Self::Values, Self::TableValues, Self::Slope,
-        Self::Intercept, Self::Amplitude, Self::Exponent, Self::Order,
-        Self::KernelMatrix, Self::Divisor, Self::Bias, Self::TargetX, Self::TargetY,
-        Self::EdgeMode, Self::KernelUnitLength, Self::SurfaceScale,
-        Self::DiffuseConstant, Self::SpecularConstant, Self::SpecularExponent,
-        Self::Azimuth, Self::Elevation, Self::PointsAtX, Self::PointsAtY,
-        Self::PointsAtZ, Self::LimitingConeAngle, Self::Scale, Self::XChannelSelector,
-        Self::YChannelSelector, Self::BaseFrequency, Self::NumOctaves, Self::Seed,
-        Self::StitchTiles, Self::Radius, Self::Operator, Self::K1, Self::K2, Self::K3,
-        Self::K4, Self::PreserveAlpha, Self::Z,
+    // ---- Event attributes of the attribute index of SVG 2 ----
+    /// `onabort` — script to run on a `abort` event.
+    Onabort,
+    /// `oncancel` — script to run on a `cancel` event.
+    Oncancel,
+    /// `oncanplay` — script to run on a `canplay` event.
+    Oncanplay,
+    /// `oncanplaythrough` — script to run on a `canplaythrough` event.
+    Oncanplaythrough,
+    /// `onchange` — script to run on a `change` event.
+    Onchange,
+    /// `onclick` — script to run on a `click` event.
+    Onclick,
+    /// `onclose` — script to run on a `close` event.
+    Onclose,
+    /// `oncopy` — script to run on a `copy` event.
+    Oncopy,
+    /// `oncuechange` — script to run on a `cuechange` event.
+    Oncuechange,
+    /// `oncut` — script to run on a `cut` event.
+    Oncut,
+    /// `ondblclick` — script to run on a `dblclick` event.
+    Ondblclick,
+    /// `ondrag` — script to run on a `drag` event.
+    Ondrag,
+    /// `ondragend` — script to run on a `dragend` event.
+    Ondragend,
+    /// `ondragenter` — script to run on a `dragenter` event.
+    Ondragenter,
+    /// `ondragexit` — script to run on a `dragexit` event.
+    Ondragexit,
+    /// `ondragleave` — script to run on a `dragleave` event.
+    Ondragleave,
+    /// `ondragover` — script to run on a `dragover` event.
+    Ondragover,
+    /// `ondragstart` — script to run on a `dragstart` event.
+    Ondragstart,
+    /// `ondrop` — script to run on a `drop` event.
+    Ondrop,
+    /// `ondurationchange` — script to run on a `durationchange` event.
+    Ondurationchange,
+    /// `onemptied` — script to run on a `emptied` event.
+    Onemptied,
+    /// `onended` — script to run on a `ended` event.
+    Onended,
+    /// `onerror` — script to run on a `error` event.
+    Onerror,
+    /// `onfocus` — script to run on a `focus` event.
+    Onfocus,
+    /// `oninput` — script to run on a `input` event.
+    Oninput,
+    /// `oninvalid` — script to run on a `invalid` event.
+    Oninvalid,
+    /// `onkeydown` — script to run on a `keydown` event.
+    Onkeydown,
+    /// `onkeypress` — script to run on a `keypress` event.
+    Onkeypress,
+    /// `onkeyup` — script to run on a `keyup` event.
+    Onkeyup,
+    /// `onload` — script to run on a `load` event.
+    Onload,
+    /// `onloadeddata` — script to run on a `loadeddata` event.
+    Onloadeddata,
+    /// `onloadedmetadata` — script to run on a `loadedmetadata` event.
+    Onloadedmetadata,
+    /// `onloadstart` — script to run on a `loadstart` event.
+    Onloadstart,
+    /// `onmousedown` — script to run on a `mousedown` event.
+    Onmousedown,
+    /// `onmouseenter` — script to run on a `mouseenter` event.
+    Onmouseenter,
+    /// `onmouseleave` — script to run on a `mouseleave` event.
+    Onmouseleave,
+    /// `onmousemove` — script to run on a `mousemove` event.
+    Onmousemove,
+    /// `onmouseout` — script to run on a `mouseout` event.
+    Onmouseout,
+    /// `onmouseover` — script to run on a `mouseover` event.
+    Onmouseover,
+    /// `onmouseup` — script to run on a `mouseup` event.
+    Onmouseup,
+    /// `onpaste` — script to run on a `paste` event.
+    Onpaste,
+    /// `onpause` — script to run on a `pause` event.
+    Onpause,
+    /// `onplay` — script to run on a `play` event.
+    Onplay,
+    /// `onplaying` — script to run on a `playing` event.
+    Onplaying,
+    /// `onprogress` — script to run on a `progress` event.
+    Onprogress,
+    /// `onratechange` — script to run on a `ratechange` event.
+    Onratechange,
+    /// `onreset` — script to run on a `reset` event.
+    Onreset,
+    /// `onresize` — script to run on a `resize` event.
+    Onresize,
+    /// `onscroll` — script to run on a `scroll` event.
+    Onscroll,
+    /// `onseeked` — script to run on a `seeked` event.
+    Onseeked,
+    /// `onseeking` — script to run on a `seeking` event.
+    Onseeking,
+    /// `onselect` — script to run on a `select` event.
+    Onselect,
+    /// `onshow` — script to run on a `show` event.
+    Onshow,
+    /// `onstalled` — script to run on a `stalled` event.
+    Onstalled,
+    /// `onsubmit` — script to run on a `submit` event.
+    Onsubmit,
+    /// `onsuspend` — script to run on a `suspend` event.
+    Onsuspend,
+    /// `ontimeupdate` — script to run on a `timeupdate` event.
+    Ontimeupdate,
+    /// `ontoggle` — script to run on a `toggle` event.
+    Ontoggle,
+    /// `onvolumechange` — script to run on a `volumechange` event.
+    Onvolumechange,
+    /// `onwaiting` — script to run on a `waiting` event.
+    Onwaiting,
+    /// `onwheel` — script to run on a `wheel` event.
+    Onwheel,
 
-        Self::AttributeName, Self::AttributeType, Self::From, Self::To, Self::By,
-        Self::CalcMode, Self::KeyTimes, Self::KeySplines, Self::Dur, Self::Begin,
-        Self::End, Self::Min, Self::Max, Self::Restart, Self::RepeatCount,
-        Self::RepeatDur, Self::Additive, Self::Accumulate, Self::KeyPoints,
-        Self::Origin, Self::Path,
+    // ---- Event attributes that only SVG 1.1 has (§18.4) ----
+    /// `onactivate` — script to run when an element is activated, by a
+    /// click or a key. Removed in SVG 2.
+    Onactivate,
+    /// `onfocusin` — script to run when the focus comes to an element or
+    /// into it. Removed in SVG 2.
+    Onfocusin,
+    /// `onfocusout` — script to run when the focus leaves an element.
+    /// Removed in SVG 2.
+    Onfocusout,
+    /// `onzoom` — script to run when the document is zoomed. Removed in SVG
+    /// 2.
+    Onzoom,
 
-        Self::Crossorigin,
+    // ---- Event attributes of animation elements (SVG 2 §15.8.1) ----
+    /// `onbegin` — script to run when an animation begins.
+    Onbegin,
+    /// `onend` — script to run when an animation ends.
+    Onend,
+    /// `onrepeat` — script to run when an animation repeats.
+    Onrepeat,
 
-        Self::Target, Self::Download, Self::Rel, Self::Hreflang,
+    // ---- Event attributes of the window, on `svg` (SVG 2, index) ----
+    /// `onafterprint` — script to run on the window's `afterprint` event.
+    Onafterprint,
+    /// `onbeforeprint` — script to run on the window's `beforeprint` event.
+    Onbeforeprint,
+    /// `onhashchange` — script to run on the window's `hashchange` event.
+    Onhashchange,
+    /// `onmessage` — script to run on the window's `message` event.
+    Onmessage,
+    /// `onoffline` — script to run on the window's `offline` event.
+    Onoffline,
+    /// `ononline` — script to run on the window's `online` event.
+    Ononline,
+    /// `onpagehide` — script to run on the window's `pagehide` event.
+    Onpagehide,
+    /// `onpageshow` — script to run on the window's `pageshow` event.
+    Onpageshow,
+    /// `onpopstate` — script to run on the window's `popstate` event.
+    Onpopstate,
+    /// `onstorage` — script to run on the window's `storage` event.
+    Onstorage,
+    /// `onunload` — script to run on the window's `unload` event.
+    Onunload,
 
-        Self::StartOffset, Self::Method, Self::Spacing, Self::Side,
+    // ---- Event attributes that came after SVG 2's index: HTML ----
+    /// `onauxclick` — script to run on a `auxclick` event.
+    Onauxclick,
+    /// `onbeforeinput` — script to run on a `beforeinput` event.
+    Onbeforeinput,
+    /// `onbeforematch` — script to run on a `beforematch` event.
+    Onbeforematch,
+    /// `onbeforetoggle` — script to run on a `beforetoggle` event.
+    Onbeforetoggle,
+    /// `onblur` — script to run on a `blur` event.
+    Onblur,
+    /// `oncommand` — script to run on a `command` event.
+    Oncommand,
+    /// `oncontextlost` — script to run on a `contextlost` event.
+    Oncontextlost,
+    /// `oncontextmenu` — script to run on a `contextmenu` event.
+    Oncontextmenu,
+    /// `oncontextrestored` — script to run on a `contextrestored` event.
+    Oncontextrestored,
+    /// `onformdata` — script to run on a `formdata` event.
+    Onformdata,
+    /// `onscrollend` — script to run on a `scrollend` event.
+    Onscrollend,
+    /// `onsecuritypolicyviolation` — script to run on a `securitypolicyviolation`
+    /// event.
+    Onsecuritypolicyviolation,
+    /// `onslotchange` — script to run on a `slotchange` event.
+    Onslotchange,
 
-        Self::ClipPathUnits, Self::MaskUnits, Self::MaskContentUnits,
+    // ---- ... Pointer Events ----
+    /// `ongotpointercapture` — script to run on a `gotpointercapture`
+    /// event.
+    Ongotpointercapture,
+    /// `onlostpointercapture` — script to run on a `lostpointercapture`
+    /// event.
+    Onlostpointercapture,
+    /// `onpointercancel` — script to run on a `pointercancel` event.
+    Onpointercancel,
+    /// `onpointerdown` — script to run on a `pointerdown` event.
+    Onpointerdown,
+    /// `onpointerenter` — script to run on a `pointerenter` event.
+    Onpointerenter,
+    /// `onpointerleave` — script to run on a `pointerleave` event.
+    Onpointerleave,
+    /// `onpointermove` — script to run on a `pointermove` event.
+    Onpointermove,
+    /// `onpointerout` — script to run on a `pointerout` event.
+    Onpointerout,
+    /// `onpointerover` — script to run on a `pointerover` event.
+    Onpointerover,
+    /// `onpointerrawupdate` — script to run on a `pointerrawupdate` event.
+    Onpointerrawupdate,
+    /// `onpointerup` — script to run on a `pointerup` event.
+    Onpointerup,
 
-        Self::BaseProfile, Self::Version,
-    ];
+    // ---- ... Touch Events ----
+    /// `ontouchcancel` — script to run on a `touchcancel` event.
+    Ontouchcancel,
+    /// `ontouchend` — script to run on a `touchend` event.
+    Ontouchend,
+    /// `ontouchmove` — script to run on a `touchmove` event.
+    Ontouchmove,
+    /// `ontouchstart` — script to run on a `touchstart` event.
+    Ontouchstart,
 
-    /// Looks up an [`AttrId`] by its exact, case-sensitive authored name
-    /// (for example `"stroke-width"` or `"xlink:href"`).
-    ///
-    /// The authored form is matched exactly, including any `xml:`/`xlink:`
-    /// namespace prefix; no case-folding, normalization, or namespace-URI
-    /// resolution is performed. Callers holding a namespace-resolved
-    /// attribute should pass the qualified/prefixed spelling SVG authors
-    /// actually write (`"xlink:href"`, not the XLink namespace URI plus
-    /// local name `"href"`) — `"href"` alone maps to [`Self::Href`], the
-    /// distinct SVG 2 attribute.
-    #[must_use]
-    pub fn from_name(name: &str) -> Option<Self> {
-        Some(match name {
-            "id" => Self::Id,
-            "class" => Self::Class,
-            "style" => Self::Style,
-            "lang" => Self::Lang,
-            "xml:lang" => Self::XmlLang,
-            "xml:space" => Self::XmlSpace,
-            "xml:base" => Self::XmlBase,
-            "tabindex" => Self::Tabindex,
-            "autofocus" => Self::Autofocus,
-            "slot" => Self::Slot,
-            "role" => Self::Role,
+    // ---- ... CSS Animations and CSS Transitions ----
+    /// `onanimationcancel` — script to run on a `animationcancel` event.
+    Onanimationcancel,
+    /// `onanimationend` — script to run on a `animationend` event.
+    Onanimationend,
+    /// `onanimationiteration` — script to run on a `animationiteration`
+    /// event.
+    Onanimationiteration,
+    /// `onanimationstart` — script to run on a `animationstart` event.
+    Onanimationstart,
+    /// `ontransitioncancel` — script to run on a `transitioncancel` event.
+    Ontransitioncancel,
+    /// `ontransitionend` — script to run on a `transitionend` event.
+    Ontransitionend,
+    /// `ontransitionrun` — script to run on a `transitionrun` event.
+    Ontransitionrun,
+    /// `ontransitionstart` — script to run on a `transitionstart` event.
+    Ontransitionstart,
 
-            "requiredFeatures" => Self::RequiredFeatures,
-            "requiredExtensions" => Self::RequiredExtensions,
-            "systemLanguage" => Self::SystemLanguage,
+    // ---- ... Selection API ----
+    /// `onselectionchange` — script to run on a `selectionchange` event.
+    Onselectionchange,
+    /// `onselectstart` — script to run on a `selectstart` event.
+    Onselectstart,
 
-            "alignment-baseline" => Self::AlignmentBaseline,
-            "baseline-shift" => Self::BaselineShift,
-            "clip" => Self::Clip,
-            "clip-path" => Self::ClipPath,
-            "clip-rule" => Self::ClipRule,
-            "color" => Self::Color,
-            "color-interpolation" => Self::ColorInterpolation,
-            "color-interpolation-filters" => Self::ColorInterpolationFilters,
-            "color-profile" => Self::ColorProfile,
-            "color-rendering" => Self::ColorRendering,
-            "cursor" => Self::Cursor,
-            "direction" => Self::Direction,
-            "display" => Self::Display,
-            "dominant-baseline" => Self::DominantBaseline,
-            "enable-background" => Self::EnableBackground,
-            "fill" => Self::Fill,
-            "fill-opacity" => Self::FillOpacity,
-            "fill-rule" => Self::FillRule,
-            "filter" => Self::Filter,
-            "flood-color" => Self::FloodColor,
-            "flood-opacity" => Self::FloodOpacity,
-            "font" => Self::Font,
-            "font-family" => Self::FontFamily,
-            "font-size" => Self::FontSize,
-            "font-size-adjust" => Self::FontSizeAdjust,
-            "font-stretch" => Self::FontStretch,
-            "font-style" => Self::FontStyle,
-            "font-variant" => Self::FontVariant,
-            "font-weight" => Self::FontWeight,
-            "font-kerning" => Self::FontKerning,
-            "glyph-orientation-horizontal" => Self::GlyphOrientationHorizontal,
-            "glyph-orientation-vertical" => Self::GlyphOrientationVertical,
-            "image-rendering" => Self::ImageRendering,
-            "kerning" => Self::Kerning,
-            "letter-spacing" => Self::LetterSpacing,
-            "lighting-color" => Self::LightingColor,
-            "marker" => Self::Marker,
-            "marker-end" => Self::MarkerEnd,
-            "marker-mid" => Self::MarkerMid,
-            "marker-start" => Self::MarkerStart,
-            "mask" => Self::Mask,
-            "opacity" => Self::Opacity,
-            "overflow" => Self::Overflow,
-            "pointer-events" => Self::PointerEvents,
-            "shape-rendering" => Self::ShapeRendering,
-            "stop-color" => Self::StopColor,
-            "stop-opacity" => Self::StopOpacity,
-            "stroke" => Self::Stroke,
-            "stroke-dasharray" => Self::StrokeDasharray,
-            "stroke-dashoffset" => Self::StrokeDashoffset,
-            "stroke-linecap" => Self::StrokeLinecap,
-            "stroke-linejoin" => Self::StrokeLinejoin,
-            "stroke-miterlimit" => Self::StrokeMiterlimit,
-            "stroke-opacity" => Self::StrokeOpacity,
-            "stroke-width" => Self::StrokeWidth,
-            "text-anchor" => Self::TextAnchor,
-            "text-decoration" => Self::TextDecoration,
-            "text-rendering" => Self::TextRendering,
-            "unicode-bidi" => Self::UnicodeBidi,
-            "visibility" => Self::Visibility,
-            "word-spacing" => Self::WordSpacing,
-            "writing-mode" => Self::WritingMode,
-
-            "paint-order" => Self::PaintOrder,
-            "vector-effect" => Self::VectorEffect,
-            "transform" => Self::Transform,
-            "transform-origin" => Self::TransformOrigin,
-            "transform-box" => Self::TransformBox,
-            "text-overflow" => Self::TextOverflow,
-            "white-space" => Self::WhiteSpace,
-            "mask-type" => Self::MaskType,
-            "isolation" => Self::Isolation,
-            "mix-blend-mode" => Self::MixBlendMode,
-            "d" => Self::D,
-
-            "x" => Self::X,
-            "y" => Self::Y,
-            "width" => Self::Width,
-            "height" => Self::Height,
-            "r" => Self::R,
-            "rx" => Self::Rx,
-            "ry" => Self::Ry,
-            "cx" => Self::Cx,
-            "cy" => Self::Cy,
-            "x1" => Self::X1,
-            "y1" => Self::Y1,
-            "x2" => Self::X2,
-            "y2" => Self::Y2,
-            "points" => Self::Points,
-            "pathLength" => Self::PathLength,
-            "dx" => Self::Dx,
-            "dy" => Self::Dy,
-            "rotate" => Self::Rotate,
-            "textLength" => Self::TextLength,
-            "lengthAdjust" => Self::LengthAdjust,
-            "fr" => Self::Fr,
-            "fx" => Self::Fx,
-            "fy" => Self::Fy,
-
-            "viewBox" => Self::ViewBox,
-            "preserveAspectRatio" => Self::PreserveAspectRatio,
-            "zoomAndPan" => Self::ZoomAndPan,
-
-            "href" => Self::Href,
-            "xlink:href" => Self::XlinkHref,
-            "xlink:show" => Self::XlinkShow,
-            "xlink:actuate" => Self::XlinkActuate,
-            "xlink:type" => Self::XlinkType,
-            "xlink:title" => Self::XlinkTitle,
-            "xlink:arcrole" => Self::XlinkArcrole,
-            "xlink:role" => Self::XlinkRole,
-
-            "gradientUnits" => Self::GradientUnits,
-            "gradientTransform" => Self::GradientTransform,
-            "spreadMethod" => Self::SpreadMethod,
-            "offset" => Self::Offset,
-            "patternUnits" => Self::PatternUnits,
-            "patternContentUnits" => Self::PatternContentUnits,
-            "patternTransform" => Self::PatternTransform,
-
-            "markerUnits" => Self::MarkerUnits,
-            "markerWidth" => Self::MarkerWidth,
-            "markerHeight" => Self::MarkerHeight,
-            "refX" => Self::RefX,
-            "refY" => Self::RefY,
-            "orient" => Self::Orient,
-
-            "in" => Self::In,
-            "in2" => Self::In2,
-            "result" => Self::Result,
-            "stdDeviation" => Self::StdDeviation,
-            "filterUnits" => Self::FilterUnits,
-            "primitiveUnits" => Self::PrimitiveUnits,
-            "mode" => Self::Mode,
-            "type" => Self::Type,
-            "values" => Self::Values,
-            "tableValues" => Self::TableValues,
-            "slope" => Self::Slope,
-            "intercept" => Self::Intercept,
-            "amplitude" => Self::Amplitude,
-            "exponent" => Self::Exponent,
-            "order" => Self::Order,
-            "kernelMatrix" => Self::KernelMatrix,
-            "divisor" => Self::Divisor,
-            "bias" => Self::Bias,
-            "targetX" => Self::TargetX,
-            "targetY" => Self::TargetY,
-            "edgeMode" => Self::EdgeMode,
-            "kernelUnitLength" => Self::KernelUnitLength,
-            "surfaceScale" => Self::SurfaceScale,
-            "diffuseConstant" => Self::DiffuseConstant,
-            "specularConstant" => Self::SpecularConstant,
-            "specularExponent" => Self::SpecularExponent,
-            "azimuth" => Self::Azimuth,
-            "elevation" => Self::Elevation,
-            "pointsAtX" => Self::PointsAtX,
-            "pointsAtY" => Self::PointsAtY,
-            "pointsAtZ" => Self::PointsAtZ,
-            "limitingConeAngle" => Self::LimitingConeAngle,
-            "scale" => Self::Scale,
-            "xChannelSelector" => Self::XChannelSelector,
-            "yChannelSelector" => Self::YChannelSelector,
-            "baseFrequency" => Self::BaseFrequency,
-            "numOctaves" => Self::NumOctaves,
-            "seed" => Self::Seed,
-            "stitchTiles" => Self::StitchTiles,
-            "radius" => Self::Radius,
-            "operator" => Self::Operator,
-            "k1" => Self::K1,
-            "k2" => Self::K2,
-            "k3" => Self::K3,
-            "k4" => Self::K4,
-            "preserveAlpha" => Self::PreserveAlpha,
-            "z" => Self::Z,
-
-            "attributeName" => Self::AttributeName,
-            "attributeType" => Self::AttributeType,
-            "from" => Self::From,
-            "to" => Self::To,
-            "by" => Self::By,
-            "calcMode" => Self::CalcMode,
-            "keyTimes" => Self::KeyTimes,
-            "keySplines" => Self::KeySplines,
-            "dur" => Self::Dur,
-            "begin" => Self::Begin,
-            "end" => Self::End,
-            "min" => Self::Min,
-            "max" => Self::Max,
-            "restart" => Self::Restart,
-            "repeatCount" => Self::RepeatCount,
-            "repeatDur" => Self::RepeatDur,
-            "additive" => Self::Additive,
-            "accumulate" => Self::Accumulate,
-            "keyPoints" => Self::KeyPoints,
-            "origin" => Self::Origin,
-            "path" => Self::Path,
-
-            "crossorigin" => Self::Crossorigin,
-
-            "target" => Self::Target,
-            "download" => Self::Download,
-            "rel" => Self::Rel,
-            "hreflang" => Self::Hreflang,
-
-            "startOffset" => Self::StartOffset,
-            "method" => Self::Method,
-            "spacing" => Self::Spacing,
-            "side" => Self::Side,
-
-            "clipPathUnits" => Self::ClipPathUnits,
-            "maskUnits" => Self::MaskUnits,
-            "maskContentUnits" => Self::MaskContentUnits,
-
-            "baseProfile" => Self::BaseProfile,
-            "version" => Self::Version,
-
-            _ => return None,
-        })
-    }
-
-    /// The exact, case-sensitive authored attribute name, spelled exactly
-    /// as the specification authors it (for example `"stroke-width"`,
-    /// `"xlink:href"`, `"pathLength"`).
-    #[must_use]
-    #[allow(clippy::too_many_lines)]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Id => "id",
-            Self::Class => "class",
-            Self::Style => "style",
-            Self::Lang => "lang",
-            Self::XmlLang => "xml:lang",
-            Self::XmlSpace => "xml:space",
-            Self::XmlBase => "xml:base",
-            Self::Tabindex => "tabindex",
-            Self::Autofocus => "autofocus",
-            Self::Slot => "slot",
-            Self::Role => "role",
-
-            Self::RequiredFeatures => "requiredFeatures",
-            Self::RequiredExtensions => "requiredExtensions",
-            Self::SystemLanguage => "systemLanguage",
-
-            Self::AlignmentBaseline => "alignment-baseline",
-            Self::BaselineShift => "baseline-shift",
-            Self::Clip => "clip",
-            Self::ClipPath => "clip-path",
-            Self::ClipRule => "clip-rule",
-            Self::Color => "color",
-            Self::ColorInterpolation => "color-interpolation",
-            Self::ColorInterpolationFilters => "color-interpolation-filters",
-            Self::ColorProfile => "color-profile",
-            Self::ColorRendering => "color-rendering",
-            Self::Cursor => "cursor",
-            Self::Direction => "direction",
-            Self::Display => "display",
-            Self::DominantBaseline => "dominant-baseline",
-            Self::EnableBackground => "enable-background",
-            Self::Fill => "fill",
-            Self::FillOpacity => "fill-opacity",
-            Self::FillRule => "fill-rule",
-            Self::Filter => "filter",
-            Self::FloodColor => "flood-color",
-            Self::FloodOpacity => "flood-opacity",
-            Self::Font => "font",
-            Self::FontFamily => "font-family",
-            Self::FontSize => "font-size",
-            Self::FontSizeAdjust => "font-size-adjust",
-            Self::FontStretch => "font-stretch",
-            Self::FontStyle => "font-style",
-            Self::FontVariant => "font-variant",
-            Self::FontWeight => "font-weight",
-            Self::FontKerning => "font-kerning",
-            Self::GlyphOrientationHorizontal => "glyph-orientation-horizontal",
-            Self::GlyphOrientationVertical => "glyph-orientation-vertical",
-            Self::ImageRendering => "image-rendering",
-            Self::Kerning => "kerning",
-            Self::LetterSpacing => "letter-spacing",
-            Self::LightingColor => "lighting-color",
-            Self::Marker => "marker",
-            Self::MarkerEnd => "marker-end",
-            Self::MarkerMid => "marker-mid",
-            Self::MarkerStart => "marker-start",
-            Self::Mask => "mask",
-            Self::Opacity => "opacity",
-            Self::Overflow => "overflow",
-            Self::PointerEvents => "pointer-events",
-            Self::ShapeRendering => "shape-rendering",
-            Self::StopColor => "stop-color",
-            Self::StopOpacity => "stop-opacity",
-            Self::Stroke => "stroke",
-            Self::StrokeDasharray => "stroke-dasharray",
-            Self::StrokeDashoffset => "stroke-dashoffset",
-            Self::StrokeLinecap => "stroke-linecap",
-            Self::StrokeLinejoin => "stroke-linejoin",
-            Self::StrokeMiterlimit => "stroke-miterlimit",
-            Self::StrokeOpacity => "stroke-opacity",
-            Self::StrokeWidth => "stroke-width",
-            Self::TextAnchor => "text-anchor",
-            Self::TextDecoration => "text-decoration",
-            Self::TextRendering => "text-rendering",
-            Self::UnicodeBidi => "unicode-bidi",
-            Self::Visibility => "visibility",
-            Self::WordSpacing => "word-spacing",
-            Self::WritingMode => "writing-mode",
-
-            Self::PaintOrder => "paint-order",
-            Self::VectorEffect => "vector-effect",
-            Self::Transform => "transform",
-            Self::TransformOrigin => "transform-origin",
-            Self::TransformBox => "transform-box",
-            Self::TextOverflow => "text-overflow",
-            Self::WhiteSpace => "white-space",
-            Self::MaskType => "mask-type",
-            Self::Isolation => "isolation",
-            Self::MixBlendMode => "mix-blend-mode",
-            Self::D => "d",
-
-            Self::X => "x",
-            Self::Y => "y",
-            Self::Width => "width",
-            Self::Height => "height",
-            Self::R => "r",
-            Self::Rx => "rx",
-            Self::Ry => "ry",
-            Self::Cx => "cx",
-            Self::Cy => "cy",
-            Self::X1 => "x1",
-            Self::Y1 => "y1",
-            Self::X2 => "x2",
-            Self::Y2 => "y2",
-            Self::Points => "points",
-            Self::PathLength => "pathLength",
-            Self::Dx => "dx",
-            Self::Dy => "dy",
-            Self::Rotate => "rotate",
-            Self::TextLength => "textLength",
-            Self::LengthAdjust => "lengthAdjust",
-            Self::Fr => "fr",
-            Self::Fx => "fx",
-            Self::Fy => "fy",
-
-            Self::ViewBox => "viewBox",
-            Self::PreserveAspectRatio => "preserveAspectRatio",
-            Self::ZoomAndPan => "zoomAndPan",
-
-            Self::Href => "href",
-            Self::XlinkHref => "xlink:href",
-            Self::XlinkShow => "xlink:show",
-            Self::XlinkActuate => "xlink:actuate",
-            Self::XlinkType => "xlink:type",
-            Self::XlinkTitle => "xlink:title",
-            Self::XlinkArcrole => "xlink:arcrole",
-            Self::XlinkRole => "xlink:role",
-
-            Self::GradientUnits => "gradientUnits",
-            Self::GradientTransform => "gradientTransform",
-            Self::SpreadMethod => "spreadMethod",
-            Self::Offset => "offset",
-            Self::PatternUnits => "patternUnits",
-            Self::PatternContentUnits => "patternContentUnits",
-            Self::PatternTransform => "patternTransform",
-
-            Self::MarkerUnits => "markerUnits",
-            Self::MarkerWidth => "markerWidth",
-            Self::MarkerHeight => "markerHeight",
-            Self::RefX => "refX",
-            Self::RefY => "refY",
-            Self::Orient => "orient",
-
-            Self::In => "in",
-            Self::In2 => "in2",
-            Self::Result => "result",
-            Self::StdDeviation => "stdDeviation",
-            Self::FilterUnits => "filterUnits",
-            Self::PrimitiveUnits => "primitiveUnits",
-            Self::Mode => "mode",
-            Self::Type => "type",
-            Self::Values => "values",
-            Self::TableValues => "tableValues",
-            Self::Slope => "slope",
-            Self::Intercept => "intercept",
-            Self::Amplitude => "amplitude",
-            Self::Exponent => "exponent",
-            Self::Order => "order",
-            Self::KernelMatrix => "kernelMatrix",
-            Self::Divisor => "divisor",
-            Self::Bias => "bias",
-            Self::TargetX => "targetX",
-            Self::TargetY => "targetY",
-            Self::EdgeMode => "edgeMode",
-            Self::KernelUnitLength => "kernelUnitLength",
-            Self::SurfaceScale => "surfaceScale",
-            Self::DiffuseConstant => "diffuseConstant",
-            Self::SpecularConstant => "specularConstant",
-            Self::SpecularExponent => "specularExponent",
-            Self::Azimuth => "azimuth",
-            Self::Elevation => "elevation",
-            Self::PointsAtX => "pointsAtX",
-            Self::PointsAtY => "pointsAtY",
-            Self::PointsAtZ => "pointsAtZ",
-            Self::LimitingConeAngle => "limitingConeAngle",
-            Self::Scale => "scale",
-            Self::XChannelSelector => "xChannelSelector",
-            Self::YChannelSelector => "yChannelSelector",
-            Self::BaseFrequency => "baseFrequency",
-            Self::NumOctaves => "numOctaves",
-            Self::Seed => "seed",
-            Self::StitchTiles => "stitchTiles",
-            Self::Radius => "radius",
-            Self::Operator => "operator",
-            Self::K1 => "k1",
-            Self::K2 => "k2",
-            Self::K3 => "k3",
-            Self::K4 => "k4",
-            Self::PreserveAlpha => "preserveAlpha",
-            Self::Z => "z",
-
-            Self::AttributeName => "attributeName",
-            Self::AttributeType => "attributeType",
-            Self::From => "from",
-            Self::To => "to",
-            Self::By => "by",
-            Self::CalcMode => "calcMode",
-            Self::KeyTimes => "keyTimes",
-            Self::KeySplines => "keySplines",
-            Self::Dur => "dur",
-            Self::Begin => "begin",
-            Self::End => "end",
-            Self::Min => "min",
-            Self::Max => "max",
-            Self::Restart => "restart",
-            Self::RepeatCount => "repeatCount",
-            Self::RepeatDur => "repeatDur",
-            Self::Additive => "additive",
-            Self::Accumulate => "accumulate",
-            Self::KeyPoints => "keyPoints",
-            Self::Origin => "origin",
-            Self::Path => "path",
-
-            Self::Crossorigin => "crossorigin",
-
-            Self::Target => "target",
-            Self::Download => "download",
-            Self::Rel => "rel",
-            Self::Hreflang => "hreflang",
-
-            Self::StartOffset => "startOffset",
-            Self::Method => "method",
-            Self::Spacing => "spacing",
-            Self::Side => "side",
-
-            Self::ClipPathUnits => "clipPathUnits",
-            Self::MaskUnits => "maskUnits",
-            Self::MaskContentUnits => "maskContentUnits",
-
-            Self::BaseProfile => "baseProfile",
-            Self::Version => "version",
-        }
-    }
-}
-
-impl fmt::Display for AttrId {
-    /// Writes the exact, case-sensitive authored attribute name (see
-    /// [`Self::as_str`]).
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn all_lists_every_variant_exactly_once() {
-        assert_eq!(AttrId::ALL.len(), 216, "216 attribute names total");
-        let mut seen = std::collections::HashSet::new();
-        for id in AttrId::ALL {
-            assert!(seen.insert(*id), "{id:?} listed more than once in ALL");
-        }
-    }
-
-    #[test]
-    fn from_name_as_str_round_trip_every_attribute() {
-        for &id in AttrId::ALL {
-            let name = id.as_str();
-            assert_eq!(
-                AttrId::from_name(name),
-                Some(id),
-                "round trip failed for {id:?} ({name:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn as_str_returns_unique_names_for_every_variant() {
-        let mut seen = std::collections::HashSet::new();
-        for &id in AttrId::ALL {
-            assert!(
-                seen.insert(id.as_str()),
-                "{:?} duplicates the name {:?} already produced by another variant",
-                id,
-                id.as_str()
-            );
-        }
-    }
-
-    #[test]
-    fn as_str_matches_exact_spec_casing() {
-        assert_eq!(AttrId::StrokeWidth.as_str(), "stroke-width");
-        assert_eq!(AttrId::XlinkHref.as_str(), "xlink:href");
-        assert_eq!(AttrId::XmlLang.as_str(), "xml:lang");
-        assert_eq!(AttrId::PathLength.as_str(), "pathLength");
-        assert_eq!(AttrId::ViewBox.as_str(), "viewBox");
-        assert_eq!(AttrId::PreserveAspectRatio.as_str(), "preserveAspectRatio");
-        assert_eq!(AttrId::KernelUnitLength.as_str(), "kernelUnitLength");
-    }
-
-    #[test]
-    fn from_name_is_case_sensitive() {
-        assert_eq!(AttrId::from_name("STROKE-WIDTH"), None);
-        assert_eq!(AttrId::from_name("Stroke-Width"), None);
-        assert_eq!(AttrId::from_name("XLINK:HREF"), None);
-        assert_eq!(AttrId::from_name("stroke-width"), Some(AttrId::StrokeWidth));
-    }
-
-    #[test]
-    fn from_name_distinguishes_href_from_xlink_href() {
-        assert_eq!(AttrId::from_name("href"), Some(AttrId::Href));
-        assert_eq!(AttrId::from_name("xlink:href"), Some(AttrId::XlinkHref));
-        assert_ne!(AttrId::Href, AttrId::XlinkHref);
-    }
-
-    #[test]
-    fn from_name_rejects_unknown_names() {
-        assert_eq!(AttrId::from_name(""), None);
-        assert_eq!(AttrId::from_name("data-foo"), None);
-        assert_eq!(AttrId::from_name("aria-label"), None);
-        assert_eq!(AttrId::from_name("nonexistent-attribute"), None);
-    }
-
-    #[test]
-    fn display_matches_as_str() {
-        assert_eq!(AttrId::StrokeWidth.to_string(), "stroke-width");
-        assert_eq!(AttrId::XlinkHref.to_string(), "xlink:href");
-    }
-
-    #[test]
-    fn collision_variants_are_single_variants_shared_across_domains() {
-        // `fill`: presentation paint AND SMIL freeze/remove, one variant.
-        assert_eq!(AttrId::from_name("fill"), Some(AttrId::Fill));
-        // `type`: shared by script/style/feColorMatrix/feFuncX/feTurbulence/
-        // animateTransform/`a`, one variant.
-        assert_eq!(AttrId::from_name("type"), Some(AttrId::Type));
-        // `offset`: shared by `stop` and feFuncX, one variant.
-        assert_eq!(AttrId::from_name("offset"), Some(AttrId::Offset));
-        // `rotate`: shared by text positioning and animateMotion, one variant.
-        assert_eq!(AttrId::from_name("rotate"), Some(AttrId::Rotate));
-        // `operator`: shared by feComposite and feMorphology, one variant.
-        assert_eq!(AttrId::from_name("operator"), Some(AttrId::Operator));
-        // `d`: path geometry attribute and (SVG 2) CSS property, one variant.
-        assert_eq!(AttrId::from_name("d"), Some(AttrId::D));
-        // `path`: animateMotion's path data and textPath's inline path data.
-        assert_eq!(AttrId::from_name("path"), Some(AttrId::Path));
-    }
+    // ---- ... and of the window: HTML ----
+    /// `onbeforeunload` — script to run on the window's `beforeunload`
+    /// event.
+    Onbeforeunload,
+    /// `onlanguagechange` — script to run on the window's `languagechange`
+    /// event.
+    Onlanguagechange,
+    /// `onmessageerror` — script to run on the window's `messageerror`
+    /// event.
+    Onmessageerror,
+    /// `onpagereveal` — script to run on the window's `pagereveal` event.
+    Onpagereveal,
+    /// `onpageswap` — script to run on the window's `pageswap` event.
+    Onpageswap,
+    /// `onrejectionhandled` — script to run on the window's `rejectionhandled`
+    /// event.
+    Onrejectionhandled,
+    /// `onunhandledrejection` — script to run on the window's `unhandledrejection`
+    /// event.
+    Onunhandledrejection,
 }

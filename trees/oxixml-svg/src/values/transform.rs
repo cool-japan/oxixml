@@ -32,11 +32,13 @@
 //!   grammar transcribes a mandatory (non-`?`) `comma-wsp` there: a missing
 //!   separator is only accepted when the next character (a sign, digit, or
 //!   `.`) could only start a new number, exactly as within path data.
-//! - *Between two functions in the list* has no such escape hatch: a
-//!   function name always starts with a letter, never a sign or digit, so
-//!   `matrix(...)rotate(...)` with zero separator characters is rejected
-//!   unconditionally, per the grammar note that comma-wsp is required
-//!   there.
+//! - *Between two functions in the list* the separator may be missing as
+//!   well: `matrix(...)rotate(...)` is read as two functions. By the letter of
+//!   the grammars (SVG 1.1 §7.6, CSS Transforms 1 §7.2) a `comma-wsp` belongs
+//!   there, but the W3C test `coords-transformattr-01-f` wants the form
+//!   without one drawn like the others, browsers do so, and the CSS property
+//!   (`<transform-function>+`) needs none either. The closing `)` and the
+//!   letter after it leave nothing to guess.
 //!
 //! Both cases report [`ValueError::UnexpectedChar`]/[`ValueError::UnexpectedEnd`]
 //! when the value is still incomplete (more arguments or functions are
@@ -226,14 +228,11 @@ impl TransformList {
         loop {
             ops.push(parse_transform(&mut cursor)?);
             let separated = cursor.skip_comma_wsp();
-            if cursor.is_at_end() {
+            let Some(next) = cursor.peek() else {
                 break;
-            }
-            if !separated {
-                // A function name always starts with a letter, so unlike a
-                // number there is never a character that can serve as an
-                // implicit delimiter here: a missing separator between two
-                // functions is always an error. The first function already
+            };
+            if !separated && !next.is_ascii_alphabetic() {
+                // Not the name of another function. The first one already
                 // parsed successfully, so this is content trailing a
                 // complete value, not an incomplete one.
                 return Err(ValueError::TrailingData {
@@ -524,8 +523,7 @@ mod tests {
     fn a_sign_may_stand_in_for_a_missing_separator_between_arguments() {
         // Deliberate deviation from the grammar's mandatory `comma-wsp`
         // between one function's own arguments; see the module
-        // documentation. Distinct from between-functions separators, which
-        // remain mandatory (tested below).
+        // documentation.
         let list = TransformList::parse("translate(1-2)").expect("sign disambiguates the numbers");
         assert_eq!(
             list.0,
@@ -536,13 +534,50 @@ mod tests {
         );
     }
 
+    #[test]
+    fn two_functions_need_no_separator_between_them() {
+        for input in [
+            "translate(50 50)rotate(45)skewX(15)scale(0.8)",
+            "translate(50 50) rotate(45),skewX(15) , scale(0.8)",
+        ] {
+            let list = TransformList::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
+            assert_eq!(
+                list.0,
+                vec![
+                    Transform::Translate {
+                        tx: 50.0,
+                        ty: Some(50.0),
+                    },
+                    Transform::Rotate {
+                        angle: 45.0,
+                        center: None,
+                    },
+                    Transform::SkewX(15.0),
+                    Transform::Scale { sx: 0.8, sy: None },
+                ],
+                "{input:?}"
+            );
+        }
+    }
+
     // -- TransformList::parse: rejections with offsets --------------------
 
     #[test]
-    fn rejects_zero_separator_between_two_functions() {
-        let err = TransformList::parse("translate(1)scale(2)")
-            .expect_err("no separator between functions is invalid");
-        assert_eq!(err, ValueError::TrailingData { offset: 12 });
+    fn rejects_what_is_no_function_right_after_a_function() {
+        for input in ["translate(1)5", "translate(1))", "translate(1);scale(2)"] {
+            assert_eq!(
+                TransformList::parse(input),
+                Err(ValueError::TrailingData { offset: 12 }),
+                "{input:?}"
+            );
+        }
+        assert_eq!(
+            TransformList::parse("translate(1)foo(2)"),
+            Err(ValueError::UnknownKeyword {
+                offset: 12,
+                keyword: "foo".into(),
+            })
+        );
     }
 
     #[test]

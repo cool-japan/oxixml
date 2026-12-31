@@ -28,8 +28,8 @@
 //!    reported immediately) and collects every reference site (a
 //!    `url(#x)`/`href="#x"`-shaped value) for the next step. A subtree
 //!    rooted at a non-SVG-namespace element (typically `foreignObject`
-//!    content or `metadata`'s RDF payload) is opaque: neither descended
-//!    into nor checked.
+//!    content or `metadata`'s RDF payload) is opaque: nothing in it is
+//!    checked. Only its ids are noted, since a reference may lead there.
 //! 2. A document-level reference-resolution pass, run once the full `id`
 //!    table exists (a reference may legally point *forward*, to an
 //!    element documented later than the reference itself): dangling
@@ -43,36 +43,53 @@
 //!    [`LintOptions::max_diagnostics_limit`] allows, the list is truncated
 //!    to that many and [`codes::TRUNCATED`] is appended.
 //!
-//! # Deliberately unimplemented attribute-value grammars
+//! # What counts as valid
 //!
-//! [`LintOptions::check_values`] validates every attribute family the
-//! frozen `crate::values`/`crate::style::property` parsers cover, plus every
-//! purely-enumerated-keyword attribute (`gradientUnits`, `calcMode`,
-//! `spreadMethod`, and the rest of that shape) against the small, fixed,
-//! specification-defined vocabulary `attrs::validate_enum` checks them
-//! against (see `attrs::validate_attr_value` for the exhaustive dispatch).
-//! What is left unchecked is narrow and structural rather than a missing
-//! keyword table: `keyTimes`/`keySplines`/`values`, whose validity is a
-//! cross-attribute cardinality check (their item counts must agree with
-//! each other and with the animation's other timing attributes) rather than
-//! a single value's grammar, are silently not value-checked. This is a
-//! documented scope cut, not an oversight: it needs the whole set of an
-//! animation element's attributes together, not a per-attribute dispatch.
+//! Everything that SVG 1.1 (Second Edition) or SVG 2 has, with the modules
+//! that SVG 2 refers to: names and content models are the union of both. An
+//! attribute that stands for a property applies to an element if the element
+//! or something in it can use the property, since `inherit` hands on even
+//! what is not inherited (see [`crate::names::content`]).
+//!
+//! The typed parsers of [`crate::values`] judge a value first. What they
+//! refuse is looked at again as CSS (`css`): system colors, color and math
+//! functions, and `var()`, which the typed values cannot hold.
+//!
+//! # Attribute values that are not checked
+//!
+//! [`LintOptions::check_values`] validates what the parsers of
+//! `crate::values` cover, and the keywords of the attributes that have a
+//! small, fixed vocabulary of their own: `gradientUnits`, `calcMode`,
+//! `spreadMethod`, and the rest of that shape (see `attrs::validate_grammar`
+//! for the exhaustive dispatch). The values of all other attributes pass
+//! unread, among them
+//!
+//! - `keyTimes`, `keySplines` and `values`, whose item counts must agree with
+//!   each other: a check needs the whole set of an animation element's
+//!   attributes together, not a per-attribute dispatch;
+//! - `from`, `to` and `by`, which have the grammar of the animated attribute;
+//! - the keywords of properties, such as those of `stroke-linecap` and
+//!   `fill-rule`;
+//! - most numbers of filter primitives, and those of SVG fonts, such as
+//!   `kernelMatrix` and `units-per-em`;
+//! - scripts, media queries, names and URLs.
 
 mod attrs;
 mod content;
+mod css;
 mod refs;
 
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use oxixml_dom::{Document, NodeId};
 
+use self::content::ContentModel;
 use crate::lint::diagnostic::{Diagnostic, LintOptions, codes};
 use crate::names::elements::{ElementId, ElementStatus};
-use crate::ns::SVG_NAMESPACE;
+use crate::ns::{SVG_NAMESPACE, XML_NAMESPACE};
 
 /// Validates an [`oxixml_dom::Document`] holding SVG content against the
 /// rule families [`LintOptions`] selects.
@@ -147,7 +164,12 @@ impl Linter {
         let mut diagnostics = walker.diagnostics;
 
         if self.options.checks_references() {
-            refs::resolve_dangling(&walker.id_table, &walker.ref_sites, &mut diagnostics);
+            refs::resolve_dangling(
+                &walker.id_table,
+                &walker.foreign_ids,
+                &walker.ref_sites,
+                &mut diagnostics,
+            );
             refs::detect_use_cycles(doc, &walker.use_nodes, &walker.id_table, &mut diagnostics);
             refs::detect_chain_cycles(doc, &walker.chain_nodes, &walker.id_table, &mut diagnostics);
         }
@@ -180,13 +202,14 @@ fn is_svg_root(doc: &Document, node: NodeId) -> bool {
 }
 
 /// The mutable state threaded through the main element/attribute walk:
-/// the diagnostics found so far, the `id` → node table, and the
-/// reference/`use`/href-chain sites collected for the document-level pass
-/// [`Linter::lint`] runs afterward.
+/// the diagnostics found so far, the `id` → node table, the ids in foreign
+/// content, and the reference/`use`/href-chain sites collected for the
+/// document-level pass [`Linter::lint`] runs afterward.
 struct Walker<'a> {
     options: &'a LintOptions,
     diagnostics: Vec<Diagnostic>,
     id_table: HashMap<Box<str>, NodeId>,
+    foreign_ids: HashSet<Box<str>>,
     ref_sites: Vec<attrs::RefSite>,
     use_nodes: Vec<NodeId>,
     chain_nodes: Vec<NodeId>,
@@ -198,6 +221,7 @@ impl<'a> Walker<'a> {
             options,
             diagnostics: Vec::new(),
             id_table: HashMap::new(),
+            foreign_ids: HashSet::new(),
             ref_sites: Vec::new(),
             use_nodes: Vec::new(),
             chain_nodes: Vec::new(),
@@ -208,15 +232,20 @@ impl<'a> Walker<'a> {
     /// iterative pre-order (document-order) traversal, using an explicit
     /// stack rather than recursion.
     fn walk(&mut self, doc: &Document, root: NodeId) {
-        let mut stack = vec![root];
-        while let Some(node) = stack.pop() {
+        // Each node comes with the nearest ancestor that is not an `a`, or
+        // `None` if that is an unknown element (see `ContentModel`).
+        let mut stack = vec![(root, None)];
+        while let Some((node, around)) = stack.pop() {
             let Some(element) = doc.element(node) else {
                 continue;
             };
             if element.namespace_uri() != Some(SVG_NAMESPACE) {
                 // Opaque foreign-namespace content (foreignObject/metadata
                 // payloads, or any other embedded foreign markup): do not
-                // descend, do not check.
+                // check, but a reference may lead there.
+                if self.options.checks_references() {
+                    self.note_foreign_ids(doc, node);
+                }
                 continue;
             }
             let local_name = element.local_name();
@@ -229,7 +258,7 @@ impl<'a> Walker<'a> {
                     ));
                 }
                 self.note_id_if_present(doc, node);
-                push_children_reversed(doc, node, &mut stack);
+                push_children_reversed(doc, node, None, &mut stack);
                 continue;
             };
 
@@ -270,10 +299,16 @@ impl<'a> Walker<'a> {
             }
 
             if self.options.checks_content_model() {
-                content::check_content_model(doc, node, kind, &mut self.diagnostics);
+                let model = ContentModel::new(kind, around);
+                content::check_content_model(doc, node, model, &mut self.diagnostics);
             }
 
-            push_children_reversed(doc, node, &mut stack);
+            let around = if kind == ElementId::A {
+                around
+            } else {
+                Some(kind)
+            };
+            push_children_reversed(doc, node, around, &mut stack);
         }
     }
 
@@ -316,25 +351,53 @@ impl<'a> Walker<'a> {
         }
     }
 
-    /// Records `node`'s plain `id` attribute into the id table, reporting
+    /// Records `node`'s `id` and `xml:id` into the id table, reporting
     /// [`codes::DUPLICATE_ID`] for a value already seen earlier in
     /// document order. Used directly for unknown elements (which skip the
     /// rest of attribute processing); known elements record their `id`
     /// from inside [`attrs::process_attribute`] instead, to avoid a second
     /// attribute lookup.
     fn note_id_if_present(&mut self, doc: &Document, node: NodeId) {
-        if let Some(value) = doc.get_attribute(node, "id") {
+        for value in ids_of(doc, node) {
             attrs::note_id(value, node, &mut self.id_table, &mut self.diagnostics);
         }
     }
+
+    /// Records the ids of the foreign element `root` and of everything below
+    /// it, an `svg` included, as possible targets of a reference.
+    ///
+    /// They stay apart from `id_table`. Whether an `id` is an identifier at
+    /// all is for the foreign vocabulary to say, so none of them is a
+    /// [`codes::DUPLICATE_ID`], and an SVG element with the same id is the
+    /// target wherever it stands.
+    fn note_foreign_ids(&mut self, doc: &Document, root: NodeId) {
+        let ids = doc.traverse(root).flat_map(|node| ids_of(doc, node));
+        self.foreign_ids
+            .extend(ids.filter(|id| !id.is_empty()).map(Box::from));
+    }
+}
+
+/// The `id` and the `xml:id` of `node`, as far as it has them.
+fn ids_of(doc: &Document, node: NodeId) -> impl Iterator<Item = &str> {
+    [
+        doc.get_attribute(node, "id"),
+        doc.get_attribute_ns(node, Some(XML_NAMESPACE), "id"),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// Pushes the children of `node` onto `stack` in reverse document order,
 /// so that popping the stack (last-in, first-out) visits them in forward
-/// document order.
-fn push_children_reversed(doc: &Document, node: NodeId, stack: &mut Vec<NodeId>) {
+/// document order. `around` goes with each of them.
+fn push_children_reversed(
+    doc: &Document,
+    node: NodeId,
+    around: Option<ElementId>,
+    stack: &mut Vec<(NodeId, Option<ElementId>)>,
+) {
     for child in doc.children(node).rev() {
-        stack.push(child);
+        stack.push((child, around));
     }
 }
 

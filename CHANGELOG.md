@@ -3,7 +3,7 @@
 All notable changes to the OxiXML workspace are documented here.
 Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJAPAN branch policy.
 
-## 0.2.1 - Unreleased
+## 0.2.1 - 2026-12-31
 
 ### Added
 
@@ -15,12 +15,23 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   white space is not layout. `oxixml-svg`: `SvgDocument::to_xml_pretty`.
 - `oxixml svg --deny-warnings` ends with 3 for a warning, too, for a hook or a script that has to refuse such a
   file. Among the warnings are misspelled attributes and invalid values.
+- `oxixml-svg`: `AttrId` knows 399 attribute names instead of 216: all names of the attribute indexes of SVG 1.1
+  and SVG 2 except `aria-*`, and in addition `xml:id` and the event attributes that came later (HTML, Pointer
+  Events, Touch Events, CSS Animations, CSS Transitions, Selection API). They are a closed list, so `onclik` is
+  still an `unknown-attribute`. `AttrId::is_event` tells the event attributes from the others.
 - `oxixml-dtd`: `DocumentExpander` writes a document out as a processor that has read its DTD sees it: with the
   default attributes, the values normalized by their type, and the entities replaced by their text.
   `DtdParser::with_validation(false)` and `with_standalone` read a DTD as a processor that does not validate does:
   what cannot be read is left out and recorded (`Dtd::has_left_out_entities`,
   `AttributeDecl::has_unresolved_default`). `ExpansionLimits` bounds what the attributes add, too.
 - `oxixml-xinclude`: `ResourceLoader::parse_xml`, with which a loader can parse the included documents itself.
+- `oxixml transform --result-documents <DIR>` writes the documents of `xsl:result-document` below a directory.
+  Their addresses are relative to it. One that leads out of it, two for one file, and one that would replace a file
+  that has been read, such as a module of the stylesheet, are refused before a file is written.
+- `oxixml-xslt`: `OutputProperties::encode` gives the bytes of a result in the encoding that the stylesheet states,
+  and `Transformation::secondary_output_properties` the properties of a document of `xsl:result-document`.
+- `oxixml-fn`: `SerializationParameters::with_unencodable_characters` names what a legacy encoding does not have,
+  for a program that encodes the result of `xmlio::serialize`.
 - `pyproject.toml` and a workflow that build the program `oxixml` as wheels for pip and uv, on Linux (glibc and
   musl), macOS and Windows, and run each of them. Nothing is on PyPI yet.
 
@@ -50,23 +61,43 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
   `xml:space="preserve"`.
 - `oxixml-svg`: `SvgBuilder::to_string_pretty` and `svg --pretty` put line breaks between the `tspan` elements of
   a `text`, which show as spaces. The content of `text`, `title`, `desc` and `foreignObject` stays as it is.
-- `oxixml-svg`, `oxixml svg`: the linter reported valid SVG. On the 525 files of the W3C SVG 1.1 test suite
-  `attribute-not-applicable` falls from 10,490 to 40, `invalid-attribute-value` from 225 to 164.
-  `attribute_applies` gives the new answers too.
-  - Inherited presentation attributes (`fill`, `stroke-width`, `font-family`, `text-anchor`, `clip-rule`,
-    `marker-end` and the others) apply to the elements that hand them on to their content: `svg`, `g`,
-    `defs`, `symbol`, `a`, `switch`, `marker`, `pattern`, `mask`, `clipPath`, `use`, `foreignObject` and the
-    elements of SVG fonts. `dominant-baseline` is among them, as SVG 2 has it. An attribute whose property is
-    not inherited, such as `stop-color`, still does not apply there.
-  - `x` and `y` apply to `text`, `tspan`, `tref`, `altGlyph`, `glyphRef` and `cursor`. On the text elements
-    `x`, `y`, `dx` and `dy` are lists of lengths, as in `x="320 332 344"`; a list was an
-    `invalid-attribute-value`.
-  - `to` applies to `set`, and `pathLength` to every shape, as in SVG 2.
-  - Found in the same table by comparing it with the attribute indexes of SVG 1.1 and SVG 2: `color` applies to
-    `tspan`, `textPath`, `stop` and the filter primitives that take a color, `color-interpolation-filters` to
-    `filter`, `cursor` and `pointer-events` to `tspan` and `textPath`, `font-family` and the other
-    descriptors to `font-face`, `dx`, `dy`, `rotate`, `textLength` and `lengthAdjust` to `tref`,
-    `attributeName` and `attributeType` to `animateColor`, `preserveAspectRatio` to `feImage`.
+- `oxixml-svg`, `oxixml svg`: the linter reported valid SVG. On the 525 files of the W3C SVG 1.1 test suite the
+  findings that are not about a deprecated name fall from 13,731 to 83: `attribute-not-applicable` from 10,490 to
+  17, `unknown-attribute` from 2,399 to 5, `content-model-violation` from 563 to 3, `invalid-attribute-value`
+  from 225 to 12, `character-data-not-allowed` from 7 to 0, `dangling-reference` from 29 to 28. Of the 83, 70 are
+  mistakes in the files, 12 are properties on elements where they have no effect, and one is a reference whose target
+  a script makes. `attribute_applies` and `allows_child` give the new answers too.
+  - Attributes: what the index of SVG 1.1 or that of SVG 2 names is known, and applies where one of them says so.
+    New are the event attributes, those of SVG fonts, `xml:id`, `media` and `title` of `style`, `filterRes`,
+    `externalResourcesRequired` and others. `x` and `y` apply to `text`, `tspan`, `tref`, `altGlyph`, `glyphRef`
+    and `cursor`, `to` to `set`, `pathLength` and the marker properties to every shape, `additive` and
+    `accumulate` to `animateColor`. A name that SVG 2 removed, such as `viewTarget`, is a `deprecated-attribute`.
+  - An attribute that stands for a property applies to an element if the element or something in it can use the
+    property: `fill` or `font-family` to `g`, `svg`, `defs`, `symbol`, `a`, `mask` and the like, and `stop-color`
+    to `g` and to a gradient, where a `stop` takes it with `inherit`. On a `rect` it is still reported.
+  - Content: `font-face` may stand in `svg`, `g`, `defs`, `symbol`, `a`, `marker`, `pattern`, `mask` and the glyphs,
+    and an `a` takes what the element around it takes, so character data and `tspan` inside a `text`. Shapes and text
+    take gradients, patterns, masks and markers, as in SVG 2.
+  - Values: the system colors of CSS 2 and CSS Color 4, the color functions of CSS such as `rgb(255 0 0 / 50%)` and
+    `oklch(60% 0.15 50)`, `calc()`, `min()`, `max()`, `clamp()` and the other math functions, the keywords of
+    `font-size` and those of `refX` and `refY`, and in `style` the functions that CSS has for `transform` and `d`.
+    `calc(100% -` and `calc(10px 5px)` are still reported. A property with a `var()` in it is not judged, since its
+    value is not known before the cascade. On the text elements `x`, `y`, `dx` and `dy` are lists of lengths, as in
+    `x="320 332 344"`. `stroke-miterlimit` may lie between 0 and 1 (SVG 2 §13.5.5).
+  - References: `xml:id` names an element as `id` does. `#xpointer(id(a))` and `#%61` lead to the element `a`, and
+    the `href` of an `a` may lead to a view of the document, as `#svgView(viewBox(0,0,9,9))` does. An id in foreign
+    content, such as the XHTML in a `foreignObject`, is a target, too. The rest of that content stays unchecked.
+- `oxixml-svg`: **an offset with a fraction in `begin` or `end` was read as an event**, `0.5s` as the event `5s` of
+  the element `0`, and `a.begin+1.5s` as one of `a.begin+1`. It is an offset now. White space may stand on both
+  sides of the sign, as in `a.begin + 1s`, `accessKey(;)` is a key, and the backslash in `my\-id.end` is not part of
+  the id. An event name that starts with a digit (`1.5sec`), white space in an id, and a sign before it (`-a.end`)
+  are errors.
+- `oxixml-svg`: `TransformList::parse` refused `translate(50 50)rotate(45)`, as programs that shorten SVG write it,
+  and the typed model lost the transform. No separator is needed between two functions now.
+- `oxixml-svg`: `dominant-baseline` is inherited, as in SVG 2 (§11.10.2.5). `PropertyId::inherited` says so, and the
+  computed style of a `tspan` or `text` has the value of the `g` around it.
+- `oxixml-svg`: the parser of the `style` attribute dropped a custom property without a value (`--x:;`), which is a
+  declaration (CSS Variables 1 §2).
 - `oxixml-xslt`, `oxixml transform`: the `html` and `xhtml` output methods indent the result when the stylesheet
   does not say `indent`, as XSLT 1.0 §16.2, 2.0 §20 and 3.0 §26 have it, also where the result itself selects
   the method. The default was "no" for every method. `indent="no"`, on `xsl:output` or `xsl:result-document`,
@@ -83,6 +114,21 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
     that it includes replaced it, which `system-property('xsl:version')` showed.
   - `fn:transform` heeds `indent` in `serialization-params`, and delivers a secondary result as the tree that was
     built. It read the serialized text back, which failed on the `meta` element of an HTML page (`FOXT0003`).
+- `oxixml transform` dropped the documents that `xsl:result-document` writes to an `href`, and the text of
+  `xsl:message`, and ended with 0 without a word. A document that is not written is a warning now, and a message
+  goes to standard error; `--quiet` suppresses both.
+- `oxixml transform` wrote every result in UTF-8, also where its XML declaration named the encoding of
+  `xsl:output`: a parser misread a result in ISO-8859-1 and refused one in UTF-16. **The result is written in the
+  encoding that the stylesheet states.** Where that does not have a character and no character reference can stand
+  for it, as in the `text` method, in a comment or in a name, the command ends with 2 (`SERE0008`).
+- `oxixml-xslt`: a character that the output encoding does not have was written as a character reference for
+  US-ASCII and ISO-8859-1 alone, and with `build-tree="no"` for none. It is for every encoding now, and in JSON
+  an escape stands for it. That includes a yen sign (U+00A5) and a minus sign (U+2212) in Shift_JIS and EUC-JP: these
+  have bytes for them which a parser reads as a backslash and a full-width hyphen. The `text` method uses the bytes.
+  Every encoding of `oxixml-encoding` can be the one of `xsl:output`. GBK, Big5, EUC-KR, ISO-8859-7 and others were
+  refused with `SESU0007`.
+- `fn:serialize`: with the `encoding` US-ASCII or ISO-8859-1, a character that it does not have was written as it is
+  by the `xml`, `html` and `xhtml` methods, not as a character reference (Serialization 3.1 §4).
 
 ## 0.2.0 - 2026-12-30
 

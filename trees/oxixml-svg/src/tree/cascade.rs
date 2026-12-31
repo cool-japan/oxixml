@@ -401,6 +401,27 @@ mod tests {
     }
 
     #[test]
+    fn dominant_baseline_reaches_the_text_from_a_group_and_alignment_baseline_does_not() {
+        let d = doc(&format!(
+            r##"<svg {NS}>
+                  <g dominant-baseline="middle" alignment-baseline="middle">
+                    <text>a<tspan id="child">b</tspan></text>
+                  </g>
+                </svg>"##
+        ));
+        let resolver = StyleResolver::new(&d);
+        let child = by_id(&d, "child");
+        assert_eq!(
+            resolver.computed_value(child, PropertyId::DominantBaseline),
+            "middle"
+        );
+        assert_eq!(
+            resolver.computed_value(child, PropertyId::AlignmentBaseline),
+            PropertyId::AlignmentBaseline.initial_value()
+        );
+    }
+
+    #[test]
     fn specified_value_reports_the_correct_origin_or_none() {
         let d = doc(&format!(
             r##"<svg {NS}>

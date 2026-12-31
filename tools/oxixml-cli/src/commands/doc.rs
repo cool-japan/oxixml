@@ -21,7 +21,7 @@ pub fn load_catalog(
     stdin: &mut dyn Read,
 ) -> Result<Option<Catalogs>, String> {
     match &globals.catalog {
-        Some(path) => catalog_support::load(path, &globals.warnings, stdin).map(Some),
+        Some(path) => catalog_support::load(path, globals, stdin).map(Some),
         None => Ok(None),
     }
 }
@@ -110,7 +110,8 @@ pub fn parse(
 ) -> Result<Document, String> {
     let document = build::parse_str_with(text, options)
         .map_err(|error| describe_parse_error(input_path, &error))?;
-    let loader = catalog_support::XIncludeLoader::new(catalog.cloned());
+    let loader =
+        catalog_support::XIncludeLoader::new(catalog.cloned()).with_files(globals.files.clone());
     process_xinclude(document, input_path, globals, &loader)
 }
 

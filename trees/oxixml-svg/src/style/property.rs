@@ -64,6 +64,12 @@
 //! that is the source of truth this module is built against; see that
 //! variant's own documentation.
 //!
+//! # Where SVG 1.1 and SVG 2 disagree: `dominant-baseline`
+//!
+//! SVG 1.1 (§10.9.2) does not have `dominant-baseline` inherited, SVG 2
+//! (§11.10.2.5) and CSS Inline Layout do. [`PropertyId::inherited`] follows
+//! SVG 2, as browsers do.
+//!
 //! # A gap in the source table: animatability of the SVG 2 additions
 //!
 //! The catalog's SVG 2 table has no "Animatable" column. The eleven
@@ -112,7 +118,7 @@ pub enum PropertyId {
     Direction,
     /// The `display` property: whether and how the element generates a box. Initial value `inline`; not inherited.
     Display,
-    /// The `dominant-baseline` property: the dominant baseline of the current text chunk. Initial value `auto`; not inherited.
+    /// The `dominant-baseline` property: the dominant baseline of the current text chunk. Initial value `auto`; inherited since SVG 2 (§11.10.2.5), not in SVG 1.1 (§10.9.2).
     DominantBaseline,
     /// The `enable-background` property (SVG 1.1 only, removed in SVG 2): whether a background image buffer accumulates for later filter primitives. Initial value `accumulate`; not inherited.
     EnableBackground,
@@ -477,7 +483,7 @@ impl PropertyId {
             Self::DominantBaseline => PropertyRow {
                 name: "dominant-baseline",
                 initial: "auto",
-                inherited: false,
+                inherited: true,
                 animatable: true,
             },
             Self::EnableBackground => PropertyRow {
@@ -949,6 +955,13 @@ mod tests {
         assert!(!PropertyId::VectorEffect.inherited());
         assert!(!PropertyId::MaskType.inherited());
         assert!(PropertyId::WhiteSpace.inherited());
+        assert!(!PropertyId::AlignmentBaseline.inherited());
+        assert!(!PropertyId::BaselineShift.inherited());
+    }
+
+    #[test]
+    fn dominant_baseline_is_inherited_as_in_svg_2() {
+        assert!(PropertyId::DominantBaseline.inherited());
     }
 
     #[test]

@@ -12,11 +12,11 @@
 //! * [`Encoding`] — the core set of encodings an XML parser must recognize (`UTF-8`,
 //!   `UTF-16LE`, `UTF-16BE`, `ISO-8859-1`, `windows-1252`, `US-ASCII`), extended with the rest of
 //!   the [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/)'s legacy single-byte
-//!   encodings, its three legacy Japanese multi-byte encodings (Shift_JIS, EUC-JP, ISO-2022-JP),
-//!   and its legacy CJK multi-byte encodings (GBK, gb18030, Big5, EUC-KR) — see
-//!   [`Encoding::ALL`] for the complete, up-to-date list — plus [`Encoding::for_label`] to
-//!   resolve an IANA/WHATWG charset label (as found in an `encoding="..."` declaration or a
-//!   `Content-Type` header) to one of them.
+//!   encodings except the Thai windows-874 (and ISO-8859-11), its three legacy Japanese multi-byte
+//!   encodings (Shift_JIS, EUC-JP, ISO-2022-JP), and its legacy CJK multi-byte encodings (GBK,
+//!   gb18030, Big5, EUC-KR) — see [`Encoding::ALL`] for the complete, up-to-date list — plus
+//!   [`Encoding::for_label`] to resolve an IANA/WHATWG charset label (as found in an
+//!   `encoding="..."` declaration or a `Content-Type` header) to one of them.
 //! * [`Decoder`] — an incremental, chunk-safe decoder: bytes can be fed in arbitrarily small
 //!   pieces (even one byte at a time) and a partial multi-byte sequence at a chunk boundary is
 //!   carried over correctly. Both a strict mode (which reports a [`DecodeError`] with a byte

@@ -15,8 +15,8 @@
 use super::AttrId;
 
 impl AttrId {
-    /// True for the 11 core/XML-global attributes: `id`, `class`, `style`,
-    /// `lang`, `xml:lang`, `xml:space`, `xml:base`, `tabindex`,
+    /// True for the 12 core/XML-global attributes: `id`, `class`, `style`,
+    /// `lang`, `xml:lang`, `xml:space`, `xml:base`, `xml:id`, `tabindex`,
     /// `autofocus`, `slot`, `role`.
     ///
     /// These apply "everywhere sensible" per the catalog — this predicate
@@ -34,11 +34,23 @@ impl AttrId {
                 | Self::XmlLang
                 | Self::XmlSpace
                 | Self::XmlBase
+                | Self::XmlId
                 | Self::Tabindex
                 | Self::Autofocus
                 | Self::Slot
                 | Self::Role
         )
+    }
+
+    /// True for the 124 event attributes, from `onabort` to `onzoom`: every
+    /// name of this enum that starts with `on`.
+    ///
+    /// The names are a closed list (see the [module documentation](super)),
+    /// so this is no test of an authored name by its first two letters:
+    /// `onclik` has no [`AttrId`] to begin with.
+    #[must_use]
+    pub const fn is_event(self) -> bool {
+        matches!(self.as_str().as_bytes(), [b'o', b'n', ..])
     }
 
     /// True for the 3 conditional-processing attributes: `requiredFeatures`,
@@ -251,7 +263,7 @@ impl AttrId {
         )
     }
 
-    /// True for the 15 attributes this catalog flags as deprecated or
+    /// True for the 24 attributes this catalog flags as deprecated or
     /// removed in SVG 2: the 6 SVG-1.1-only XLink attributes
     /// (`xlink:show`, `xlink:actuate`, `xlink:type`, `xlink:title`,
     /// `xlink:arcrole`, `xlink:role` — but *not* `xlink:href`, which
@@ -259,8 +271,17 @@ impl AttrId {
     /// catalog and must not be warned on by default), `requiredFeatures`,
     /// `baseProfile`, `version`, `zoomAndPan`, `xml:space` (superseded by
     /// CSS `white-space`), `enable-background`, `kerning` (superseded by
-    /// `font-kerning`), `clip` (superseded by `clip-path`), and
-    /// `color-profile` (removed along with the `color-profile` element).
+    /// `font-kerning`), `clip` (superseded by `clip-path`),
+    /// `color-profile` (removed along with the `color-profile` element), and
+    /// what appendix K of SVG 2 lists as removed from elements that stay:
+    /// `externalResourcesRequired`, `contentScriptType`, `contentStyleType`,
+    /// `viewTarget`, `onfocusin` and `onfocusout`, `onactivate` and `onzoom`
+    /// with their events, and `filterRes`, which Filter Effects 1 dropped.
+    ///
+    /// The attributes of the SVG fonts are not among them: there the element
+    /// itself is gone, which
+    /// [`ElementId::removed_in_svg2`](crate::names::elements::ElementId::removed_in_svg2)
+    /// says once for all of them.
     #[must_use]
     pub const fn deprecated_in_svg2(self) -> bool {
         matches!(
@@ -280,6 +301,15 @@ impl AttrId {
                 | Self::Kerning
                 | Self::Clip
                 | Self::ColorProfile
+                | Self::ExternalResourcesRequired
+                | Self::ContentScriptType
+                | Self::ContentStyleType
+                | Self::FilterRes
+                | Self::ViewTarget
+                | Self::Onactivate
+                | Self::Onfocusin
+                | Self::Onfocusout
+                | Self::Onzoom
         )
     }
 }
@@ -289,7 +319,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn is_core_matches_the_eleven_core_attributes() {
+    fn is_core_matches_the_twelve_core_attributes() {
         for id in [
             AttrId::Id,
             AttrId::Class,
@@ -298,6 +328,7 @@ mod tests {
             AttrId::XmlLang,
             AttrId::XmlSpace,
             AttrId::XmlBase,
+            AttrId::XmlId,
             AttrId::Tabindex,
             AttrId::Autofocus,
             AttrId::Slot,
@@ -305,7 +336,7 @@ mod tests {
         ] {
             assert!(id.is_core(), "{id:?} should be core");
         }
-        assert_eq!(AttrId::ALL.iter().filter(|id| id.is_core()).count(), 11);
+        assert_eq!(AttrId::ALL.iter().filter(|id| id.is_core()).count(), 12);
         assert!(!AttrId::Fill.is_core());
     }
 
@@ -426,7 +457,48 @@ mod tests {
                 .iter()
                 .filter(|id| id.deprecated_in_svg2())
                 .count(),
-            15
+            24
         );
+    }
+
+    #[test]
+    fn deprecated_in_svg2_names_what_svg_2_took_from_elements_that_stay() {
+        for id in [
+            AttrId::ExternalResourcesRequired,
+            AttrId::ContentScriptType,
+            AttrId::ContentStyleType,
+            AttrId::FilterRes,
+            AttrId::ViewTarget,
+            AttrId::Onactivate,
+            AttrId::Onfocusin,
+            AttrId::Onfocusout,
+            AttrId::Onzoom,
+        ] {
+            assert!(id.deprecated_in_svg2(), "{id:?}");
+        }
+        // The SVG fonts are gone as elements, and reported as such.
+        for id in [AttrId::Unicode, AttrId::UnitsPerEm, AttrId::HorizAdvX] {
+            assert!(!id.deprecated_in_svg2(), "{id:?}");
+        }
+        for id in [AttrId::Onclick, AttrId::Media, AttrId::XmlId] {
+            assert!(!id.deprecated_in_svg2(), "{id:?}");
+        }
+    }
+
+    #[test]
+    fn is_event_is_true_for_exactly_the_event_attributes() {
+        assert_eq!(AttrId::ALL.iter().filter(|id| id.is_event()).count(), 124);
+        for id in [
+            AttrId::Onclick,
+            AttrId::Onload,
+            AttrId::Onbegin,
+            AttrId::Onzoom,
+            AttrId::Onpointerdown,
+        ] {
+            assert!(id.is_event(), "{id:?}");
+        }
+        for id in [AttrId::Opacity, AttrId::Order, AttrId::Offset, AttrId::Id] {
+            assert!(!id.is_event(), "{id:?}");
+        }
     }
 }

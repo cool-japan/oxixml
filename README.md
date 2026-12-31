@@ -14,11 +14,11 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.2.1** (in development; 0.2.0 released 2026-12-30) — every
+> **Status:** **0.2.1** (2026-12-31; 0.2.0 released 2026-12-30) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
-> separate effort. 466,511 lines of Rust across 1,309 files in 46 crates; 10,983 tests and 975
-> doc-tests passing with `--all-features` (8,254 and 894 with default features), 0 failures.
+> separate effort. 476,103 lines of Rust across 1,327 files in 46 crates; 11,202 tests and 983
+> doc-tests passing with `--all-features` (8,473 and 902 with default features), 0 failures.
 > 0.2.0 breaks compatibility with 0.1.4 deliberately: some calls now give the answer their
 > specification requires, some inputs, stylesheets and schemas that were accepted are now
 > rejected, and a few public types changed — [`CHANGELOG.md`](CHANGELOG.md) lists each change under
@@ -90,7 +90,8 @@ the FOP Rust repository for the 19-stage closed-loop audit script.
 ## Conformance
 
 Every engine is gated on its W3C test suite. The five largest, measured from one binary built
-once and driven repeatedly, on the 0.2.0 tree and the editions the suites had on 28 December 2026:
+once and driven repeatedly, on the 0.2.0 tree and the editions the suites had on 28 December 2026.
+XSLT, XPath and XQuery were measured again on the 0.2.1 tree, with the same result:
 
 ```text
 XSLT 3.0    xslt30-test        7380 / 7451 adjudicated passed,  71 failed,  7150 skipped

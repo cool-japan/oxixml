@@ -6,6 +6,7 @@
 //! declaration, CDATA sections, indentation, character maps, and the escaping rules — including
 //! the `disable-output-escaping` flag XSLT 1.0 puts on individual text nodes.
 
+use crate::encoding::{Repertoire, output_encoding, unsupported};
 use crate::error::{XsltError, XsltResult};
 use crate::names::XmlText as _;
 use crate::output::{OutputDefinition, OutputMethod, OutputProperties, Standalone};
@@ -15,6 +16,7 @@ use oxixml_fn::function::CallLimits;
 use oxixml_infoset::memory::{self, TextBuffer};
 use oxixml_infoset::{ExpandedName, NodeKind, Sequence};
 use oxixml_unicode::norm::{Form, normalize_by_pieces};
+use std::collections::BTreeSet;
 
 mod layout;
 
@@ -112,6 +114,7 @@ fn write(
         out: Output::default(),
         start: 0,
         properties,
+        repertoire: Repertoire::of(&properties.encoding),
         method,
         indent,
         scope: vec![(
@@ -160,6 +163,21 @@ pub(crate) fn serialize_raw(
 ) -> XsltResult<String> {
     memory::reserve(properties.size())?;
     let parameters = raw_parameters(properties);
+    let text = oxixml_fn::xmlio::serialize(sequence, &parameters)?;
+    let repertoire = Repertoire::of(&properties.encoding);
+    if repertoire == Repertoire::Unicode {
+        return Ok(text);
+    }
+    // That serializer does not know what a legacy encoding lacks. Where the text has some of it,
+    // which is rare, it is told so and writes the text again.
+    let lacking: BTreeSet<char> = text
+        .chars()
+        .filter(|character| !repertoire.has(*character))
+        .collect();
+    if lacking.is_empty() {
+        return Ok(text);
+    }
+    let parameters = parameters.with_unencodable_characters(lacking);
     Ok(oxixml_fn::xmlio::serialize(sequence, &parameters)?)
 }
 
@@ -236,17 +254,10 @@ pub(crate) fn check(tree: &ResultTree, properties: &OutputProperties) -> XsltRes
     }
     let method = effective_method(tree, properties);
     // "It is an error if an output encoding other than UTF-8 or UTF-16 is requested and the
-    // serializer does not support that encoding." A name this processor does not recognize at
-    // all is the case the suite states (`output-0184`, `-0185`); a recognized legacy encoding is
-    // still served, since the result is text a caller re-encodes.
-    if !is_known_encoding(&properties.encoding) {
-        return Err(XsltError::dynamic(
-            "SESU0007",
-            format!(
-                "the `{}` output encoding is not supported",
-                properties.encoding
-            ),
-        ));
+    // serializer does not support that encoding." The result is text, which
+    // `OutputProperties::encode` turns into the bytes of the encoding.
+    if output_encoding(&properties.encoding).is_none() {
+        return Err(unsupported(&properties.encoding));
     }
     // "It is a serialization error if the value of the normalization-form parameter specifies a
     // normalization form that is not supported." `fully-normalized` is a documented gap.
@@ -470,38 +481,6 @@ fn check_html_processing_instructions(tree: &ResultTree) -> XsltResult<()> {
     Ok(())
 }
 
-/// Whether `name` is an output encoding this processor recognizes.
-///
-/// The result of a transformation is a Rust string, so every encoding is served by re-encoding
-/// the text a caller receives; what the serializer really has to reject is a name that denotes
-/// no encoding at all, which is what `SESU0007` is for.
-fn is_known_encoding(name: &str) -> bool {
-    let lowered = name.xml_trim().to_ascii_lowercase();
-    matches!(
-        lowered.as_str(),
-        "utf-8"
-            | "utf8"
-            | "utf-16"
-            | "utf16"
-            | "utf-16be"
-            | "utf-16le"
-            | "us-ascii"
-            | "ascii"
-            | "iso-8859-1"
-            | "iso8859-1"
-            | "latin1"
-            | "iso-8859-2"
-            | "iso-8859-5"
-            | "iso-8859-15"
-            | "windows-1250"
-            | "windows-1251"
-            | "windows-1252"
-            | "shift_jis"
-            | "euc-jp"
-            | "koi8-r"
-    )
-}
-
 /// Applies the `normalization-form` serialization parameter to the serialized result.
 ///
 /// [XSLT and XQuery Serialization 3.1 §5.1.9](https://www.w3.org/TR/xslt-xquery-serialization-31/#XML_NORMALIZATION-FORM)
@@ -614,6 +593,8 @@ struct Writer<'a> {
     /// Where the result begins, which is after the byte order mark.
     start: usize,
     properties: &'a OutputProperties,
+    /// The characters of the output encoding.
+    repertoire: Repertoire,
     method: OutputMethod,
     /// Whether the result is indented.
     indent: bool,
@@ -1270,11 +1251,7 @@ impl Writer<'_> {
     /// Whether the output encoding can represent the character; anything else is written as a
     /// numeric character reference.
     fn representable(&self, character: char) -> bool {
-        match self.properties.encoding.to_ascii_uppercase().as_str() {
-            "US-ASCII" | "ASCII" | "ANSI_X3.4-1968" => character.is_ascii(),
-            "ISO-8859-1" | "LATIN1" | "ISO_8859-1" => (character as u32) < 0x100,
-            _ => true,
-        }
+        self.repertoire.has(character)
     }
 
     /// Applies the `normalization-form` serialization parameter to a run of content.

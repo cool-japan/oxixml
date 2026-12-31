@@ -210,11 +210,13 @@ pub mod codes {
     pub const DUPLICATE_ID: &str = "duplicate-id";
 
     /// A `url(#x)`/`href="#x"`-shaped local reference whose target `id`
-    /// does not exist anywhere in the document.
+    /// does not exist anywhere in the document, foreign content included.
     ///
     /// [`super::Severity::Warning`]. Only fragment-only (`#id`) references are
     /// checked; an absolute or relative external reference is silently not
-    /// checked (this crate does not resolve external documents).
+    /// checked (this crate does not resolve external documents), and an `a`
+    /// may lead to a view of the document (`#svgView(...)`, `#t=10`), which
+    /// is no element.
     pub const DANGLING_REFERENCE: &str = "dangling-reference";
 
     /// A `use`/gradient/pattern/filter `href` (or `xlink:href`) chain that

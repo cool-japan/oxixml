@@ -87,6 +87,20 @@ whether to go on, and the diagnostics what to correct:
 oxixml lint feed.xml && oxixml svg --deny-warnings icon.svg && oxixml validate --rnc feed.rnc feed.xml
 ```
 
+One source, many files: `transform` writes the documents of `xsl:result-document` below the directory that
+`--result-documents` names, each in the encoding that the stylesheet states for it, and the principal result to
+standard output or `--output`:
+
+```sh
+oxixml transform --xsl site.xsl --result-documents public --output public/index.html book.xml
+```
+
+The addresses are relative to that directory. If one leads out of it, stands for the file of another result or
+would replace a file that has been read (the source, a module of the stylesheet, a document that it opens),
+no file is written and the exit code is `2`. Two names that a file system takes for one, `a.xml` and `A.xml` on
+macOS and Windows, are found only while the files are written. Without the option the documents are not written,
+and a warning names them.
+
 XML for `jq`, with `serialize` of XPath 3.1:
 
 ```sh

@@ -6,6 +6,7 @@
 //! Everything here is a plain value: nothing is computed until a tree is written.
 
 use crate::names::XmlText as _;
+use crate::tree::ResultTree;
 use oxixml_infoset::ExpandedName;
 use std::collections::BTreeMap;
 
@@ -209,6 +210,17 @@ impl OutputDefinition {
             matches!(method, OutputMethod::Html | OutputMethod::Xhtml)
                 && self.properties.build_tree != Some(false),
         )
+    }
+
+    /// The properties that `tree` is written with, or a result that is no tree. What the stylesheet
+    /// leaves to the result is settled in them, so that they write the same text again.
+    pub(crate) fn settled(&self, tree: Option<&ResultTree>) -> OutputProperties {
+        let mut properties = self.properties.clone();
+        let method = tree.map_or(properties.method, |tree| {
+            crate::serialize::effective_method(tree, &properties)
+        });
+        properties.indent = self.indents(method);
+        properties
     }
 }
 

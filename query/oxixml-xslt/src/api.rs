@@ -1056,6 +1056,7 @@ impl CompiledStylesheet {
             // Whoever runs this fills them in.
             messages: Messages::new(Vec::new()),
             secondary: transformer.take_result_documents(),
+            secondary_properties: transformer.take_secondary_properties(),
             secondary_trees: transformer.take_secondary_trees(),
             properties,
             sequence: raw_result,
@@ -1197,6 +1198,7 @@ impl CompiledStylesheet {
             // Whoever runs this fills them in.
             messages: Messages::new(Vec::new()),
             secondary: transformer.take_result_documents(),
+            secondary_properties: transformer.take_secondary_properties(),
             secondary_trees: transformer.take_secondary_trees(),
             properties,
             sequence: Some(result),
@@ -1347,6 +1349,8 @@ pub struct Transformation {
     text: String,
     messages: Messages,
     secondary: Vec<(String, String)>,
+    /// The serialization properties that each secondary result was written with.
+    secondary_properties: Vec<OutputProperties>,
     /// The tree of each secondary result that has one, for a caller that asked for them.
     secondary_trees: Vec<Option<ResultTree>>,
     properties: OutputProperties,
@@ -1372,6 +1376,9 @@ impl Transformation {
 
     /// The serialized principal result. It is empty when the text was
     /// [not asked for](Parameters::with_serialization).
+    ///
+    /// [`OutputProperties::encode`] of [`Self::output_properties`] gives its bytes in the encoding that
+    /// the stylesheet asks for.
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.text
@@ -1397,9 +1404,45 @@ impl Transformation {
     }
 
     /// The secondary results `xsl:result-document` produced, as `(href, text)` pairs.
+    ///
+    /// The `href` is resolved against the
+    /// [base output URI](Parameters::with_base_output_uri). Nothing is written anywhere: that is up
+    /// to the caller, who also decides which addresses a stylesheet may write to.
+    /// [`Self::secondary_output_properties`] has the encoding of each text.
     #[must_use]
     pub fn secondary_results(&self) -> &[(String, String)] {
         &self.secondary
+    }
+
+    /// The serialization properties that the secondary result at `position` was written with, as
+    /// [`Self::output_properties`] has them for the principal result.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_infoset::Tree;
+    /// use oxixml_xslt::{Parameters, Stylesheet};
+    ///
+    /// let compiled = Stylesheet::compile_str(
+    ///     "<xsl:stylesheet version='2.0' xmlns:xsl='http://www.w3.org/1999/XSL/Transform'>\
+    ///        <xsl:template match='/'>\
+    ///          <xsl:result-document href='a.txt' method='text' encoding='ISO-8859-1'>\
+    ///            <xsl:text>caf\u{e9}</xsl:text>\
+    ///          </xsl:result-document>\
+    ///        </xsl:template>\
+    ///      </xsl:stylesheet>",
+    /// )?;
+    /// let parameters = Parameters::new().with_base_output_uri("file:///out/");
+    /// let result = compiled.transform_with(&Tree::parse_str("<a/>")?.root(), &parameters)?;
+    /// let (uri, text) = &result.secondary_results()[0];
+    /// let properties = result.secondary_output_properties(0).expect("there is one");
+    /// assert_eq!(uri, "file:///out/a.txt");
+    /// assert_eq!(properties.encode(text)?, b"caf\xE9");
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn secondary_output_properties(&self, position: usize) -> Option<&OutputProperties> {
+        self.secondary_properties.get(position)
     }
 
     /// The secondary result at `position` as the tree that `xsl:result-document` built, if it built

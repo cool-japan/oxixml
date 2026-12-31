@@ -6,6 +6,7 @@
 use super::xml::element_bindings;
 use crate::error::{FnError, FnErrorCode, FnResult};
 use oxixml_infoset::{ExpandedName, Item, NodeKind, NodeRef, Sequence, XdmNode};
+use std::collections::BTreeSet;
 
 /// The output method `fn:serialize` applies.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -126,6 +127,10 @@ pub struct SerializationParameters {
     normalization_form: String,
     suppress_indentation: Vec<ExpandedName>,
     max_depth: usize,
+    /// The last character that `encoding` has, where that is known from its name.
+    last_encodable: Option<u32>,
+    /// See [`Self::with_unencodable_characters`].
+    unencodable: BTreeSet<char>,
 }
 
 impl SerializationParameters {
@@ -306,6 +311,8 @@ impl Default for SerializationParameters {
             normalization_form: String::new(),
             suppress_indentation: Vec::new(),
             max_depth: Self::DEFAULT_MAX_DEPTH,
+            last_encodable: None,
+            unencodable: BTreeSet::new(),
         }
     }
 }
@@ -334,7 +341,6 @@ macro_rules! parameters {
 parameters! {
     method: OutputMethod, with_method,
     indent: bool, with_indent,
-    encoding: String, with_encoding,
     standalone: Option<bool>, with_standalone,
     item_separator: Option<String>, with_item_separator,
     doctype_system: Option<String>, with_doctype_system,
@@ -370,6 +376,71 @@ impl SerializationParameters {
     /// happens to omit the declaration — which is `fn:serialize`'s — does not raise it.
     pub(super) const fn omit_xml_declaration_specified(&self) -> bool {
         self.omit_xml_declaration_specified
+    }
+
+    /// The `encoding` serialization parameter.
+    #[must_use]
+    pub fn encoding(&self) -> String {
+        self.encoding.clone()
+    }
+
+    /// Replaces the `encoding` serialization parameter.
+    #[must_use]
+    pub fn with_encoding(mut self, value: impl Into<String>) -> Self {
+        self.encoding = value.into();
+        self.last_encodable = crate::json::escapes_non_ascii(&self.encoding);
+        self
+    }
+
+    /// Adds characters that the `encoding` of the result does not have.
+    ///
+    /// Serialization ends in a string here, not in bytes, and this crate has no tables of the
+    /// legacy encodings: it knows what `US-ASCII` and `ISO-8859-1` lack, and takes every other
+    /// encoding for one that has all characters. A program that encodes the string can name the
+    /// others here. The `xml`, `html` and `xhtml` methods write a character reference for such a
+    /// character in text and in the value of an attribute, and the `json` method an escape in a
+    /// string. In a name, a comment or a processing instruction, in a `script` of HTML and in
+    /// the other two methods nothing can stand for it; there it is written as it is.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_fn::xmlio::{serialize, SerializationParameters};
+    /// use oxixml_infoset::{Sequence, Tree};
+    ///
+    /// let tree = Tree::parse_str("<price>\u{e9} \u{20ac} \u{65e5}</price>")?;
+    /// let value = Sequence::from(tree.root());
+    /// let parameters = SerializationParameters::default().with_encoding("windows-1252");
+    /// assert_eq!(
+    ///     serialize(&value, &parameters.with_unencodable_characters(['\u{65e5}']))?,
+    ///     "<price>\u{e9} \u{20ac} &#26085;</price>"
+    /// );
+    /// # Ok::<(), Box<dyn std::error::Error>>(())
+    /// ```
+    #[must_use]
+    pub fn with_unencodable_characters(
+        mut self,
+        characters: impl IntoIterator<Item = char>,
+    ) -> Self {
+        self.unencodable.extend(characters);
+        self
+    }
+
+    /// Whether the encoding of the result does not have `character`, as far as is known.
+    pub(super) fn lacks(&self, character: char) -> bool {
+        !character.is_ascii()
+            && (self
+                .last_encodable
+                .is_some_and(|last| u32::from(character) > last)
+                || self.unencodable.contains(&character))
+    }
+
+    /// These parameters for a part of the result that is a string to the rest of it, so that
+    /// the rest decides what stands for a character that the encoding does not have.
+    pub(super) fn for_a_part(mut self) -> Self {
+        self.last_encodable = None;
+        self.unencodable.clear();
+        self
     }
 
     /// The `version` serialization parameter: the XML version for the `xml` method, and — in the

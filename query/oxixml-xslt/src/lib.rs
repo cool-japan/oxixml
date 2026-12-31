@@ -157,6 +157,7 @@ mod api;
 mod avt;
 mod compile;
 mod content;
+mod encoding;
 mod error;
 mod location;
 mod message;

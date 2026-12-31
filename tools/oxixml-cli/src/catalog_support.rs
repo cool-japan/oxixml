@@ -19,8 +19,10 @@ use std::path::{Path, PathBuf};
 use oxixml_catalog::{Catalog, CatalogLoader, UnusableCatalog};
 use oxixml_xpath::ResourceError;
 
+use crate::global;
 use crate::io_util;
 use crate::report::Warnings;
+use crate::result_documents::FilesRead;
 
 /// The catalog that `--catalog` names, and what it leads to: the files of its `nextCatalog` and
 /// `delegate*` entries are read, and one that cannot be used is a warning.
@@ -28,6 +30,7 @@ use crate::report::Warnings;
 pub struct Catalogs {
     root: Catalog,
     warnings: Warnings,
+    files: FilesRead,
 }
 
 impl Catalogs {
@@ -52,7 +55,9 @@ impl CatalogLoader for Catalogs {
     fn load(&self, uri: &str) -> Option<String> {
         let read = match uri.split_once(':') {
             Some((scheme, _)) if scheme.eq_ignore_ascii_case("file") => {
-                fs::read(uri_to_path(uri, Path::new(".")))
+                let path = uri_to_path(uri, Path::new("."));
+                self.files.add(&path);
+                fs::read(path)
                     .and_then(io_util::xml_text)
                     .map_err(|error| error.to_string())
             }
@@ -80,7 +85,11 @@ impl CatalogLoader for Catalogs {
 ///
 /// A human-readable message when the file cannot be read or is not a well-formed catalog
 /// document.
-pub fn load(path: &str, warnings: &Warnings, stdin: &mut dyn Read) -> Result<Catalogs, String> {
+pub fn load(
+    path: &str,
+    globals: &global::Options,
+    stdin: &mut dyn Read,
+) -> Result<Catalogs, String> {
     let text = io_util::read_xml_text(path, stdin)
         .map_err(|error| format!("cannot read catalog `{path}`: {error}"))?;
     let base = io_util::file_base_uri(path).unwrap_or_else(|| "file:///catalog.xml".to_owned());
@@ -88,7 +97,8 @@ pub fn load(path: &str, warnings: &Warnings, stdin: &mut dyn Read) -> Result<Cat
         .map_err(|error| format!("invalid catalog `{path}`: {error}"))?;
     Ok(Catalogs {
         root,
-        warnings: warnings.clone(),
+        warnings: globals.warnings.clone(),
+        files: globals.files.clone(),
     })
 }
 
@@ -115,19 +125,31 @@ fn percent_decode(value: &str) -> String {
 
 /// Turns a `file:` URI or a plain (possibly relative) path into a filesystem path, joining a
 /// relative one against `base_dir`.
+///
+/// It has to be the file that the loader of `oxixml-xslt` reads for the same URI: the case of the
+/// scheme does not matter, `localhost` is this machine, and on Windows a drive comes after a slash
+/// (RFC 8089, Appendix E.2).
 pub fn uri_to_path(uri: &str, base_dir: &Path) -> PathBuf {
-    let trimmed = uri
-        .strip_prefix("file://")
-        .or_else(|| uri.strip_prefix("file:"))
-        .unwrap_or(uri);
-    let trimmed = trimmed.split(['#', '?']).next().unwrap_or(trimmed);
-    let decoded = percent_decode(trimmed);
-    let candidate = Path::new(&decoded);
-    if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        base_dir.join(candidate)
-    }
+    let path = match uri.split_once(':') {
+        Some((scheme, rest)) if scheme.eq_ignore_ascii_case("file") => {
+            match rest.strip_prefix("//") {
+                None => rest,
+                Some(after) => match after.split_at(after.find('/').unwrap_or(0)) {
+                    (host, path) if host.eq_ignore_ascii_case("localhost") => path,
+                    _ => after,
+                },
+            }
+        }
+        _ => uri,
+    };
+    let path = path.split(['#', '?']).next().unwrap_or(path);
+    let decoded = percent_decode(path);
+    let decoded = match decoded.strip_prefix('/') {
+        Some(rest) if cfg!(windows) && rest.as_bytes().get(1) == Some(&b':') => rest,
+        _ => &decoded,
+    };
+    // An absolute path takes the place of the directory.
+    base_dir.join(decoded)
 }
 
 /// Reads the bytes `uri` names: rewritten through `catalog` first when one is given and it knows
@@ -153,13 +175,24 @@ fn read_via_catalog(
 #[derive(Debug, Clone, Default)]
 pub struct XIncludeLoader {
     catalog: Option<Catalogs>,
+    files: FilesRead,
 }
 
 impl XIncludeLoader {
     /// Builds a loader, with or without a catalog.
     #[must_use]
-    pub const fn new(catalog: Option<Catalogs>) -> Self {
-        Self { catalog }
+    pub fn new(catalog: Option<Catalogs>) -> Self {
+        Self {
+            catalog,
+            files: FilesRead::default(),
+        }
+    }
+
+    /// Adds what is read to `files`.
+    #[must_use]
+    pub fn with_files(mut self, files: FilesRead) -> Self {
+        self.files = files;
+        self
     }
 }
 
@@ -171,7 +204,10 @@ impl oxixml_xinclude::ResourceLoader for XIncludeLoader {
         _accept_language: Option<&str>,
     ) -> Result<Vec<u8>, oxixml_xinclude::LoadError> {
         read_via_catalog(self.catalog.as_ref(), iri, Path::new("."))
-            .map(|(_, bytes)| bytes)
+            .map(|(path, bytes)| {
+                self.files.add(&path);
+                bytes
+            })
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => oxixml_xinclude::LoadError::NotFound,
                 io::ErrorKind::PermissionDenied => oxixml_xinclude::LoadError::PermissionDenied,
@@ -258,6 +294,8 @@ impl oxixml_schema::SchemaResolver for SchemaCatalogResolver {
 pub struct XsltCatalogResolver {
     catalog: Option<Catalogs>,
     fallback: oxixml_xslt::FileResolver,
+    directory: PathBuf,
+    files: FilesRead,
 }
 
 impl XsltCatalogResolver {
@@ -267,10 +305,20 @@ impl XsltCatalogResolver {
     /// of whoever typed it, and a stylesheet in `styles/fo` includes `../common/names.xsl`.
     #[must_use]
     pub fn new(catalog: Option<Catalogs>, directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
         Self {
             catalog,
-            fallback: oxixml_xslt::FileResolver::unconfined(directory),
+            fallback: oxixml_xslt::FileResolver::unconfined(directory.clone()),
+            directory,
+            files: FilesRead::default(),
         }
+    }
+
+    /// Adds what is read to `files`.
+    #[must_use]
+    pub fn with_files(mut self, files: FilesRead) -> Self {
+        self.files = files;
+        self
     }
 
     /// Retrieves what the catalog gives for `uri`, or `uri` itself when it gives nothing or
@@ -280,6 +328,13 @@ impl XsltCatalogResolver {
         uri: &str,
         get: impl Fn(&str) -> Result<T, ResourceError>,
     ) -> Result<T, ResourceError> {
+        let get = |uri: &str| {
+            let outcome = get(uri);
+            if outcome.is_ok() {
+                self.files.add(&uri_to_path(uri, &self.directory));
+            }
+            outcome
+        };
         let given = self
             .catalog
             .as_ref()
@@ -369,6 +424,27 @@ mod tests {
     }
 
     #[test]
+    fn every_form_of_a_file_uri_names_the_file() {
+        let base = Path::new("/base");
+        for uri in [
+            "/a/b c.xml",
+            "file:/a/b%20c.xml",
+            "file:///a/b%20c.xml",
+            "FILE:///a/b%20c.xml?x",
+            "file://localhost/a/b%20c.xml#x",
+            "File://LocalHost/a/b%20c.xml",
+        ] {
+            assert_eq!(uri_to_path(uri, base), Path::new("/a/b c.xml"), "{uri}");
+        }
+        for uri in ["b c.xml", "b%20c.xml", "file:b%20c.xml"] {
+            assert_eq!(uri_to_path(uri, base), base.join("b c.xml"), "{uri}");
+        }
+        if cfg!(windows) {
+            assert_eq!(uri_to_path("file:///C:/a", base), Path::new("C:/a"));
+        }
+    }
+
+    #[test]
     fn xinclude_loader_reads_a_plain_absolute_path_without_a_catalog() {
         let path = temp_file("a.xml", "<p>hi</p>");
         let loader = XIncludeLoader::new(None);
@@ -411,6 +487,7 @@ mod tests {
         let catalog = Catalogs {
             root: Catalog::parse(&catalog_xml, "file:///catalog.xml").expect("valid catalog"),
             warnings: Warnings::default(),
+            files: FilesRead::default(),
         };
         let loader = XIncludeLoader::new(Some(catalog));
         let bytes = loader.load("urn:example:thing", None, None).expect("reads");

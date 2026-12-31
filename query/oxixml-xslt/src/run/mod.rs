@@ -26,7 +26,7 @@ pub(crate) use strip::{strip_whitespace, strips_whitespace};
 use crate::compile::{Instruction, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
 use crate::origin::Origins;
-use crate::output::OutputDefinition;
+use crate::output::{OutputDefinition, OutputProperties};
 use crate::resolve::{DocumentStripper, Resolver, XPathResolver};
 use crate::run::exec::Flow;
 use crate::tree::ResultTree;
@@ -494,6 +494,8 @@ pub(crate) struct Runtime {
     /// takes it up again when the expression fails with that same error.
     pub(crate) escaped: RefCell<Option<XsltError>>,
     pub(crate) result_documents: RefCell<Vec<(String, String)>>,
+    /// The serialization properties that each of them was written with.
+    pub(crate) secondary_properties: RefCell<Vec<OutputProperties>>,
     /// The tree of each of these, where the instruction built one, if they are kept.
     pub(crate) secondary_trees: RefCell<Vec<Option<ResultTree>>>,
     /// Whether they are, see
@@ -1039,6 +1041,7 @@ impl Transformer {
                 origins: std::cell::OnceCell::new(),
                 escaped: RefCell::new(None),
                 result_documents: RefCell::new(Vec::new()),
+                secondary_properties: RefCell::new(Vec::new()),
                 secondary_trees: RefCell::new(Vec::new()),
                 keeps_secondary_trees: std::cell::Cell::new(false),
                 principal_output: RefCell::new(None),
@@ -1670,6 +1673,11 @@ impl Transformer {
     /// The secondary result documents, as `(href, serialized text)` pairs.
     pub(crate) fn take_result_documents(&self) -> Vec<(String, String)> {
         std::mem::take(&mut *self.runtime.result_documents.borrow_mut())
+    }
+
+    /// The serialization properties of the secondary result documents.
+    pub(crate) fn take_secondary_properties(&self) -> Vec<OutputProperties> {
+        std::mem::take(&mut *self.runtime.secondary_properties.borrow_mut())
     }
 
     /// The trees of the secondary result documents, which are only there if they were kept.

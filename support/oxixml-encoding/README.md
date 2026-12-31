@@ -41,9 +41,11 @@ assert_eq!(out, "héllo");
 
 `UTF-8`, `UTF-16` (both byte orders), `ISO-8859-1`/`windows-1252`, `US-ASCII`, the rest of the
 WHATWG Encoding Standard's legacy single-byte encodings (the full `ISO-8859-*`, `windows-125x`,
-`KOI8-*`, `IBM866`, `macintosh`, `x-mac-cyrillic` families), the three legacy Japanese multi-byte
-encodings (`Shift_JIS`, `EUC-JP`, `ISO-2022-JP`), and the legacy CJK multi-byte encodings (`GBK`,
-`gb18030`, `Big5`, `EUC-KR`) prioritized for COOLJAPAN. `gb18030`'s encoder is total over Unicode:
+`KOI8-*`, `IBM866`, `macintosh`, `x-mac-cyrillic` families, but not the Thai `windows-874` and
+`ISO-8859-11`), the three legacy Japanese multi-byte encodings (`Shift_JIS`, `EUC-JP`,
+`ISO-2022-JP`), and the legacy CJK multi-byte encodings (`GBK`, `gb18030`, `Big5`, `EUC-KR`)
+prioritized for COOLJAPAN.
+`gb18030`'s encoder is total over Unicode:
 every scalar value except the single documented exception, `U+E5E5`, has a representation (this
 does not imply every character round-trips through encode-then-decode -- 18 Private Use Area code
 points are deliberately encoded to a fixed legacy byte pair for GB18030-2005 compatibility; see
@@ -67,5 +69,5 @@ state machine.
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

@@ -52,22 +52,23 @@ const MINIMUM_FILES: usize = 500;
 /// value, that this harness's own strict-parse pass has been run against
 /// and confirmed to be deliberately invalid — not pre-seeded from the
 /// mission brief, but determined by running every strict check with no
-/// exceptions at all and inspecting each of the (exactly) 20 failures that
-/// came back, all of which fell into one of the four categories below.
+/// exceptions at all and inspecting each of the failures that came back,
+/// all of which fell into one of the three categories below: a stray
+/// character in path data, a wrong arc flag, and an odd number of
+/// coordinates.
 ///
-/// Matching on the exact value, not just `(file, attr)`, matters: several
-/// corpus files reuse the same attribute name for both a deliberately
+/// Matching on the exact value, not just `(file, attr)`, matters: the
+/// corpus files use the same attribute name for both a deliberately
 /// invalid value and other, genuinely valid ones on different elements in
-/// the same file (`coords-transformattr-01-f.svg` pairs one zero-separator
-/// `transform` value with six *valid* ones spelling `comma-wsp` as a plain
-/// comma, or as a comma plus each individual `wsp` character in turn) — a
-/// `(file, attr)`-only match would wrongly excuse those too.
+/// the same file (`paths-data-20-f.svg` draws each of its shapes with a
+/// valid `d` as well) — a `(file, attr)`-only match would wrongly excuse
+/// those too.
 struct KnownInvalid {
     /// The corpus file's name, e.g. `"paths-data-18-f.svg"`.
     file: &'static str,
-    /// The attribute name this entry excuses on that file: `"d"`,
-    /// `"points"`, or `"transform"` (no `viewBox`/`preserveAspectRatio`
-    /// failures were found).
+    /// The attribute name this entry excuses on that file: `"d"` or
+    /// `"points"` (no `transform`/`viewBox`/`preserveAspectRatio` failures
+    /// were found).
     attr: &'static str,
     /// The exact attribute value this entry excuses; any other value of the
     /// same attribute, in the same file, is still strictly checked.
@@ -162,39 +163,6 @@ const KNOWN_INVALID: &[KnownInvalid] = &[
         attr: "points",
         value: "180,60 180,160 250,110 180",
         reason: "the same odd-coordinate-count case as this file's other `polygon` entry.",
-    },
-    KnownInvalid {
-        file: "coords-transformattr-01-f.svg",
-        attr: "transform",
-        value: "translate(50 50)rotate(45)skewX(15)scale(0.8)",
-        reason: "an error-handling test (`-f` suffix): this exact value omits the comma-wsp \
-                 the grammar requires between two transform functions (see \
-                 `oxixml_svg::values::transform`'s own module documentation for why this \
-                 crate rejects that unconditionally). `TransformList` has no recovery mode, so \
-                 this attribute is excluded from the strict count rather than recover-parsed. \
-                 The same file's six *other*, distinctly-spelled `transform` values (a plain \
-                 comma, and a comma followed by each individual `wsp` character in turn) are \
-                 all valid and are still strictly checked.",
-    },
-    KnownInvalid {
-        file: "types-dom-02-f.svg",
-        attr: "transform",
-        value: "translate(500)rotate(90)",
-        reason: "the same deliberately-invalid, zero-separator value as \
-                 types-dom-04-b.svg/types-dom-07-f.svg — a DOM/scripting test fixture reusing \
-                 an intentionally malformed transform, not this crate's own grammar.",
-    },
-    KnownInvalid {
-        file: "types-dom-04-b.svg",
-        attr: "transform",
-        value: "translate(500)rotate(90)",
-        reason: "see the types-dom-02-f.svg entry above; the identical fixture value.",
-    },
-    KnownInvalid {
-        file: "types-dom-07-f.svg",
-        attr: "transform",
-        value: "translate(500)rotate(90)",
-        reason: "see the types-dom-02-f.svg entry above; the identical fixture value.",
     },
 ];
 

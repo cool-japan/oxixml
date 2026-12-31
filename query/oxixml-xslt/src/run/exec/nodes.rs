@@ -475,6 +475,7 @@ impl Transformer {
         };
         self.runtime.open_result_document_uris.borrow_mut().pop();
         let (text, tree) = written?;
+        let properties = output.settled(tree.as_ref());
         // XSLT 3.0 §23.1: no two final result trees may share a URI.
         if self
             .runtime
@@ -491,11 +492,15 @@ impl Transformer {
         self.runtime
             .held
             .borrow_mut()
-            .add(resolved.len() + text.len());
+            .add(resolved.len() + text.len() + properties.size());
         self.runtime
             .result_documents
             .borrow_mut()
             .push((resolved, text));
+        self.runtime
+            .secondary_properties
+            .borrow_mut()
+            .push(properties);
         if self.runtime.keeps_secondary_trees.get() {
             self.runtime.secondary_trees.borrow_mut().push(tree);
         }

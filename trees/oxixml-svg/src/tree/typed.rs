@@ -116,8 +116,8 @@ impl<'a> SvgElement<'a> {
     ///
     /// [`AttrId::is_xlink`] variants (the legacy `xlink:href` family) are
     /// looked up in the [`XLINK_NAMESPACE`]; [`AttrId::XmlLang`],
-    /// [`AttrId::XmlSpace`], and [`AttrId::XmlBase`] are looked up in the
-    /// [`XML_NAMESPACE`]; every other attribute — including the SVG 2
+    /// [`AttrId::XmlSpace`], [`AttrId::XmlBase`], and [`AttrId::XmlId`] in
+    /// the [`XML_NAMESPACE`]; every other attribute — including the SVG 2
     /// non-namespaced [`AttrId::Href`] and the SVG 2 HTML-aligned
     /// [`AttrId::Lang`] — is looked up unprefixed, in no namespace.
     #[must_use]
@@ -127,8 +127,7 @@ impl<'a> SvgElement<'a> {
             let local = name.strip_prefix("xlink:").unwrap_or(name);
             self.doc
                 .get_attribute_ns(self.node, Some(XLINK_NAMESPACE), local)
-        } else if matches!(attr, AttrId::XmlLang | AttrId::XmlSpace | AttrId::XmlBase) {
-            let local = name.strip_prefix("xml:").unwrap_or(name);
+        } else if let Some(local) = name.strip_prefix("xml:") {
             self.doc
                 .get_attribute_ns(self.node, Some(XML_NAMESPACE), local)
         } else {
@@ -416,6 +415,19 @@ mod tests {
         let u1 = by_id(&doc, "u1");
         assert_eq!(u1.attr(AttrId::Href), Some("#r1"));
         assert_eq!(u1.attr(AttrId::XlinkHref), Some("#legacy"));
+    }
+
+    #[test]
+    fn attr_finds_every_attribute_by_its_authored_name() {
+        for &attr in AttrId::ALL {
+            let doc = build::parse_str(&format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" {attr}="v"/>"##,
+                attr = attr.as_str()
+            ))
+            .expect("fixture is well-formed XML");
+            let svg = SvgElement::from_node(&doc, root(&doc)).expect("svg root");
+            assert_eq!(svg.attr(attr), Some("v"), "{attr:?}");
+        }
     }
 
     #[test]
