@@ -189,6 +189,8 @@ jobs:
           package=$(echo ~/.cargo/registry/src/*/"$CRATE-$VERSION")
           mkdir "$name"
           cp "build/bin/$PROGRAM" "$package/LICENSE" "$package/README.md" "$name"
+          # The C library musl is a part of the static program, and its licence asks for its notice.
+          [ "$RUNNER_OS" != Linux ] || cp /usr/share/doc/musl-tools/copyright "$name/LICENSE-musl"
           tar -czf "$name.tar.gz" "$name"
           tar -tzvf "$name.tar.gz"
 

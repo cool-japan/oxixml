@@ -5,6 +5,11 @@ Format: [Keep a Changelog](https://keepachangelog.com/) · versioning per COOLJA
 
 ## 0.2.2 - Unreleased
 
+### Added
+
+- The program `oxixml` for macOS (arm64 and x86_64) and Linux (x86_64 and aarch64, static) is attached to each release on
+  GitHub from now on, and to 0.2.1 afterwards. `brew install cool-japan/tap/oxixml` installs it without compiling.
+
 ## 0.2.1 - 2026-12-31
 
 ### Added

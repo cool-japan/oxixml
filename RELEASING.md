@@ -1,9 +1,11 @@
 # Releasing OxiXML
 
 **Publishing is a maintainer-only action.** Nothing in this repository — no script, no CI job —
-may run `cargo publish` (without `--dry-run`), `git push`, or `cargo yank`. The commands below are
-documentation for the maintainer to execute deliberately. The one workflow, `pypi-publish.yml`, uploads to
-PyPI only when the maintainer starts it for that (see [PyPI](#pypi)).
+may run `cargo publish` (without `--dry-run`), `git push` to this repository, or `cargo yank`. The commands
+below are documentation for the maintainer to execute deliberately. Of the two workflows, `release.yml` starts
+with the tag of a version and attaches the program `oxixml` to the release on GitHub (see
+[Programs](#programs-for-macos-and-linux)), and `pypi-publish.yml` uploads to PyPI only when the maintainer
+starts it for that (see [PyPI](#pypi)).
 
 ## Scope
 
@@ -192,6 +194,31 @@ A yank does not delete the version and does not break an existing `Cargo.lock`; 
 resolutions from choosing it. Yank in the reverse of the publish order (facade and binary first,
 leaves last) so that no intermediate state advertises a crate whose dependencies are already
 yanked.
+
+## Programs for macOS and Linux
+
+When the tag of a version is pushed, `.github/workflows/release.yml` builds `oxixml` for macOS (arm64 and x86_64) and
+for Linux (x86_64 and aarch64, static with musl), tries each program on its system, and attaches four archives and
+`SHA256SUMS.txt` to the release on GitHub, which it creates if there is none. It compiles the package `oxixml-cli`
+from crates.io, whose `Cargo.lock` this repository does not have. So **push the tag after the crates are published**.
+
+For a tag that is there already, or to replace the files of a release:
+
+```bash
+gh workflow run release.yml --ref 0.2.2 -f tag=v0.2.1
+```
+
+`--ref` is any branch or tag that has the workflow. A push to a development branch that changes the workflow
+builds and tries the programs, and uploads nothing.
+
+The last job writes the new version into the formula of
+[cool-japan/homebrew-tap](https://github.com/cool-japan/homebrew-tap), if this repository has the secret
+`HOMEBREW_TAP_TOKEN`: a fine-grained personal access token for `homebrew-tap` alone, with the permission
+*Contents: read and write*. Without it, run this in a checkout of `homebrew-tap`, then commit and push:
+
+```bash
+scripts/update-homebrew-formula.sh oxixml
+```
 
 ## PyPI
 

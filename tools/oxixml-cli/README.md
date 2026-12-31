@@ -9,10 +9,13 @@ RDF parsing logic of its own beyond command-line ergonomics — see the
 ## Install
 
 ```sh
-cargo install oxixml-cli
+brew install cool-japan/tap/oxixml   # macOS and Linux
+cargo install oxixml-cli             # everywhere, compiled on your computer
 ```
 
-This installs a binary named `oxixml` (see `oxixml --help` for the full reference).
+This installs a binary named `oxixml` (see `oxixml --help` for the full reference). Homebrew takes it from the
+[release page](https://github.com/cool-japan/oxixml/releases), where you can download it yourself, too. The binary for
+Linux is static: it runs on every distribution, whatever its C library is.
 
 ## Usage
 

@@ -58,8 +58,8 @@ parsing, the data model, and validation primitives.
 
 ## Command line
 
-`cargo install oxixml-cli` installs `oxixml`, one program with ten subcommands: `fmt`, `lint`, `validate`,
-`transform`, `query`, `canon`, `convert`, `hdt`, `sparql` and `svg`.
+`brew install cool-japan/tap/oxixml` (macOS and Linux) or `cargo install oxixml-cli` installs `oxixml`, one program
+with ten subcommands: `fmt`, `lint`, `validate`, `transform`, `query`, `canon`, `convert`, `hdt`, `sparql` and `svg`.
 [`examples/oxixml-10way.sh`](examples/oxixml-10way.sh) uses all ten in one audit of one document, most of
 them in parallel through named pipes. Without arguments it tests itself; with a document and schemas
 (`oxixml-10way.sh doc.xml -s a.xsd -s rules.sch`) it audits those. From its report:
