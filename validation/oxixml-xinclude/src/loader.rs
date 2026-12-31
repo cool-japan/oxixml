@@ -11,6 +11,8 @@
 use std::collections::HashMap;
 use std::fmt;
 
+use oxixml_dom::{BuildError, BuilderOptions, Document, build};
+
 /// Why a [`ResourceLoader`] could not produce the bytes of a resource.
 ///
 /// Every variant is a *resource error* in the vocabulary of
@@ -48,8 +50,8 @@ impl std::error::Error for LoadError {}
 /// element's attributes, for loaders that speak HTTP and want to send them as request headers.
 /// A loader that does not care about content negotiation is free to ignore both.
 ///
-/// The same method is used for both `parse="xml"` and `parse="text"` inclusion; the caller
-/// decides what to do with the bytes.
+/// The same method is used for both `parse="xml"` and `parse="text"` inclusion; the bytes for the
+/// first are then given to [`parse_xml`](Self::parse_xml).
 pub trait ResourceLoader {
     /// Fetches the resource named by `iri`.
     ///
@@ -64,6 +66,27 @@ pub trait ResourceLoader {
         accept: Option<&str>,
         accept_language: Option<&str>,
     ) -> Result<Vec<u8>, LoadError>;
+
+    /// Parses `bytes`, which [`load`](Self::load) returned for `iri`, as an XML document that
+    /// `parse="xml"` includes. By default it is parsed with
+    /// [`with_well_formedness_checks`](BuilderOptions::with_well_formedness_checks), as §4.2 asks
+    /// for, and without its external DTD, if it names one.
+    ///
+    /// A loader that reads DTDs overrides this, so that the document has the attributes and the
+    /// entities its DTD declares.
+    ///
+    /// # Errors
+    ///
+    /// The document is not well-formed, or cannot be read for another reason. Unlike a
+    /// [`LoadError`] this is a fatal error, for which there is no fallback:
+    /// [`XIncludeError::MalformedXml`](crate::XIncludeError::MalformedXml).
+    fn parse_xml(&self, iri: &str, bytes: &[u8]) -> Result<Document, BuildError> {
+        let _ = iri;
+        build::parse_reader_with(
+            bytes,
+            &BuilderOptions::default().with_well_formedness_checks(true),
+        )
+    }
 }
 
 impl<T: ResourceLoader + ?Sized> ResourceLoader for &T {
@@ -74,6 +97,10 @@ impl<T: ResourceLoader + ?Sized> ResourceLoader for &T {
         accept_language: Option<&str>,
     ) -> Result<Vec<u8>, LoadError> {
         (**self).load(iri, accept, accept_language)
+    }
+
+    fn parse_xml(&self, iri: &str, bytes: &[u8]) -> Result<Document, BuildError> {
+        (**self).parse_xml(iri, bytes)
     }
 }
 

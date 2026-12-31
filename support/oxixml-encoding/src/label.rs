@@ -13,9 +13,10 @@ use crate::decoder::Decoder;
 /// Beyond that core, this crate also implements the rest of the
 /// [WHATWG Encoding Standard](https://encoding.spec.whatwg.org/)'s legacy single-byte encodings
 /// (the full `ISO-8859-*`, `windows-125x`, `KOI8-*`, `IBM866`, `macintosh` and `x-mac-cyrillic`
-/// families), its three legacy Japanese multi-byte encodings (Shift_JIS, EUC-JP, and
-/// ISO-2022-JP), and its legacy CJK multi-byte encodings (GBK, gb18030, Big5, EUC-KR),
-/// prioritized for COOLJAPAN. See [`Encoding::ALL`] for the complete list.
+/// families, but not the Thai `windows-874` and `ISO-8859-11`), its three legacy Japanese
+/// multi-byte encodings (Shift_JIS, EUC-JP, and ISO-2022-JP), and its legacy CJK multi-byte
+/// encodings (GBK, gb18030, Big5, EUC-KR), prioritized for COOLJAPAN. See [`Encoding::ALL`] for
+/// the complete list.
 ///
 /// Unlike the WHATWG Encoding Standard, which folds `ISO-8859-1` into `windows-1252` for web
 /// compatibility, this crate keeps them distinct: XML tooling (libxml2, Xerces, .NET, the JDK,

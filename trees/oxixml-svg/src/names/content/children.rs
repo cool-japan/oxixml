@@ -12,24 +12,37 @@ use crate::names::elements::ElementId;
 /// catalog gives several distinct shapes of content model (a handful of
 /// broad "general container" elements that accept almost anything; shapes,
 /// filter primitives, and most leaves that accept only descriptive and
-/// animation children; the `text`/`tspan`/`textPath` character-data chain;
-/// gradients restricted to `stop` plus three specific animation elements;
-/// `font`'s and the filter helper containers' (`feMerge`,
-/// `feComponentTransfer`, lighting primitives) fixed, narrow child sets;
-/// and `foreignObject`/`metadata`'s foreign-content models (permissive for
-/// ordinary SVG content, but still respecting narrowly-scoped elements) —
-/// each is encoded in its own match arm below, sourced from that element's
-/// specific catalog row rather than one coarse category.
+/// animation children and what SVG 2 added to them; the
+/// `text`/`tspan`/`textPath` character-data chain; gradients restricted to
+/// `stop` plus three specific animation elements; `font`'s and the filter
+/// helper containers' (`feMerge`, `feComponentTransfer`, lighting
+/// primitives) fixed, narrow child sets; and the elements that may hold
+/// "any elements or character data") — each is encoded in its own match arm
+/// below, sourced from that element's specific catalog row rather than one
+/// coarse category.
+///
+/// Where SVG 1.1 Second Edition and SVG 2 (with Filter Effects 1 and CSS
+/// Masking 1) differ, the answer is `true` if either of them permits the
+/// child.
+///
+/// # `a` takes the content model of its parent
+///
+/// An `a` may hold "any element or text allowed by its parent's content
+/// model" (SVG 2 §16.2): a `tspan` in a `text`, but not in a `g`. Two
+/// element names cannot say that, so `allows_child(ElementId::A, …)` answers
+/// for an `a` among graphics, with the children SVG 1.1 lists for it. A
+/// caller that knows the tree asks for the nearest ancestor that is not an
+/// `a` as well, as [`crate::lint`] does.
 ///
 /// One shape is not sourced from a catalog cell: the timed animation
 /// elements (`animate`, `set`, `animateColor`, `animateTransform`,
-/// `discard`, `mpath`) accept descriptive children only, never a nested
-/// animation element (`animateMotion` additionally accepts `mpath`; see its
-/// own arm). Catalog §1.12 "Animation elements" has no "Content model
-/// class" column at all, unlike every other §1 section, so this rule
-/// instead follows the mission brief's explicit contrast between this
-/// family and `use` ("animation elements allow descriptive only" vs. "`use`
-/// accepts descriptive+animation") together with the fact that SVG's
+/// `discard`, `mpath`) accept descriptive children and (SVG Animations 2)
+/// `script`, never a nested animation element (`animateMotion` additionally
+/// accepts `mpath`; see its own arm). Catalog §1.12 "Animation elements" has
+/// no "Content model class" column at all, unlike every other §1 section, so
+/// this rule instead follows the mission brief's explicit contrast between
+/// this family and `use` ("animation elements allow descriptive only" vs.
+/// "`use` accepts descriptive+animation") together with the fact that SVG's
 /// animation module never adopted SMIL's `<par>`/`<seq>`/`<excl>` time
 /// containers — nesting one timed animation element inside another has no
 /// defined meaning to permit.
@@ -40,53 +53,70 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
     match parent {
         // ---- General container content model ----
         // `svg` ("Container: can hold structural/descriptive/shape/
-        // gradient/animation/etc. children"), `g`/`defs`/`switch` (plain
+        // gradient/animation/etc. children"), `g`/`defs` (plain
         // "Container"), `symbol` ("Container"), `marker`/`pattern`/`mask`
         // ("Same as svg/symbol content model" / "Same as g/svg content
-        // model"), and `a` (permissive simplification of "same content
-        // model as its SVG parent context" — see the note on
-        // `is_general_container_child`) all accept the same broad set:
-        // everything except the elements the catalog scopes to one
+        // model"), `glyph`/`missing-glyph` (SVG 1.1 §20.4, §20.5) and `a`
+        // (see this function's documentation) all accept the same broad
+        // set: everything except the elements the catalog scopes to one
         // specific, narrower parent (handled in their own arms below) and
         // every filter primitive (valid only inside `filter`/`feMerge`/
         // `feComponentTransfer`/a lighting primitive).
         E::Svg
         | E::G
         | E::Defs
-        | E::Switch
         | E::Symbol
         | E::Marker
         | E::Pattern
         | E::Mask
+        | E::Glyph
+        | E::MissingGlyph
         | E::A => is_general_container_child(child),
 
-        // `foreignObject` ("Foreign-namespace content, typically HTML")
-        // and `metadata` ("Foreign-namespace content, e.g. RDF") hold
-        // arbitrary foreign XML, which `ElementId` (SVG-namespace only)
-        // cannot represent directly; the meaningful question `ElementId`
-        // *can* answer is whether an SVG element nested back inside that
-        // foreign content (for example an `<svg>` nested inside HTML
-        // inside `foreignObject`) would be valid there on its own terms —
-        // so this reuses the general-container rule rather than answering
-        // `true` unconditionally, which would incorrectly claim
-        // `feMergeNode`/light sources/etc. become valid just by virtue of
-        // being nested under foreign content.
-        E::ForeignObject | E::Metadata => is_general_container_child(child),
+        // `switch` shares that set, but its own list (SVG 1.1 §5.8.2) has no
+        // `font-face`.
+        E::Switch => is_general_container_child(child) && !matches!(child, E::FontFace),
+
+        // "Any elements or character data" in SVG 1.1 and, for the first
+        // four, in SVG 2. (SVG 2 leaves `script` and `style` character data
+        // only; it has no `altGlyph`.)
+        E::ForeignObject
+        | E::Metadata
+        | E::Title
+        | E::Desc
+        | E::Script
+        | E::Style
+        | E::AltGlyph => true,
 
         // `text`/`tspan`/`textPath` ("Character data +
         // tspan/tref/textPath/(1.1: altGlyph)/animation" per catalog §1.4,
         // with SVG 2's `a` also permitted inside text content per the
-        // mission brief).
+        // mission brief). SVG 2 (§11.2, §11.8.1) adds the paint servers,
+        // `script` and `style`, and in `text` and `textPath` also
+        // `clipPath`, `marker` and `mask`.
         E::Text | E::Tspan | E::TextPath => {
             matches!(child, E::Tspan | E::Tref | E::TextPath | E::A | E::AltGlyph)
                 || child.is_descriptive()
                 || child.is_animation()
+                || is_paint_server_or_script_or_style(child)
+                || (!matches!(parent, E::Tspan)
+                    && matches!(child, E::ClipPath | E::Marker | E::Mask))
         }
 
-        // `clipPath` ("Shape/text/use children").
+        // The shapes: descriptive and animation children, and since SVG 2
+        // (§9.2, §10.2 to §10.7) what they refer to may stand inside them.
+        E::Path | E::Rect | E::Circle | E::Ellipse | E::Line | E::Polyline | E::Polygon => {
+            child.is_descriptive()
+                || child.is_animation()
+                || is_paint_server_or_script_or_style(child)
+                || matches!(child, E::ClipPath | E::Marker | E::Mask)
+        }
+
+        // `clipPath` ("Shape/text/use children"), and `script` (CSS
+        // Masking 1 §6.1).
         E::ClipPath => {
             child.is_shape()
-                || matches!(child, E::Text | E::Use)
+                || matches!(child, E::Text | E::Use | E::Script)
                 || child.is_descriptive()
                 || child.is_animation()
         }
@@ -94,10 +124,13 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
         // `linearGradient`/`radialGradient` ("stop/animation/description
         // children"). Only three of the seven animation elements make
         // sense on a paint-server template — `animateMotion` (nothing to
-        // move along a path), `mpath`, and `discard` are excluded.
+        // move along a path), `mpath`, and `discard` are excluded. SVG 2
+        // (§14.2) adds `script` and `style`.
         E::LinearGradient | E::RadialGradient => {
-            matches!(child, E::Stop | E::Animate | E::Set | E::AnimateTransform)
-                || child.is_descriptive()
+            matches!(
+                child,
+                E::Stop | E::Animate | E::Set | E::AnimateTransform | E::Script | E::Style
+            ) || child.is_descriptive()
         }
 
         // `font` ("Container: font-face, missing-glyph, glyph, hkern,
@@ -121,13 +154,18 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
         // `altGlyphItem` ("glyphRef children").
         E::AltGlyphItem => matches!(child, E::GlyphRef),
 
-        // `use` — the union of SVG 1.1's "descriptive/animation children"
-        // baseline and the additional `clipPath`/`mask`/`script`/`style`
-        // SVG 2 permits, so both authoring eras round-trip.
-        E::Use => {
+        // `use` and `image` — the union of SVG 1.1's "descriptive/animation
+        // children" baseline and the additional `clipPath`/`mask`/`script`/
+        // `style` SVG 2 permits, so both authoring eras round-trip.
+        E::Use | E::Image => {
             child.is_descriptive()
                 || child.is_animation()
                 || matches!(child, E::ClipPath | E::Mask | E::Script | E::Style)
+        }
+
+        // `stop` and `view`: SVG 2 adds `script` and `style`.
+        E::Stop | E::View => {
+            child.is_descriptive() || child.is_animation() || matches!(child, E::Script | E::Style)
         }
 
         // Draft mesh-gradient / hatch paint-server families: parse-and-
@@ -143,37 +181,53 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
         // `filter` — its primitive chain (the "top-level" filter
         // primitives only: not the `feFunc*`/`feMergeNode`/light-source
         // helpers, which are scoped to their own specific parent) plus
-        // descriptive/animation children.
+        // descriptive/animation children. Filter Effects 1 lets a `script`
+        // stand in the filter and in every primitive and helper.
         E::Filter => {
-            is_top_level_filter_primitive(child) || child.is_descriptive() || child.is_animation()
+            is_top_level_filter_primitive(child)
+                || child.is_descriptive()
+                || child.is_animation()
+                || matches!(child, E::Script)
         }
 
         // `feMerge` ("container for feMergeNode").
         E::FeMerge => {
-            matches!(child, E::FeMergeNode) || child.is_descriptive() || child.is_animation()
+            matches!(child, E::FeMergeNode | E::Script)
+                || child.is_descriptive()
+                || child.is_animation()
         }
         // `feComponentTransfer` ("container for feFunc*").
         E::FeComponentTransfer => {
-            matches!(child, E::FeFuncR | E::FeFuncG | E::FeFuncB | E::FeFuncA)
-                || child.is_descriptive()
+            matches!(
+                child,
+                E::FeFuncR | E::FeFuncG | E::FeFuncB | E::FeFuncA | E::Script
+            ) || child.is_descriptive()
                 || child.is_animation()
         }
         // `feDiffuseLighting`/`feSpecularLighting` accept exactly one
         // light-source child (`feDistantLight`/`fePointLight`/
         // `feSpotLight`), per the catalog's light-source-elements note.
         E::FeDiffuseLighting | E::FeSpecularLighting => {
-            matches!(child, E::FeDistantLight | E::FePointLight | E::FeSpotLight)
-                || child.is_descriptive()
+            matches!(
+                child,
+                E::FeDistantLight | E::FePointLight | E::FeSpotLight | E::Script
+            ) || child.is_descriptive()
                 || child.is_animation()
+        }
+        // The other primitives, the light sources, `feFunc*` and
+        // `feMergeNode`.
+        _ if parent.is_filter_primitive() => {
+            child.is_descriptive() || child.is_animation() || matches!(child, E::Script)
         }
 
         // `animateMotion` additionally accepts an `mpath` child
         // referencing external path geometry.
-        E::AnimateMotion => matches!(child, E::Mpath) || child.is_descriptive(),
+        E::AnimateMotion => matches!(child, E::Mpath | E::Script) || child.is_descriptive(),
 
         // The remaining animation-timing elements (`animate`, `set`,
         // `animateColor`, `animateTransform`, `discard`) plus `mpath`:
-        // descriptive children only, never a nested animation element.
+        // descriptive children and (SVG Animations 2) `script` only, never a
+        // nested animation element.
         // Catalog §1.12 has no "Content model class" column at all (unlike
         // every other section-1 table), so this is not read off a catalog
         // cell the way the rest of this function's arms are; it instead
@@ -188,20 +242,15 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
         // through to the general "empty content model" default below, which
         // would silently re-admit `is_animation()` children.
         E::Animate | E::Set | E::AnimateColor | E::AnimateTransform | E::Discard | E::Mpath => {
-            child.is_descriptive()
+            child.is_descriptive() || matches!(child, E::Script)
         }
 
-        // `title`/`desc` ("Text content only") and `script`/`style`
-        // ("Character data") hold text, not child elements — not even the
-        // otherwise-near-universal descriptive/animation children.
-        E::Title | E::Desc | E::Script | E::Style => false,
-
-        // Every other element (the 7 basic shapes, `image`, `view`, most
-        // filter primitives, the SVG-fonts leaves, `stop`, `color-profile`,
-        // `cursor`, ...): the catalog's "Empty" content model class still
-        // permits descriptive and animation children almost everywhere, so
-        // that is the default rather than refusing every child. The
-        // animation-timing elements themselves are handled above, not here.
+        // Every other element (the SVG-fonts leaves, `tref`,
+        // `color-profile`, `cursor`, ...): the catalog's "Empty" content
+        // model class still permits descriptive and animation children
+        // almost everywhere, so that is the default rather than refusing
+        // every child. The animation-timing elements themselves are handled
+        // above, not here.
         _ => child.is_descriptive() || child.is_animation(),
     }
 }
@@ -217,6 +266,9 @@ pub fn allows_child(parent: ElementId, child: ElementId) -> bool {
 /// may itself mix text and elements — `metadata` and `foreignObject`.
 /// `tref`'s content model is `Empty`: it *renders* a copy of another
 /// element's character data via `xlink:href`, but does not itself hold any.
+///
+/// `false` for `a` is the answer for an `a` among graphics. Inside a `text`
+/// it takes over the content model of that (see [`allows_child`]).
 #[must_use]
 pub const fn allows_character_data(element: ElementId) -> bool {
     matches!(
@@ -234,13 +286,34 @@ pub const fn allows_character_data(element: ElementId) -> bool {
     )
 }
 
+/// True for the paint servers that may stand inside the element they paint
+/// (SVG 2), and for `script` and `style`, which may stand beside them.
+fn is_paint_server_or_script_or_style(child: ElementId) -> bool {
+    use ElementId as E;
+    matches!(
+        child,
+        E::LinearGradient
+            | E::RadialGradient
+            | E::Meshgradient
+            | E::Solidcolor
+            | E::Pattern
+            | E::Hatch
+            | E::Script
+            | E::Style
+    )
+}
+
 /// True for elements that may appear as a child wherever the "general
 /// container" content model applies (`svg`, `g`, `defs`, `switch`,
-/// `symbol`, `marker`, `pattern`, `mask`, `a`) — every element **except**
-/// the ones the catalog scopes to one specific, narrower parent elsewhere
-/// in [`allows_child`], and every filter primitive (valid only inside
-/// `filter`/`feMerge`/`feComponentTransfer`/a lighting primitive, never as
-/// a bare child of a general container).
+/// `symbol`, `marker`, `pattern`, `mask`, `glyph`, `missing-glyph`, `a`) —
+/// every element **except** the ones the catalog scopes to one specific,
+/// narrower parent elsewhere in [`allows_child`], and every filter primitive
+/// (valid only inside `filter`/`feMerge`/`feComponentTransfer`/a lighting
+/// primitive, never as a bare child of a general container).
+///
+/// `font-face` is not among the exceptions: SVG 1.1 lets it stand in every
+/// container, without a `font` around it, to describe a font that is
+/// somewhere else (§20.8.3).
 fn is_general_container_child(child: ElementId) -> bool {
     use ElementId as E;
 
@@ -255,7 +328,6 @@ fn is_general_container_child(child: ElementId) -> bool {
             | E::FontFaceUri
             | E::FontFaceFormat
             | E::FontFaceName
-            | E::FontFace
             | E::MissingGlyph
             | E::Glyph
             | E::Hkern
@@ -302,6 +374,18 @@ mod tests {
     use super::*;
     use crate::names::elements::ElementId as E;
 
+    /// The elements whose content model is "any elements or character data"
+    /// in SVG 1.1 or SVG 2.
+    const ANY_ELEMENTS: &[E] = &[
+        E::ForeignObject,
+        E::Metadata,
+        E::Title,
+        E::Desc,
+        E::Script,
+        E::Style,
+        E::AltGlyph,
+    ];
+
     #[test]
     fn svg_allows_rect_but_rect_does_not_allow_rect() {
         assert!(allows_child(E::Svg, E::Rect));
@@ -312,7 +396,7 @@ mod tests {
     fn fe_merge_allows_fe_merge_node_and_nowhere_else() {
         assert!(allows_child(E::FeMerge, E::FeMergeNode));
         for &parent in E::ALL {
-            if parent == E::FeMerge {
+            if parent == E::FeMerge || ANY_ELEMENTS.contains(&parent) {
                 continue;
             }
             assert!(
@@ -353,6 +437,11 @@ mod tests {
         assert!(!allows_child(E::LinearGradient, E::AnimateColor));
         assert!(!allows_child(E::LinearGradient, E::Mpath));
         assert!(allows_child(E::LinearGradient, E::Desc));
+        for gradient in [E::LinearGradient, E::RadialGradient] {
+            assert!(allows_child(gradient, E::Script), "{gradient:?}");
+            assert!(allows_child(gradient, E::Style), "{gradient:?}");
+            assert!(!allows_child(gradient, E::Rect), "{gradient:?}");
+        }
     }
 
     #[test]
@@ -396,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn timed_animation_elements_allow_descriptive_children_only() {
+    fn timed_animation_elements_allow_descriptive_children_and_script_only() {
         // Mission-brief contrast: "animation elements allow descriptive
         // only" vs. "`use` accepts descriptive+animation" (catalog §1.12
         // itself has no content-model column to read this from). No timed
@@ -418,6 +507,14 @@ mod tests {
             assert!(
                 allows_child(parent, E::Title),
                 "{parent:?} should allow title"
+            );
+            assert!(
+                allows_child(parent, E::Script),
+                "{parent:?} should allow script"
+            );
+            assert!(
+                !allows_child(parent, E::Style),
+                "{parent:?} must not allow style"
             );
             for &animation_child in &[
                 E::Animate,
@@ -478,22 +575,91 @@ mod tests {
         assert!(allows_child(E::ClipPath, E::Rect));
         assert!(allows_child(E::ClipPath, E::Text));
         assert!(allows_child(E::ClipPath, E::Use));
+        assert!(allows_child(E::ClipPath, E::Script));
         assert!(!allows_child(E::ClipPath, E::Image));
+        assert!(!allows_child(E::ClipPath, E::G));
     }
 
     #[test]
-    fn foreign_content_hosts_are_fully_permissive() {
-        assert!(allows_child(E::ForeignObject, E::Rect));
-        assert!(allows_child(E::ForeignObject, E::Svg));
-        assert!(allows_child(E::Metadata, E::Rect));
+    fn elements_with_any_content_allow_every_child() {
+        for &parent in ANY_ELEMENTS {
+            for &child in E::ALL {
+                assert!(allows_child(parent, child), "{parent:?} {child:?}");
+            }
+            assert!(allows_character_data(parent), "{parent:?}");
+        }
     }
 
     #[test]
-    fn character_data_only_leaves_allow_no_element_children() {
-        assert!(!allows_child(E::Title, E::Desc));
-        assert!(!allows_child(E::Desc, E::Title));
-        assert!(!allows_child(E::Script, E::Desc));
-        assert!(!allows_child(E::Style, E::Desc));
+    fn font_face_may_stand_without_a_font_where_svg_1_1_names_it() {
+        for parent in [
+            E::Svg,
+            E::G,
+            E::Defs,
+            E::Symbol,
+            E::Marker,
+            E::Pattern,
+            E::Mask,
+            E::A,
+            E::Glyph,
+            E::MissingGlyph,
+        ] {
+            assert!(allows_child(parent, E::FontFace), "{parent:?}");
+            assert!(!allows_child(parent, E::FontFaceSrc), "{parent:?}");
+        }
+        for parent in [E::Switch, E::ClipPath, E::Text, E::Rect, E::Filter] {
+            assert!(!allows_child(parent, E::FontFace), "{parent:?}");
+        }
+    }
+
+    #[test]
+    fn a_glyph_holds_what_a_group_holds() {
+        for parent in [E::Glyph, E::MissingGlyph] {
+            for child in [E::Path, E::G, E::Text, E::Defs, E::LinearGradient, E::Use] {
+                assert!(allows_child(parent, child), "{parent:?} {child:?}");
+            }
+            assert!(!allows_child(parent, E::Hkern), "{parent:?}");
+            assert!(!allows_child(parent, E::Glyph), "{parent:?}");
+        }
+    }
+
+    #[test]
+    fn shapes_and_text_hold_what_they_refer_to_since_svg_2() {
+        for parent in [E::Rect, E::Path, E::Circle, E::Text, E::TextPath] {
+            for child in [
+                E::LinearGradient,
+                E::RadialGradient,
+                E::Pattern,
+                E::ClipPath,
+                E::Marker,
+                E::Mask,
+                E::Script,
+                E::Style,
+            ] {
+                assert!(allows_child(parent, child), "{parent:?} {child:?}");
+            }
+            for child in [E::G, E::Rect, E::Filter, E::Stop, E::Symbol] {
+                assert!(!allows_child(parent, child), "{parent:?} {child:?}");
+            }
+        }
+        // `tspan` may hold the paint servers, but not the other three.
+        assert!(allows_child(E::Tspan, E::LinearGradient));
+        assert!(allows_child(E::Tspan, E::Style));
+        for child in [E::ClipPath, E::Marker, E::Mask] {
+            assert!(!allows_child(E::Tspan, child), "{child:?}");
+        }
+        assert!(allows_child(E::Image, E::ClipPath));
+        assert!(!allows_child(E::Image, E::LinearGradient));
+    }
+
+    #[test]
+    fn script_may_stand_in_a_filter_and_in_its_primitives() {
+        for &parent in E::ALL {
+            if parent == E::Filter || parent.is_filter_primitive() {
+                assert!(allows_child(parent, E::Script), "{parent:?}");
+                assert!(!allows_child(parent, E::Style), "{parent:?}");
+            }
+        }
     }
 
     #[test]
@@ -566,22 +732,19 @@ mod tests {
     }
 
     /// Pins `is_general_container_child`'s exact true-set: the 88 elements
-    /// minus the 20 named exclusions (elements scoped to one specific,
+    /// minus the 19 named exclusions (elements scoped to one specific,
     /// narrower parent elsewhere in [`allows_child`]) minus the 25 filter
-    /// primitives (none of which overlap the 20), leaving 43. A future
+    /// primitives (none of which overlap the 19), leaving 44. A future
     /// edit to either exclusion list will fail this loudly instead of only
-    /// showing up as a silently-wrong `true`/`false` on some untested pair
-    /// (as the `Metadata`-allows-`feMergeNode` regression this test
-    /// replaces did, before it was caught by
-    /// `fe_merge_allows_fe_merge_node_and_nowhere_else`).
+    /// showing up as a silently-wrong `true`/`false` on some untested pair.
     #[test]
-    fn general_container_child_membership_is_exactly_43_named_elements() {
+    fn general_container_child_membership_is_exactly_44_named_elements() {
         let included: std::collections::HashSet<E> = E::ALL
             .iter()
             .copied()
             .filter(|c| is_general_container_child(*c))
             .collect();
-        assert_eq!(included.len(), 43);
+        assert_eq!(included.len(), 44);
         let expected = [
             E::Svg,
             E::G,
@@ -602,6 +765,7 @@ mod tests {
             E::Text,
             E::AltGlyphDef,
             E::Font,
+            E::FontFace,
             E::Image,
             E::ForeignObject,
             E::A,
@@ -629,8 +793,8 @@ mod tests {
         ];
         assert_eq!(
             expected.len(),
-            43,
-            "the expected list itself must have 43 entries"
+            44,
+            "the expected list itself must have 44 entries"
         );
         for id in expected {
             assert!(

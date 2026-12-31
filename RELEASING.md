@@ -2,7 +2,8 @@
 
 **Publishing is a maintainer-only action.** Nothing in this repository — no script, no CI job —
 may run `cargo publish` (without `--dry-run`), `git push`, or `cargo yank`. The commands below are
-documentation for the maintainer to execute deliberately.
+documentation for the maintainer to execute deliberately. The one workflow, `pypi-publish.yml`, uploads to
+PyPI only when the maintainer starts it for that (see [PyPI](#pypi)).
 
 ## Scope
 
@@ -191,6 +192,42 @@ A yank does not delete the version and does not break an existing `Cargo.lock`; 
 resolutions from choosing it. Yank in the reverse of the publish order (facade and binary first,
 leaves last) so that no intermediate state advertises a crate whose dependencies are already
 yanked.
+
+## PyPI
+
+`pyproject.toml` makes the program `oxixml` a package for pip and uv: `uvx oxixml` runs it, and no Rust is needed.
+The version is that of `Cargo.toml`. `.github/workflows/pypi-publish.yml` builds seven wheels (Linux with glibc
+and with musl, each for x86_64 and aarch64; macOS for x86_64 and arm64; Windows for x86_64) and the source
+distribution, installs each one, and runs `tools/oxixml-cli/tests/wheel.py` with it. It does so for each push to
+a development branch that changes the packaging. **It publishes only by a manual run that asks for it, on the
+tag of the version.** Nothing is on PyPI yet.
+
+Once, before the first time:
+
+1. On GitHub, under *Settings → Environments* of the repository, create the environment `pypi`: with yourself as
+   a required reviewer, and under *Deployment branches and tags* with the tags `v*` alone. **Do this before the
+   next step.** PyPI knows a publisher by the repository and the names of the workflow and the environment, not
+   by the branch: without these rules everybody who can push a branch can publish, with a workflow changed there.
+2. On PyPI, under *Your account → Publishing*, add a pending publisher for GitHub: project `oxixml`, owner
+   `cool-japan`, repository `oxixml`, workflow `pypi-publish.yml`, environment `pypi`. This does not reserve
+   the name; the first upload does.
+3. Add `uvx oxixml` and `pip install oxixml` to *Install* in `tools/oxixml-cli/README.md`, which is the page of
+   the package on PyPI too, in the commit that is released.
+
+For a release, after its tag is pushed:
+
+```bash
+gh workflow run pypi-publish.yml --ref v0.2.1 -f publish_target=pypi
+```
+
+The upload waits for the approval of the reviewer. If it breaks off, run the failed job of the same run again,
+with `gh run rerun <RUN> --failed`: PyPI takes a file a second time only if it is the same, and a new run builds
+other files. With `publish_target=none` the workflow builds and tests only. To try it on this machine:
+
+```bash
+uvx --from 'maturin>=1.9.4,<2.0' maturin build --release --out dist
+uvx --no-index --find-links dist oxixml --version
+```
 
 ## After the release
 

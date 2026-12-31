@@ -420,7 +420,8 @@ fn xhtml_output_writes_xml_syntax_with_html_empty_elements() {
             r#"<xsl:template match="/"><html><br/><p>t</p></html></xsl:template>"#,
         ),
         "<in/>",
-        "<html><br /><p>t</p></html>",
+        // `indent` defaults to `yes`, and no line ends next to an inline element like `br`.
+        "<html><br /><p>t</p>\n</html>\n",
     );
 }
 

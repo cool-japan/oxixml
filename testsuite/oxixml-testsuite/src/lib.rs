@@ -152,6 +152,7 @@ mod tests {
         let names: Vec<&str> = report.0.iter().map(|suite| suite.suite.as_str()).collect();
         for expected in [
             "xmlconf/wellformed",
+            "xmlconf/output",
             "xsts/1.0",
             "qt3-xpath",
             "xslt30",

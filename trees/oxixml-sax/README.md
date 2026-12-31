@@ -17,7 +17,7 @@ borrow checker than the Java setter-based `XMLReader`.
 
 ```toml
 [dependencies]
-oxixml-sax = "0.2.0"
+oxixml-sax = "0.2.1"
 ```
 
 ## Usage
@@ -53,5 +53,5 @@ fn main() -> Result<(), SaxError> {
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

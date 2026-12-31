@@ -16,7 +16,7 @@ use oxixml_xml::XmlVersion;
 
 use crate::document::Document;
 use crate::error::SerializeError;
-use crate::names::XMLNS_NAMESPACE;
+use crate::names::{XML_NAMESPACE, XMLNS_NAMESPACE};
 use crate::node::{NodeContent, NodeId, NodeKind};
 
 /// Whether, and how, the XML declaration is written.
@@ -50,6 +50,8 @@ pub enum XmlDeclaration {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializeOptions {
     indent: Option<String>,
+    reindent: bool,
+    verbatim: Vec<(Option<String>, String)>,
     newline: String,
     declaration: XmlDeclaration,
     fold_empty_elements: bool,
@@ -60,6 +62,8 @@ impl Default for SerializeOptions {
     fn default() -> Self {
         Self {
             indent: None,
+            reindent: false,
+            verbatim: Vec::new(),
             newline: "\n".to_owned(),
             declaration: XmlDeclaration::Omit,
             fold_empty_elements: true,
@@ -79,8 +83,13 @@ impl SerializeOptions {
     /// Returns options that indent the output with two spaces per level.
     ///
     /// Only element-only content is indented: an element that has at least one
-    /// text, CDATA or entity-reference child is written on a single line, so no
-    /// white space is ever added to or removed from mixed content.
+    /// text, CDATA or entity-reference child is written on a single line, with
+    /// all that it contains, so no white space is ever added to or removed from
+    /// mixed content. The content of an element with `xml:space="preserve"` is
+    /// written as it is.
+    ///
+    /// The white space of a document that is indented already is text, too. See
+    /// [`with_reindent`](Self::with_reindent) for such a document.
     #[must_use]
     pub fn pretty() -> Self {
         Self::default().with_indent(Some("  "))
@@ -90,6 +99,54 @@ impl SerializeOptions {
     #[must_use]
     pub fn with_indent(mut self, indent: Option<&str>) -> Self {
         self.indent = indent.map(str::to_owned);
+        self
+    }
+
+    /// Selects whether the indentation takes the place of the white space that
+    /// already lays a document out. This is off by default, and has no effect
+    /// without an [indentation](Self::with_indent).
+    ///
+    /// White space lays out content that has no other text: that of an element with
+    /// at least one child other than text, all of whose text is white space. An
+    /// element that contains nothing but white space keeps it, and so do mixed
+    /// content and an element with `xml:space="preserve"`.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{SerializeOptions, build};
+    ///
+    /// let doc = build::parse_str("<a>\n\n        <b/><c>one <i>two</i></c>\n</a>")?;
+    /// assert_eq!(
+    ///     doc.to_xml_with(&SerializeOptions::pretty().with_reindent(true)),
+    ///     "<a>\n  <b/>\n  <c>one <i>two</i></c>\n</a>",
+    /// );
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub const fn with_reindent(mut self, reindent: bool) -> Self {
+        self.reindent = reindent;
+        self
+    }
+
+    /// Names an element whose content is written as it is, although the document
+    /// has no `xml:space="preserve"` there: white space in it is not layout, as in
+    /// a `text` of SVG. Each call adds one more element.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dom::{SerializeOptions, build};
+    ///
+    /// let doc = build::parse_str("<a><line><b/><b/></line></a>")?;
+    /// let options = SerializeOptions::pretty().with_verbatim_element(None, "line");
+    /// assert_eq!(doc.to_xml_with(&options), "<a>\n  <line><b/><b/></line>\n</a>");
+    /// # Ok::<(), oxixml_dom::BuildError>(())
+    /// ```
+    #[must_use]
+    pub fn with_verbatim_element(mut self, namespace: Option<&str>, local_name: &str) -> Self {
+        self.verbatim
+            .push((namespace.map(str::to_owned), local_name.to_owned()));
         self
     }
 
@@ -272,14 +329,26 @@ impl fmt::Display for Document {
 enum Step {
     Open {
         id: NodeId,
-        depth: usize,
-        indented: bool,
+        layout: Layout,
     },
     Close {
         id: NodeId,
         depth: usize,
         indented: bool,
     },
+}
+
+/// Where a node is written.
+#[derive(Clone, Copy)]
+struct Layout {
+    depth: usize,
+    /// Whether the node is on a line of its own.
+    indented: bool,
+    /// Whether the node is within mixed content or a verbatim element, which are
+    /// written as they are.
+    inline: bool,
+    /// Whether `xml:space="preserve"` applies.
+    preserve: bool,
 }
 
 struct Serializer<'a> {
@@ -316,19 +385,23 @@ impl Serializer<'_> {
             self.write_declaration(sink)?;
         }
 
+        let preserve = self
+            .doc
+            .ancestors(root)
+            .find_map(|ancestor| self.preserves_space(ancestor));
         let mut stack = vec![Step::Open {
             id: root,
-            depth: 0,
-            indented: false,
+            layout: Layout {
+                depth: 0,
+                indented: false,
+                inline: self.doc.ancestors(root).any(|id| self.is_verbatim(id)),
+                preserve: preserve.unwrap_or(false),
+            },
         }];
         while let Some(step) = stack.pop() {
             match step {
-                Step::Open {
-                    id,
-                    depth,
-                    indented,
-                } => {
-                    self.open(id, depth, indented, &mut stack, sink)?;
+                Step::Open { id, layout } => {
+                    self.open(id, layout, &mut stack, sink)?;
                 }
                 Step::Close {
                     id,
@@ -379,6 +452,33 @@ impl Serializer<'_> {
         Ok(())
     }
 
+    /// What the attribute `xml:space` of the element `id` says about its content,
+    /// or `None` without one of its two values.
+    fn preserves_space(&self, id: NodeId) -> Option<bool> {
+        match self.doc.get_attribute_ns(id, Some(XML_NAMESPACE), "space") {
+            Some("preserve") => Some(true),
+            Some("default") => Some(false),
+            _ => None,
+        }
+    }
+
+    /// Whether `id` is one of the elements whose content is written as it is.
+    fn is_verbatim(&self, id: NodeId) -> bool {
+        self.doc.element(id).is_some_and(|data| {
+            self.options.verbatim.iter().any(|(namespace, local_name)| {
+                namespace.as_deref() == data.namespace_uri() && local_name == data.local_name()
+            })
+        })
+    }
+
+    /// Whether `id` is a text node that holds nothing but white space.
+    fn is_white_space(&self, id: NodeId) -> bool {
+        self.doc.get(id).is_some_and(|node| {
+            matches!(&node.content, NodeContent::Text(text)
+                if text.chars().all(|c| matches!(c, ' ' | '\t' | '\r' | '\n')))
+        })
+    }
+
     fn write_break<S: Sink>(&mut self, depth: usize, sink: &mut S) -> Result<(), SerializeError> {
         let Some(indent) = self.options.indent.as_deref() else {
             return Ok(());
@@ -395,28 +495,26 @@ impl Serializer<'_> {
     fn open<S: Sink>(
         &mut self,
         id: NodeId,
-        depth: usize,
-        indented: bool,
+        layout: Layout,
         stack: &mut Vec<Step>,
         sink: &mut S,
     ) -> Result<(), SerializeError> {
         let Some(node) = self.doc.get(id) else {
             return Err(SerializeError::UnknownNode(id));
         };
-        if indented {
-            self.write_break(depth, sink)?;
+        if layout.indented {
+            self.write_break(layout.depth, sink)?;
         }
 
         match &node.content {
             NodeContent::Document | NodeContent::DocumentFragment => {
                 let children: Vec<NodeId> = self.doc.children(id).collect();
-                let indent_children = self.options.is_pretty();
+                let layout = Layout {
+                    indented: self.options.is_pretty(),
+                    ..layout
+                };
                 for child in children.into_iter().rev() {
-                    stack.push(Step::Open {
-                        id: child,
-                        depth,
-                        indented: indent_children,
-                    });
+                    stack.push(Step::Open { id: child, layout });
                 }
                 return Ok(());
             }
@@ -454,14 +552,12 @@ impl Serializer<'_> {
                     (Some(public), Some(system)) => {
                         sink.push(" PUBLIC \"")?;
                         sink.push(public)?;
-                        sink.push("\" \"")?;
-                        sink.push(system)?;
-                        sink.push("\"")?;
+                        sink.push("\" ")?;
+                        write_system_literal(sink, system)?;
                     }
                     (None, Some(system)) => {
-                        sink.push(" SYSTEM \"")?;
-                        sink.push(system)?;
-                        sink.push("\"")?;
+                        sink.push(" SYSTEM ")?;
+                        write_system_literal(sink, system)?;
                     }
                     (Some(public), None) => {
                         sink.push(" PUBLIC \"")?;
@@ -488,7 +584,7 @@ impl Serializer<'_> {
                 }
             }
             NodeContent::Element(_) => {
-                return self.open_element(id, depth, stack, sink);
+                return self.open_element(id, layout, stack, sink);
             }
         }
         self.wrote_anything = true;
@@ -498,7 +594,7 @@ impl Serializer<'_> {
     fn open_element<S: Sink>(
         &mut self,
         id: NodeId,
-        depth: usize,
+        layout: Layout,
         stack: &mut Vec<Step>,
         sink: &mut S,
     ) -> Result<(), SerializeError> {
@@ -618,7 +714,7 @@ impl Serializer<'_> {
             sink.push("\"")?;
         }
 
-        let children: Vec<NodeId> = self.doc.children(id).collect();
+        let mut children: Vec<NodeId> = self.doc.children(id).collect();
         if children.is_empty() && self.options.fold_empty_elements {
             sink.push("/>")?;
             self.scopes.pop();
@@ -628,26 +724,46 @@ impl Serializer<'_> {
         sink.push(">")?;
         self.wrote_anything = true;
 
-        let indent_children = self.options.is_pretty()
-            && !children.is_empty()
-            && children.iter().all(|&child| {
-                !matches!(
-                    self.doc.kind(child),
-                    Some(NodeKind::Text | NodeKind::CdataSection | NodeKind::EntityReference)
-                )
-            });
+        let preserve = self.preserves_space(id).unwrap_or(layout.preserve);
+        let inline = layout.inline || self.is_verbatim(id);
+        let may_indent = self.options.is_pretty() && !inline && !preserve;
+        let is_text = |&child: &NodeId| {
+            matches!(
+                self.doc.kind(child),
+                Some(NodeKind::Text | NodeKind::CdataSection | NodeKind::EntityReference)
+            )
+        };
+        let is_layout = |child: &NodeId| self.is_white_space(*child);
+        if may_indent
+            && self.options.reindent
+            && children
+                .iter()
+                .all(|child| !is_text(child) || is_layout(child))
+            && !children.iter().all(is_layout)
+        {
+            children.retain(|child| !is_layout(child));
+        }
+        let mixed = children.iter().any(is_text);
+        let indent_children = may_indent && !mixed && !children.is_empty();
 
         stack.push(Step::Close {
             id,
-            depth,
+            depth: layout.depth,
             indented: indent_children,
         });
+        let layout = Layout {
+            depth: layout.depth + 1,
+            indented: indent_children,
+            // White space that `xml:space` keeps is no reason to keep that of a
+            // descendant with `xml:space="default"`.
+            inline: inline
+                || children
+                    .iter()
+                    .any(|child| is_text(child) && !(preserve && is_layout(child))),
+            preserve,
+        };
         for child in children.into_iter().rev() {
-            stack.push(Step::Open {
-                id: child,
-                depth: depth + 1,
-                indented: indent_children,
-            });
+            stack.push(Step::Open { id: child, layout });
         }
         Ok(())
     }
@@ -729,6 +845,15 @@ impl NamespaceScopes {
         }
         None
     }
+}
+
+/// Writes a system identifier between the quotation marks that it does not hold itself: as written
+/// in a document it holds at most one kind (XML 1.0 production 11).
+fn write_system_literal<S: Sink>(sink: &mut S, system_id: &str) -> Result<(), SerializeError> {
+    let quote = if system_id.contains('"') { "'" } else { "\"" };
+    sink.push(quote)?;
+    sink.push(system_id)?;
+    sink.push(quote)
 }
 
 fn write_escaped_text<S: Sink>(

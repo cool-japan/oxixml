@@ -826,7 +826,8 @@ fn run_case(
         .with_step_limit(4_000_000)
         .with_recursion_limit(10_000)
         .with_stack_size(WORKER_STACK)
-        .with_deadline(deadline);
+        .with_deadline(deadline)
+        .with_secondary_trees();
     // The base output URI: "an implementation defined base output URI as chosen by the test
     // driver" (`admin/catalog-schema.xsd`), which the catalogue nevertheless *names* for the
     // cases that ask what it is — `<output file="results/current-output-uri-002.xml"/>`. It is
@@ -927,10 +928,15 @@ fn run_case(
             let Some(assertion) = element_children(&result).into_iter().next() else {
                 return Outcome::Skip("empty-result".to_owned());
             };
+            let secondary_roots: Vec<Option<NodeRef>> =
+                (0..transformation.secondary_results().len())
+                    .map(|position| Some(transformation.secondary_tree(position)?.root()))
+                    .collect();
             let produced = Produced {
                 serialized: transformation.as_str(),
                 messages: transformation.messages(),
                 secondary: transformation.secondary_results(),
+                secondary_roots: &secondary_roots,
             };
             check_case(&assertion, Some(produced), &outcome, directory)
         }
@@ -950,6 +956,8 @@ struct Produced<'a> {
     serialized: &'a str,
     messages: &'a [String],
     secondary: &'a [(String, String)],
+    /// The document node of each secondary output whose `xsl:result-document` built a tree.
+    secondary_roots: &'a [Option<NodeRef>],
 }
 
 /// Checks a `<result>` whose transformation failed, converting the error into the shared
@@ -1131,7 +1139,7 @@ fn check_case(
         // `assert-result-document` asserts that a *secondary* result tree was written to the named
         // URI and satisfies the assertion nested inside it. That inner assertion is decided
         // against the secondary document in its own right: its serialization for a text-shaped
-        // leaf, its parsed form as the focus for an XPath-shaped one.
+        // leaf, its tree as the focus for an XPath-shaped one and for `assert-xml`.
         "assert-result-document" => match success {
             None => Outcome::Skip("no-result-tree:assert-result-document".to_owned()),
             Some(produced) => {
@@ -1141,25 +1149,36 @@ fn check_case(
                 let Some(inner) = element_children(assertion).into_iter().next() else {
                     return Outcome::Skip("empty-assertion:assert-result-document".to_owned());
                 };
-                let Some((href, serialized)) = produced
+                let Some((position, (href, serialized))) = produced
                     .secondary
                     .iter()
-                    .find(|(href, _)| names_result_document(href, &uri))
+                    .enumerate()
+                    .find(|(_, (href, _))| names_result_document(href, &uri))
                 else {
                     return Outcome::Fail(format!(
                         "no result document was written to `{uri}` (written: {})",
                         written_uris(produced.secondary)
                     ));
                 };
-                // Reparsing the serialization loses where the document was written *to*, and
-                // `result-document-0102` asserts exactly that: `base-uri(/)` must end in the
-                // secondary document's own href, and an `xml:base` inside it resolves against
-                // that. The href the engine recorded is the one the catalogue means, so it is
-                // handed back to the parser as the document URI.
-                let options = oxixml_infoset::ParseOptions::default().document_uri(href.clone());
-                let tree = Tree::parse_str_with(serialized, options).ok();
-                let outcome: Result<XpathValue, ErrorInfo> = Ok(match &tree {
-                    Some(tree) => XpathValue::from(Sequence::from(tree.root())),
+                // `assert-xml` is about "a serialization of the expression result using the default
+                // serialization parameters method="xml" indent="no"" (`admin/catalog-schema.xsd`),
+                // whatever the stylesheet writes, so what counts is the tree that the instruction
+                // built. Its text is another document: `result-document-1301` has the `html` method
+                // write its pages, which indents them.
+                let built = produced.secondary_roots.get(position).cloned().flatten();
+                // A destination that builds no tree leaves only the text. Reparsing that loses
+                // where the document was written *to*, and `result-document-0102` asserts exactly
+                // that: `base-uri(/)` must end in the secondary document's own href, and an
+                // `xml:base` inside it resolves against that. The href the engine recorded is the
+                // one the catalogue means, so it is handed back to the parser as the document URI.
+                let root = built.or_else(|| {
+                    let options =
+                        oxixml_infoset::ParseOptions::default().document_uri(href.clone());
+                    let tree = Tree::parse_str_with(serialized, options).ok()?;
+                    Some(tree.root())
+                });
+                let outcome: Result<XpathValue, ErrorInfo> = Ok(match root {
+                    Some(root) => XpathValue::from(Sequence::from(root)),
                     // A secondary result serialized as text or JSON is not a document; a
                     // text-shaped leaf still decides it, an XPath-shaped one sees no focus.
                     None => XpathValue::default(),
@@ -1168,6 +1187,7 @@ fn check_case(
                     serialized,
                     messages: produced.messages,
                     secondary: &[],
+                    secondary_roots: &[],
                 };
                 check_case(&inner, Some(secondary), &outcome, directory)
             }

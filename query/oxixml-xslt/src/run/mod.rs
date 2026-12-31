@@ -26,7 +26,7 @@ pub(crate) use strip::{strip_whitespace, strips_whitespace};
 use crate::compile::{Instruction, ModeKey, StylesheetIr};
 use crate::error::{XsltError, XsltResult};
 use crate::origin::Origins;
-use crate::output::OutputProperties;
+use crate::output::{OutputDefinition, OutputProperties};
 use crate::resolve::{DocumentStripper, Resolver, XPathResolver};
 use crate::run::exec::Flow;
 use crate::tree::ResultTree;
@@ -494,10 +494,17 @@ pub(crate) struct Runtime {
     /// takes it up again when the expression fails with that same error.
     pub(crate) escaped: RefCell<Option<XsltError>>,
     pub(crate) result_documents: RefCell<Vec<(String, String)>>,
-    /// Serialization properties an `xsl:result-document` without an `href` imposed on the
+    /// The serialization properties that each of them was written with.
+    pub(crate) secondary_properties: RefCell<Vec<OutputProperties>>,
+    /// The tree of each of these, where the instruction built one, if they are kept.
+    pub(crate) secondary_trees: RefCell<Vec<Option<ResultTree>>>,
+    /// Whether they are, see
+    /// [`Parameters::with_secondary_trees`](crate::Parameters::with_secondary_trees).
+    pub(crate) keeps_secondary_trees: std::cell::Cell<bool>,
+    /// The output definition an `xsl:result-document` without an `href` imposed on the
     /// principal result, which [XSLT 3.0
     /// §25.1](https://www.w3.org/TR/xslt-30/#creating-result-trees) says apply to that destination.
-    pub(crate) principal_output: RefCell<Option<std::sync::Arc<OutputProperties>>>,
+    pub(crate) principal_output: RefCell<Option<std::sync::Arc<OutputDefinition>>>,
     /// The final result tree an `xsl:result-document` without an `href` built for the principal
     /// result destination, which [XSLT 3.0
     /// §25.1](https://www.w3.org/TR/xslt-30/#creating-result-trees) makes a result tree of its own
@@ -1034,6 +1041,9 @@ impl Transformer {
                 origins: std::cell::OnceCell::new(),
                 escaped: RefCell::new(None),
                 result_documents: RefCell::new(Vec::new()),
+                secondary_properties: RefCell::new(Vec::new()),
+                secondary_trees: RefCell::new(Vec::new()),
+                keeps_secondary_trees: std::cell::Cell::new(false),
                 principal_output: RefCell::new(None),
                 principal_result: RefCell::new(None),
                 principal_claimed: std::cell::Cell::new(false),
@@ -1352,7 +1362,9 @@ impl Transformer {
     }
 
     /// Runs a sequence constructor into a fresh tree in *final* output state, which is what
-    /// the body of an `xsl:result-document` with an `href` is in.
+    /// the body of an `xsl:result-document` with an `href` is in. `base_uri` is what that says:
+    /// [XSLT 3.0 §25.1](https://www.w3.org/TR/xslt-30/#creating-result-trees) has it "used as the
+    /// base URI of the document node at the root of the final result tree".
     ///
     /// # Errors
     ///
@@ -1362,9 +1374,11 @@ impl Transformer {
         instructions: &[Instruction],
         context: &Context,
         item_separator: Option<&str>,
+        base_uri: Option<String>,
     ) -> XsltResult<ResultTree> {
         let saved = self.runtime.temporary_output.replace(0);
         let mut emitter = Emitter::final_result();
+        emitter.set_base_uri(base_uri);
         emitter.set_item_separator(item_separator);
         let outcome = self.run_sequence(instructions, context, &mut emitter);
         self.runtime.temporary_output.set(saved);
@@ -1661,9 +1675,19 @@ impl Transformer {
         std::mem::take(&mut *self.runtime.result_documents.borrow_mut())
     }
 
-    /// The serialization properties the principal result must use, when an
-    /// `xsl:result-document` overrode them.
-    pub(crate) fn principal_output(&self) -> Option<std::sync::Arc<OutputProperties>> {
+    /// The serialization properties of the secondary result documents.
+    pub(crate) fn take_secondary_properties(&self) -> Vec<OutputProperties> {
+        std::mem::take(&mut *self.runtime.secondary_properties.borrow_mut())
+    }
+
+    /// The trees of the secondary result documents, which are only there if they were kept.
+    pub(crate) fn take_secondary_trees(&self) -> Vec<Option<ResultTree>> {
+        std::mem::take(&mut *self.runtime.secondary_trees.borrow_mut())
+    }
+
+    /// The output definition the principal result must use, when an `xsl:result-document`
+    /// overrode the unnamed one.
+    pub(crate) fn principal_output(&self) -> Option<std::sync::Arc<OutputDefinition>> {
         self.runtime.principal_output.borrow().clone()
     }
 
@@ -1687,9 +1711,9 @@ pub(crate) fn is_recognized_collation(uri: &str) -> bool {
 /// # Errors
 ///
 /// Whatever [`crate::serialize::check`] reports for the parameters and the tree's shape.
-pub(crate) fn serialize(tree: &ResultTree, properties: &OutputProperties) -> XsltResult<String> {
-    crate::serialize::check(tree, properties)?;
-    Ok(crate::serialize::serialize(tree, properties))
+pub(crate) fn serialize(tree: &ResultTree, definition: &OutputDefinition) -> XsltResult<String> {
+    crate::serialize::check(tree, &definition.properties)?;
+    Ok(crate::serialize::serialize_as(tree, definition))
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@ use crate::global;
 use crate::io_util;
 use crate::report;
 
+use super::declared;
 use super::doc;
 use super::rdf_format;
 
@@ -37,12 +38,19 @@ OPTIONS:
                               nquads, rdfxml, jsonld, trix or n3. Detected from <INPUT>'s file
                               extension when omitted, defaulting to N-Quads.
     --catalog <FILE>         Resolve external references through this OASIS XML Catalog
-                              (XML algorithms only).
+                              (XML algorithms only). An external DTD or entity is read
+                              only if the catalog names a file for it.
     --xinclude                Resolve <xi:include> elements before canonicalizing (XML
                               algorithms only).
     --base <IRI>               The base IRI used to resolve relative references.
-    --quiet, --verbose         Control informational output on stderr.
+    --quiet, --verbose         Control informational output on stderr; --quiet also suppresses
+                                warnings.
     -h, --help                 Print this help and exit.
+
+What the DTD of an XML document declares is part of its canonical form: attributes with a
+default value are added, values are normalized by their type and entities are replaced by
+their text. A warning tells when an external part of the DTD is not read, as the result may
+lack what it declares.
 
 EXIT STATUS:
     0    canonicalization succeeded.
@@ -147,6 +155,9 @@ pub fn run(
         Algorithm::Rdfc10 => canonicalize_rdf(&input, from.as_deref(), &globals, stdin),
         _ => canonicalize_xml(algorithm, &input, with_comments, &globals, stdin),
     };
+    globals
+        .warnings
+        .report(stderr, SUBCOMMAND, globals.verbosity.is_quiet());
     match outcome {
         Ok(bytes) => match crate::io_util::write_output(None, &bytes, stdout) {
             Ok(()) => crate::exit::OK,
@@ -168,7 +179,7 @@ fn canonicalize_xml(
     stdin: &mut dyn Read,
 ) -> Result<Vec<u8>, String> {
     let catalog = doc::load_catalog(globals, stdin)?;
-    let document = doc::load_document(input, globals, catalog.as_ref(), true, stdin)?;
+    let document = declared::load_document(input, globals, catalog.as_ref(), stdin)?;
     let node_set = NodeSet::document(&document);
     let bytes = match algorithm {
         Algorithm::C14n10 => c14n_1_0(&document, &node_set, with_comments),

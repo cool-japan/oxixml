@@ -13,9 +13,9 @@ standard RDFC-1.0 dataset-canonicalization algorithm (SHA-256/384).
 ## Install
 
 ```sh
-cargo add oxixml-model@0.2.0
+cargo add oxixml-model@0.2.1
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-model@0.2.0 --features rdf-12
+cargo add oxixml-model@0.2.1 --features rdf-12
 ```
 
 ## Example
@@ -45,5 +45,5 @@ with three documented deviations noted in the crate documentation.
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

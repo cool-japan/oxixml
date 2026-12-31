@@ -1,0 +1,307 @@
+# PyPI Publishing Workflow for OxiXML
+# Builds wheels with the program `oxixml` using maturin, tests each one, and publishes them to PyPI
+#
+# It publishes only if a manual run on the tag of the version in Cargo.toml asks for it. A change
+# of the packaging on a development branch builds and tests. RELEASING.md tells how the environment
+# `pypi` has to be protected: a workflow alone cannot see to it, as each branch has its own.
+
+name: PyPI Publish
+
+on:
+  # Manual trigger for publishing
+  workflow_dispatch:
+    inputs:
+      publish_target:
+        description: 'Publish target'
+        required: true
+        default: 'none'
+        type: choice
+        options:
+          - none
+          - pypi
+
+  # A manual run is possible only where this file is on the default branch.
+  push:
+    branches:
+      - '0.*'
+    paths:
+      - .github/workflows/pypi-publish.yml
+      - pyproject.toml
+      - tools/oxixml-cli/tests/wheel.py
+
+env:
+  CARGO_TERM_COLOR: always
+
+permissions:
+  contents: read
+
+jobs:
+  # Decides whether this run publishes
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.decide.outputs.version }}
+      commit: ${{ steps.decide.outputs.commit }}
+      publish: ${{ steps.decide.outputs.publish }}
+    steps:
+      - uses: actions/checkout@v7
+
+      # tools/oxixml-cli/tests/python_package.rs runs this script.
+      - name: Read the version, and whether this run is on its tag
+        id: decide
+        shell: bash
+        env:
+          TARGET: ${{ inputs.publish_target }}
+        run: |
+          set -euo pipefail
+          version=$(sed -n '/^\[workspace\.package\]/,/^\[/s/^version = "\(.*\)"$/\1/p' Cargo.toml)
+          fail() { echo "::error::$1"; exit 1; }
+          [ -n "$version" ] || fail "Cargo.toml has no version"
+          commit=$(git rev-parse HEAD)
+          publish=false
+          if [ "$TARGET" = pypi ]; then
+            # The environment is closed to every other run. This tells it before all is built.
+            [ "$GITHUB_REF" = "refs/tags/v$version" ] || fail "this run is not on the tag v$version"
+            publish=true
+          fi
+          echo "version $version, publish: $publish"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+
+  # Build wheels for Linux (x86_64, aarch64), for glibc and for musl
+  linux:
+    needs: version
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target:
+          - x86_64
+          - aarch64
+        libc:
+          - { name: manylinux, version: auto }
+          - { name: musllinux, version: musllinux_1_2 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          args: --release --out dist
+          manylinux: ${{ matrix.libc.version }}
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-${{ matrix.libc.name }}-${{ matrix.target }}
+          path: dist
+
+  # Build wheels for macOS (x86_64 and arm64)
+  macos:
+    needs: version
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        include:
+          - os: macos-15
+            target: x86_64
+          - os: macos-latest
+            target: aarch64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}-apple-darwin
+          args: --release --out dist
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-macos-${{ matrix.target }}
+          path: dist
+
+  # Build the wheel for Windows
+  windows:
+    needs: version
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build the wheel
+        uses: PyO3/maturin-action@v1
+        with:
+          target: x64
+          args: --release --out dist
+
+      - name: Upload the wheel
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-windows-x86_64
+          path: dist
+
+  # Build source distribution
+  sdist:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build sdist
+        uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+
+      - name: Upload sdist
+        uses: actions/upload-artifact@v7
+        with:
+          name: wheels-sdist
+          path: dist
+
+  # Install each wheel where it can run, and run the program
+  test:
+    needs: [version, linux, macos, windows]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, wheel: manylinux-x86_64 }
+          - { os: ubuntu-24.04-arm, wheel: manylinux-aarch64 }
+          - { os: macos-15-intel, wheel: macos-x86_64 }
+          - { os: macos-latest, wheel: macos-aarch64 }
+          - { os: windows-latest, wheel: windows-x86_64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-${{ matrix.wheel }}
+          path: dist
+
+      - name: Install and test the wheel
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python -m pip install --no-index --only-binary :all: --find-links dist "oxixml==$VERSION"
+          python tools/oxixml-cli/tests/wheel.py "$VERSION"
+
+      - name: Run the example with the installed program
+        if: runner.os != 'Windows'
+        run: bash examples/oxixml-10way.sh
+
+  # The same in Alpine Linux
+  test-musl:
+    needs: [version, linux]
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64 }
+          - { os: ubuntu-24.04-arm, target: aarch64 }
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-musllinux-${{ matrix.target }}
+          path: dist
+
+      - name: Install and test the wheel
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          docker run --rm --env VERSION --volume "$PWD:/oxixml:ro" --workdir /oxixml python:3.14-alpine sh -ec '
+            python -m pip install --no-index --only-binary :all: --find-links dist "oxixml==$VERSION"
+            python -B tools/oxixml-cli/tests/wheel.py "$VERSION"'
+
+  # The same with what pip builds from the source distribution
+  test-sdist:
+    needs: [version, sdist]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: '3.14'
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: wheels-sdist
+          path: dist
+
+      - name: Build, install and test the source distribution
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          python -m pip install "dist/oxixml-$VERSION.tar.gz"
+          python tools/oxixml-cli/tests/wheel.py "$VERSION"
+
+  # Publish to PyPI
+  publish:
+    name: Publish to PyPI
+    runs-on: ubuntu-latest
+    needs: [version, linux, macos, windows, sdist, test, test-musl, test-sdist]
+    if: needs.version.outputs.publish == 'true'
+    environment:
+      name: pypi
+      url: https://pypi.org/project/oxixml/
+    permissions:
+      id-token: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v8
+        with:
+          pattern: wheels-*
+          merge-multiple: true
+          path: dist
+
+      # tools/oxixml-cli/tests/python_package.rs runs this script.
+      - name: Check the files
+        id: files
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          ls -la dist/
+          for file in dist/*; do
+            case "$file" in
+              "dist/oxixml-$VERSION-py3-none-"*.whl | "dist/oxixml-$VERSION.tar.gz") ;;
+              *) echo "::error::$file is not of version $VERSION"; exit 1 ;;
+            esac
+          done
+          count=$(ls dist | wc -l)
+          [ "$count" -eq 8 ] || { echo "::error::$count files in place of 7 wheels and the source"; exit 1; }
+
+      # A failed job can be run again when the tag is on another commit already.
+      # tools/oxixml-cli/tests/python_package.rs runs this script.
+      - name: Check where the tag is now
+        id: tag
+        shell: bash
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+          COMMIT: ${{ needs.version.outputs.commit }}
+        run: |
+          set -euo pipefail
+          tag="refs/tags/v$VERSION"
+          # An annotated tag has a second line, with its commit.
+          commit=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$tag" "$tag^{}" | tail -n 1 | cut -f 1)
+          [ "$commit" = "$COMMIT" ] || { echo "::error::the tag v$VERSION is not on $COMMIT"; exit 1; }
+
+      # Without `skip-existing`: PyPI takes a file again if it is the same, and a file with the same
+      # name and other content is a mistake that must not go unnoticed.
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          verbose: true

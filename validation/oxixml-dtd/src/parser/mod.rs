@@ -69,6 +69,8 @@ pub struct DtdParser {
     version: XmlVersion,
     /// Whether the document is `standalone="yes"`.
     standalone: bool,
+    /// Whether the DTD is read for a processor that validates.
+    validating: bool,
 }
 
 impl Default for DtdParser {
@@ -96,6 +98,7 @@ impl DtdParser {
             budget: ExpansionLimits::DEFAULT.budget(),
             version: XmlVersion::Implicit1_0,
             standalone: false,
+            validating: true,
         }
     }
 
@@ -138,6 +141,47 @@ impl DtdParser {
     #[must_use]
     pub fn with_xml_version(mut self, version: XmlVersion) -> Self {
         self.version = version;
+        self
+    }
+
+    /// Reads the DTD as part of a document that is `standalone="yes"`, or not, as by default.
+    /// [`DocumentValidator`](crate::DocumentValidator) takes this from the document.
+    #[must_use]
+    pub fn with_standalone(mut self, standalone: bool) -> Self {
+        self.standalone = standalone;
+        self
+    }
+
+    /// Reads the DTD for a processor that validates, as by default, or for one that does not (XML
+    /// 1.0 §5.1), which needs the entities and attributes declared, and nothing else:
+    ///
+    /// * The external subset or an external parameter entity that the resolver does not supply is
+    ///   left out, where it is an error by default. The attribute-list and entity declarations
+    ///   after the reference to it are not used, since it may have declared the same names, and the
+    ///   first declaration binds; with [`with_standalone`](Self::with_standalone) they are.
+    ///   [`Dtd::has_left_out_entities`] tells whether anything was left out.
+    /// * Element type declarations are checked, and not kept: their content models may name any
+    ///   number of element types.
+    ///
+    /// # Examples
+    ///
+    /// ```
+    /// use oxixml_dtd::DtdParser;
+    ///
+    /// let declaration = r#"a SYSTEM "a.dtd" [<!ATTLIST a b CDATA "c">]"#;
+    /// assert!(DtdParser::new().parse_doctype(declaration).is_err());
+    ///
+    /// let dtd = DtdParser::new()
+    ///     .with_validation(false)
+    ///     .parse_doctype(declaration)?;
+    /// assert!(dtd.has_left_out_entities());
+    /// let default = dtd.attributes("a").and_then(|list| list.get("b")?.default().value());
+    /// assert_eq!(default, Some("c"));
+    /// # Ok::<(), oxixml_dtd::DtdError>(())
+    /// ```
+    #[must_use]
+    pub fn with_validation(mut self, validate: bool) -> Self {
+        self.validating = validate;
         self
     }
 
@@ -229,6 +273,7 @@ impl DtdParser {
                 true,
             );
             parser.standalone = self.standalone;
+            parser.validating = self.validating;
             parser.skip_whitespace(false)?;
             let name = parser.read_name()?;
             parser.dtd.set_name(name);
@@ -262,17 +307,19 @@ impl DtdParser {
                 system_id: id.system_id().unwrap_or_default(),
                 base,
             };
-            let subset = resolve(&mut *self.resolver, &request)
-                .map_err(DtdError::detached)
-                .and_then(|resolved| {
-                    source(&resolved.text, resolved.base, self.version, true)
-                        .map_err(|error| error.within(EXTERNAL_SUBSET))
-                })?;
-            self.subset_parser(&mut dtd, subset, false)
-                .of_declaration()
-                .run(Stop::Eof)
-                .map_err(|error| error.within(EXTERNAL_SUBSET))?;
-            dtd.set_external_subset_read(true);
+            match resolve(&mut *self.resolver, &request) {
+                Err(_) if !self.validating => dtd.leave_out_entity(self.standalone),
+                Err(kind) => return Err(DtdError::detached(kind)),
+                Ok(resolved) => {
+                    let subset = source(&resolved.text, resolved.base, self.version, true)
+                        .map_err(|error| error.within(EXTERNAL_SUBSET))?;
+                    self.subset_parser(&mut dtd, subset, false)
+                        .of_declaration()
+                        .run(Stop::Eof)
+                        .map_err(|error| error.within(EXTERNAL_SUBSET))?;
+                    dtd.set_external_subset_read(true);
+                }
+            }
         }
 
         self.finish(&mut dtd)?;
@@ -329,7 +376,7 @@ impl DtdParser {
         subset: Source,
         internal: bool,
     ) -> SubsetParser<'a> {
-        let standalone = self.standalone;
+        let (standalone, validating) = (self.standalone, self.validating);
         let mut parser = SubsetParser::new(
             Scanner::new(subset),
             dtd,
@@ -338,11 +385,13 @@ impl DtdParser {
             internal,
         );
         parser.standalone = standalone;
+        parser.validating = validating;
         parser
     }
 
     /// Normalizes attribute defaults and runs the DTD-level validity checks.
     fn finish(&mut self, dtd: &mut Dtd) -> Result<(), DtdError> {
+        dtd.reopen();
         normalize_attribute_defaults(dtd, &mut self.budget)?;
         dtd.check_attribute_declarations();
         check_default_values(dtd);
@@ -353,13 +402,15 @@ impl DtdParser {
 /// Rewrites every attribute default into its normalized form (XML 1.0 §3.3.3),
 /// now that every entity declaration is known.
 ///
-/// A default that references an entity the DTD does not declare is left as written, and the
-/// violation of VC: Entity Declared (§4.1) recorded, if it was not where the default is read: when
-/// it is the replacement text of an entity that holds the reference. Every other failure is
+/// A default that references an entity the DTD does not declare is left as written and marked
+/// ([`AttributeDecl::has_unresolved_default`](crate::AttributeDecl::has_unresolved_default)), and
+/// the violation of VC: Entity Declared (§4.1) recorded, if it was not where the default is read:
+/// when it is the replacement text of an entity that holds the reference. Every other failure is
 /// fatal: recursion, a spent budget, and what no attribute value may refer to, an external entity
 /// (§3.1, WFC: No External Entity References) or an unparsed one.
 fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<(), DtdError> {
-    let mut updates: Vec<(String, String, DefaultDecl)> = Vec::new();
+    // Each default normalized, or `None` for one that is left as written.
+    let mut updates: Vec<(String, String, Option<DefaultDecl>)> = Vec::new();
     let mut undeclared = Vec::new();
     for list in dtd.attribute_lists() {
         for declaration in list.iter() {
@@ -378,6 +429,11 @@ fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<()
                                 declaration.position(),
                             ));
                         }
+                        updates.push((
+                            list.element().to_owned(),
+                            declaration.name().to_owned(),
+                            None,
+                        ));
                         continue;
                     }
                     _ => {
@@ -393,7 +449,7 @@ fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<()
             updates.push((
                 list.element().to_owned(),
                 declaration.name().to_owned(),
-                replacement,
+                Some(replacement),
             ));
         }
     }
@@ -401,7 +457,10 @@ fn normalize_attribute_defaults(dtd: &mut Dtd, budget: &mut Budget) -> Result<()
         if let Some(list) = dtd.attributes_mut(&element)
             && let Some(declaration) = list.get_mut(&attribute)
         {
-            declaration.set_default(default);
+            match default {
+                Some(default) => declaration.set_default(default),
+                None => declaration.leave_default_unresolved(),
+            }
         }
     }
     for error in undeclared {

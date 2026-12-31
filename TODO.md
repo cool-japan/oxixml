@@ -5,7 +5,7 @@ processing in COOLJAPAN — present and future. Natively: Apache **Xerces + Xala
 **Saxon** + **Oxigraph**, in one workspace. **Foundation-pure:** 0 external crates in default
 features (serde/tokio only behind off-by-default features). Budget ~200–300k LOC — 0.1.0 shipped
 at 296k lines of Rust, 0.1.1 stands at 396k, 0.1.2 stands at 397k, 0.1.3 stands at 436k,
-0.1.4 stands at 458k, 0.2.0 stands at 466k.
+0.1.4 stands at 458k, 0.2.0 stands at 466k, 0.2.1 stands at 476k.
 
 **Key decisions:** bundle the Xerces/Xalan tier from the start · spec depth = 1.0→3.x staircase ·
 lead the processing tier with DOM+XPath+c14n · OxiXML owns syntax/model/validation, execution
@@ -124,7 +124,8 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
   38.0 months / 33.9 people.) (At 0.1.3: 1,201 Rust files, 436,333 LoC Rust, 438,026 total SLoC;
   ~$16.0M / 39.5 months / 36.1 people.) (At 0.1.4: 1,288 Rust files, 458,457 LoC Rust, 460,162 total SLoC;
   ~$16.9M / 40.3 months / 37.3 people.) (At 0.2.0: 1,309 Rust files, 466,511 LoC Rust, 468,217 total SLoC;
-  ~$17.2M / 40.5 months / 37.7 people.)
+  ~$17.2M / 40.5 months / 37.7 people.) (At 0.2.1: 1,327 Rust files, 476,103 LoC Rust, 478,335 total SLoC;
+  ~$17.6M / 40.9 months / 38.2 people.)
 - [x] Final stub sweep: no `todo!`/`unimplemented!`/empty pub fns anywhere (4 quick-xml-heritage FIXME comments in oxixml-xml tracked separately).
 - [x] LICENSE copied into each of the 44 publishable crate dirs (verified packaged via `cargo package --list`). The crates.io `oxixml` 0.0.1 placeholder is superseded by the 0.1.0 release version.
 - [x] Version bump to **0.1.0** (2026-07-29): `[workspace.package] version` + all 44 `[workspace.dependencies]` entries, README install snippets, facade/compat doc snippets, RELEASING.md baseline, CHANGELOG heading, Cargo.lock.
@@ -142,7 +143,7 @@ re-exports as `quick_xml::*`. `oxixml-iri` mirrors **oxiri**, `oxixml-langtag` m
 
 - [x] `oxixml-svg` — typed SVG 1.1/2.0 document model over `oxixml-dom` (`SvgDocument`/`SvgElement`), reference resolution with cycle detection, CSS cascade with a documented selector subset.
 - [x] Complete microsyntax layer: path data with spec error-recovery, transform lists, lengths/angles, colors (149 named), paint, viewBox/preserveAspectRatio, points, SMIL clock/timing, style declarations.
-- [x] Vocabulary catalogs: 88 elements, 216 attributes, content models.
+- [x] Vocabulary catalogs: 88 elements, 399 attributes, content models.
 - [x] Geometry engine: bezier/arc math per SVG Appendix F, exact bounding boxes, path length/point-at-length, viewBox transforms.
 - [x] `SvgBuilder` programmatic writer with correct escaping + `PathBuilder`.
 - [x] SVG-aware linter (18 diagnostic codes).
@@ -468,8 +469,86 @@ already behaved this way or whether it is the known cost of a 0.1.3 change.
 - [ ] RDF 1.1 syntax only. TriX predates RDF 1.2 and no published draft gives it a triple term or a
   base direction, so the serializer refuses both. A syntax of our own is a decision for the owner.
 
+### R8 — valid SVG that the linter of `oxixml-svg` still reports
+
+Counted on the 525 files of the W3C SVG 1.1 (Second Edition) test suite, without the findings about deprecated names:
+13,731 with 0.2.0, 3,220 after the first round of 0.2.1, 83 now. Each of the 83 was looked at: 70 are mistakes in
+the files, 12 are properties where they have no effect (the first open point below), and one is a reference whose
+target a script makes (`struct-use-14-f`).
+
+- [x] `unknown-attribute` (2,399, now 5): `AttrId` has 399 names, compared by machine with the attribute indexes of
+  SVG 1.1 and SVG 2. The event attributes are a closed list.
+- [x] `content-model-violation` (563, now 3): `font-face` and its like; the tables are the union of both versions.
+- [x] `begin` and `end` with white space around the sign (119, now 0), in `parse_timing_list`.
+- [x] The system colors of CSS 2 and CSS Color 4, and the color functions of CSS.
+- [x] The keywords of `font-size`, `refX` and `refY`, `calc()` and the other math functions, `var()`.
+- [x] `translate(50 50)rotate(45)` (9, now 0), in `TransformList::parse`.
+- [x] `stop-color`, `stop-opacity` and the other properties that are not inherited, on what can hold their users.
+- [x] `a` inside `text` (7 and 1, now 0).
+- [x] `additive` and `accumulate` on `animateColor`.
+- [x] The marker properties on every shape.
+- [x] `dominant-baseline` is inherited, in `PropertyId::inherited` and in the cascade.
+- [x] A reference to an id in foreign content was a `dangling-reference` (1, now 0; `text-tref-02-b`).
+
+Found on the way, and open. 0.2.0 has all of it, except that the linter knows more than the typed model now (the
+fourth and the fifth point):
+
+- [ ] `attribute-not-applicable` for a property that has no effect, such as `stop-color` on a `rect` or
+  `image-rendering` on a `path`. SVG 2 (§6.6) allows most presentation attributes on every element, so this is
+  advice, not a mistake, but `--deny-warnings` refuses the file. `Severity::Info` would tell the two apart.
+- [ ] `href-duplicated` is a warning, although SVG 2 (§16.1.6) lets a program write `xlink:href` next to `href` for
+  old readers. It should be one only if the two differ.
+- [ ] The values of 190 attributes are not read, the 124 event attributes not counted. For some of them any text will
+  do, but `stroke-linecap="rund"` gives no finding, nor does a wrong number in `kernelMatrix`, `rotate`, `keyTimes`
+  or `units-per-em`.
+- [ ] The typed values cannot hold what the linter accepts: system colors, the color functions of CSS Color 4 and 5,
+  `calc()`, the keywords of `font-size`, `refX` and `refY`, `var()`. `Color`, `Paint` and `Length` are exhaustive, so
+  this needs 0.3.0.
+- [ ] `IdIndex`, `SvgElement::id` and `local_reference` know `id` and the bare fragment alone. The linter resolves
+  `xml:id`, `#xpointer(id(a))` and `#%61` as well (`follow` in `lint/rules/refs.rs`). Of two elements with one id
+  `IdIndex` takes the first, foreign or not, and calls the other a duplicate; the linter takes the one of SVG.
+- [ ] `PropertyId::D` is listed as inherited; SVG 2 (§9.3.2) has "Inherited: no".
+- [ ] Wrong values that pass: `width="auto"` on `pattern`, `mask` and `filter`, `transform="translate(1),"`, `x="1."`,
+  `rotate(5)` without a unit in `style`, `begin=",a.end"`, where the id is `,a`, `begin="1.s"`, which is read as the
+  event `s` of the element `1`, and clock values with a part of one digit or above 59 (`1:2:3`, `00:60`).
+- [ ] CSS that is not read, so that valid values are reported: escapes (`\72 ed`), `attr()`, `if()`, and
+  `width="min-content"`. `Declaration::name` writes `--Foo` in lower case, but custom properties are case-sensitive.
+- [ ] Names that stay an `unknown-attribute`: `focusable` (SVG Tiny 1.2, in many icon sets), `nonce` (HTML, for a
+  content security policy), the RDFa attributes of SVG Tiny 1.2 (`resource`, `content`), and those of the draft
+  elements (`hatch`, mesh gradients).
+- [ ] A `switch` takes every child that a `g` takes, but for `font-face`; its list in SVG 1.1 (§5.8.2) is shorter.
+
+### R9 — the command `oxixml`, found while writing its recipes
+
+- [x] `canon` leaves out attributes that the DTD of the document gives a default: `<!ATTLIST a b CDATA "x">` and
+  `<a/>` have to become `<a b="x"></a>` (Canonical XML 1.0 §1.1; `xmllint --c14n` does so, and `query` sees the
+  attribute). `oxixml-c14n` leaves this to its caller, as its documentation says, and the command did not do it.
+  Tokenized attribute types were not normalized either. `xmlconf/output` of the test suite compares it now.
+- [x] `svg` ends with 0 when it has warnings only, and a misspelled attribute or an invalid value is a warning. A
+  hook or a program that has to refuse such a file has the option `--deny-warnings` now. It still refuses a valid
+  file with a property that has no effect or with `xlink:href` next to `href` (R8), and one with an element that
+  SVG 2 has dropped, such as `font-face`.
+- [ ] `lint` accepts three documents that Namespaces in XML 1.0 (§3) forbids, `NE13a.xml`, `NE13b.xml` and
+  `NE13c.xml` in `eduni/namespaces/errata-1e` of the W3C XML Conformance Test Suite:
+  `http://www.w3.org/XML/1998/namespace` or `http://www.w3.org/2000/xmlns/` declared as the default namespace, and
+  an element with the prefix `xmlns`. `oxixml-dom` (`fmt`, `canon`) accepts the first, and `query` the third.
+  `xmlconf/wellformed` skips them, since it leaves out the cases of errata.
+
+### R10 — XSLT, found while the default of `indent` was repaired (#9)
+
+- [x] `oxixml transform` dropped the documents that `xsl:result-document` writes to an `href`, and ended with 0
+  without a word. `--result-documents` names the directory that they are written below, and without it a warning
+  names each. The command wrote every result in UTF-8, too, whatever encoding its XML declaration named.
+- [ ] `build-tree="no"` with `html` or `xhtml` goes through the serializer of `fn:serialize`
+  (`oxixml-fn/src/xmlio/serialize/xml`), which with `indent="yes"` breaks lines next to inline elements. It should
+  take the rules of `oxixml-xslt/src/serialize/layout.rs`.
+- [ ] `fn:transform` takes only `indent` from `serialization-params`, and ignores the others.
+- [ ] `--result-documents` takes the names of devices on Windows (`NUL`, `CON`, `COM1`) for names of files.
+- [ ] `--result-documents` makes the directory before the transformation starts, so an empty one is left when that
+  fails.
+
 ---
 *Documented scope gaps (feature-gated or deferred, stated in crate docs):* XSLT 3.0 streaming ·
 XSD 1.1 full assertion coverage · XMLDSig XSLT transform + certificate-revocation checking
 (CRL/OCSP) · XMLEnc Triple DES/PBKDF2 (policy-excluded) + dh/dh-es AgreementMethod construction ·
-CJK legacy encodings · HDT write optimization · RDFa full suite.
+HDT write optimization · RDFa full suite.

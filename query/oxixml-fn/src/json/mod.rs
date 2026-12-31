@@ -43,6 +43,7 @@ use oxixml_infoset::memory;
 use oxixml_infoset::{AtomicType, AtomicValue, Item, Sequence, XdmArray, XdmMap};
 use parser::{Duplicates, JsonValue, StringPolicy};
 
+pub(crate) use xml::json_escape;
 pub use xml::{json_to_xml, json_to_xml_with_base, xml_to_json};
 
 /// Which function's option rules apply.
@@ -662,7 +663,7 @@ fn json_string_literal(
                 || !parser::is_xml_character(character)
                 || options.escape_beyond.is_some_and(|limit| code > limit) =>
             {
-                out.push_str(&xml::json_escape(character));
+                out.push_str(&json_escape(character));
             }
             _ => out.push(character),
         }

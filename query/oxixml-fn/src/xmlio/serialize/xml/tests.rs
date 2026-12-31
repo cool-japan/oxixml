@@ -1161,3 +1161,97 @@ fn the_html_method_reads_version_as_a_version_of_html() -> Result<(), Box<dyn st
     assert_eq!(serialize(&value, &html("1.1"))?, "<p>a\u{7}b</p>");
     Ok(())
 }
+
+/// Serialization 3.1 §4: "any characters that cannot be represented in the selected encoding" are
+/// escaped, in the text and the attributes. Nothing can stand for one in a comment or a script.
+#[test]
+fn what_the_encoding_lacks_is_written_as_a_reference() -> Result<(), Box<dyn std::error::Error>> {
+    let value = document(
+        "<a b='\u{e9}\u{20ac}'>\u{e9}\u{20ac}<c>\u{e9}\u{20ac}</c><!--\u{e9}--><script>\u{e9}</script></a>",
+    )?;
+    let written = |method: OutputMethod, encoding: &str, others: &[char]| {
+        let parameters = SerializationParameters::default()
+            .with_method(method)
+            .with_encoding(encoding)
+            .with_unencodable_characters(others.iter().copied())
+            .with_cdata_section_elements(vec![ExpandedName::new(None::<String>, "c")]);
+        serialize(&value, &parameters)
+    };
+    assert_eq!(
+        written(OutputMethod::Xml, "US-ASCII", &[])?,
+        "<a b=\"&#233;&#8364;\">&#233;&#8364;<c>&#233;&#8364;</c><!--\u{e9}--><script>&#233;</script></a>"
+    );
+    assert_eq!(
+        written(OutputMethod::Html, "US-ASCII", &[])?,
+        "<a b=\"&#233;&#8364;\">&#233;&#8364;<c>&#233;&#8364;</c><!--\u{e9}--><script>\u{e9}</script></a>"
+    );
+    assert_eq!(
+        written(OutputMethod::Xml, "iso-8859-1", &[])?,
+        "<a b=\"\u{e9}&#8364;\">\u{e9}&#8364;<c><![CDATA[\u{e9}]]>&#8364;</c><!--\u{e9}--><script>\u{e9}</script></a>"
+    );
+    // For any other encoding, the caller says it.
+    let whole = "<a b=\"\u{e9}\u{20ac}\">\u{e9}\u{20ac}<c><![CDATA[\u{e9}\u{20ac}]]></c><!--\u{e9}--><script>\u{e9}</script></a>";
+    assert_eq!(written(OutputMethod::Xml, "iso-8859-2", &[])?, whole);
+    assert_eq!(
+        written(OutputMethod::Xml, "iso-8859-2", &['\u{20ac}'])?,
+        written(OutputMethod::Xml, "iso-8859-1", &[])?
+    );
+    // The last encoding counts.
+    let twice = SerializationParameters::default()
+        .with_encoding("US-ASCII")
+        .with_encoding("UTF-8");
+    assert_eq!(twice, SerializationParameters::default());
+    Ok(())
+}
+
+/// In JSON, an escape stands for it, also in a node, whose text is a string of the result.
+#[test]
+fn what_the_encoding_lacks_is_escaped_in_json() -> Result<(), Box<dyn std::error::Error>> {
+    let written = |value: &Sequence, encoding: &str, others: &[char]| {
+        let parameters = SerializationParameters::default()
+            .with_method(OutputMethod::Json)
+            .with_encoding(encoding)
+            .with_unencodable_characters(others.iter().copied());
+        serialize(value, &parameters)
+    };
+    let text = Sequence::from(AtomicValue::string("\u{e9}\u{20ac}\u{1f600}"));
+    let node = document("<a>\u{e9}\u{20ac}</a>")?;
+    for (encoding, others, text_written, node_written) in [
+        (
+            "UTF-8",
+            &[][..],
+            "\"\u{e9}\u{20ac}\u{1f600}\"",
+            "\"<a>\u{e9}\u{20ac}<\\/a>\"",
+        ),
+        (
+            "us-ascii",
+            &[],
+            "\"\\u00E9\\u20AC\\uD83D\\uDE00\"",
+            "\"<a>\\u00E9\\u20AC<\\/a>\"",
+        ),
+        (
+            "windows-1252",
+            &['\u{1f600}'],
+            "\"\u{e9}\u{20ac}\\uD83D\\uDE00\"",
+            "\"<a>\u{e9}\u{20ac}<\\/a>\"",
+        ),
+        (
+            "iso-8859-2",
+            &['\u{20ac}', '\u{1f600}'],
+            "\"\u{e9}\\u20AC\\uD83D\\uDE00\"",
+            "\"<a>\u{e9}\\u20AC<\\/a>\"",
+        ),
+    ] {
+        assert_eq!(
+            written(&text, encoding, others)?,
+            text_written,
+            "{encoding}"
+        );
+        assert_eq!(
+            written(&node, encoding, others)?,
+            node_written,
+            "{encoding}"
+        );
+    }
+    Ok(())
+}

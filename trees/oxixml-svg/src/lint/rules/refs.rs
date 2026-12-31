@@ -32,31 +32,159 @@
 //!   `<use>` elements. [`use_reaches_cycle`] implements this as an
 //!   iterative (explicit-stack, no recursion) depth-first search.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use oxixml_dom::{Document, NodeId};
 
 use crate::lint::diagnostic::{Diagnostic, codes};
 use crate::ns::{SVG_NAMESPACE, XLINK_NAMESPACE};
+use crate::values::aspect::{PreserveAspectRatio, ViewBox};
 use crate::values::iri::{effective_href, local_reference};
+use crate::values::transform::TransformList;
 
 use super::attrs::RefSite;
 
+/// What the fragment of a reference into the same document leads to.
+#[derive(Debug, PartialEq, Eq)]
+enum Target {
+    /// This element.
+    Element(NodeId),
+    /// No element: the fragment names a view of the document, or a moment.
+    View,
+    /// The element with this `id`, which the document does not have.
+    Missing(Box<str>),
+}
+
+/// Finds what `fragment`, the part of a reference after the `#`, leads to.
+/// Nearly always it is the `id` of an element. The other forms are:
+///
+/// - `xpointer(id(x))`, the long form of `x` (SVG 1.1 §17.1.3);
+/// - `svgView(...)` (SVG 1.1 §17.3.2) and, since SVG 2 (§16.3.2), `xywh=...`
+///   and `t=...`: a part of the picture, and of the time. A time may also
+///   follow an `id`, as in `x&t=5`;
+/// - any of them with characters written as `%` and two digits.
+fn follow(fragment: &str, id_table: &HashMap<Box<str>, NodeId>) -> Target {
+    if let Some(&node) = id_table.get(fragment) {
+        return Target::Element(node);
+    }
+    let fragment = percent_decoded(fragment);
+    let mut name = &*fragment;
+    while let Some((before, segment)) = name.rsplit_once('&') {
+        if !is_segment(segment) {
+            break;
+        }
+        name = before;
+    }
+    if is_segment(name) || is_view(name) {
+        return Target::View;
+    }
+    let id = id_of_xpointer(name).unwrap_or(name);
+    match id_table.get(id) {
+        Some(&node) => Target::Element(node),
+        None => Target::Missing(id.into()),
+    }
+}
+
+/// True for `svgView(viewBox(0,0,9,9);transform(scale(5)))` and the like: a
+/// list in which each part has the value of the attribute of its name.
+fn is_view(text: &str) -> bool {
+    let Some(parts) = text
+        .strip_prefix("svgView(")
+        .and_then(|parts| parts.strip_suffix(')'))
+    else {
+        return false;
+    };
+    parts.split(';').all(|part| {
+        let Some((name, value)) = part
+            .strip_suffix(')')
+            .and_then(|part| part.trim_start().split_once('('))
+        else {
+            return false;
+        };
+        match name {
+            "viewBox" => ViewBox::parse(value).is_ok(),
+            "preserveAspectRatio" => PreserveAspectRatio::parse(value).is_ok(),
+            "transform" => TransformList::parse(value).is_ok(),
+            // These two are gone since SVG 2.
+            "zoomAndPan" => matches!(value, "disable" | "magnify"),
+            "viewTarget" => !value.is_empty(),
+            _ => false,
+        }
+    })
+}
+
+/// True for the two dimensions of a media fragment that SVG has.
+fn is_segment(text: &str) -> bool {
+    ["t=", "xywh="]
+        .iter()
+        .any(|name| text.len() > name.len() && text.starts_with(name))
+}
+
+/// The `x` of `xpointer(id(x))`, which may stand in quotes.
+fn id_of_xpointer(fragment: &str) -> Option<&str> {
+    let id = fragment.strip_prefix("xpointer(id(")?.strip_suffix("))")?;
+    let quoted = ['\'', '"']
+        .into_iter()
+        .find_map(|quote| id.strip_prefix(quote)?.strip_suffix(quote));
+    Some(quoted.unwrap_or(id))
+}
+
+/// `text` with the character for every `%` and its two digits; `text` as it
+/// is if that gives no UTF-8.
+fn percent_decoded(text: &str) -> Cow<'_, str> {
+    if !text.contains('%') {
+        return Cow::Borrowed(text);
+    }
+    let digit = |byte: u8| {
+        char::from(byte)
+            .to_digit(16)
+            .and_then(|d| u8::try_from(d).ok())
+    };
+    let mut bytes = Vec::with_capacity(text.len());
+    let mut rest = text.as_bytes();
+    while let [first, tail @ ..] = rest {
+        rest = tail;
+        if let (b'%', [high, low, after @ ..]) = (first, tail)
+            && let (Some(high), Some(low)) = (digit(*high), digit(*low))
+        {
+            bytes.push(high * 16 + low);
+            rest = after;
+        } else {
+            bytes.push(*first);
+        }
+    }
+    String::from_utf8(bytes).map_or(Cow::Borrowed(text), Cow::Owned)
+}
+
 /// Reports [`codes::DANGLING_REFERENCE`] for every collected [`RefSite`]
-/// whose target `id` is absent from `id_table`.
+/// that asks for an `id` which is absent from `id_table` and from
+/// `foreign_ids`, or for a view of the document where only an element can
+/// stand.
+///
+/// The other passes do not ask for `foreign_ids`: what stands in foreign
+/// content is not checked, so a cycle through it is not looked for.
 pub(super) fn resolve_dangling(
     id_table: &HashMap<Box<str>, NodeId>,
+    foreign_ids: &HashSet<Box<str>>,
     ref_sites: &[RefSite],
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for site in ref_sites {
-        if !id_table.contains_key(&site.reference) {
-            diagnostics.push(Diagnostic::warning(
-                codes::DANGLING_REFERENCE,
-                format!("reference to nonexistent id `#{}`", site.reference),
-                site.node,
-            ));
+        let id = match follow(&site.reference, id_table) {
+            Target::Element(_) => continue,
+            Target::View if site.is_link => continue,
+            Target::View => site.reference.clone(),
+            Target::Missing(id) => id,
+        };
+        if foreign_ids.contains(&id) || foreign_ids.contains(&site.reference) {
+            continue;
         }
+        diagnostics.push(Diagnostic::warning(
+            codes::DANGLING_REFERENCE,
+            format!("reference to nonexistent id `#{id}`"),
+            site.node,
+        ));
     }
 }
 
@@ -65,8 +193,8 @@ pub(super) fn resolve_dangling(
 /// `id_table`.
 ///
 /// Returns [`None`] when `node` has no `href`/`xlink:href`, the reference
-/// is not a same-document fragment (`#id`), or the id it names does not
-/// exist — every one of those is simply "nothing further to expand" for
+/// is not a same-document fragment (`#id`) or names a view, or the id does
+/// not exist — every one of those is simply "nothing further to expand" for
 /// cycle-detection purposes (a dangling reference is separately reported
 /// by [`resolve_dangling`], not treated as a cycle).
 fn resolve_href_target(
@@ -77,8 +205,10 @@ fn resolve_href_target(
     let href = doc.get_attribute(node, "href");
     let xlink_href = doc.get_attribute_ns(node, Some(XLINK_NAMESPACE), "href");
     let effective = effective_href(href, xlink_href)?;
-    let id = local_reference(effective)?;
-    id_table.get(id).copied()
+    match follow(local_reference(effective)?, id_table) {
+        Target::Element(target) => Some(target),
+        Target::View | Target::Missing(_) => None,
+    }
 }
 
 /// Reports [`codes::CIRCULAR_REFERENCE`] for every `<use>` in `use_nodes`
@@ -342,17 +472,94 @@ mod tests {
             RefSite {
                 node: NodeId::from_index(2),
                 reference: "exists".into(),
+                is_link: false,
             },
             RefSite {
                 node: NodeId::from_index(3),
                 reference: "missing".into(),
+                is_link: false,
+            },
+            RefSite {
+                node: NodeId::from_index(4),
+                reference: "foreign".into(),
+                is_link: false,
             },
         ];
+        let foreign = HashSet::from(["foreign".into()]);
         let mut diagnostics = Vec::new();
-        resolve_dangling(&table, &sites, &mut diagnostics);
+        resolve_dangling(&table, &foreign, &sites, &mut diagnostics);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code(), codes::DANGLING_REFERENCE);
         assert_eq!(diagnostics[0].node(), NodeId::from_index(3));
+    }
+
+    // ---- follow ----
+
+    #[test]
+    fn a_fragment_is_an_id_in_one_of_its_forms() {
+        let (_, table) = doc_with_ids(
+            r##"<svg xmlns="http://www.w3.org/2000/svg"><g id="a"/><g id="é"/><g id="b&amp;c"/></svg>"##,
+        );
+        let a = Target::Element(*table.get("a").expect("id table has a"));
+        for fragment in [
+            "a",
+            "xpointer(id(a))",
+            "xpointer(id('a'))",
+            "xpointer(id(\"a\"))",
+            "%61",
+            "xpointer%28id(a))",
+            "a&t=5",
+        ] {
+            assert_eq!(follow(fragment, &table), a, "{fragment}");
+        }
+        for (fragment, id) in [("é", "é"), ("%C3%a9", "é"), ("b&c", "b&c")] {
+            let node = *table.get(id).expect("id table has it");
+            assert_eq!(follow(fragment, &table), Target::Element(node));
+        }
+    }
+
+    #[test]
+    fn a_fragment_may_name_a_view_or_a_moment() {
+        let table = HashMap::new();
+        for fragment in [
+            "svgView(viewBox(0,0,200,200))",
+            "svgView(viewBox(0,0,200,200);preserveAspectRatio(none))",
+            "svgView(viewBox(0,0,200,200)%3BpreserveAspectRatio(none))&t=2",
+            "svgView(viewBox(0 0 200 200); transform(translate(1,2)rotate(3)))",
+            "svgView(zoomAndPan(magnify);viewTarget(a))",
+            "xywh=0,200,1000,1000",
+            "xywh=0,200,1000,1000&t=10",
+            "t=10",
+        ] {
+            assert_eq!(follow(fragment, &table), Target::View, "{fragment}");
+        }
+    }
+
+    #[test]
+    fn a_fragment_of_no_known_form_is_an_id_that_is_missing() {
+        let table = HashMap::new();
+        for (fragment, id) in [
+            ("a", "a"),
+            ("xpointer(id(a))", "a"),
+            ("a&t=5", "a"),
+            ("a&b", "a&b"),
+            ("a&b&t=5", "a&b"),
+            ("t=", "t="),
+            ("svgView", "svgView"),
+            ("svgView(viewBox(0,0,1,1)", "svgView(viewBox(0,0,1,1)"),
+            ("svgview(viewBox(0,0,1,1))", "svgview(viewBox(0,0,1,1))"),
+            ("svgView(viewBox(0,0,1))", "svgView(viewBox(0,0,1))"),
+            ("svgView(box(0,0,1,1))", "svgView(box(0,0,1,1))"),
+            ("svgView()", "svgView()"),
+            ("xpointer(/1/2)", "xpointer(/1/2)"),
+            ("view=1", "view=1"),
+            ("100%", "100%"),
+            ("%ff", "%ff"),
+            ("%4", "%4"),
+            ("%+1", "%+1"),
+        ] {
+            assert_eq!(follow(fragment, &table), Target::Missing(id.into()));
+        }
     }
 
     // ---- is_use_element ----

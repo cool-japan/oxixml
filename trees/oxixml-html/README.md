@@ -19,7 +19,7 @@ alongside for round-tripping, and well-formed HTML is never rewritten at all.
 
 ```toml
 [dependencies]
-oxixml-html = "0.2.0"
+oxixml-html = "0.2.1"
 ```
 
 ## Usage
@@ -67,5 +67,5 @@ engine this parser deliberately does not have.
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

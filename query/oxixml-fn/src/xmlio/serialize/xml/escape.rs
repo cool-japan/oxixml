@@ -70,7 +70,8 @@ fn write_replacement(out: &mut String, replacement: &str) -> bool {
 /// replaces leaves the section as well: its replacement is markup that must reach the output
 /// unescaped, and a CDATA section would escape it (Serialization 3.1 §7.4.4). A character that
 /// has to be written as a *reference* leaves it for the same reason — a CDATA section has no way
-/// to spell one, so the section is closed around it.
+/// to spell one, so the section is closed around it. A character that the encoding lacks is one
+/// of these.
 pub(super) fn write_cdata(out: &mut String, value: &str, parameters: &SerializationParameters) {
     let xml_11 = parameters.is_xml_11();
     let mut open = false;
@@ -83,6 +84,11 @@ pub(super) fn write_cdata(out: &mut String, value: &str, parameters: &Serializat
             None if needs_character_reference(character, xml_11) => {
                 let mut reference = String::new();
                 write_character_reference(&mut reference, character);
+                Some(reference)
+            }
+            None if parameters.lacks(character) => {
+                let mut reference = String::new();
+                write_unencodable(&mut reference, character);
                 Some(reference)
             }
             None => None,
@@ -149,6 +155,14 @@ fn write_character_reference(out: &mut String, character: char) {
     let _ = write!(out, "&#x{:X};", u32::from(character));
 }
 
+/// Writes a decimal character reference for a character that the encoding of the result does not
+/// have, which is the form [Serialization 3.1
+/// §7.4.2](https://www.w3.org/TR/xslt-xquery-serialization-31/#HTML_ENCODING) names for the `html`
+/// method; for the `xml` method any form will do.
+fn write_unencodable(out: &mut String, character: char) {
+    let _ = write!(out, "&#{};", u32::from(character));
+}
+
 pub(super) fn escape_text(
     out: &mut String,
     value: &str,
@@ -178,6 +192,7 @@ pub(super) fn escape_text(
             other if needs_character_reference(other, parameters.is_xml_11()) => {
                 write_character_reference(out, other);
             }
+            other if parameters.lacks(other) => write_unencodable(out, other),
             other => out.push(other),
         }
     }
@@ -256,6 +271,7 @@ pub(super) fn escape_attribute(
             other if needs_character_reference(other, parameters.is_xml_11()) => {
                 write_character_reference(out, other);
             }
+            other if parameters.lacks(other) => write_unencodable(out, other),
             other => out.push(other),
         }
     }

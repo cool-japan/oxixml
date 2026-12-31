@@ -36,6 +36,32 @@ fn happy_path_applies_a_stylesheet_to_a_file() {
     assert_eq!(stdout, "out=hello");
 }
 
+/// Issue 9: the default of `indent` is "yes" for a page (XSLT 1.0 §16.2, XSLT 3.0 §26).
+#[test]
+fn a_page_is_indented_unless_the_stylesheet_says_otherwise() {
+    let source = TempFile::new("transform-page", "xml", "<a><b>one</b><b>two</b></a>");
+    for (indent, expected) in [
+        ("", "<ul>\n   <li>one</li>\n   <li>two</li>\n</ul>\n"),
+        (r#"indent="no""#, "<ul><li>one</li><li>two</li></ul>"),
+    ] {
+        let xsl = TempFile::new(
+            "transform-page",
+            "xsl",
+            &format!(
+                r#"<xsl:stylesheet version="1.0" xmlns:xsl="http://www.w3.org/1999/XSL/Transform">
+                     <xsl:output method="html" {indent}/>
+                     <xsl:template match="a"><ul><xsl:apply-templates/></ul></xsl:template>
+                     <xsl:template match="b"><li><xsl:value-of select="."/></li></xsl:template>
+                   </xsl:stylesheet>"#
+            ),
+        );
+        let (status, stdout, stderr) =
+            run_no_stdin(&["transform", "--xsl", xsl.path(), source.path()]);
+        assert_eq!(status, 0, "{stderr}");
+        assert_eq!(stdout, expected);
+    }
+}
+
 #[test]
 fn stdin_supplies_the_source_document_when_the_path_is_a_dash() {
     let xsl = TempFile::new("transform-stdin", "xsl", IDENTITY_LIKE_XSL);

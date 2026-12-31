@@ -4,6 +4,7 @@
 use std::io::Read;
 
 use oxixml_dom::{BuildError, BuilderOptions, Document, build};
+use oxixml_xinclude::ResourceLoader;
 
 use crate::catalog_support::{self, Catalogs};
 use crate::global;
@@ -20,7 +21,7 @@ pub fn load_catalog(
     stdin: &mut dyn Read,
 ) -> Result<Option<Catalogs>, String> {
     match &globals.catalog {
-        Some(path) => catalog_support::load(path, &globals.warnings, stdin).map(Some),
+        Some(path) => catalog_support::load(path, globals, stdin).map(Some),
         None => Ok(None),
     }
 }
@@ -109,7 +110,9 @@ pub fn parse(
 ) -> Result<Document, String> {
     let document = build::parse_str_with(text, options)
         .map_err(|error| describe_parse_error(input_path, &error))?;
-    process_xinclude(document, input_path, globals, catalog)
+    let loader =
+        catalog_support::XIncludeLoader::new(catalog.cloned()).with_files(globals.files.clone());
+    process_xinclude(document, input_path, globals, &loader)
 }
 
 /// Reads the whole of `input_path`, or of `stdin` for `-`, as a document to check or validate:
@@ -126,7 +129,7 @@ pub fn read_document_text(input_path: &str, stdin: &mut dyn Read) -> Result<Stri
 
 /// The diagnostic for `input_path` failing to parse with `error`: `<path>:<line>:<col>:
 /// <message>` when the error is located, `<path>: <message>` otherwise.
-fn describe_parse_error(input_path: &str, error: &BuildError) -> String {
+pub fn describe_parse_error(input_path: &str, error: &BuildError) -> String {
     let path = io_util::display_path(input_path);
     match error.position() {
         // The position is 0-based; a diagnostic's line and column are 1-based.
@@ -140,21 +143,29 @@ fn describe_parse_error(input_path: &str, error: &BuildError) -> String {
     }
 }
 
-/// Applies XInclude processing to `document` when `globals.xinclude` is set.
-fn process_xinclude(
+/// The base IRI of the document read from `input_path`: that of `--base`, or else its own.
+pub fn base_iri(input_path: &str, globals: &global::Options) -> Option<String> {
+    globals
+        .base
+        .clone()
+        .or_else(|| io_util::file_base_uri(input_path))
+}
+
+/// Applies XInclude processing to `document`, read from `input_path`, when `globals.xinclude` is
+/// set.
+///
+/// # Errors
+///
+/// A human-readable message when XInclude processing fails.
+pub fn process_xinclude(
     mut document: Document,
     input_path: &str,
     globals: &global::Options,
-    catalog: Option<&Catalogs>,
+    loader: &dyn ResourceLoader,
 ) -> Result<Document, String> {
     if globals.xinclude {
-        let loader = catalog_support::XIncludeLoader::new(catalog.cloned());
-        let base = globals
-            .base
-            .clone()
-            .or_else(|| io_util::file_base_uri(input_path))
-            .unwrap_or_else(|| "file:///".to_owned());
-        oxixml_xinclude::process_document(&mut document, &base, &loader).map_err(|error| {
+        let base = base_iri(input_path, globals).unwrap_or_else(|| "file:///".to_owned());
+        oxixml_xinclude::process_document(&mut document, &base, loader).map_err(|error| {
             format!(
                 "XInclude processing of `{}` failed: {error}",
                 io_util::display_path(input_path)

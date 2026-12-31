@@ -78,10 +78,11 @@
 //! `xsl:source-document`, accumulators) is not implemented this cycle; nor is schema-awareness
 //! (`xsl:import-schema`, `validation`, type annotations), packaging (`xsl:package`,
 //! `xsl:use-package`, `xsl:override`, `xsl:expose`, `xsl:accept`), `xsl:evaluate`, and the
-//! `json` and `adaptive` serialization methods with their `build-tree="no"` raw output and
-//! `parameter-document`. A stylesheet that reaches one of those is rejected with this crate's
-//! own code `OXIXML0001`, so that "not implemented" is distinguishable from "not valid"; an
-//! unimplemented instruction with an `xsl:fallback` child runs that instead.
+//! `parameter-document` serialization parameter. A stylesheet that reaches one of those is
+//! rejected with this crate's own code `OXIXML0001`, so that "not implemented" is
+//! distinguishable from "not valid"; an unimplemented instruction with an `xsl:fallback` child
+//! runs that instead. Of the `serialization-params` that `fn:transform` takes, only `indent` is
+//! read, and the others are ignored.
 //!
 //! # Errors of this implementation
 //!
@@ -156,6 +157,7 @@ mod api;
 mod avt;
 mod compile;
 mod content;
+mod encoding;
 mod error;
 mod location;
 mod message;

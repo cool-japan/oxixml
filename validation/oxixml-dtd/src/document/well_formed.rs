@@ -26,6 +26,7 @@ use oxixml_xml::reader::{Config, Reader};
 
 use super::Run;
 use super::locate::{position, text_from};
+use super::receiver::Receiver;
 use crate::error::Error;
 use crate::limits::ExpansionLimits;
 use crate::model::EntityDecl;
@@ -177,7 +178,7 @@ fn check_as_content(content: &str, declaration: &str) -> Result<(), oxixml_xml::
     }
 }
 
-impl<'a> Run<'a> {
+impl<'a, R: Receiver> Run<'a, R> {
     /// The error for the document `text` failing a well-formedness check in the event that
     /// starts at reader offset `offset`.
     ///

@@ -21,7 +21,7 @@ validators, XPath/XQuery, canonicalization) builds identity on top of.
 ## Install
 
 ```sh
-cargo add oxixml-qname@0.2.0
+cargo add oxixml-qname@0.2.1
 ```
 
 ## Usage

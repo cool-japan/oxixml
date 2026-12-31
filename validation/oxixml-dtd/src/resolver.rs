@@ -412,7 +412,8 @@ impl EntityResolver for FilesystemResolver {
 
 /// The characters of an external parsed entity, in the encoding its byte order mark or its text
 /// declaration names, and in UTF-8 without either (XML 1.0 §4.3.3), without copying UTF-8. A byte
-/// order mark is taken off.
+/// order mark is taken off, except before another U+FEFF: that one is a character of the entity,
+/// which the parser would take for the byte order mark.
 fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
     let sniffed = sniff_xml_encoding(&bytes);
     let from_bytes = match sniffed.byte_order_guess {
@@ -447,16 +448,21 @@ fn decode(mut bytes: Vec<u8>) -> Result<String, String> {
         Some(encoding) if is_utf16(encoding) => encoding,
         _ => declared.map_or(Encoding::Utf8, |(_, encoding)| encoding),
     };
+    let content = bytes.get(sniffed.bom_len..).unwrap_or_default();
     if encoding == Encoding::Utf8 {
-        bytes.drain(..sniffed.bom_len);
+        if !content.starts_with("\u{feff}".as_bytes()) {
+            bytes.drain(..sniffed.bom_len);
+        }
         return String::from_utf8(bytes).map_err(|error| error.to_string());
     }
-    let content = bytes.get(sniffed.bom_len..).unwrap_or_default();
     let mut text = String::with_capacity(content.len());
     encoding
         .new_decoder()
         .decode_to_string(content, &mut text, true)
         .map_err(|error| error.to_string())?;
+    if text.starts_with('\u{feff}') {
+        text.insert(0, '\u{feff}');
+    }
     Ok(text)
 }
 
@@ -599,6 +605,21 @@ mod tests {
         bytes.extend_from_slice(&[b'a', 0, b'b', 0]);
         assert_eq!(decode(bytes), Ok("ab".to_owned()));
         assert_eq!(decode(b"\xEF\xBB\xBFab".to_vec()), Ok("ab".to_owned()));
+    }
+
+    /// Only the first U+FEFF is a byte order mark (XML 1.0 §4.3.3): of what this returns the parser
+    /// takes it off, and leaves the character.
+    #[test]
+    fn a_second_byte_order_mark_is_a_character_of_the_entity() {
+        let text = "\u{feff}\u{feff}ab";
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        for bytes in [
+            text.as_bytes().to_vec(),
+            utf16.iter().copied().flat_map(u16::to_le_bytes).collect(),
+            utf16.iter().copied().flat_map(u16::to_be_bytes).collect(),
+        ] {
+            assert_eq!(decode(bytes), Ok(text.to_owned()));
+        }
     }
 
     /// XML 1.0 §4.3.3: "parsed entities which are stored in an encoding other than UTF-8 or UTF-16

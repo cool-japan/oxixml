@@ -11,7 +11,7 @@ minimal unsigned bigint that backs RSA signature verification in `oxixml-dsig`.
 
 ```toml
 [dependencies]
-oxixml-support = "0.2.0"
+oxixml-support = "0.2.1"
 ```
 
 ## Usage
@@ -54,5 +54,5 @@ and RFC 4231 (HMAC-SHA-256/384/512).
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

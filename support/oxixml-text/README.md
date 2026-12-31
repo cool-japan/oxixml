@@ -11,7 +11,7 @@ percent-encoding for IRIs, and `f64`/`f32` string formatting for both ECMAScript
 
 ```toml
 [dependencies]
-oxixml-text = "0.2.0"
+oxixml-text = "0.2.1"
 ```
 
 ## Usage
@@ -48,5 +48,5 @@ Rust's own `{}`/`{:e}` formatters) implement.
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

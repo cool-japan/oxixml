@@ -23,6 +23,7 @@ Thumbs.db
 .claude/
 
 # Python
+/dist/
 __pycache__/
 *.py[cod]
 

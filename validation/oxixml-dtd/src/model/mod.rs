@@ -192,6 +192,8 @@ pub struct Dtd {
     has_external_subset: bool,
     saw_parameter_entity_reference: bool,
     external_subset_read: bool,
+    left_out: bool,
+    closed: bool,
     xml11: bool,
 }
 
@@ -274,6 +276,32 @@ impl Dtd {
         self.saw_parameter_entity_reference = true;
     }
 
+    /// Whether the external subset or an external parameter entity was left out, so that the
+    /// DTD may declare more than is known here (see
+    /// [`DtdParser::with_validation`](crate::DtdParser::with_validation)).
+    #[must_use]
+    pub fn has_left_out_entities(&self) -> bool {
+        self.left_out
+    }
+
+    /// Records that an external entity with declarations was left out. Unless the document is
+    /// `standalone`, the attribute-list and entity declarations that come after it are not used:
+    /// it may have held others, which would bind instead (XML 1.0 §5.1).
+    pub(crate) fn leave_out_entity(&mut self, standalone: bool) {
+        self.left_out = true;
+        self.closed |= !standalone;
+    }
+
+    /// Whether attribute-list and entity declarations are not used any more.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.closed
+    }
+
+    /// Ends the reading of the DTD: what is added from now on is used.
+    pub(crate) fn reopen(&mut self) {
+        self.closed = false;
+    }
+
     /// Looks up an element type declaration.
     #[must_use]
     pub fn element(&self, name: &str) -> Option<&ElementDecl> {
@@ -353,6 +381,9 @@ impl Dtd {
     ///
     /// Returns `true` when the definition was kept.
     pub fn add_attribute(&mut self, element: &str, declaration: AttributeDecl) -> bool {
+        if self.closed {
+            return false;
+        }
         self.attributes
             .entry(element.to_owned())
             .or_insert_with(|| AttributeList::new(element))
@@ -392,7 +423,7 @@ impl Dtd {
             EntityKind::General => &mut self.general_entities,
             EntityKind::Parameter => &mut self.parameter_entities,
         };
-        if table.contains_key(declaration.name()) {
+        if self.closed || table.contains_key(declaration.name()) {
             return false;
         }
         table.insert(declaration.name().to_owned(), declaration);

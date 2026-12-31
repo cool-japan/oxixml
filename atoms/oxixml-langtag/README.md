@@ -21,7 +21,7 @@ The crate is `#![no_std]` (with `alloc`). The default-on `std` feature adds only
 ## Install
 
 ```sh
-cargo add oxixml-langtag@0.2.0
+cargo add oxixml-langtag@0.2.1
 ```
 
 ## Usage

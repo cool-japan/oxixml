@@ -30,7 +30,7 @@
 //! * **Exit codes**: `0` success; `1` the command line itself was invalid; `2` the input, schema
 //!   or stylesheet could not be read or processed; `3` the requested check completed and found
 //!   the input invalid (`validate`), not well-formed (`lint`), or containing at least one
-//!   error-severity finding (`svg`).
+//!   error-severity finding (`svg`; with `--deny-warnings`, a warning-severity one, too).
 //! * **Global flags**, accepted by whichever subcommands they are meaningful for: `--catalog
 //!   <FILE>` (OASIS XML Catalog resolution), `--xinclude` (resolve `xi:include` first),
 //!   `--base <IRI>` (the base IRI for relative references), `--quiet`/`--verbose`, and
@@ -86,10 +86,12 @@ pub mod args;
 mod catalog_support;
 mod commands;
 mod diagnostics;
+mod entity_files;
 mod exit;
 mod global;
 mod io_util;
 mod report;
+mod result_documents;
 mod well_formed;
 
 use std::io::{Read, Write};
@@ -119,7 +121,7 @@ GLOBAL OPTIONS (accepted by whichever subcommands they are meaningful for):
     --catalog <FILE>    Resolve external references through an OASIS XML Catalog.
     --xinclude          Resolve <xi:include> elements before processing.
     --base <IRI>        The base IRI used to resolve relative references.
-    --quiet             Suppress informational summary lines.
+    --quiet             Suppress informational summary lines and warnings.
     --verbose           Print additional progress information to stderr.
     --version           Print the version and exit.
     -h, --help          Print this help and exit. Combine with a subcommand

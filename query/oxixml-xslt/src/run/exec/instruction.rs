@@ -12,7 +12,7 @@ use crate::error::{XsltError, XsltResult};
 use crate::location::Location;
 use crate::names::XSLT_NAMESPACE;
 use crate::names::XmlText as _;
-use crate::output::OutputProperties;
+use crate::output::{OutputDefinition, OutputProperties};
 use oxixml_infoset::memory;
 use oxixml_infoset::{ExpandedName, Item, NodeKind, Sequence, XdmNode};
 use oxixml_qname::{XML_NAMESPACE, XMLNS_NAMESPACE, is_ncname};
@@ -453,13 +453,13 @@ impl Transformer {
     #[inline(never)]
     pub(super) fn settle_output(
         &mut self,
-        compiled: &OutputProperties,
+        compiled: &OutputDefinition,
         deferred: &crate::compile::DeferredOutput,
         context: &Context,
-    ) -> XsltResult<Arc<OutputProperties>> {
+    ) -> XsltResult<Arc<OutputDefinition>> {
         let mut output = match &deferred.format {
             None => {
-                memory::reserve(compiled.size())?;
+                memory::reserve(compiled.properties.size())?;
                 compiled.clone()
             }
             Some(template) => {
@@ -468,7 +468,7 @@ impl Transformer {
                 let name = names.resolve_output_definition(&format)?;
                 match self.ir().named_outputs.get(&name) {
                     Some(named) => {
-                        memory::reserve(named.size())?;
+                        memory::reserve(named.properties.size())?;
                         (**named).clone()
                     }
                     None => {
@@ -492,7 +492,7 @@ impl Transformer {
             )?;
         }
         memory::reserve(crate::output::map_size(&deferred.character_map))?;
-        output.character_map.extend(
+        output.properties.character_map.extend(
             deferred
                 .character_map
                 .iter()
@@ -526,12 +526,12 @@ impl Transformer {
         item_separator: Option<&str>,
     ) -> XsltResult<crate::tree::ResultTree> {
         if crate::serialize::builds_a_tree(output) {
-            return self.run_to_final_tree(content, context, item_separator);
+            return self.run_to_final_tree(content, context, item_separator, None);
         }
         let raw = self.run_to_raw_result(content, context, item_separator)?;
         let text = crate::serialize::serialize_raw(&raw, output)?;
         Ok(self
-            .run_to_final_tree(&[], context, None)?
+            .run_to_final_tree(&[], context, None, None)?
             .with_raw_serialization(text))
     }
 

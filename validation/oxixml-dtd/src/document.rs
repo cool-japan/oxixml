@@ -1,4 +1,4 @@
-//! Validating a whole XML document, end to end.
+//! Validating a whole XML document, end to end, and writing it out as one that needs no DTD.
 //!
 //! [`DocumentValidator`] wires the three pieces of this crate together with the
 //! pull parser of [`oxixml_xml`]:
@@ -17,6 +17,9 @@
 //! subset declares within the [`ExpansionLimits`] the validator was given, so that
 //! one set of limits governs every expansion, and a limit that is reached is
 //! reported as that limit.
+//!
+//! [`DocumentExpander`] reads a document the same way, and writes it out instead: with the
+//! text of its entities in it, its default attributes, and its attribute values normalized.
 //!
 //! # Examples
 //!
@@ -60,10 +63,14 @@ use crate::parser::{DtdParser, resolve};
 use crate::resolver::{EntityResolver, ExternalKind, ResolveRequest};
 use crate::validate::{ValidationOptions, Validator};
 
+mod expand;
 mod locate;
+mod receiver;
 mod well_formed;
 
+pub use expand::{DocumentExpander, ExpandedDocument};
 use locate::{DocumentOffsets, body_offset, document_offset, locate_offsets};
+use receiver::Receiver;
 
 /// The outcome of validating a document.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -201,7 +208,7 @@ impl DocumentValidator {
         xml: &str,
         base: Option<&str>,
     ) -> Result<ValidationReport, Error> {
-        let (dtd, standalone) = self.read_prolog(xml, base)?;
+        let (dtd, standalone) = read_prolog(&mut self.parser, xml, base)?;
         let mut options = self.options;
         if standalone.is_some() {
             options.standalone = standalone;
@@ -216,20 +223,17 @@ impl DocumentValidator {
             let validator = Validator::new(&dtd, options);
             // The errors in the DTD come first, and are located already.
             let located = validator.errors().len();
-            let mut run = Run {
+            let mut run = Run::new(
                 validator,
-                dtd: &dtd,
-                budget: self.parser.budget(),
-                open_entities: OpenEntities::default(),
-                standalone: options.standalone,
-                resolver: self.parser.resolver_mut(),
-                external_texts: ExternalTexts::new(&external_texts),
-                checked_entity_texts: HashMap::new(),
-            };
+                &dtd,
+                options.standalone,
+                &mut self.parser,
+                &external_texts,
+            );
             let fed = run.feed_document(xml);
             let spent = run.budget;
             let finished = fed.map(|()| {
-                let mut errors = run.validator.finish();
+                let mut errors = run.receiver.finish();
                 let found = errors.iter_mut().skip(located);
                 locate_offsets(xml, found.map(ValidityError::position_mut).collect());
                 errors
@@ -249,80 +253,84 @@ impl DocumentValidator {
             standalone,
         })
     }
+}
 
-    /// Reads the XML declaration and the document type declaration.
-    fn read_prolog(&mut self, xml: &str, base: Option<&str>) -> Result<(Dtd, Option<bool>), Error> {
-        let mut reader = Reader::from_str(xml);
-        let mut standalone = None;
-        let mut version = XmlVersion::Implicit1_0;
-        loop {
-            // Well-formedness is checked up to the document type declaration, which goes to the
-            // DTD parser first: its caps turn a hostile internal subset into a clean error. The
-            // document pass checks the declaration too, once the DTD parser has accepted it.
-            let offset = reader.buffer_position();
-            reader.config_mut().check_well_formedness = !well_formed::is_doctype_at(xml, offset);
-            match reader
-                .read_event()
-                .map_err(|error| well_formed::located(xml, offset, &error))?
-            {
-                Event::Decl(declaration) => {
-                    // A later version than 1.1 is read as XML 1.0, as the reader does.
-                    if matches!(declaration.version(), Ok(ref number) if **number == *b"1.1") {
-                        version = XmlVersion::Explicit1_1;
-                    }
-                    if let Some(value) = declaration.standalone() {
-                        let value = value.map_err(|error| Error::Xml(error.to_string()))?;
-                        standalone = match value.as_ref() {
-                            b"yes" => Some(true),
-                            b"no" => Some(false),
-                            _ => None,
-                        };
-                    }
+/// Reads the XML declaration and the document type declaration of `xml` with `parser`: the DTD, and
+/// the value of the `standalone` pseudo-attribute.
+fn read_prolog(
+    parser: &mut DtdParser,
+    xml: &str,
+    base: Option<&str>,
+) -> Result<(Dtd, Option<bool>), Error> {
+    let mut reader = Reader::from_str(xml);
+    let mut standalone = None;
+    let mut version = XmlVersion::Implicit1_0;
+    loop {
+        // Well-formedness is checked up to the document type declaration, which goes to the
+        // DTD parser first: its caps turn a hostile internal subset into a clean error. The
+        // document pass checks the declaration too, once the DTD parser has accepted it.
+        let offset = reader.buffer_position();
+        reader.config_mut().check_well_formedness = !well_formed::is_doctype_at(xml, offset);
+        match reader
+            .read_event()
+            .map_err(|error| well_formed::located(xml, offset, &error))?
+        {
+            Event::Decl(declaration) => {
+                // A later version than 1.1 is read as XML 1.0, as the reader does.
+                if matches!(declaration.version(), Ok(ref number) if **number == *b"1.1") {
+                    version = XmlVersion::Explicit1_1;
                 }
-                Event::DocType(text) => {
-                    let body = text
-                        .decode()
-                        .map_err(|error| Error::Xml(error.to_string()))?;
-                    let start = body_offset(xml, offset, &body);
-                    let to_document = DocumentOffsets::new(start, &body, version);
-                    self.parser.set_document(version, standalone == Some(true));
-                    let mut dtd =
-                        self.parser
-                            .parse_doctype_with_base(&body, base)
-                            .map_err(|error| {
-                                if !error.entity_stack().is_empty() {
-                                    return error;
-                                }
-                                let mut position = to_document.of(error.position());
-                                locate_offsets(xml, vec![&mut position]);
-                                DtdError::new(error.into_kind(), position, Vec::new())
-                            })?;
-                    let positions = dtd
-                        .declaration_errors_mut()
-                        .iter_mut()
-                        .map(|error| {
-                            let position = error.position_mut();
-                            *position = to_document.of(*position);
-                            position
-                        })
-                        .collect();
-                    locate_offsets(xml, positions);
-                    return Ok((dtd, standalone));
+                if let Some(value) = declaration.standalone() {
+                    let value = value.map_err(|error| Error::Xml(error.to_string()))?;
+                    standalone = match value.as_ref() {
+                        b"yes" => Some(true),
+                        b"no" => Some(false),
+                        _ => None,
+                    };
                 }
-                Event::Start(_) | Event::Empty(_) | Event::Eof => {
-                    // A document with no document type declaration never calls
-                    // `parse_doctype_with_base`, which is otherwise what resets
-                    // `self.parser`'s budget for this call. Reset it here instead, so that
-                    // a `DocumentValidator` reused across several documents never lets a
-                    // doctype-less document silently inherit — and validate its own content
-                    // against — whatever budget an *earlier* call happened to leave behind.
-                    self.parser.set_budget(self.limits.budget());
-                    let mut dtd = Dtd::new();
-                    dtd.set_xml_version(version);
-                    return Ok((dtd, standalone));
-                }
-                _ => {}
             }
+            Event::DocType(text) => {
+                let body = text
+                    .decode()
+                    .map_err(|error| Error::Xml(error.to_string()))?;
+                let start = body_offset(xml, offset, &body);
+                let to_document = DocumentOffsets::new(start, &body, version);
+                parser.set_document(version, standalone == Some(true));
+                let mut dtd = parser
+                    .parse_doctype_with_base(&body, base)
+                    .map_err(|error| {
+                        if !error.entity_stack().is_empty() {
+                            return error;
+                        }
+                        let mut position = to_document.of(error.position());
+                        locate_offsets(xml, vec![&mut position]);
+                        DtdError::new(error.into_kind(), position, Vec::new())
+                    })?;
+                let positions = dtd
+                    .declaration_errors_mut()
+                    .iter_mut()
+                    .map(|error| {
+                        let position = error.position_mut();
+                        *position = to_document.of(*position);
+                        position
+                    })
+                    .collect();
+                locate_offsets(xml, positions);
+                return Ok((dtd, standalone));
+            }
+            Event::Start(_) | Event::Empty(_) | Event::Eof => {
+                // A document with no document type declaration never calls
+                // `parse_doctype_with_base`, which is otherwise what resets the budget of
+                // `parser` for this call. Reset it here instead, so that a
+                // `DocumentValidator` reused across several documents never lets a
+                // doctype-less document silently inherit — and validate its own content
+                // against — whatever budget an *earlier* call happened to leave behind.
+                parser.set_budget(parser.limits().budget());
+                let mut dtd = Dtd::new();
+                dtd.set_xml_version(version);
+                return Ok((dtd, standalone));
+            }
+            _ => {}
         }
     }
 }
@@ -337,9 +345,9 @@ pub fn validate_str(xml: &str) -> Result<ValidationReport, Error> {
     DocumentValidator::new().validate_str(xml)
 }
 
-/// One pass of a document through the validator.
-struct Run<'a> {
-    validator: Validator<'a>,
+/// One pass of a document through a receiver, the validator for one.
+struct Run<'a, R> {
+    receiver: R,
     dtd: &'a Dtd,
     budget: Budget,
     /// The entities being expanded.
@@ -385,8 +393,29 @@ impl<'a> Level<'a> {
     }
 }
 
-impl<'a> Run<'a> {
-    /// Replays `text`, the document, through the validator.
+impl<'a, R: Receiver> Run<'a, R> {
+    /// A pass of a document with the DTD `dtd`, which `parser` has read, through `receiver`.
+    /// `texts` keeps the external entities, and what the DTD has spent of the budget is spent.
+    fn new(
+        receiver: R,
+        dtd: &'a Dtd,
+        standalone: Option<bool>,
+        parser: &'a mut DtdParser,
+        texts: &'a KeptTexts,
+    ) -> Self {
+        Self {
+            receiver,
+            dtd,
+            budget: parser.budget(),
+            open_entities: OpenEntities::default(),
+            standalone,
+            resolver: parser.resolver_mut(),
+            external_texts: ExternalTexts::new(texts),
+            checked_entity_texts: HashMap::new(),
+        }
+    }
+
+    /// Replays `text`, the document, through the receiver.
     fn feed_document(&mut self, text: &'a str) -> Result<(), Error> {
         let mut document = Level::document(text, self.budget.limits());
         loop {
@@ -400,7 +429,7 @@ impl<'a> Run<'a> {
             }
             // The offset alone, which costs nothing: only the errors found are located by line
             // and column, once the document is read.
-            self.validator.set_position(document_offset(text, offset));
+            self.receiver.set_position(document_offset(text, offset));
             let fed = match self.feed_event(event, document.checked_by_reader) {
                 Ok(Some(level)) => self.feed_replacement(level),
                 Ok(None) => Ok(()),
@@ -411,7 +440,7 @@ impl<'a> Run<'a> {
     }
 
     /// Replays the replacement text `level` of the entity opened last, and those of the entities
-    /// it refers to in turn, through the validator.
+    /// it refers to in turn, through the receiver.
     ///
     /// The texts around the innermost are kept on a list: the nesting of entities, which
     /// [`ExpansionLimits::max_depth`] bounds, does not grow the stack.
@@ -435,7 +464,7 @@ impl<'a> Run<'a> {
         }
     }
 
-    /// Feeds one event to the validator. A reference to an entity opens the entity, whose
+    /// Feeds one event to the receiver. A reference to an entity opens the entity, whose
     /// replacement text is returned for the caller to feed.
     fn feed_event(
         &mut self,
@@ -446,13 +475,14 @@ impl<'a> Run<'a> {
             Event::Start(start) => self.start_element(&start)?,
             Event::End(end) => {
                 let name = decode(end.name().as_ref())?;
-                self.validator.end_element(&name);
+                self.receiver.end_element(&name);
             }
             Event::Text(chunk) => {
                 let text = chunk
                     .decode()
                     .map_err(|error| Error::Xml(error.to_string()))?;
-                self.validator.characters(&self.normalize_line_ends(&text));
+                let text = self.normalize_line_ends(&text);
+                self.receiver.characters(&text);
             }
             Event::CData(chunk) => {
                 // A CDATA section is character data even when it is empty,
@@ -460,10 +490,20 @@ impl<'a> Run<'a> {
                 let text = chunk
                     .decode()
                     .map_err(|error| Error::Xml(error.to_string()))?;
-                self.validator.markup();
-                self.validator.reference_data(&text);
+                let text = self.normalize_line_ends(&text);
+                self.receiver.markup();
+                self.receiver.reference_data(&text);
             }
-            Event::Comment(_) | Event::PI(_) => self.validator.markup(),
+            Event::Comment(comment) => {
+                let text = decode(&comment)?;
+                let text = self.normalize_line_ends(&text);
+                self.receiver.comment(&text)?;
+            }
+            Event::PI(instruction) => {
+                let text = decode(&instruction)?;
+                let text = self.normalize_line_ends(&text);
+                self.receiver.processing_instruction(&text)?;
+            }
             Event::GeneralRef(reference) => {
                 return self.general_reference(&reference, checked_by_reader);
             }
@@ -492,16 +532,17 @@ impl<'a> Run<'a> {
             let key = decode(attribute.key.as_ref())?;
             let raw = decode(&attribute.value)?;
             let raw = self.normalize_line_ends(&raw).into_owned();
+            let tokenized = self.receiver.is_tokenized(&name, &key);
             let value = match self
                 .dtd
-                .normalize_attribute_value(&raw, false, &mut self.budget)
+                .normalize_attribute_value(&raw, tokenized, &mut self.budget)
             {
                 Ok(value) => value,
                 Err(error) => match error.kind() {
                     DtdErrorKind::UndeclaredGeneralEntity(entity) => {
                         let entity = entity.clone();
-                        self.validator
-                            .report_error(ValidityErrorKind::EntityNotDeclared { name: entity });
+                        self.receiver
+                            .violation(ValidityErrorKind::EntityNotDeclared { name: entity })?;
                         raw
                     }
                     _ => return Err(Error::from(error)),
@@ -513,8 +554,8 @@ impl<'a> Run<'a> {
             .iter()
             .map(|(key, value)| (key.as_str(), value.as_str()))
             .collect();
-        self.validator.start_element(&name, &borrowed);
-        Ok(())
+        self.receiver
+            .start_element(&name, &borrowed, &mut self.budget)
     }
 
     /// Feeds a character reference found in content, or opens the general entity referred to and
@@ -531,21 +572,21 @@ impl<'a> Run<'a> {
             if let Some(c) = resolved {
                 // Erratum E15: a character reference is never ignorable white
                 // space, even when it denotes one.
-                self.validator.reference_data(c.encode_utf8(&mut [0_u8; 4]));
+                self.receiver.reference_data(c.encode_utf8(&mut [0_u8; 4]));
             }
             return Ok(None);
         }
         let name = decode(reference.as_ref())?;
         // Erratum E15: the reference itself makes an `EMPTY` element non-empty,
         // whatever it expands to.
-        self.validator.markup();
+        self.receiver.markup();
         if let Some(builtin) = builtin_entity(&name) {
-            self.validator.reference_data(builtin);
+            self.receiver.reference_data(builtin);
             return Ok(None);
         }
         let Some(entity) = self.dtd.general_entity(&name) else {
-            self.validator
-                .report_error(ValidityErrorKind::EntityNotDeclared { name });
+            self.receiver
+                .violation(ValidityErrorKind::EntityNotDeclared { name })?;
             return Ok(None);
         };
         if entity.is_unparsed() {
@@ -554,10 +595,10 @@ impl<'a> Run<'a> {
             )));
         }
         if self.standalone == Some(true) && entity.is_declared_externally() {
-            self.validator
-                .report_error(ValidityErrorKind::StandaloneViolation {
+            self.receiver
+                .violation(ValidityErrorKind::StandaloneViolation {
                     detail: format!("entity `{name}` is declared in the external subset"),
-                });
+                })?;
         }
         if self.open_entities.contains(&name) {
             return Err(Error::from(DtdError::detached(
@@ -619,7 +660,7 @@ impl<'a> Run<'a> {
     }
 }
 
-/// The texts of the external entities a document refers to, kept while it is validated, as the
+/// The texts of the external entities a document refers to, kept while it is read, as the
 /// texts being read borrow them: a list each of whose nodes holds the next, so that keeping one
 /// more text moves none of those kept before.
 #[derive(Default)]

@@ -144,6 +144,37 @@ fn a_catalog_names_the_files_of_external_identifiers() {
     );
 }
 
+/// XML 1.0 §4.2.2: a system identifier is relative to the file that declares the entity, also where a
+/// catalog has found that file by the public identifier, and not to the instance.
+#[test]
+fn an_entity_from_a_file_of_the_catalog_is_looked_up_next_to_that_file() {
+    let files = Directory::new("dtd-catalog-base");
+    let dtd = files.file(
+        "a.dtd",
+        "<!ELEMENT a (#PCDATA|b)*><!ELEMENT b EMPTY><!ELEMENT c EMPTY>",
+    );
+    files.file("sub/names.ent", "<!ENTITY e SYSTEM 'e.ent'>");
+    files.file("sub/e.ent", "<b/>");
+    files.file("mirror/e.ent", "<c/>");
+    let instance = files.file(
+        "a.xml",
+        "<!DOCTYPE a [<!ENTITY % names PUBLIC '-//E//Names//EN' 'names.ent'>%names;]><a>&e;</a>",
+    );
+    let catalog = files.file(
+        "catalog.xml",
+        "<catalog xmlns='urn:oasis:names:tc:entity:xmlns:xml:catalog'>\
+         <public publicId='-//E//Names//EN' uri='sub/names.ent'/>\
+         <system systemId='http://e.example/e.ent' uri='mirror/e.ent'/></catalog>",
+    );
+    let options = ["--catalog", &catalog, "--base", "http://e.example/a.xml"];
+    let (status, stdout, stderr) =
+        run_no_stdin(&[&["validate", "--dtd", &dtd, &instance], &options[..]].concat());
+    assert_eq!(status, 0, "{stdout} {stderr}");
+    let (status, stdout, stderr) =
+        run_no_stdin(&[&["canon", "--algorithm", "c14n", &instance], &options[..]].concat());
+    assert_eq!((status, stdout.as_str()), (0, "<a><b></b></a>"), "{stderr}");
+}
+
 #[test]
 fn a_base_gives_the_instance_its_directory() {
     let files = Directory::new("dtd-base");

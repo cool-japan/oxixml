@@ -14,11 +14,11 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.2.0** (2026-12-30; 0.1.4 released 2026-12-30) — every
+> **Status:** **0.2.1** (2026-12-31; 0.2.0 released 2026-12-30) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
-> separate effort. 466,511 lines of Rust across 1,309 files in 46 crates; 10,983 tests and 975
-> doc-tests passing with `--all-features` (8,254 and 894 with default features), 0 failures.
+> separate effort. 476,103 lines of Rust across 1,327 files in 46 crates; 11,202 tests and 983
+> doc-tests passing with `--all-features` (8,473 and 902 with default features), 0 failures.
 > 0.2.0 breaks compatibility with 0.1.4 deliberately: some calls now give the answer their
 > specification requires, some inputs, stylesheets and schemas that were accepted are now
 > rejected, and a few public types changed — [`CHANGELOG.md`](CHANGELOG.md) lists each change under
@@ -29,7 +29,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
 
 ```toml
 [dependencies]
-oxixml = "0.2.0"
+oxixml = "0.2.1"
 ```
 
 The crates need Rust 1.88 or later.
@@ -56,10 +56,42 @@ Execution engines (SPARQL query execution, SHACL validation, FO→PDF rendering,
 stay in their host projects (`oxirs-arq`, `oxirs-shacl`, `fop`, `oxirs`) and depend on OxiXML for
 parsing, the data model, and validation primitives.
 
+## Command line
+
+`cargo install oxixml-cli` installs `oxixml`, one program with ten subcommands: `fmt`, `lint`, `validate`,
+`transform`, `query`, `canon`, `convert`, `hdt`, `sparql` and `svg`.
+[`examples/oxixml-10way.sh`](examples/oxixml-10way.sh) uses all ten in one audit of one document, most of
+them in parallel through named pipes. Without arguments it tests itself; with a document and schemas
+(`oxixml-10way.sh doc.xml -s a.xsd -s rules.sch`) it audits those. From its report:
+
+```text
+xpath_3_1        : bundle|3|6
+xml_c14n11_sha   : 16810c0a7b274ed87c1ee565... (with comments)
+xml_excc14n_sha  : ddeb76fd052eb846d27ccc45... (without comments)
+rdfc10_direct    : 78c5efc03ed660d372afdd1f...
+rdfc10_via_hdt   : 78c5efc03ed660d372afdd1f...
+rdfc10_proof     : MATCH (blank-node isomorphic)
+```
+
+The last line says that the RDF made from the document is still the same graph after Turtle, JSON-LD,
+N-Triples and HDT. The [README of the command](tools/oxixml-cli/README.md#recipes) has shorter recipes: a diff
+that sees changes of content and not of layout, the same for RDF graphs in different formats, a gate for a
+commit hook, and XML for `jq`.
+
+### End-to-End PDF Publishing With FOP Rust
+
+Pair `oxixml` with **[FOP Rust](https://github.com/cool-japan/fop)** to run `XML → XInclude → RNC/Schematron →
+XSLT → XSL-FO → PDF/A-2b & PDF/UA-1` alongside RDFC-1.0/HDT provenance and reverse SVG auditing, with two
+pure Rust programs and without libxml2, a JVM or Node.js.
+
+See [`examples/oxixml-fop-dag.sh`](https://github.com/cool-japan/fop/blob/0.2.1/examples/oxixml-fop-dag.sh) in
+the FOP Rust repository for the 19-stage closed-loop audit script.
+
 ## Conformance
 
 Every engine is gated on its W3C test suite. The five largest, measured from one binary built
-once and driven repeatedly, on the 0.2.0 tree and the editions the suites had on 28 December 2026:
+once and driven repeatedly, on the 0.2.0 tree and the editions the suites had on 28 December 2026.
+XSLT, XPath and XQuery were measured again on the 0.2.1 tree, with the same result:
 
 ```text
 XSLT 3.0    xslt30-test        7380 / 7451 adjudicated passed,  71 failed,  7150 skipped

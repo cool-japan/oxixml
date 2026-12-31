@@ -18,9 +18,9 @@ JSON-LD for a triple term, since those syntaxes cannot express them.
 ## Install
 
 ```sh
-cargo add oxixml-io@0.2.0
+cargo add oxixml-io@0.2.1
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-io@0.2.0 --features rdf-12
+cargo add oxixml-io@0.2.1 --features rdf-12
 ```
 
 ## Example
@@ -69,5 +69,5 @@ Inherits the conformance of its per-format backend crates (`oxixml-turtle`, `oxi
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

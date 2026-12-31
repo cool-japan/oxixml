@@ -17,7 +17,7 @@ wrapping on overflow.
 ## Install
 
 ```sh
-cargo add oxixml-xsd@0.2.0
+cargo add oxixml-xsd@0.2.1
 ```
 
 ## Usage

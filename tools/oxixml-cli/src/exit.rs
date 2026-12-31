@@ -13,7 +13,8 @@ pub const USAGE_ERROR: u8 = 1;
 /// an RDF document did not parse, and so on.
 pub const PROCESSING_ERROR: u8 = 2;
 /// The requested check ran to completion and found the input invalid: `validate` found a
-/// schema-invalid document, or `lint` found the input not well-formed.
+/// schema-invalid document, `lint` found the input not well-formed, or `svg` found an error or,
+/// with `--deny-warnings`, a warning.
 pub const VALIDATION_FAILURE: u8 = 3;
 
 /// Turns one of this module's constants into a [`std::process::ExitCode`].

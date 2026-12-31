@@ -18,9 +18,9 @@ syntax, and `N3Term::from(Term)` replaces a triple term by a fresh blank node.
 
 ```toml
 [dependencies]
-oxixml-turtle = "0.2.0"
+oxixml-turtle = "0.2.1"
 # with RDF 1.2 (RDF-star) support:
-# oxixml-turtle = { version = "0.2.0", features = ["rdf-12"] }
+# oxixml-turtle = { version = "0.2.1", features = ["rdf-12"] }
 ```
 
 ## Example
@@ -62,5 +62,5 @@ Passes the complete W3C RDF 1.1 test suite (N-Triples, N-Quads, Turtle, TriG). A
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

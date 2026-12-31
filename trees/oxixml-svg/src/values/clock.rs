@@ -53,48 +53,63 @@
 //! "media" | "indefinite"`); it is included here as a deliberate,
 //! documented deviation toward matching the specification.
 //!
-//! # Timing specifiers
+//! # Timing specifiers: `begin` and `end`
 //!
 //! ```text
-//! begin-value-list     ::= begin-value (wsp* ";" wsp* begin-value-list)?
+//! begin-value-list     ::= begin-value (S? ";" S? begin-value-list)?
 //! begin-value          ::= offset-value | syncbase-value | event-value | repeat-value
 //!                         | accessKey-value | wallclock-sync-value | "indefinite"
-//! offset-value         ::= ("+"|"-")? Clock-value
-//! syncbase-value       ::= Id-value "." ("begin"|"end") (("+"|"-") Clock-value)?
-//! event-value          ::= (Id-value ".")? event-ref (("+"|"-") Clock-value)?
-//! repeat-value         ::= (Id-value ".")? "repeat(" integer ")" (("+"|"-") Clock-value)?
-//! accessKey-value      ::= "accessKey(" character ")" (("+"|"-") Clock-value)?
+//! offset-value         ::= (S? ("+"|"-") S?)? Clock-value
+//! syncbase-value       ::= Id-value "." ("begin"|"end") offset?
+//! event-value          ::= (Id-value ".")? event-ref offset?
+//! repeat-value         ::= (Id-value ".")? "repeat(" integer ")" offset?
+//! accessKey-value      ::= "accessKey(" character ")" offset?
 //! wallclock-sync-value ::= "wallclock(" wallclock-value ")"
+//! offset               ::= S? ("+"|"-") S? Clock-value
 //! ```
 //!
-//! [`TimingSpecifier::parse`] parses one item of this grammar (`end` reuses
-//! the identical `begin-value-list` grammar); [`parse_timing_list`] parses
-//! a whole semicolon-separated `begin`/`end` attribute value, trimming
-//! white space around each item.
+//! (SVG 1.1 §19.2.8, SVG Animations 2.) [`TimingSpecifier::parse`] parses one
+//! item of this grammar (`end` reuses the identical `begin-value-list`
+//! grammar); [`parse_timing_list`] parses a whole semicolon-separated
+//! `begin`/`end` attribute value, trimming white space around each item.
 //!
 //! ## Disambiguating `id.begin` / `id.end` / `id.repeat(n)` / `id.event`
 //!
-//! All four forms share the shape `id "." suffix`. This module splits on
-//! the **last** `.` in the token (XML ids may themselves legitimately
-//! contain `.`), then checks whether `suffix` is exactly `"begin"`,
-//! exactly `"end"`, or a `"repeat(" integer ")"` call — each optionally
-//! followed by a signed offset with no space before its sign. If none of
-//! those match, the whole thing is an event-value: `suffix` is the event
-//! name. This is the one place the grammar is genuinely ambiguous when
-//! *both* an id and an event name contain dots (`"a.b.c.d"` could be
-//! `id="a.b.c"` on event `"d"`, or `id="a.b"` on event `"c.d"`, or...); this
-//! module always resolves it as "the last dot separates id from suffix,"
-//! documented here rather than silently guessed at per call site.
+//! A value that starts with a sign is an offset, and one that starts with a
+//! digit is an offset if it can be read as one, so that the dot of `0.5s`
+//! belongs to the number. From any other value the offset at the end is taken
+//! first: a sign, and after it a whole clock value. A hyphen without a clock
+//! value after it belongs to the name: `my-id.end` is the end of `my-id`,
+//! although SMIL Animation wants such a hyphen escaped.
+//!
+//! What is left has the shape `id "." suffix`. It is split at the **last**
+//! `.` (XML ids may themselves legitimately contain `.`). Then `suffix` is
+//! exactly `"begin"`, exactly `"end"`, a `"repeat(" integer ")"` call, or
+//! the name of an event. This is the one place the grammar is genuinely
+//! ambiguous when *both* an id and an event name contain dots (`"a.b.c.d"`
+//! could be `id="a.b.c"` on event `"d"`, or `id="a.b"` on event `"c.d"`,
+//! or...); this module always resolves it as "the last dot separates id from
+//! suffix," documented here rather than silently guessed at per call site.
 //! `"indefinite"` always wins over an event coincidentally named
 //! `"indefinite"`, since it is checked first and matched as a whole token.
 //!
+//! ## Escapes
+//!
+//! A backslash takes the meaning from the character after it (SMIL Animation
+//! §3.6.7, "Parsing timing specifiers"): `a\.b.click` is a click on `a.b`,
+//! `my\-id.end` the end of `my-id`, and `a.\begin` an event named `begin`.
+//! The typed value holds the names without the backslashes.
+//!
+//! ## What is not checked
+//!
 //! Event names ([`TimingSpecifier::Event::event`]) are validated only
-//! loosely: any run of ASCII letters, digits, and `_` is accepted (no
-//! fixed list of DOM event names is enforced), matching what the mission
-//! that commissioned this module asked for. This does **not** include `-`,
-//! so a hyphenated custom event name is not representable — a deliberate
-//! simplification that also keeps `"id.end-2s"` unambiguous (`end` then a
-//! `-2s` offset, not an event literally named `"end-2s"`).
+//! loosely: any run of ASCII letters, digits, and `_` is accepted, with
+//! other characters if they are escaped (no fixed list of DOM event names is
+//! enforced), matching what the mission that commissioned this module asked
+//! for. An unescaped `-` is not among them, which keeps `"id.end-2s"`
+//! unambiguous (`end` then a `-2s` offset, not an event literally named
+//! `"end-2s"`), and a digit cannot stand first, so that `"5sec"` and
+//! `"1.5sec"` are wrong clock values rather than events.
 //!
 //! [`TimingSpecifier::Wallclock`] preserves its parenthesized payload
 //! verbatim as text, without attempting to parse it as an ISO 8601
@@ -102,10 +117,10 @@
 //! implementation this crate does not have yet, so that parsing is
 //! deferred to a future release; the raw payload is still there for a
 //! caller that wants to parse it itself.
-//!
-//! Backslash escapes inside an id (SMIL nominally allows escaping a
-//! literal `.` in an id with `\.`) are **not** supported; an id is always
-//! read as a plain run of non-`.` characters.
+
+mod timing;
+
+pub use timing::{SyncbaseEdge, TimingSpecifier, parse_timing_list};
 
 use crate::error::ValueError;
 use crate::values::lex::{is_wsp, parse_number};
@@ -626,408 +641,6 @@ pub fn parse_repeat_dur(input: &str) -> Result<ClockDuration, ValueError> {
     ClockDuration::parse(input)
 }
 
-/// Which edge of a referenced element's timeline a
-/// [`TimingSpecifier::Syncbase`] synchronizes with.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SyncbaseEdge {
-    /// Synchronizes with the referenced element's begin.
-    Begin,
-    /// Synchronizes with the referenced element's end.
-    End,
-}
-
-impl fmt::Display for SyncbaseEdge {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(match self {
-            Self::Begin => "begin",
-            Self::End => "end",
-        })
-    }
-}
-
-/// One item of a `begin` or `end` attribute's semicolon-separated value
-/// list — the `begin-value`/`end-value` grammar specification catalog
-/// §3.13 gives, which the two attributes share structurally.
-///
-/// See the [module documentation](self) for how the `id.begin` /
-/// `id.end` / `id.repeat(n)` / `id.event` forms are told apart.
-#[derive(Debug, Clone, PartialEq)]
-#[non_exhaustive]
-pub enum TimingSpecifier {
-    /// A plain, optionally signed offset from the document's (or
-    /// containing time container's) begin: `"5s"`, `"+5s"`, `"-2s"`.
-    Offset(SignedClockValue),
-    /// A reference to another element's begin or end, optionally offset:
-    /// `"otherElement.begin"`, `"otherElement.end+2s"`.
-    Syncbase {
-        /// The referenced element's id.
-        id: Box<str>,
-        /// Which of the referenced element's instance times this
-        /// synchronizes with.
-        edge: SyncbaseEdge,
-        /// An offset applied after the synchronization point, if any.
-        offset: Option<SignedClockValue>,
-    },
-    /// An event-based time, optionally scoped to a specific element and
-    /// optionally offset: `"click"`, `"otherElement.load"`, `"click+2s"`.
-    Event {
-        /// The element the event must occur on, or [`None`] for the
-        /// element the timed attribute itself belongs to.
-        id: Option<Box<str>>,
-        /// The event name, validated only loosely — see the [module
-        /// documentation](self).
-        event: Box<str>,
-        /// An offset applied after the event fires, if any.
-        offset: Option<SignedClockValue>,
-    },
-    /// A repeat event of a (possibly implicit) element's timed animation:
-    /// `"repeat(2)"`, `"otherElement.repeat(3)+1s"`.
-    Repeat {
-        /// The element whose repeat event this is, or [`None`] for the
-        /// element the timed attribute itself belongs to.
-        id: Option<Box<str>>,
-        /// Which repeat iteration triggers this time.
-        iteration: u32,
-        /// An offset applied after the repeat fires, if any.
-        offset: Option<SignedClockValue>,
-    },
-    /// An access-key time: `"accessKey(a)"`, optionally offset.
-    AccessKey {
-        /// The access key character.
-        key: char,
-        /// An offset applied after the key is pressed, if any.
-        offset: Option<SignedClockValue>,
-    },
-    /// A wall-clock time, `"wallclock(...)"`: the parenthesized payload,
-    /// preserved verbatim rather than parsed as an ISO 8601 date-time —
-    /// see the [module documentation](self) for why that is deferred.
-    Wallclock(Box<str>),
-    /// `"indefinite"`: unresolved until something else (e.g. a
-    /// `beginElement()` call) resolves it.
-    Indefinite,
-}
-
-/// Strips `prefix` from the start of `text` and finds the first `)` in
-/// what remains, returning `(payload, remainder-after-the-close-paren)`.
-/// None of `wallclock(...)`, `accessKey(...)`, or `repeat(...)`'s payloads
-/// can themselves contain a `)`, so a first-match, non-nesting search is
-/// exact for all three.
-fn strip_call<'a>(text: &'a str, prefix: &str) -> Option<(&'a str, &'a str)> {
-    let rest = text.strip_prefix(prefix)?;
-    let close = rest.find(')')?;
-    Some((&rest[..close], &rest[close + 1..]))
-}
-
-/// Matches `text` against exactly `keyword`, optionally followed
-/// immediately by a sign (the start of a signed-offset suffix). Returns
-/// the text after `keyword` (empty, or starting with `+`/`-`) on a match;
-/// `None` if `text` does not start with `keyword`, or continues with
-/// anything else (so `"beginner"` is not mistaken for `"begin"` plus
-/// garbage — it falls through to being read as a plain event name).
-fn match_keyword_with_optional_signed_suffix<'a>(text: &'a str, keyword: &str) -> Option<&'a str> {
-    let rest = text.strip_prefix(keyword)?;
-    if rest.is_empty() || rest.starts_with(['+', '-']) {
-        Some(rest)
-    } else {
-        None
-    }
-}
-
-/// Splits `s` into a leading event-name run (ASCII letters, digits, and
-/// `_` — see the [module documentation](self) for why `-` is excluded)
-/// and whatever follows it.
-fn split_event_and_offset(s: &str) -> (&str, &str) {
-    let name_len = s
-        .bytes()
-        .take_while(|b| b.is_ascii_alphanumeric() || *b == b'_')
-        .count();
-    s.split_at(name_len)
-}
-
-/// Parses an optional signed-offset suffix (the text after a recognized
-/// keyword, id-separator, or function call): empty means no offset;
-/// otherwise `rest` must start with `+` or `-`, which
-/// [`SignedClockValue::parse`] itself requires. `position` is `rest`'s
-/// byte offset within the original input.
-fn parse_trailing_offset(
-    rest: &str,
-    position: usize,
-) -> Result<Option<SignedClockValue>, ValueError> {
-    if rest.is_empty() {
-        return Ok(None);
-    }
-    if rest.starts_with(['+', '-']) {
-        let signed =
-            SignedClockValue::parse(rest).map_err(|error| shift_offset(error, position))?;
-        Ok(Some(signed))
-    } else {
-        let found = rest
-            .chars()
-            .next()
-            .expect("rest is non-empty, checked above");
-        Err(ValueError::UnexpectedChar {
-            offset: position,
-            found,
-        })
-    }
-}
-
-/// Parses `payload` (the text between `repeat(` and `)`) as the iteration
-/// number a [`TimingSpecifier::Repeat`] fires on.
-fn parse_repeat_iteration(payload: &str, offset: usize) -> Result<u32, ValueError> {
-    if payload.is_empty() || !payload.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(ValueError::InvalidNumber { offset });
-    }
-    payload.parse::<u32>().map_err(|_| ValueError::OutOfRange {
-        offset,
-        what: "repeat() iteration must fit in a 32-bit unsigned integer",
-    })
-}
-
-impl TimingSpecifier {
-    /// Parses one item of a `begin` or `end` attribute's value list — not
-    /// the whole semicolon-separated list; see [`parse_timing_list`] for
-    /// that. Surrounding white space is allowed.
-    ///
-    /// ```
-    /// use oxixml_svg::values::clock::{SyncbaseEdge, TimingSpecifier};
-    ///
-    /// assert_eq!(TimingSpecifier::parse("indefinite"), Ok(TimingSpecifier::Indefinite));
-    /// assert!(matches!(
-    ///     TimingSpecifier::parse("click").expect("valid"),
-    ///     TimingSpecifier::Event { id: None, .. }
-    /// ));
-    /// let syncbase = TimingSpecifier::parse("box1.end+2s").expect("valid");
-    /// match syncbase {
-    ///     TimingSpecifier::Syncbase { id, edge, offset } => {
-    ///         assert_eq!(&*id, "box1");
-    ///         assert_eq!(edge, SyncbaseEdge::End);
-    ///         assert_eq!(offset.expect("has an offset").as_seconds(), 2.0);
-    ///     }
-    ///     other => panic!("expected a Syncbase, got {other:?}"),
-    /// }
-    /// ```
-    ///
-    /// # Errors
-    ///
-    /// Returns a [`ValueError`] if `input` (after trimming white space) is
-    /// empty or does not match any alternative of the `begin-value`
-    /// grammar.
-    pub fn parse(input: &str) -> Result<Self, ValueError> {
-        let leading = input.len() - input.trim_start_matches(is_wsp).len();
-        let trimmed = input.trim_matches(is_wsp);
-        if trimmed.is_empty() {
-            return Err(ValueError::Empty);
-        }
-        if trimmed == "indefinite" {
-            return Ok(Self::Indefinite);
-        }
-        if let Some((payload, remainder)) = strip_call(trimmed, "wallclock(") {
-            if !remainder.is_empty() {
-                return Err(ValueError::TrailingData {
-                    offset: leading + (trimmed.len() - remainder.len()),
-                });
-            }
-            if payload.is_empty() {
-                return Err(ValueError::OutOfRange {
-                    offset: leading + "wallclock(".len(),
-                    what: "wallclock() requires a date-time payload",
-                });
-            }
-            return Ok(Self::Wallclock(payload.into()));
-        }
-        if let Some((payload, remainder)) = strip_call(trimmed, "accessKey(") {
-            let mut chars = payload.chars();
-            let key_offset = leading + "accessKey(".len();
-            let key = chars.next().ok_or(ValueError::OutOfRange {
-                offset: key_offset,
-                what: "accessKey() requires exactly one character",
-            })?;
-            if chars.next().is_some() {
-                return Err(ValueError::OutOfRange {
-                    offset: key_offset,
-                    what: "accessKey() requires exactly one character",
-                });
-            }
-            let offset_position = leading + (trimmed.len() - remainder.len());
-            let offset = parse_trailing_offset(remainder, offset_position)?;
-            return Ok(Self::AccessKey { key, offset });
-        }
-        if let Some((payload, remainder)) = strip_call(trimmed, "repeat(") {
-            let iteration = parse_repeat_iteration(payload, leading + "repeat(".len())?;
-            let offset_position = leading + (trimmed.len() - remainder.len());
-            let offset = parse_trailing_offset(remainder, offset_position)?;
-            return Ok(Self::Repeat {
-                id: None,
-                iteration,
-                offset,
-            });
-        }
-        if let Some(last_dot) = trimmed.rfind('.') {
-            let id_part = &trimmed[..last_dot];
-            let suffix = &trimmed[last_dot + 1..];
-            let suffix_offset = leading + last_dot + 1;
-            if id_part.is_empty() {
-                return Err(ValueError::OutOfRange {
-                    offset: leading,
-                    what: "a syncbase, repeat, or event reference needs a non-empty id before the '.'",
-                });
-            }
-            if let Some(rest) = match_keyword_with_optional_signed_suffix(suffix, "begin") {
-                let offset = parse_trailing_offset(rest, suffix_offset + "begin".len())?;
-                return Ok(Self::Syncbase {
-                    id: id_part.into(),
-                    edge: SyncbaseEdge::Begin,
-                    offset,
-                });
-            }
-            if let Some(rest) = match_keyword_with_optional_signed_suffix(suffix, "end") {
-                let offset = parse_trailing_offset(rest, suffix_offset + "end".len())?;
-                return Ok(Self::Syncbase {
-                    id: id_part.into(),
-                    edge: SyncbaseEdge::End,
-                    offset,
-                });
-            }
-            if let Some((payload, remainder)) = strip_call(suffix, "repeat(") {
-                let iteration = parse_repeat_iteration(payload, suffix_offset + "repeat(".len())?;
-                let offset_position = suffix_offset + (suffix.len() - remainder.len());
-                let offset = parse_trailing_offset(remainder, offset_position)?;
-                return Ok(Self::Repeat {
-                    id: Some(id_part.into()),
-                    iteration,
-                    offset,
-                });
-            }
-            let (event_name, rest) = split_event_and_offset(suffix);
-            if event_name.is_empty() {
-                return Err(ValueError::OutOfRange {
-                    offset: suffix_offset,
-                    what: "event name must not be empty",
-                });
-            }
-            let offset = parse_trailing_offset(rest, suffix_offset + event_name.len())?;
-            return Ok(Self::Event {
-                id: Some(id_part.into()),
-                event: event_name.into(),
-                offset,
-            });
-        }
-        if trimmed.starts_with(|c: char| c.is_ascii_digit() || c == '+' || c == '-') {
-            let signed =
-                SignedClockValue::parse(trimmed).map_err(|error| shift_offset(error, leading))?;
-            return Ok(Self::Offset(signed));
-        }
-        let (event_name, rest) = split_event_and_offset(trimmed);
-        if event_name.is_empty() {
-            return Err(ValueError::UnexpectedChar {
-                offset: leading,
-                found: trimmed
-                    .chars()
-                    .next()
-                    .expect("trimmed is non-empty, checked above"),
-            });
-        }
-        let offset = parse_trailing_offset(rest, leading + event_name.len())?;
-        Ok(Self::Event {
-            id: None,
-            event: event_name.into(),
-            offset,
-        })
-    }
-}
-
-/// Writes `offset` as a signed suffix (`"+5s"` or `"-2s"`) when present, or
-/// nothing at all when `None`. Unlike a top-level [`SignedClockValue`]
-/// [`Display`](fmt::Display), the sign is **never** omitted for a positive
-/// value here, because an offset suffix's sign is not optional in the
-/// grammar it appears in (`(("+"|"-") Clock-value)?` — the whole suffix is
-/// optional, but a sign is mandatory whenever the suffix is present).
-fn write_offset_suffix(
-    f: &mut fmt::Formatter<'_>,
-    offset: Option<&SignedClockValue>,
-) -> fmt::Result {
-    match offset {
-        Some(offset) if offset.is_negative() => write!(f, "{offset}"),
-        Some(offset) => write!(f, "+{offset}"),
-        None => Ok(()),
-    }
-}
-
-impl fmt::Display for TimingSpecifier {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Offset(signed) => write!(f, "{signed}"),
-            Self::Syncbase { id, edge, offset } => {
-                write!(f, "{id}.{edge}")?;
-                write_offset_suffix(f, offset.as_ref())
-            }
-            Self::Event { id, event, offset } => {
-                if let Some(id) = id {
-                    write!(f, "{id}.")?;
-                }
-                f.write_str(event)?;
-                write_offset_suffix(f, offset.as_ref())
-            }
-            Self::Repeat {
-                id,
-                iteration,
-                offset,
-            } => {
-                if let Some(id) = id {
-                    write!(f, "{id}.")?;
-                }
-                write!(f, "repeat({iteration})")?;
-                write_offset_suffix(f, offset.as_ref())
-            }
-            Self::AccessKey { key, offset } => {
-                write!(f, "accessKey({key})")?;
-                write_offset_suffix(f, offset.as_ref())
-            }
-            Self::Wallclock(payload) => write!(f, "wallclock({payload})"),
-            Self::Indefinite => f.write_str("indefinite"),
-        }
-    }
-}
-
-/// Parses a whole `begin` or `end` attribute value: a semicolon-separated
-/// list of [`TimingSpecifier`]s (`end` reuses the identical grammar `begin`
-/// uses). White space around each item is trimmed before that item is
-/// parsed. The list must have at least one item — an empty (or
-/// white-space-only) item, including the whole input being blank, is an
-/// error, matching the grammar (`begin-value-list` has no "empty list"
-/// production, unlike, say, [`crate::style::attr::parse_style_attribute`]'s
-/// declaration list).
-///
-/// ```
-/// use oxixml_svg::values::clock::{TimingSpecifier, parse_timing_list};
-///
-/// let specifiers = parse_timing_list("0s; click; box1.end+2s").expect("valid list");
-/// assert_eq!(specifiers.len(), 3);
-/// assert!(matches!(specifiers[0], TimingSpecifier::Offset(_)));
-/// assert!(matches!(specifiers[1], TimingSpecifier::Event { id: None, .. }));
-/// assert!(matches!(specifiers[2], TimingSpecifier::Syncbase { .. }));
-/// ```
-///
-/// # Errors
-///
-/// Returns the first item's [`ValueError`] (with an offset into the whole
-/// `input`, not just that item) if any item is empty or fails to parse.
-pub fn parse_timing_list(input: &str) -> Result<Vec<TimingSpecifier>, ValueError> {
-    let mut specifiers = Vec::new();
-    let mut offset = 0usize;
-    for item in input.split(';') {
-        if item.trim_matches(is_wsp).is_empty() {
-            return Err(ValueError::Empty);
-        }
-        let specifier =
-            TimingSpecifier::parse(item).map_err(|error| shift_offset(error, offset))?;
-        specifiers.push(specifier);
-        offset += item.len() + 1;
-    }
-    Ok(specifiers)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1311,304 +924,6 @@ mod tests {
         assert_eq!(
             ClockDuration::Clock(ClockValue::from_seconds(5.0)).to_string(),
             "5s"
-        );
-    }
-
-    #[test]
-    fn timing_specifier_parses_offset_forms() {
-        for (input, expected) in [("5s", 5.0), ("+5s", 5.0), ("-2s", -2.0)] {
-            match TimingSpecifier::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}")) {
-                TimingSpecifier::Offset(signed) => {
-                    assert_eq!(signed.as_seconds(), expected, "input {input:?}");
-                }
-                other => panic!("input {input:?}: expected Offset, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn timing_specifier_indefinite_wins_over_an_event_named_indefinite() {
-        assert_eq!(
-            TimingSpecifier::parse("indefinite"),
-            Ok(TimingSpecifier::Indefinite)
-        );
-    }
-
-    #[test]
-    fn timing_specifier_parses_syncbase_forms_including_the_hyphen_offset_trap() {
-        let cases = [
-            ("box1.begin", SyncbaseEdge::Begin, None),
-            ("box1.end", SyncbaseEdge::End, None),
-            ("box1.begin+5s", SyncbaseEdge::Begin, Some(5.0)),
-            // The classic trap: `keyword()`-style scanning that includes
-            // hyphens would misread "end-2s" as one token. This must
-            // parse as edge `End` with a `-2s` offset.
-            ("box1.end-2s", SyncbaseEdge::End, Some(-2.0)),
-        ];
-        for (input, expected_edge, expected_offset) in cases {
-            match TimingSpecifier::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}")) {
-                TimingSpecifier::Syncbase { id, edge, offset } => {
-                    assert_eq!(&*id, "box1", "input {input:?}");
-                    assert_eq!(edge, expected_edge, "input {input:?}");
-                    assert_eq!(
-                        offset.map(|o| o.as_seconds()),
-                        expected_offset,
-                        "input {input:?}"
-                    );
-                }
-                other => panic!("input {input:?}: expected Syncbase, got {other:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn timing_specifier_parses_event_forms_bare_and_scoped() {
-        assert_eq!(
-            TimingSpecifier::parse("click"),
-            Ok(TimingSpecifier::Event {
-                id: None,
-                event: "click".into(),
-                offset: None,
-            })
-        );
-        assert_eq!(
-            TimingSpecifier::parse("box1.load"),
-            Ok(TimingSpecifier::Event {
-                id: Some("box1".into()),
-                event: "load".into(),
-                offset: None,
-            })
-        );
-        match TimingSpecifier::parse("click+2s").expect("valid") {
-            TimingSpecifier::Event {
-                id: None,
-                event,
-                offset,
-            } => {
-                assert_eq!(&*event, "click");
-                assert_eq!(offset.expect("has an offset").as_seconds(), 2.0);
-            }
-            other => panic!("expected Event, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn timing_specifier_parses_repeat_forms_bare_and_scoped() {
-        assert_eq!(
-            TimingSpecifier::parse("repeat(2)"),
-            Ok(TimingSpecifier::Repeat {
-                id: None,
-                iteration: 2,
-                offset: None,
-            })
-        );
-        assert_eq!(
-            TimingSpecifier::parse("box1.repeat(4)"),
-            Ok(TimingSpecifier::Repeat {
-                id: Some("box1".into()),
-                iteration: 4,
-                offset: None,
-            })
-        );
-        match TimingSpecifier::parse("repeat(3)+1s").expect("valid") {
-            TimingSpecifier::Repeat {
-                id: None,
-                iteration: 3,
-                offset,
-            } => {
-                assert_eq!(offset.expect("has an offset").as_seconds(), 1.0);
-            }
-            other => panic!("expected Repeat, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn timing_specifier_a_bare_repeat_suffix_without_parens_is_an_event_not_a_repeat() {
-        assert_eq!(
-            TimingSpecifier::parse("box1.repeat"),
-            Ok(TimingSpecifier::Event {
-                id: Some("box1".into()),
-                event: "repeat".into(),
-                offset: None,
-            }),
-            "no '(' means this is the event named \"repeat\", not a repeat-value"
-        );
-    }
-
-    #[test]
-    fn timing_specifier_splits_a_dotted_id_at_the_last_dot() {
-        assert_eq!(
-            TimingSpecifier::parse("a.b.begin"),
-            Ok(TimingSpecifier::Syncbase {
-                id: "a.b".into(),
-                edge: SyncbaseEdge::Begin,
-                offset: None,
-            })
-        );
-    }
-
-    #[test]
-    fn timing_specifier_parses_access_key_forms() {
-        assert_eq!(
-            TimingSpecifier::parse("accessKey(a)"),
-            Ok(TimingSpecifier::AccessKey {
-                key: 'a',
-                offset: None,
-            })
-        );
-        assert_eq!(
-            TimingSpecifier::parse("accessKey(\u{e9})"),
-            Ok(TimingSpecifier::AccessKey {
-                key: '\u{e9}',
-                offset: None,
-            }),
-            "a single non-ASCII character is still exactly one character"
-        );
-        match TimingSpecifier::parse("accessKey(b)+1s").expect("valid") {
-            TimingSpecifier::AccessKey { key: 'b', offset } => {
-                assert_eq!(offset.expect("has an offset").as_seconds(), 1.0);
-            }
-            other => panic!("expected AccessKey, got {other:?}"),
-        }
-    }
-
-    #[test]
-    fn timing_specifier_parses_wallclock_preserving_the_raw_payload() {
-        assert_eq!(
-            TimingSpecifier::parse("wallclock(20040101T000000Z)"),
-            Ok(TimingSpecifier::Wallclock("20040101T000000Z".into()))
-        );
-    }
-
-    #[test]
-    fn timing_specifier_rejects_empty_input() {
-        assert_eq!(TimingSpecifier::parse(""), Err(ValueError::Empty));
-        assert_eq!(TimingSpecifier::parse("   "), Err(ValueError::Empty));
-    }
-
-    #[test]
-    fn timing_specifier_rejects_malformed_wallclock_and_access_key_payloads() {
-        assert!(matches!(
-            TimingSpecifier::parse("wallclock()"),
-            Err(ValueError::OutOfRange { .. })
-        ));
-        assert!(matches!(
-            TimingSpecifier::parse("wallclock(x)y"),
-            Err(ValueError::TrailingData { .. })
-        ));
-        assert!(matches!(
-            TimingSpecifier::parse("accessKey()"),
-            Err(ValueError::OutOfRange { .. })
-        ));
-        assert!(matches!(
-            TimingSpecifier::parse("accessKey(ab)"),
-            Err(ValueError::OutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn timing_specifier_rejects_an_empty_id_or_empty_suffix_around_the_dot() {
-        assert!(
-            TimingSpecifier::parse(".begin").is_err(),
-            "empty id before the dot"
-        );
-        assert!(
-            TimingSpecifier::parse("box1.").is_err(),
-            "empty suffix after the dot"
-        );
-    }
-
-    #[test]
-    fn timing_specifier_rejects_bad_repeat_iterations() {
-        assert!(matches!(
-            TimingSpecifier::parse("repeat(x)"),
-            Err(ValueError::InvalidNumber { .. })
-        ));
-        assert!(matches!(
-            TimingSpecifier::parse("repeat(99999999999)"),
-            Err(ValueError::OutOfRange { .. })
-        ));
-    }
-
-    #[test]
-    fn timing_specifier_rejects_a_token_starting_with_an_unusable_character() {
-        assert!(matches!(
-            TimingSpecifier::parse("@foo"),
-            Err(ValueError::UnexpectedChar { found: '@', .. })
-        ));
-    }
-
-    #[test]
-    fn timing_specifier_display_round_trips_through_reparse() {
-        for input in [
-            "indefinite",
-            "5s",
-            "-2s",
-            "box1.begin",
-            "box1.end-2s",
-            "click",
-            "click+2s",
-            "box1.load",
-            "repeat(2)",
-            "box1.repeat(4)+1s",
-            "accessKey(a)",
-            "wallclock(20040101T000000Z)",
-        ] {
-            let original =
-                TimingSpecifier::parse(input).unwrap_or_else(|e| panic!("{input:?}: {e}"));
-            let rendered = original.to_string();
-            let reparsed = TimingSpecifier::parse(&rendered)
-                .unwrap_or_else(|e| panic!("re-parsing {rendered:?} (from {input:?}) failed: {e}"));
-            assert_eq!(
-                reparsed, original,
-                "input {input:?} rendered as {rendered:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn parse_timing_list_parses_a_realistic_multi_item_list() {
-        let specifiers = parse_timing_list("0s; click; box1.end+2s").expect("valid list");
-        assert_eq!(specifiers.len(), 3);
-        assert!(matches!(specifiers[0], TimingSpecifier::Offset(_)));
-        assert!(matches!(
-            specifiers[1],
-            TimingSpecifier::Event { id: None, .. }
-        ));
-        assert!(matches!(specifiers[2], TimingSpecifier::Syncbase { .. }));
-    }
-
-    #[test]
-    fn parse_timing_list_trims_white_space_around_each_item() {
-        let specifiers = parse_timing_list(" click ; load ").expect("valid list");
-        assert_eq!(specifiers.len(), 2);
-        assert_eq!(
-            specifiers[0],
-            TimingSpecifier::Event {
-                id: None,
-                event: "click".into(),
-                offset: None,
-            }
-        );
-    }
-
-    #[test]
-    fn parse_timing_list_rejects_an_empty_list_or_a_blank_item() {
-        assert_eq!(parse_timing_list(""), Err(ValueError::Empty));
-        assert_eq!(parse_timing_list("click;;load"), Err(ValueError::Empty));
-    }
-
-    #[test]
-    fn parse_timing_list_reports_an_error_offset_into_the_whole_list_not_just_the_item() {
-        // "click; bad@id; load": the second item is " bad@id" (offset 6
-        // within the whole list); within that item, '@' is at relative
-        // offset 4, so the shifted offset must be 10.
-        assert_eq!(
-            parse_timing_list("click; bad@id; load"),
-            Err(ValueError::UnexpectedChar {
-                offset: 10,
-                found: '@',
-            })
         );
     }
 

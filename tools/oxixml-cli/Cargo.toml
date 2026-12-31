@@ -41,6 +41,7 @@ rdf-12 = [
 
 [dependencies]
 oxixml-iri = { workspace = true }
+oxixml-text = { workspace = true }
 oxixml-encoding = { workspace = true }
 oxixml-xml = { workspace = true, features = ["encoding"] }
 oxixml-dom = { workspace = true }

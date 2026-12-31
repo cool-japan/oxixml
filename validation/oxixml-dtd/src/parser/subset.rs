@@ -47,6 +47,8 @@ pub(crate) struct SubsetParser<'a> {
     external_subset_of_declaration: bool,
     /// Whether the document is `standalone="yes"`.
     pub(crate) standalone: bool,
+    /// Whether the DTD is read for a processor that validates.
+    pub(crate) validating: bool,
     /// Where the markup declaration being read begins (see [`Self::declaration_position`]).
     declaration: TextPosition,
 }
@@ -69,6 +71,7 @@ impl<'a> SubsetParser<'a> {
             group_nesting_error: false,
             external_subset_of_declaration: false,
             standalone: false,
+            validating: true,
             declaration: TextPosition::start(),
         }
     }
@@ -237,14 +240,20 @@ impl<'a> SubsetParser<'a> {
     /// An undeclared one there violates VC: Entity Declared (XML 1.0 §4.1) in the internal
     /// subset, and WFC: Entity Declared as well when the document is `standalone="yes"`. With a
     /// reference to a parameter entity in it the subset is one whose undeclared entities are
-    /// left to the validity constraint.
+    /// left to the validity constraint. A processor that does not validate has not read it, and
+    /// goes on in the external subset, too, for which there is the validity constraint only.
     fn skip_whitespace_and_parameter_entities(&mut self) -> Result<(), DtdError> {
         loop {
             self.scanner.take_while(is_whitespace);
             if self.scanner.peek() != Some('%') || !self.looks_like_parameter_entity_reference() {
                 return Ok(());
             }
-            if self.internal && !self.standalone {
+            let is_fatal = if self.internal {
+                self.standalone
+            } else {
+                self.validating
+            };
+            if !is_fatal {
                 let name = self.preview_parameter_entity_name();
                 if self.dtd.parameter_entity(&name).is_none() {
                     self.declaration = self.declaration_position();
@@ -252,7 +261,14 @@ impl<'a> SubsetParser<'a> {
                     self.read_name()?;
                     self.expect_char(';')?;
                     self.dtd.note_parameter_entity_reference();
-                    self.invalid(ValidityErrorKind::ParameterEntityNotDeclared { name });
+                    // Otherwise its declaration may be one that is not used, or stand in what was
+                    // left out.
+                    if !self.dtd.is_closed() {
+                        self.invalid(ValidityErrorKind::ParameterEntityNotDeclared { name });
+                    }
+                    if !self.validating {
+                        self.dtd.leave_out_entity(self.standalone);
+                    }
                     continue;
                 }
             }
@@ -501,6 +517,10 @@ impl<'a> SubsetParser<'a> {
             }));
         }
         let Some(entity) = self.dtd.parameter_entity(&name) else {
+            // As above.
+            if self.dtd.is_closed() {
+                return Ok(());
+            }
             return Err(self.error(DtdErrorKind::UndeclaredParameterEntity(name)));
         };
         let declared_base = entity.base().or_else(|| self.scanner.base());
@@ -508,7 +528,10 @@ impl<'a> SubsetParser<'a> {
             EntityDefinition::Internal(text) => Source {
                 text: text.clone(),
                 start: TextPosition::start(),
-                base: entity.base().map(str::to_owned),
+                // What it declares is relative to "the external entity containing the '<' which
+                // starts the declaration, at the point when it is parsed as a declaration" (XML
+                // 1.0 §4.2.2): to that which holds the reference, not the declaration of this one.
+                base: None,
             },
             EntityDefinition::External { id, .. } => {
                 let request = ResolveRequest {
@@ -518,8 +541,14 @@ impl<'a> SubsetParser<'a> {
                     system_id: id.system_id().unwrap_or_default(),
                     base: declared_base,
                 };
-                let resolved =
-                    resolve(&mut *self.resolver, &request).map_err(|kind| self.error(kind))?;
+                let resolved = match resolve(&mut *self.resolver, &request) {
+                    Ok(resolved) => resolved,
+                    Err(_) if !self.validating => {
+                        self.dtd.leave_out_entity(self.standalone);
+                        return Ok(());
+                    }
+                    Err(kind) => return Err(self.error(kind)),
+                };
                 let mut entities = self.scanner.entity_stack();
                 source(&resolved.text, resolved.base, self.dtd.xml_version(), true).map_err(
                     |error| {
@@ -654,6 +683,9 @@ impl<'a> SubsetParser<'a> {
                 element: name.clone(),
             });
         }
+        if !self.validating {
+            return Ok(());
+        }
         let errors = self.dtd.declaration_errors().len();
         self.dtd
             .add_element(ElementDecl::new(name, content, external));
@@ -681,7 +713,9 @@ impl<'a> SubsetParser<'a> {
             let att_type = self.parse_attribute_type()?;
             self.expect_whitespace()?;
             let default = self.parse_default_decl()?;
-            if let Some(value) = default.value() {
+            if let Some(value) = default.value()
+                && !self.dtd.is_closed()
+            {
                 self.check_default_references(value, position)?;
             }
             self.dtd.add_attribute(
@@ -738,6 +772,7 @@ impl<'a> SubsetParser<'a> {
     /// Parses `<!ENTITY …>`, general or parameter.
     fn parse_entity_decl(&mut self) -> Result<(), DtdError> {
         let external = self.is_external_decl();
+        let base = self.scanner.base().map(str::to_owned);
         self.expect_whitespace()?;
         let kind = if self.scanner.peek() == Some('%') {
             self.scanner.next_char();
@@ -767,7 +802,6 @@ impl<'a> SubsetParser<'a> {
         };
         self.skip_whitespace(true)?;
         self.expect_char('>')?;
-        let base = self.scanner.base().map(str::to_owned);
         self.dtd.add_entity(
             EntityDecl::new(name, kind, definition, external)
                 .with_base(base)
@@ -841,7 +875,7 @@ impl<'a> SubsetParser<'a> {
         // nesting depth 1 and is unbounded by it — yet compiling *that* shape into the
         // automaton of `crate::automaton` is superlinear in the leaf count. Reject an
         // oversized model here, before `Dtd::add_element` ever compiles it.
-        if particle.leaf_count() > MAX_CONTENT_MODEL_POSITIONS {
+        if self.validating && particle.leaf_count() > MAX_CONTENT_MODEL_POSITIONS {
             return Err(self.error(DtdErrorKind::ContentModelPositions(
                 MAX_CONTENT_MODEL_POSITIONS,
             )));

@@ -8,6 +8,7 @@
 
 use crate::args::{FlagSpec, Parsed};
 use crate::report::Warnings;
+use crate::result_documents::FilesRead;
 
 /// The flag specifications for every global flag, ready to be appended to a subcommand's own
 /// list before calling [`crate::args::parse`].
@@ -102,6 +103,8 @@ pub struct Options {
     pub verbosity: Verbosity,
     /// What is reported when the subcommand has run.
     pub warnings: Warnings,
+    /// The files that the subcommand has read so far, as far as it needs to know.
+    pub files: FilesRead,
 }
 
 /// Pulls the global flags out of `parsed`, rejecting any that `capabilities` does not accept for
@@ -137,6 +140,7 @@ pub fn extract(parsed: &Parsed, capabilities: Capabilities) -> Result<Options, S
         base: parsed.value("base").map(str::to_owned),
         verbosity,
         warnings: Warnings::default(),
+        files: FilesRead::default(),
     })
 }
 

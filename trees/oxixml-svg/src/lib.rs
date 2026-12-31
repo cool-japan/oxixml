@@ -25,7 +25,7 @@
 //!   [`crate::values::iri::FuncIri`] (`url(...)`).
 //! * **[`names`]** — the closed vocabulary catalog: every element as
 //!   [`crate::names::elements::ElementId`] (88 names) and every attribute as
-//!   [`crate::names::attrs::AttrId`] (216 names), plus the
+//!   [`crate::names::attrs::AttrId`] (399 names), plus the
 //!   [`crate::names::content`] tables that say which children and which
 //!   attributes each element admits.
 //! * **[`style`]** — the presentation-property catalog

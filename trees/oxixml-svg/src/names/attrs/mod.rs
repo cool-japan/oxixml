@@ -2,12 +2,11 @@
 //! Edition and SVG 2 attribute vocabularies, including every presentation
 //! property that can also be authored as an XML attribute.
 //!
-//! [`AttrId`] enumerates 216 distinct authored attribute names. This module
-//! is split across two files purely for size (`ids` holds the enum, the
-//! name table, and the exhaustive lookup tests; `groups` holds the
-//! category predicates and their tests) — both are re-exported here as a
-//! single [`AttrId`] type with one combined `impl` surface, exactly as if
-//! they had been written in one file.
+//! [`AttrId`] enumerates 399 distinct authored attribute names. This module
+//! is split across three files purely for size (`ids` holds the enum,
+//! `lookup` the name table and its exhaustive tests, `groups` the category
+//! predicates and theirs) — the result is a single [`AttrId`] type with one
+//! combined `impl` surface, exactly as if it had been written in one file.
 //!
 //! # `AttrId` identifies an authored name, not a semantic role
 //!
@@ -51,7 +50,21 @@
 //! (`baseProfile`, `version`, `zoomAndPan`, and the `textPath` quartet
 //! `startOffset`/`method`/`spacing`/`side`), in this crate's mission brief,
 //! which names them explicitly. Each such mission-sourced addition is
-//! flagged on its variant's rustdoc. Two ARIA/custom-data attribute
+//! flagged on its variant's rustdoc. `xml:id` is in neither index; it comes
+//! from the recommendation of that name.
+//!
+//! Every name of the two attribute indexes has its variant, those of the SVG
+//! fonts included.
+//!
+//! The event attributes are a closed list too, so that a misspelled
+//! `onclik` stays unknown. SVG 2 (§15.8) takes every event that the user
+//! agent supports, "following the same requirements as for event handler
+//! content attributes" of HTML, and its index is the list of its day. So
+//! the names that came later are here as well: those of the HTML standard,
+//! Pointer Events, Touch Events, CSS Animations, CSS Transitions and the
+//! Selection API. HTML's four `onwebkit…` aliases are left out.
+//!
+//! Two ARIA/custom-data attribute
 //! families — `aria-*` and `data-*` — are intentionally **not** enumerated:
 //! they are open-ended prefixes, not fixed names, and do not fit a closed
 //! enum; callers needing them should match on the raw attribute local name
@@ -59,5 +72,6 @@
 
 mod groups;
 mod ids;
+mod lookup;
 
 pub use ids::AttrId;

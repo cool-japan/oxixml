@@ -6,6 +6,7 @@
 //! Everything here is a plain value: nothing is computed until a tree is written.
 
 use crate::names::XmlText as _;
+use crate::tree::ResultTree;
 use oxixml_infoset::ExpandedName;
 use std::collections::BTreeMap;
 
@@ -119,6 +120,10 @@ pub struct OutputProperties {
     pub method: OutputMethod,
     /// Whether the method was stated explicitly, which decides whether the HTML sniffing rule
     /// of the specification applies.
+    ///
+    /// The properties that a transformation reports also have it where that rule gives another
+    /// method than the result alone does: the `xml` method for an XHTML page that a stylesheet of
+    /// version 1.0 writes.
     pub method_specified: bool,
     /// `version` — the XML or HTML version written into the declaration.
     pub version: Option<String>,
@@ -135,6 +140,12 @@ pub struct OutputProperties {
     /// `cdata-section-elements`.
     pub cdata_section_elements: Vec<ExpandedName>,
     /// `indent`.
+    ///
+    /// This is the value that holds, stated or not. The default follows from the method: "yes in
+    /// the case of the `html` and `xhtml` output methods"
+    /// ([XSLT 3.0 §26](https://www.w3.org/TR/xslt-30/#serialization)), and no for the others. A
+    /// program that puts its own properties together states it itself: it is `false` in
+    /// [`OutputProperties::default`], whatever [`method`](Self::method) is changed to.
     pub indent: bool,
     /// `media-type`.
     pub media_type: Option<String>,
@@ -172,6 +183,45 @@ pub struct OutputProperties {
     /// `method` attribute specifies `xml`, `html`, `xhtml`, or `text`, or if it is omitted", and
     /// `no` for the two methods that write items rather than nodes.
     pub build_tree: Option<bool>,
+}
+
+/// An output definition: the serialization parameters, and whether `indent` was among those that
+/// the stylesheet states.
+///
+/// The default of `indent` follows from the method, and what the method is can be settled later than
+/// here: by another declaration of the same definition, by an `xsl:result-document`, or, where no
+/// `method` is stated at all, by the result. A default that has been written into the properties
+/// could then not be told from a value that is to stay.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct OutputDefinition {
+    /// The parameters, with the `indent` that holds for the method stated so far.
+    pub(crate) properties: OutputProperties,
+    /// The value of `indent`, if it is stated.
+    pub(crate) indent: Option<bool>,
+}
+
+impl OutputDefinition {
+    /// Whether a result that `method` writes is indented.
+    ///
+    /// `build-tree="no"` hands an HTML result to the serializer of `fn:serialize`, whose line breaks
+    /// do not heed inline elements. It is allowed to add none, so none are asked for by default.
+    pub(crate) fn indents(&self, method: OutputMethod) -> bool {
+        self.indent.unwrap_or(
+            matches!(method, OutputMethod::Html | OutputMethod::Xhtml)
+                && self.properties.build_tree != Some(false),
+        )
+    }
+
+    /// The properties that `tree` is written with, or a result that is no tree. What the stylesheet
+    /// leaves to the result is settled in them, so that they write the same text again.
+    pub(crate) fn settled(&self, tree: Option<&ResultTree>) -> OutputProperties {
+        let mut properties = self.properties.clone();
+        let method = tree.map_or(properties.method, |tree| {
+            crate::serialize::effective_method(tree, &properties)
+        });
+        properties.indent = self.indents(method);
+        properties
+    }
 }
 
 /// What the strings of a character map take, and its entries.

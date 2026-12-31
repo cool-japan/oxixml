@@ -2,6 +2,8 @@
 //! *direct* children against [`crate::names::content::allows_child`] and
 //! [`crate::names::content::allows_character_data`].
 
+use std::fmt;
+
 use oxixml_dom::{Document, NodeId, NodeKind};
 
 use crate::lint::diagnostic::{Diagnostic, codes};
@@ -26,25 +28,72 @@ use crate::ns::SVG_NAMESPACE;
 pub(super) fn check_content_model(
     doc: &Document,
     parent: NodeId,
-    parent_kind: ElementId,
+    model: ContentModel,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
     for child in doc.children(parent) {
         match doc.kind(child) {
             Some(NodeKind::Element) => {
-                check_child_element(doc, parent_kind, child, diagnostics);
+                check_child_element(doc, model, child, diagnostics);
             }
             Some(NodeKind::Text | NodeKind::CdataSection) => {
-                check_character_data(doc, parent_kind, child, diagnostics);
+                check_character_data(doc, model, child, diagnostics);
             }
             _ => {}
         }
     }
 }
 
+/// What the children of one element are checked against.
+///
+/// Usually that is the element itself. An `a` additionally takes "any
+/// element or text allowed by its parent's content model" (SVG 2 §16.2), so
+/// for it the nearest ancestor that is not an `a` counts as well: character
+/// data and a `tspan` are right in `<text><a>` and wrong in `<g><a>`.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct ContentModel {
+    parent: ElementId,
+    around: Option<ElementId>,
+}
+
+impl ContentModel {
+    /// The model for the children of a `parent` element. `around` is the
+    /// nearest ancestor of it that is not an `a`, or `None` if this crate
+    /// does not know that element; then nothing in an `a` can be judged.
+    pub(super) const fn new(parent: ElementId, around: Option<ElementId>) -> Self {
+        Self { parent, around }
+    }
+
+    fn allows_child(self, child: ElementId) -> bool {
+        allows_child(self.parent, child) || self.takes_over(|around| allows_child(around, child))
+    }
+
+    fn allows_character_data(self) -> bool {
+        allows_character_data(self.parent) || self.takes_over(allows_character_data)
+    }
+
+    /// Whether the element is an `a` whose surroundings `allow` it.
+    fn takes_over(self, allow: impl FnOnce(ElementId) -> bool) -> bool {
+        self.parent == ElementId::A && self.around.is_none_or(allow)
+    }
+}
+
+impl fmt::Display for ContentModel {
+    /// `` `<g>` ``, or `` `<a>` in `<g>` ``.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "`<{}>`", self.parent.as_str())?;
+        match self.around {
+            Some(around) if self.parent == ElementId::A => {
+                write!(f, " in `<{}>`", around.as_str())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
 fn check_child_element(
     doc: &Document,
-    parent_kind: ElementId,
+    model: ContentModel,
     child: NodeId,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
@@ -57,13 +106,12 @@ fn check_child_element(
     let Some(child_kind) = ElementId::from_name(element.local_name()) else {
         return;
     };
-    if !allows_child(parent_kind, child_kind) {
+    if !model.allows_child(child_kind) {
         diagnostics.push(Diagnostic::warning(
             codes::CONTENT_MODEL_VIOLATION,
             format!(
-                "`<{}>` is not a valid child of `<{}>`",
-                child_kind.as_str(),
-                parent_kind.as_str()
+                "`<{}>` is not a valid child of {model}",
+                child_kind.as_str()
             ),
             child,
         ));
@@ -72,11 +120,11 @@ fn check_child_element(
 
 fn check_character_data(
     doc: &Document,
-    parent_kind: ElementId,
+    model: ContentModel,
     child: NodeId,
     diagnostics: &mut Vec<Diagnostic>,
 ) {
-    if allows_character_data(parent_kind) {
+    if model.allows_character_data() {
         return;
     }
     let text = doc.character_data(child).unwrap_or_default();
@@ -85,10 +133,7 @@ fn check_character_data(
     }
     diagnostics.push(Diagnostic::warning(
         codes::CHARACTER_DATA_NOT_ALLOWED,
-        format!(
-            "character data is not allowed inside `<{}>`",
-            parent_kind.as_str()
-        ),
+        format!("character data is not allowed inside {model}"),
         child,
     ));
 }
@@ -97,6 +142,10 @@ fn check_character_data(
 mod tests {
     use super::*;
     use oxixml_dom::build::parse_str;
+
+    fn model(parent: ElementId) -> ContentModel {
+        ContentModel::new(parent, None)
+    }
 
     fn children_of_root(doc: &Document) -> NodeId {
         doc.document_element().expect("document element")
@@ -110,7 +159,7 @@ mod tests {
         let root = children_of_root(&doc);
         let rect = doc.first_child(root).expect("outer rect");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, rect, ElementId::Rect, &mut diagnostics);
+        check_content_model(&doc, rect, model(ElementId::Rect), &mut diagnostics);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code(), codes::CONTENT_MODEL_VIOLATION);
     }
@@ -122,7 +171,7 @@ mod tests {
         let root = children_of_root(&doc);
         let g = doc.first_child(root).expect("g");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, g, ElementId::G, &mut diagnostics);
+        check_content_model(&doc, g, model(ElementId::G), &mut diagnostics);
         assert!(diagnostics.is_empty());
     }
 
@@ -133,7 +182,7 @@ mod tests {
         let root = children_of_root(&doc);
         let g = doc.first_child(root).expect("g");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, g, ElementId::G, &mut diagnostics);
+        check_content_model(&doc, g, model(ElementId::G), &mut diagnostics);
         assert!(diagnostics.is_empty());
     }
 
@@ -144,7 +193,7 @@ mod tests {
         let root = children_of_root(&doc);
         let g = doc.first_child(root).expect("g");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, g, ElementId::G, &mut diagnostics);
+        check_content_model(&doc, g, model(ElementId::G), &mut diagnostics);
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code(), codes::CHARACTER_DATA_NOT_ALLOWED);
         assert_eq!(
@@ -161,7 +210,7 @@ mod tests {
         let root = children_of_root(&doc);
         let text_el = doc.first_child(root).expect("text element");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, text_el, ElementId::Text, &mut diagnostics);
+        check_content_model(&doc, text_el, model(ElementId::Text), &mut diagnostics);
         assert!(diagnostics.is_empty());
     }
 
@@ -174,7 +223,27 @@ mod tests {
         let root = children_of_root(&doc);
         let g = doc.first_child(root).expect("g");
         let mut diagnostics = Vec::new();
-        check_content_model(&doc, g, ElementId::G, &mut diagnostics);
+        check_content_model(&doc, g, model(ElementId::G), &mut diagnostics);
         assert!(diagnostics.is_empty());
+    }
+
+    #[test]
+    fn an_a_takes_over_the_content_model_around_it() {
+        let in_text = ContentModel::new(ElementId::A, Some(ElementId::Text));
+        assert!(in_text.allows_character_data());
+        assert!(in_text.allows_child(ElementId::Tspan));
+        let in_group = ContentModel::new(ElementId::A, Some(ElementId::G));
+        assert!(!in_group.allows_character_data());
+        assert!(!in_group.allows_child(ElementId::Tspan));
+        assert!(in_group.allows_child(ElementId::Rect));
+        assert_eq!(in_group.to_string(), "`<a>` in `<g>`");
+    }
+
+    #[test]
+    fn an_element_that_is_no_a_does_not_look_around() {
+        let group_in_text = ContentModel::new(ElementId::G, Some(ElementId::Text));
+        assert!(!group_in_text.allows_character_data());
+        assert!(!group_in_text.allows_child(ElementId::Tspan));
+        assert_eq!(group_in_text.to_string(), "`<g>`");
     }
 }

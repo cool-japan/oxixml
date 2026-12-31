@@ -22,11 +22,13 @@ use crate::values::clock::{ClockDuration, RepeatCount, parse_repeat_dur, parse_t
 use crate::values::color::Color;
 use crate::values::iri::{FuncIri, local_reference};
 use crate::values::length::{Length, parse_dash_array, parse_number_optional_number};
-use crate::values::lex::parse_number;
+use crate::values::lex::{Cursor, parse_number};
 use crate::values::paint::{Paint, parse_opacity};
 use crate::values::path::PathData;
 use crate::values::points::parse_points_strict;
 use crate::values::transform::TransformList;
+
+use super::css;
 
 /// One `url(#x)`/`href="#x"`-shaped reference found while walking the
 /// document, recorded for the document-level dangling-reference pass in
@@ -34,6 +36,9 @@ use crate::values::transform::TransformList;
 pub(super) struct RefSite {
     pub(super) node: NodeId,
     pub(super) reference: Box<str>,
+    /// True on an `a`, which may lead to a view of the document. Everything
+    /// else refers to an element (SVG 2 §16.1.7.5).
+    pub(super) is_link: bool,
 }
 
 /// How an authored attribute name maps onto this crate's [`AttrId`]
@@ -59,13 +64,6 @@ enum AttrResolution {
 /// namespace-resolved `(namespace, local)` pair (what
 /// [`oxixml_dom::node::AttrData`] exposes) to that prefixed spelling
 /// without allocating.
-///
-/// `xml:id` is deliberately **not** specially handled: [`AttrId`] does not
-/// model it (only `xml:lang`/`xml:space`/`xml:base` are catalog/mission
-/// entries), so it falls through to [`AttrResolution::Unknown`] like any
-/// other name this crate's catalog does not cover — an honest, if mild,
-/// finding rather than a silent skip, since unlike `data-*`/`aria-*` it is
-/// not an open-ended, intentionally-uncataloged prefix.
 fn resolve_attr_id(namespace: Option<&str>, local: &str) -> AttrResolution {
     if namespace == Some(XMLNS_NAMESPACE) {
         return AttrResolution::Skip;
@@ -87,6 +85,7 @@ fn resolve_attr_id(namespace: Option<&str>, local: &str) -> AttrResolution {
             "lang" => AttrResolution::Known(AttrId::XmlLang),
             "space" => AttrResolution::Known(AttrId::XmlSpace),
             "base" => AttrResolution::Known(AttrId::XmlBase),
+            "id" => AttrResolution::Known(AttrId::XmlId),
             _ => AttrResolution::Unknown,
         };
     }
@@ -108,8 +107,8 @@ fn resolve_attr_id(namespace: Option<&str>, local: &str) -> AttrResolution {
 /// unknown-name, applicability, deprecation, value grammar (including the
 /// `style` attribute's own declarations), and reference-site collection.
 ///
-/// Also updates the shared `id_table` (for [`AttrId::Id`]) and
-/// `seen_href`/`seen_xlink_href` (for the caller's
+/// Also updates the shared `id_table` (for [`AttrId::Id`] and
+/// [`AttrId::XmlId`]) and `seen_href`/`seen_xlink_href` (for the caller's
 /// [`codes::HREF_DUPLICATED`] check, which needs to see every attribute on
 /// the element before it can fire).
 #[allow(clippy::too_many_arguments)]
@@ -144,7 +143,7 @@ pub(super) fn process_attribute(
             }
         }
         AttrResolution::Known(attr) => {
-            if attr == AttrId::Id {
+            if matches!(attr, AttrId::Id | AttrId::XmlId) {
                 note_id(value, element, id_table, diagnostics);
             }
             if attr == AttrId::Href {
@@ -194,7 +193,8 @@ pub(super) fn process_attribute(
 /// Records `value` as `node`'s `id` in `id_table`, reporting
 /// [`codes::DUPLICATE_ID`] when an earlier node already claimed the same
 /// value. An empty `id=""` is not recorded (it cannot be a valid XML
-/// `Name`, and is not a meaningful reference target either way).
+/// `Name`, and is not a meaningful reference target either way). An element
+/// that has the value twice, in `id` and in `xml:id`, is one element.
 ///
 /// Shared between [`process_attribute`] (the common case) and
 /// `super::Walker::note_id_if_present` (used for elements whose deeper
@@ -213,6 +213,7 @@ pub(super) fn note_id(
         Entry::Vacant(entry) => {
             entry.insert(node);
         }
+        Entry::Occupied(entry) if *entry.get() == node => {}
         Entry::Occupied(_) => {
             diagnostics.push(Diagnostic::error(
                 codes::DUPLICATE_ID,
@@ -259,30 +260,103 @@ enum ValueCheck {
 /// catalog's own headline example of the "one name, two attributes"
 /// pattern — see [`crate::names::attrs`]'s module documentation), `offset`
 /// (a gradient `stop`'s position vs. a transfer function's additive
-/// constant), and the enumerated-keyword `operator` (`feComposite` vs.
+/// constant), `x`, `y`, `dx` and `dy` (a list with a value per character on
+/// the text elements vs. one length everywhere else), and the
+/// enumerated-keyword `operator` (`feComposite` vs.
 /// `feMorphology`), `type` (`animateTransform` vs. `feColorMatrix` vs. the
 /// `feFunc*` transfer functions vs. `feTurbulence`, each with a different
 /// keyword set) and `mode` (`feBlend` only).
 ///
-/// A CSS-wide keyword (`inherit`/`initial`/`unset`) is always accepted for
-/// any attribute [`AttrId::is_presentation`] reports `true` for, checked
-/// before grammar dispatch, per the specification's cascade rules — this
-/// intentionally does not further condition on `host`, so (for instance)
+/// A CSS-wide keyword (`inherit`, `initial`, `unset`, `revert`,
+/// `revert-layer`) is always accepted for any attribute
+/// [`AttrId::is_presentation`] reports `true` for, checked before grammar
+/// dispatch, per the specification's cascade rules — this intentionally
+/// does not further condition on `host`, so (for instance)
 /// `fill="inherit"` on an `<animate>` element is accepted too, rather than
 /// being run through the freeze/remove check; this is a narrow, harmless
 /// simplification (SMIL timing attributes do not really participate in
 /// the CSS cascade) rather than a considered design choice.
 ///
-/// See the [`crate::lint::rules`] module documentation for the (short) list
-/// of attributes with **no** implemented grammar, which fall through to
-/// [`ValueCheck::Skipped`] via the final wildcard arm below.
+/// A value with a `var()` in it is accepted where the attribute stands for a
+/// property ([`is_property_on`]): nobody can judge it before the cascade.
+///
+/// See the [`crate::lint::rules`] module documentation for the kinds of
+/// attributes with **no** implemented grammar, which fall through to
+/// [`ValueCheck::Skipped`] via the final wildcard arm of [`validate_grammar`].
 fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck {
-    let trimmed = value.trim();
-    if attr.is_presentation() && is_css_wide_keyword(trimmed) {
+    let is_property = is_property_on(attr, host);
+    if (is_property || attr.is_presentation()) && is_css_wide_keyword(value.trim()) {
         return ValueCheck::Valid;
     }
+    let check = validate_grammar(attr, host, value);
+    if is_property {
+        unless_substituted(check, attr.as_str(), value)
+    } else {
+        check
+    }
+}
 
+/// True where SVG 2 (§6.6) has `attr` on `host` as a presentation attribute:
+/// another way to write a property, with the values of that property.
+///
+/// The geometry attributes are one on some elements only: the `x` of a
+/// `rect` is a property, that of a `text` or a `filter` is not.
+fn is_property_on(attr: AttrId, host: ElementId) -> bool {
     match attr {
+        AttrId::Cx | AttrId::Cy => matches!(host, ElementId::Circle | ElementId::Ellipse),
+        AttrId::R => host == ElementId::Circle,
+        AttrId::Rx | AttrId::Ry => matches!(host, ElementId::Ellipse | ElementId::Rect),
+        AttrId::X | AttrId::Y | AttrId::Width | AttrId::Height => matches!(
+            host,
+            ElementId::ForeignObject
+                | ElementId::Image
+                | ElementId::Rect
+                | ElementId::Svg
+                | ElementId::Symbol
+                | ElementId::Use
+        ),
+        AttrId::D => host == ElementId::Path,
+        AttrId::GradientTransform | AttrId::PatternTransform => true,
+        // The `fill` of an animation is another attribute.
+        AttrId::Fill => !host.is_animation(),
+        _ => attr.is_presentation(),
+    }
+}
+
+/// Takes back the finding of `check` if the property value has a well-formed
+/// `var()` or `env()` in it, and says what is wrong with one that is not.
+fn unless_substituted(check: ValueCheck, name: &str, value: &str) -> ValueCheck {
+    if matches!(check, ValueCheck::Invalid { .. })
+        && let Some(result) = css::substitution(value)
+    {
+        return from_value_error(result, name);
+    }
+    check
+}
+
+/// The verdict on `value` after a typed parser has given its own: what that
+/// one refuses may still be CSS that the typed values cannot hold (see
+/// [`super::css`]).
+fn or_css(
+    typed: Result<(), ValueError>,
+    value: &str,
+    check: fn(&str) -> Result<(), ValueError>,
+) -> Result<(), ValueError> {
+    let Err(error) = typed else {
+        return Ok(());
+    };
+    // Inside a function only the second error says where the mistake is.
+    check(value).map_err(|inner| if value.contains('(') { inner } else { error })
+}
+
+/// The grammar behind [`validate_attr_value`], one attribute at a time.
+fn validate_grammar(attr: AttrId, host: ElementId, value: &str) -> ValueCheck {
+    let trimmed = value.trim();
+    match attr {
+        // The keyword of the property (SVG 2 §9.3.2).
+        AttrId::D if host == ElementId::Path && trimmed.eq_ignore_ascii_case("none") => {
+            ValueCheck::Valid
+        }
         AttrId::D => from_value_error(PathData::parse(value).map(|_| ()), "d"),
         AttrId::Points => from_value_error(parse_points_strict(value).map(|_| ()), "points"),
         AttrId::Transform | AttrId::GradientTransform | AttrId::PatternTransform => {
@@ -303,6 +377,18 @@ fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck
             PreserveAspectRatio::parse(value).map(|_| ()),
             "preserveAspectRatio",
         ),
+        AttrId::X | AttrId::Y | AttrId::Dx | AttrId::Dy if takes_position_lists(host) => {
+            validate_length_list(attr, value)
+        }
+        // On a `font-face` it is a descriptor (SVG 1.1 §20.8.3, CSS 2 of 1998
+        // §15.3.2): `all`, or a list of lengths.
+        AttrId::FontSize if host == ElementId::FontFace => {
+            if trimmed.eq_ignore_ascii_case("all") {
+                ValueCheck::Valid
+            } else {
+                from_value_error(check_length_list(value, true), "font-size")
+            }
+        }
         AttrId::X
         | AttrId::Y
         | AttrId::Cx
@@ -330,17 +416,18 @@ fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck
         | AttrId::RefX
         | AttrId::RefY => validate_length(attr, value),
         AttrId::StrokeDasharray => {
-            if trimmed == "none" {
+            if trimmed.eq_ignore_ascii_case("none") {
                 ValueCheck::Valid
             } else {
-                from_value_error(parse_dash_array(value).map(|_| ()), "stroke-dasharray")
+                let typed = parse_dash_array(value).map(|_| ());
+                from_value_error(or_css(typed, value, css::dash_array), "stroke-dasharray")
             }
         }
         AttrId::Fill => {
             if host.is_animation() {
                 validate_freeze_remove(trimmed)
             } else {
-                from_value_error(Paint::parse(value).map(|_| ()), "fill")
+                validate_paint(attr, value)
             }
         }
         AttrId::Stroke => {
@@ -350,21 +437,22 @@ fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck
                 // so it is not additionally paint-parsed here.
                 ValueCheck::Skipped
             } else {
-                from_value_error(Paint::parse(value).map(|_| ()), "stroke")
+                validate_paint(attr, value)
             }
         }
         AttrId::Color | AttrId::StopColor | AttrId::FloodColor | AttrId::LightingColor => {
             if trimmed.eq_ignore_ascii_case("currentcolor") {
                 ValueCheck::Valid
             } else {
-                from_value_error(Color::parse(value).map(|_| ()), attr.as_str())
+                let typed = Color::parse(value).map(|_| ());
+                from_value_error(or_css(typed, value, css::color), attr.as_str())
             }
         }
         AttrId::Opacity
         | AttrId::FillOpacity
         | AttrId::StrokeOpacity
         | AttrId::StopOpacity
-        | AttrId::FloodOpacity => from_value_error(parse_opacity(value).map(|_| ()), attr.as_str()),
+        | AttrId::FloodOpacity => validate_opacity(attr, value),
         AttrId::Dur => from_value_error(ClockDuration::parse(value).map(|_| ()), "dur"),
         AttrId::RepeatDur => from_value_error(parse_repeat_dur(value).map(|_| ()), "repeatDur"),
         AttrId::Begin | AttrId::End => {
@@ -378,27 +466,32 @@ fn validate_attr_value(attr: AttrId, host: ElementId, value: &str) -> ValueCheck
         | AttrId::BaseFrequency
         | AttrId::Order
         | AttrId::Radius
-        | AttrId::KernelUnitLength => from_value_error(
-            parse_number_optional_number(value).map(|_| ()),
-            attr.as_str(),
-        ),
+        | AttrId::KernelUnitLength => {
+            let typed = parse_number_optional_number(value).map(|_| ());
+            from_value_error(
+                or_css(typed, value, css::number_optional_number),
+                attr.as_str(),
+            )
+        }
         AttrId::Offset => match host {
-            ElementId::Stop => from_value_error(parse_opacity(value).map(|_| ()), "offset"),
+            ElementId::Stop => validate_opacity(attr, value),
             ElementId::FeFuncR | ElementId::FeFuncG | ElementId::FeFuncB | ElementId::FeFuncA => {
-                from_value_error(parse_number(value).map(|_| ()), "offset")
+                let typed = parse_number(value).map(|_| ());
+                from_value_error(or_css(typed, value, css::number), "offset")
             }
             _ => ValueCheck::Skipped,
         },
+        // SVG 1.1 (§11.4) wants at least 1; for SVG 2 (§13.5.5) only a
+        // negative limit is an error.
         AttrId::StrokeMiterlimit => match parse_number(value) {
-            Ok(n) if n >= 1.0 => ValueCheck::Valid,
+            Ok(n) if n >= 0.0 => ValueCheck::Valid,
             Ok(_) => ValueCheck::Invalid {
                 code: codes::INVALID_ATTRIBUTE_VALUE,
-                message: format!("`stroke-miterlimit` must be >= 1, found {trimmed:?}"),
+                message: format!("`stroke-miterlimit` must not be negative, found {trimmed:?}"),
             },
-            Err(error) => ValueCheck::Invalid {
-                code: codes::INVALID_ATTRIBUTE_VALUE,
-                message: format!("invalid `stroke-miterlimit` value: {error}"),
-            },
+            Err(error) => {
+                from_value_error(or_css(Err(error), value, css::number), "stroke-miterlimit")
+            }
         },
 
         // The purely-enumerated-keyword attributes: a small, fixed,
@@ -553,10 +646,27 @@ const FE_BLEND_MODE: &[&str] = &[
     "luminosity",
 ];
 
+/// The keywords that every property takes (CSS Cascade 5 §7.3).
 fn is_css_wide_keyword(trimmed: &str) -> bool {
-    trimmed.eq_ignore_ascii_case("inherit")
-        || trimmed.eq_ignore_ascii_case("initial")
-        || trimmed.eq_ignore_ascii_case("unset")
+    ["inherit", "initial", "unset", "revert", "revert-layer"]
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+}
+
+/// Validates the `fill` or the `stroke` of a shape or a text.
+fn validate_paint(attr: AttrId, value: &str) -> ValueCheck {
+    let typed = Paint::parse(value).map(|_| ());
+    from_value_error(or_css(typed, value, css::paint), attr.as_str())
+}
+
+/// Validates a `<number> | <percentage>`: an opacity, or the position of a
+/// gradient stop.
+fn validate_opacity(attr: AttrId, value: &str) -> ValueCheck {
+    let typed = parse_opacity(value).map(|_| ());
+    from_value_error(
+        or_css(typed, value, css::number_or_percentage),
+        attr.as_str(),
+    )
 }
 
 fn validate_freeze_remove(trimmed: &str) -> ValueCheck {
@@ -597,31 +707,108 @@ const NON_NEGATIVE_LENGTH_ATTRS: &[AttrId] = &[
     AttrId::Ry,
 ];
 
-/// The attributes SVG 2 additionally allows the bare keyword `auto` on
-/// (meaning "derive from context"), checked before [`Length::parse`] is
-/// attempted at all.
-const AUTO_KEYWORD_LENGTH_ATTRS: &[AttrId] =
-    &[AttrId::Width, AttrId::Height, AttrId::Rx, AttrId::Ry];
+/// The keywords that `attr` takes instead of a length: `auto` ("derive from
+/// context", SVG 2 §7.4, §7.5 and §7.8), the sizes of `font-size` (CSS Fonts
+/// 4 §2.5), and the edges of a marker or a symbol (SVG 2 §13.7.1 and §5.4).
+fn length_keywords(attr: AttrId) -> &'static [&'static str] {
+    match attr {
+        AttrId::Width | AttrId::Height | AttrId::Rx | AttrId::Ry => &["auto"],
+        AttrId::FontSize => &[
+            "xx-small",
+            "x-small",
+            "small",
+            "medium",
+            "large",
+            "x-large",
+            "xx-large",
+            "xxx-large",
+            "smaller",
+            "larger",
+            "math",
+        ],
+        AttrId::RefX => &["left", "center", "right"],
+        AttrId::RefY => &["top", "center", "bottom"],
+        _ => &[],
+    }
+}
 
-/// Validates a `<length>`-grammar attribute: SVG 2's `auto` keyword for
-/// the attributes that accept it, then [`Length::parse`], then a
-/// non-negative check for the attributes that require it.
+/// Validates a `<length>`-grammar attribute: the keywords that may stand
+/// instead of one, then [`Length::parse`], then what CSS has besides (see
+/// [`css::length`]), and a non-negative check for the attributes that
+/// require it. The result of a math function is not known here, so that
+/// check leaves it alone.
 fn validate_length(attr: AttrId, value: &str) -> ValueCheck {
-    if AUTO_KEYWORD_LENGTH_ATTRS.contains(&attr) && value.trim().eq_ignore_ascii_case("auto") {
+    let trimmed = value.trim();
+    if length_keywords(attr)
+        .iter()
+        .any(|keyword| trimmed.eq_ignore_ascii_case(keyword))
+    {
         return ValueCheck::Valid;
     }
-    match Length::parse(value) {
-        Ok(length) if NON_NEGATIVE_LENGTH_ATTRS.contains(&attr) && length.value < 0.0 => {
-            ValueCheck::Invalid {
-                code: codes::NEGATIVE_DIMENSION,
-                message: format!("`{}` must not be negative, found {value:?}", attr.as_str()),
-            }
-        }
-        Ok(_) => ValueCheck::Valid,
-        Err(error) => ValueCheck::Invalid {
-            code: codes::INVALID_ATTRIBUTE_VALUE,
-            message: format!("invalid `{}` value: {error}", attr.as_str()),
+    let (typed, is_negative) = match Length::parse(value) {
+        Ok(length) => (Ok(()), length.value < 0.0),
+        Err(error) => (Err(error), trimmed.starts_with('-')),
+    };
+    match or_css(typed, value, css::length) {
+        Ok(()) if is_negative && NON_NEGATIVE_LENGTH_ATTRS.contains(&attr) => ValueCheck::Invalid {
+            code: codes::NEGATIVE_DIMENSION,
+            message: format!("`{}` must not be negative, found {value:?}", attr.as_str()),
         },
+        result => from_value_error(result, attr.as_str()),
+    }
+}
+
+/// True for the text elements on which `x`, `y`, `dx` and `dy` are lists, a
+/// value for each character in turn (SVG 1.1 §10.4 to §10.6 and §10.14, SVG 2
+/// §11.2.1).
+///
+/// `textPath` is among them for `dx` and `dy`, which
+/// [`attribute_applies`] permits there; `glyphRef` is not: its position is
+/// one number.
+fn takes_position_lists(host: ElementId) -> bool {
+    matches!(
+        host,
+        ElementId::Text
+            | ElementId::Tspan
+            | ElementId::TextPath
+            | ElementId::Tref
+            | ElementId::AltGlyph
+    )
+}
+
+/// Validates a `<list-of-coordinates>` or `<list-of-lengths>`: one or more
+/// lengths with white space, a comma, or both between them (SVG 1.1 §4.2).
+///
+/// [`crate::values::length::parse_length_list`] reads such a value more
+/// leniently, as the typed document model needs it: it takes an empty list,
+/// a comma after the last value and a sign as the only separator (`1-2`).
+/// The specifications have none of the three and browsers drop the attribute,
+/// so they are reported here.
+fn validate_length_list(attr: AttrId, value: &str) -> ValueCheck {
+    let typed = check_length_list(value, false);
+    from_value_error(or_css(typed, value, css::length_list), attr.as_str())
+}
+
+/// The grammar behind [`validate_length_list`]. With `needs_comma` white space
+/// alone does not separate two lengths.
+fn check_length_list(value: &str, needs_comma: bool) -> Result<(), ValueError> {
+    let mut cursor = Cursor::new(value);
+    cursor.skip_wsp();
+    if cursor.is_at_end() {
+        return Err(ValueError::Empty);
+    }
+    loop {
+        Length::scan(&mut cursor)?;
+        let end = cursor.pos();
+        cursor.skip_wsp();
+        if cursor.is_at_end() {
+            return Ok(());
+        }
+        if cursor.eat(',') {
+            cursor.skip_wsp();
+        } else if needs_comma || cursor.pos() == end {
+            return Err(ValueError::TrailingData { offset: end });
+        }
     }
 }
 
@@ -678,11 +865,26 @@ fn check_style_attribute(
 /// see that type's module documentation) is [`ValueCheck::Skipped`], not
 /// reported as an unknown property: this module has no "unknown property"
 /// code, only "unknown attribute".
+///
+/// `transform` and `d` have another grammar as properties than as
+/// attributes: `translateX(10px)` and `path("M0 0")`. That of the attribute
+/// is accepted for them as well.
 fn validate_declaration_value(name: &str, value: &str, host: ElementId) -> ValueCheck {
-    match property_name_to_attr(name) {
-        Some(attr) => validate_attr_value(attr, host, value),
-        None => ValueCheck::Skipped,
-    }
+    let result = match property_name_to_attr(name) {
+        _ if is_css_wide_keyword(value.trim()) => return ValueCheck::Valid,
+        Some(AttrId::Transform) => or_css(
+            TransformList::parse(value).map(|_| ()),
+            value,
+            css::transform,
+        ),
+        Some(AttrId::D) => or_css(PathData::parse(value).map(|_| ()), value, css::path),
+        Some(attr) => {
+            let check = validate_attr_value(attr, host, value);
+            return unless_substituted(check, name, value);
+        }
+        None => return ValueCheck::Skipped,
+    };
+    unless_substituted(from_value_error(result, name), name, value)
 }
 
 /// Maps a CSS property name (as authored in a `style` declaration) to the
@@ -706,14 +908,29 @@ fn collect_reference_sites(
     node: NodeId,
     ref_sites: &mut Vec<RefSite>,
 ) {
+    let mut push = |href: &str, is_link: bool| {
+        if let Some(reference) = local_fragment(href) {
+            ref_sites.push(RefSite {
+                node,
+                reference: reference.into(),
+                is_link,
+            });
+        }
+    };
     match attr {
-        AttrId::Href | AttrId::XlinkHref => push_local_reference(value, node, ref_sites),
+        AttrId::Href | AttrId::XlinkHref => push(value, host == ElementId::A),
         AttrId::Fill | AttrId::Stroke => {
             if host.is_animation() {
                 return;
             }
-            if let Ok(Paint::Iri { href, .. }) = Paint::parse(value) {
-                push_local_reference(&href, node, ref_sites);
+            match Paint::parse(value) {
+                Ok(Paint::Iri { href, .. }) => push(&href, false),
+                Ok(_) => {}
+                Err(_) => {
+                    if let Some(server) = css::paint_server(value) {
+                        push(server.reference(), false);
+                    }
+                }
             }
         }
         AttrId::ClipPath
@@ -727,29 +944,21 @@ fn collect_reference_sites(
                 return;
             }
             if let Ok(iri) = FuncIri::parse(value) {
-                push_local_reference(iri.reference(), node, ref_sites);
+                push(iri.reference(), false);
             }
         }
         _ => {}
     }
 }
 
-/// Pushes `href`'s fragment identifier (the part after `#`) as a
-/// [`RefSite`], if `href` is a fragment-only reference at all (an
-/// absolute or relative external reference is silently not checked, per
-/// [`crate::values::iri::local_reference`]'s own documented scope) and the
-/// fragment is non-empty (an empty fragment is not a meaningful reference
-/// target; `<use>`'s specific empty-reference case has its own
-/// [`codes::EMPTY_USE_REFERENCE`] check elsewhere).
-fn push_local_reference(href: &str, node: NodeId, ref_sites: &mut Vec<RefSite>) {
-    if let Some(id) = local_reference(href)
-        && !id.is_empty()
-    {
-        ref_sites.push(RefSite {
-            node,
-            reference: id.into(),
-        });
-    }
+/// The fragment identifier of `href` (the part after `#`), if `href` is a
+/// fragment-only reference at all (an absolute or relative external
+/// reference is silently not checked, per [`local_reference`]'s own
+/// documented scope) and the fragment is non-empty (an empty fragment is not
+/// a meaningful reference target; `<use>`'s specific empty-reference case has
+/// its own [`codes::EMPTY_USE_REFERENCE`] check elsewhere).
+fn local_fragment(href: &str) -> Option<&str> {
+    local_reference(href).filter(|fragment| !fragment.is_empty())
 }
 
 #[cfg(test)]
@@ -783,13 +992,13 @@ mod tests {
     }
 
     #[test]
-    fn xml_id_is_unknown_not_skipped() {
-        // `xml:id` is a real, standardized attribute, but this crate's
-        // `AttrId` catalog does not model it (see the module docs) — it
-        // should read as "unknown", not be silently dropped like
-        // `data-*`/`aria-*`.
+    fn xml_id_resolves_and_other_names_of_the_xml_namespace_do_not() {
         assert!(matches!(
             resolve_attr_id(Some(XML_NAMESPACE), "id"),
+            AttrResolution::Known(AttrId::XmlId)
+        ));
+        assert!(matches!(
+            resolve_attr_id(Some(XML_NAMESPACE), "title"),
             AttrResolution::Unknown
         ));
     }
@@ -1311,6 +1520,67 @@ mod tests {
         // `NON_NEGATIVE_LENGTH_ATTRS`, so calling it directly for `x` (not
         // a member) must not apply the rule even for a negative value.
         assert_eq!(validate_length(AttrId::X, "-1"), ValueCheck::Valid);
+    }
+
+    #[test]
+    fn positions_of_text_are_lists_of_lengths() {
+        for host in [
+            ElementId::Text,
+            ElementId::Tspan,
+            ElementId::Tref,
+            ElementId::AltGlyph,
+        ] {
+            for attr in [AttrId::X, AttrId::Y, AttrId::Dx, AttrId::Dy] {
+                for value in [
+                    "320",
+                    "320 332 344",
+                    "0,1,2",
+                    "0, 1 ,2",
+                    " 10px 2em,5% ",
+                    "-1 +2 .5",
+                ] {
+                    assert_eq!(
+                        validate_attr_value(attr, host, value),
+                        ValueCheck::Valid,
+                        "{host:?} {attr:?} {value:?}"
+                    );
+                }
+                for value in [
+                    "", " ", "1,,2", ",1", "1,", "1 , ", "1-2", "1 x", "1;2", "1 2bogus",
+                ] {
+                    assert!(
+                        matches!(
+                            validate_attr_value(attr, host, value),
+                            ValueCheck::Invalid {
+                                code: codes::INVALID_ATTRIBUTE_VALUE,
+                                ..
+                            }
+                        ),
+                        "{host:?} {attr:?} {value:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_position_elsewhere_stays_a_single_length() {
+        for (attr, host) in [
+            (AttrId::X, ElementId::Rect),
+            (AttrId::Y, ElementId::Svg),
+            (AttrId::X, ElementId::Use),
+            (AttrId::Dx, ElementId::FeOffset),
+            (AttrId::X, ElementId::GlyphRef),
+        ] {
+            assert_eq!(validate_attr_value(attr, host, "1"), ValueCheck::Valid);
+            assert!(
+                matches!(
+                    validate_attr_value(attr, host, "1 2"),
+                    ValueCheck::Invalid { .. }
+                ),
+                "{host:?} {attr:?}"
+            );
+        }
     }
 
     #[test]

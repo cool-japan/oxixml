@@ -16,7 +16,7 @@ the crate documentation for the precise scope boundary (no secondary sort-order 
 ## Install
 
 ```sh
-cargo add oxixml-hdt@0.2.0
+cargo add oxixml-hdt@0.2.1
 ```
 
 ## Example
@@ -54,5 +54,5 @@ No direct upstream equivalent — HDT support is unique to OxiXML within the COO
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

@@ -46,6 +46,11 @@
 //! encoder writes the mark's octets for — the result itself is a Rust `String`, so there are no
 //! octets here to mark.
 //!
+//! `encoding` has the same limit: the result is not encoded. A character that `US-ASCII` or
+//! `ISO-8859-1` lacks is written as a character reference, or as an escape in JSON, wherever one
+//! can stand for it. What any other encoding lacks is not known here; a caller that encodes the
+//! result can say it with [`SerializationParameters::with_unencodable_characters`].
+//!
 //! Everything else Serialization 3.1 defines for these six methods — `indent`,
 //! `suppress-indentation`, `omit-xml-declaration`, `version`, `standalone`, `item-separator`,
 //! `use-character-maps`, `cdata-section-elements`, the document type declaration parameters,
@@ -222,8 +227,12 @@ fn write(sequence: &Sequence, parameters: &SerializationParameters) -> FnResult<
             // JSON text, where an XML declaration would be neither legal nor meaningful (QT3
             // `method-json/Serialization-json-51`, `-64`, which want
             // `"xml-content":"<simple>text-value<\/simple>"` and nothing before the start tag).
+            //
+            // What stands for a character that the encoding lacks is JSON's escape, too, and not
+            // a character reference of the nested serialization.
             let node_parameters = parameters
                 .clone()
+                .for_a_part()
                 .with_method(parameters.json_node_output_method())
                 .with_omit_xml_declaration(true);
             let node_serializer = |node: &NodeRef| -> FnResult<String> {
@@ -247,7 +256,21 @@ fn write(sequence: &Sequence, parameters: &SerializationParameters) -> FnResult<
                 character_map: parameters.character_map(),
                 ..crate::json::JsonOutputOptions::new(parameters.indent())
             };
-            crate::json::serialize_json_with(sequence, &options)
+            let text = crate::json::serialize_json_with(sequence, &options)?;
+            if !text.chars().any(|character| parameters.lacks(character)) {
+                return Ok(text);
+            }
+            // JSON is ASCII outside its strings, so an escape can stand for each of them.
+            let mut escaped = String::with_capacity(text.len());
+            for character in text.chars() {
+                if parameters.lacks(character) {
+                    memory::reserve(escaped.len())?;
+                    escaped.push_str(&crate::json::json_escape(character));
+                } else {
+                    escaped.push(character);
+                }
+            }
+            Ok(escaped)
         }
         OutputMethod::Xml | OutputMethod::Html | OutputMethod::Xhtml => {
             xml::serialize_xml(sequence, parameters)

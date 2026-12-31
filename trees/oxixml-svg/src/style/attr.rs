@@ -290,7 +290,8 @@ fn parse_span(input: &str, span_start: usize, span_end: usize, markers: &[Marker
     };
 
     let value = trim_wsp(&strip_comments(&input[value_start..value_end])).to_string();
-    if value.is_empty() {
+    // Only a custom property may be empty (CSS Variables 1 §2).
+    if value.is_empty() && !name.starts_with("--") {
         return SpanOutcome::Malformed(ValueError::OutOfRange {
             offset: value_start,
             what: "declaration has an empty value",
@@ -347,7 +348,8 @@ pub fn parse_style_attribute(input: &str) -> Vec<Declaration> {
 /// # Errors
 ///
 /// Returns the [`ValueError`] for the first declaration that is missing a
-/// top-level `:`, has an empty property name, has an empty value, or has a
+/// top-level `:`, has an empty property name, has an empty value without
+/// being a custom property (`--x:` is a declaration), or has a
 /// malformed `!`-suffix that is not (case-insensitively) `important`.
 pub fn parse_style_attribute_strict(input: &str) -> Result<Vec<Declaration>, ValueError> {
     let markers = top_level_markers(input);
@@ -561,6 +563,21 @@ mod tests {
                 what: "declaration has an empty value",
             }
         );
+    }
+
+    #[test]
+    fn a_custom_property_may_be_empty() {
+        for input in ["--x:;fill:red", "--x: ; fill: red", "fill:red;--x:"] {
+            let declarations = parse_style_attribute_strict(input).expect("valid");
+            assert_eq!(declarations.len(), 2, "{input:?}");
+            assert!(
+                declarations.contains(&Declaration::new("--x", "", false)),
+                "{input:?}"
+            );
+            let text = serialize_declarations(&declarations);
+            assert_eq!(parse_style_attribute(&text), declarations, "{text:?}");
+        }
+        assert!(parse_style_attribute_strict("-x:").is_err());
     }
 
     #[test]

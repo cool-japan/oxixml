@@ -41,7 +41,7 @@ pub enum ExpansionLimit {
     /// [`ExpansionLimits::max_expanded_size`](crate::ExpansionLimits::max_expanded_size).
     ///
     /// This is the guard that stops quadratic blow-up, where a single large
-    /// entity is referenced many times.
+    /// entity is referenced many times, or many elements get a large attribute from the DTD.
     TotalSize(usize),
 }
 
@@ -53,7 +53,7 @@ impl fmt::Display for ExpansionLimit {
             Self::TotalSize(limit) => {
                 write!(
                     f,
-                    "total entity expansion size limit of {limit} characters exceeded"
+                    "total expansion size limit of {limit} characters exceeded"
                 )
             }
         }

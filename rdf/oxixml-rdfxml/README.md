@@ -19,7 +19,7 @@ The off-by-default `rdf-12` feature adds RDF 1.2 in the syntax of the
 
 ```toml
 [dependencies]
-oxixml-rdfxml = "0.2.0"
+oxixml-rdfxml = "0.2.1"
 ```
 
 ## Example
@@ -71,5 +71,5 @@ namespace declarations in scope, as `fn:serialize` does that RDF/XML 1.1 §7.2.1
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

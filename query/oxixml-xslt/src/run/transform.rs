@@ -10,7 +10,8 @@
 //!
 //! Of the option entries the specification lists, the ones a stylesheet can observe here are
 //! implemented and the rest are rejected rather than ignored, so that a stylesheet is never
-//! silently given a transformation it did not ask for.
+//! silently given a transformation it did not ask for. The exception is `serialization-params`: of
+//! the parameters it can hold, only `indent` is read, and the others are ignored.
 
 use crate::api::{CompiledStylesheet, StaticOptions, Stylesheet};
 use crate::error::XsltError;
@@ -18,9 +19,10 @@ use crate::message::Message;
 use crate::names::XmlText as _;
 use crate::parameters::Parameters;
 use crate::run::current_runtime;
+use crate::tree::ResultTree;
 use oxixml_fn::{FN_NAMESPACE, FnError, FnErrorCode, FnResult, FunctionRegistry};
 use oxixml_infoset::{
-    AtomicValue, ExpandedName, Item, ParseOptions, Sequence, Tree, XdmMap, XdmNode,
+    AtomicType, AtomicValue, ExpandedName, Item, ParseOptions, Sequence, Tree, XdmMap, XdmNode,
 };
 use oxixml_xpath::XpathValue;
 
@@ -70,7 +72,7 @@ fn invalid_options(description: &str) -> FnError {
     foxt("FOXT0002", description)
 }
 
-/// One of the `FOXT` codes F&O 3.1 §16.4 reserves for `fn:transform`, none of which the plain
+/// One of the `FOXT` codes F&O 3.1 §16.3.2 reserves for `fn:transform`, none of which the plain
 /// function library needs a variant for.
 fn foxt(code: &str, description: &str) -> FnError {
     FnError::with_name(
@@ -101,7 +103,7 @@ fn string_option(options: &XdmMap, name: &str) -> FnResult<Option<String>> {
 }
 
 /// The value of an option that names a QName — `initial-template`, `initial-mode` and
-/// `initial-function` are all declared `xs:QName` by F&O 3.1 §16.4.
+/// `initial-function` are all declared `xs:QName` by F&O 3.1 §16.3.2.
 fn name_option(options: &XdmMap, name: &str) -> FnResult<Option<ExpandedName>> {
     let Some(value) = options.get(&AtomicValue::string(name)) else {
         return Ok(None);
@@ -144,6 +146,44 @@ fn parameter_option(options: &XdmMap, name: &str) -> FnResult<Vec<(ExpandedName,
         ));
     }
     Ok(out)
+}
+
+/// The `indent` that `serialization-params` states for the principal result, by the rules of the
+/// map that `fn:serialize` takes: it is an `xs:boolean`. An empty one asks for the default,
+/// whatever the unnamed `xsl:output` declaration says.
+fn stated_indent(options: &XdmMap) -> FnResult<Option<Option<bool>>> {
+    let Some(Item::Map(stated)) = options
+        .get(&AtomicValue::string("serialization-params"))
+        .and_then(Sequence::first)
+    else {
+        return Ok(None);
+    };
+    let Some(value) = stated.get(&AtomicValue::string("indent")) else {
+        return Ok(None);
+    };
+    let value = value.atomize()?;
+    let wrong_type = || {
+        FnError::new(
+            FnErrorCode::Xpty0004,
+            "the serialization parameter `indent` needs one xs:boolean",
+        )
+    };
+    match value.as_slice() {
+        [] => Ok(Some(None)),
+        [Item::Atomic(value)]
+            if matches!(
+                value.atomic_type(),
+                AtomicType::Boolean | AtomicType::UntypedAtomic
+            ) =>
+        {
+            match value.string_value().xml_trim() {
+                "true" | "1" => Ok(Some(Some(true))),
+                "false" | "0" => Ok(Some(Some(false))),
+                _ => Err(wrong_type()),
+            }
+        }
+        _ => Err(wrong_type()),
+    }
 }
 
 /// Compiles the stylesheet the options name and runs it, returning the result map.
@@ -254,6 +294,9 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
     if let Some(uri) = string_option(options, "base-output-uri")? {
         parameters = parameters.with_base_output_uri(uri);
     }
+    if let Some(indent) = stated_indent(options)? {
+        parameters = parameters.with_indent(indent);
+    }
 
     // A raw delivery hands the caller the result *sequence*, which may hold items no output
     // method can serialize — `transform-003` returns a partially applied function and calls it.
@@ -261,6 +304,9 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
     // text, so that step is skipped where it can have no reader.
     if format == "raw" {
         parameters = parameters.delivering_items();
+    }
+    if format != "serialized" {
+        parameters = parameters.with_secondary_trees();
     }
     let source = options
         .get(&AtomicValue::string("source-node"))
@@ -293,10 +339,10 @@ fn run(options: &XdmMap) -> FnResult<Sequence> {
         AtomicValue::string("output"),
         principal_result(&outcome, &format)?,
     );
-    for (uri, text) in outcome.secondary_results() {
+    for (position, (uri, text)) in outcome.secondary_results().iter().enumerate() {
         result.insert(
             AtomicValue::string(uri.clone()),
-            secondary_result(text, &format)?,
+            secondary_result(text, outcome.secondary_tree(position), &format)?,
         );
     }
     Ok(Sequence::from(Item::Map(result)))
@@ -319,12 +365,16 @@ fn principal_result(outcome: &crate::api::Transformation, format: &str) -> FnRes
 
 /// The value a secondary result carries, given the delivery format.
 ///
-/// A secondary result is held as the text `xsl:result-document` serialized, so the document and
-/// raw formats parse it back — the parse cannot fail for output this processor wrote, and a
-/// failure is reported rather than hidden.
-fn secondary_result(text: &str, format: &str) -> FnResult<Sequence> {
+/// The document and raw formats have the tree `xsl:result-document` built. Its text is another
+/// thing: it has the white space and the `meta` element that serialization adds, and that of the
+/// `html` method is no XML. A destination that built no tree leaves only the text, which is parsed,
+/// and a failure is reported rather than hidden.
+fn secondary_result(text: &str, tree: Option<&ResultTree>, format: &str) -> FnResult<Sequence> {
     if format == "serialized" {
         return Ok(Sequence::from(AtomicValue::string(text)));
+    }
+    if let Some(tree) = tree {
+        return Ok(Sequence::from(Item::Node(tree.root())));
     }
     match Tree::parse_str_with(text, ParseOptions::default().counted(true)) {
         Ok(tree) => Ok(Sequence::from(Item::Node(tree.root()))),
@@ -402,7 +452,7 @@ fn compile(
 }
 
 /// A stylesheet the options named but that could not be compiled is an invalid option, which is
-/// what F&O 3.1 §16.4 reserves `FOXT0002` for; the error it raised travels in the message.
+/// what F&O 3.1 §16.3.2 reserves `FOXT0002` for; the error it raised travels in the message.
 fn compilation_failed(error: XsltError) -> FnError {
     invalid_options(&format!(
         "the stylesheet fn:transform was given could not be compiled: {error}"
@@ -411,7 +461,7 @@ fn compilation_failed(error: XsltError) -> FnError {
 
 /// An error the *invoked* transformation raised keeps its own code.
 ///
-/// F&O 3.1 §16.4 makes `FOXT0003` the code for a transformation that fails, but the error a
+/// F&O 3.1 §16.3.2 makes `FOXT0003` the code for a transformation that fails, but the error a
 /// conforming stylesheet raises is a statement about that stylesheet — the suite's
 /// `transform-007` invokes a transformation whose entry point is not public and expects
 /// `XTDE0040`, not a generic wrapper — so a diagnosis the invoked processor made is passed

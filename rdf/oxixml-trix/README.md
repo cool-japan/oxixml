@@ -15,7 +15,7 @@ back out, grouping consecutive same-graph quads under one `<graph>` element.
 
 ```toml
 [dependencies]
-oxixml-trix = "0.2.0"
+oxixml-trix = "0.2.1"
 ```
 
 ## Example
@@ -49,5 +49,5 @@ No direct upstream equivalent — TriX support is unique to OxiXML within the CO
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

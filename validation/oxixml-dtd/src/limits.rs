@@ -49,6 +49,9 @@ pub struct ExpansionLimits {
     pub max_expansions: usize,
     /// The greatest total number of characters that entity expansion may
     /// produce. Default `10_485_760` (10 MiB).
+    ///
+    /// For a [`DocumentExpander`](crate::DocumentExpander) that includes the name and the value
+    /// of every attribute that the document has from its DTD.
     pub max_expanded_size: usize,
 }
 
@@ -156,6 +159,12 @@ impl Budget {
                 ExpansionLimit::Count(self.limits.max_expansions),
             )));
         }
+        self.charge_size(chars)
+    }
+
+    /// Charges `chars` characters that a document has from its DTD without a reference to an
+    /// entity.
+    pub(crate) fn charge_size(&mut self, chars: usize) -> Result<(), DtdError> {
         self.expanded_size = self.expanded_size.saturating_add(chars);
         if self.expanded_size > self.limits.max_expanded_size {
             return Err(DtdError::detached(DtdErrorKind::EntityExpansionLimit(

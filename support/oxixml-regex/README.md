@@ -19,7 +19,7 @@ A `Regex` can be built in either of two dialects a conforming XML stack must imp
 
 ```toml
 [dependencies]
-oxixml-regex = "0.2.0"
+oxixml-regex = "0.2.1"
 ```
 
 ## Usage
@@ -60,5 +60,5 @@ built from real audits, not a claim of exhaustive, on-every-build conformance ag
 ## License
 
 Licensed under the Apache License, Version 2.0
-([LICENSE](https://github.com/cool-japan/oxixml/blob/main/LICENSE) or
+([LICENSE](https://github.com/cool-japan/oxixml/blob/master/LICENSE) or
 <http://www.apache.org/licenses/LICENSE-2.0>).

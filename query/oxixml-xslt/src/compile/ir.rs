@@ -8,7 +8,7 @@
 use crate::compile::env::{Avt, XsltVersion};
 use crate::compile::scope::Referent;
 use crate::location::Location;
-use crate::output::OutputProperties;
+use crate::output::OutputDefinition;
 use crate::pattern::Pattern;
 use crate::typing::RequiredType;
 use oxixml_infoset::ExpandedName;
@@ -68,7 +68,7 @@ impl CatchTest {
 /// every serialization parameter on the instruction an *attribute value template*, so a value
 /// carrying an embedded expression is not there to be judged while the stylesheet is read. Only
 /// those attributes are held here — a constant is folded into the instruction's
-/// [`OutputProperties`] at compile time, and the whole record is absent when every attribute is
+/// [`OutputDefinition`] at compile time, and the whole record is absent when every attribute is
 /// constant, which is the ordinary case.
 #[derive(Debug)]
 pub(crate) struct DeferredOutput {
@@ -399,7 +399,7 @@ pub(crate) enum Instruction {
     /// `xsl:result-document`.
     ResultDocument {
         href: Option<Avt>,
-        output: Arc<OutputProperties>,
+        output: Arc<OutputDefinition>,
         deferred: Option<Box<DeferredOutput>>,
         content: Vec<Instruction>,
     },
@@ -823,8 +823,8 @@ pub(crate) struct StylesheetIr {
     pub(crate) attribute_sets: HashMap<ExpandedName, Vec<AttributeSet>>,
     pub(crate) globals: Vec<GlobalVariable>,
     pub(crate) space_controls: Vec<SpaceControl>,
-    pub(crate) output: OutputProperties,
-    pub(crate) named_outputs: HashMap<ExpandedName, Arc<OutputProperties>>,
+    pub(crate) output: OutputDefinition,
+    pub(crate) named_outputs: HashMap<ExpandedName, Arc<OutputDefinition>>,
     pub(crate) decimal_formats: HashMap<Option<ExpandedName>, oxixml_fn::numeric::DecimalFormat>,
     pub(crate) namespace_aliases: super::Examined<(String, String, usize)>,
     pub(crate) strips_any_space: bool,
