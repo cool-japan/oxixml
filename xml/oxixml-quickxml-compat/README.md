@@ -14,7 +14,7 @@ two change what a program sees.
 
 ```toml
 [dependencies]
-quick_xml = { package = "oxixml-quickxml-compat", version = "0.2.1" }
+quick_xml = { package = "oxixml-quickxml-compat", version = "0.2.2" }
 ```
 
 ## Usage

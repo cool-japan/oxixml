@@ -20,7 +20,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-dsig = "0.2.1"
+oxixml-dsig = "0.2.2"
 ```
 
 ## Example

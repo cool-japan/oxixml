@@ -19,7 +19,7 @@ for XML and RDF processing in the COOLJAPAN ecosystem.
 
 ```toml
 [dependencies]
-oxixml-xquery = "0.2.1"
+oxixml-xquery = "0.2.2"
 ```
 
 ## Example

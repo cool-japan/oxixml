@@ -217,7 +217,7 @@ Once, before the first time:
 For a release, after its tag is pushed:
 
 ```bash
-gh workflow run pypi-publish.yml --ref v0.2.1 -f publish_target=pypi
+gh workflow run pypi-publish.yml --ref v0.2.2 -f publish_target=pypi
 ```
 
 The upload waits for the approval of the reviewer. If it breaks off, run the failed job of the same run again,

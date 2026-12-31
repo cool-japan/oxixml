@@ -1,6 +1,6 @@
 """Runs the program of the package oxixml that is installed
 
-    python wheel.py 0.2.1
+    python wheel.py 0.2.2
 
 The number is the version that the package has to have. pypi-publish.yml calls this for each
 wheel before it is published.

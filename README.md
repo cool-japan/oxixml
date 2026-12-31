@@ -14,7 +14,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
   re-exports it under `quick_xml::*`); `oxixml-model` is oxrdf-shaped.
 - **Conformance-driven.** Every parser, validator, and engine is gated on its W3C test suite.
 
-> **Status:** **0.2.1** (2026-12-31; 0.2.0 released 2026-12-30) — every
+> **Status:** **0.2.2** (in development; 0.2.1 released 2026-12-31) — every
 > implementation phase complete (XML core, trees/validation, query/transform,
 > security/formatting, RDF/SPARQL, SVG); migrating the rest of the ecosystem onto OxiXML is a
 > separate effort. 476,103 lines of Rust across 1,327 files in 46 crates; 11,202 tests and 983
@@ -29,7 +29,7 @@ complete RDF 1.2 / Turtle / RDF-XML / JSON-LD / RDFa / canonicalization / SPARQL
 
 ```toml
 [dependencies]
-oxixml = "0.2.1"
+oxixml = "0.2.2"
 ```
 
 The crates need Rust 1.88 or later.
@@ -84,7 +84,7 @@ Pair `oxixml` with **[FOP Rust](https://github.com/cool-japan/fop)** to run `XML
 XSLT → XSL-FO → PDF/A-2b & PDF/UA-1` alongside RDFC-1.0/HDT provenance and reverse SVG auditing, with two
 pure Rust programs and without libxml2, a JVM or Node.js.
 
-See [`examples/oxixml-fop-dag.sh`](https://github.com/cool-japan/fop/blob/0.2.1/examples/oxixml-fop-dag.sh) in
+See [`examples/oxixml-fop-dag.sh`](https://github.com/cool-japan/fop/blob/master/examples/oxixml-fop-dag.sh) in
 the FOP Rust repository for the 19-stage closed-loop audit script.
 
 ## Conformance

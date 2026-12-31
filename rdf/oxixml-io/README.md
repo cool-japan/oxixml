@@ -18,9 +18,9 @@ JSON-LD for a triple term, since those syntaxes cannot express them.
 ## Install
 
 ```sh
-cargo add oxixml-io@0.2.1
+cargo add oxixml-io@0.2.2
 # with RDF 1.2 (RDF-star) support:
-cargo add oxixml-io@0.2.1 --features rdf-12
+cargo add oxixml-io@0.2.2 --features rdf-12
 ```
 
 ## Example

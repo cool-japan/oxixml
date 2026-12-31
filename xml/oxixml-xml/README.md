@@ -13,10 +13,10 @@ COOLJAPAN Pure-Rust foundation for XML and RDF processing.
 
 ```toml
 [dependencies]
-oxixml-xml = "0.2.1"
+oxixml-xml = "0.2.2"
 
 # with optional features:
-# oxixml-xml = { version = "0.2.1", features = ["serialize", "encoding"] }
+# oxixml-xml = { version = "0.2.2", features = ["serialize", "encoding"] }
 ```
 
 ## Usage

@@ -11,7 +11,7 @@ minimal unsigned bigint that backs RSA signature verification in `oxixml-dsig`.
 
 ```toml
 [dependencies]
-oxixml-support = "0.2.1"
+oxixml-support = "0.2.2"
 ```
 
 ## Usage

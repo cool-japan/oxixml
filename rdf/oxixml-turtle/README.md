@@ -18,9 +18,9 @@ syntax, and `N3Term::from(Term)` replaces a triple term by a fresh blank node.
 
 ```toml
 [dependencies]
-oxixml-turtle = "0.2.1"
+oxixml-turtle = "0.2.2"
 # with RDF 1.2 (RDF-star) support:
-# oxixml-turtle = { version = "0.2.1", features = ["rdf-12"] }
+# oxixml-turtle = { version = "0.2.2", features = ["rdf-12"] }
 ```
 
 ## Example
